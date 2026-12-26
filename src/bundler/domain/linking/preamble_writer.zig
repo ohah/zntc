@@ -156,6 +156,14 @@ pub const PreambleWriter = struct {
         try self.buf.appendSlice(self.allocator, s);
     }
 
+    pub fn writeAssign(self: *PreambleWriter) !void {
+        try self.write(if (self.minify) "=" else " = ");
+    }
+
+    pub fn writeEnd(self: *PreambleWriter) !void {
+        try self.write(if (self.minify) ";" else ";\n");
+    }
+
     /// (#4510) 멤버 접근 emit — 평범한 식별자면 `.foo`, 아니면 `["foo-bar"]`.
     fn writeMemberAccess(self: *PreambleWriter, name: []const u8) !void {
         if (isPlainMemberName(name)) {
@@ -196,11 +204,12 @@ pub const PreambleWriter = struct {
     /// `import * as ns` of an external module, for a variable that is declared elsewhere.
     pub fn writeUnresolvedNamespace(self: *PreambleWriter, local_name: []const u8, specifier: []const u8) !void {
         try self.write(local_name);
-        try self.write(" = ");
+        try self.writeAssign();
         try self.write(self.to_esm_name orelse rt_names.helperName("__toESM", self.minify));
         try self.write("(require(\"");
         try self.write(specifier);
-        try self.write("\"));\n");
+        try self.write("\"))");
+        try self.writeEnd();
     }
 
     fn writeUnresolvedRequireInner(
@@ -214,7 +223,7 @@ pub const PreambleWriter = struct {
     ) !void {
         if (!assign_only) try self.write("var ");
         try self.write(local_name);
-        try self.write(if (self.minify) "=" else " = ");
+        try self.writeAssign();
         if (interop != null) {
             try self.write(self.to_esm_name orelse rt_names.helperName("__toESM", self.minify));
             try self.write("(");
@@ -228,7 +237,7 @@ pub const PreambleWriter = struct {
         } else if (!is_namespace and !std.mem.eql(u8, imported_name, "default")) {
             try self.writeMemberAccess(imported_name);
         }
-        try self.write(if (self.minify) ";" else ";\n");
+        try self.writeEnd();
     }
 
     pub fn writeCjsImport(
@@ -264,24 +273,24 @@ pub const PreambleWriter = struct {
     ) !void {
         if (!assign_only) try self.write("var ");
         try self.write(local_name);
-        try self.write(" = ");
+        try self.writeAssign();
         if (cjsImportNeedsToEsmInterop(is_namespace, imported_name)) {
             // Rolldown Interop: node → __toESM(req(), 1), babel → __toESM(req())
             const toesm_name = self.to_esm_name orelse rt_names.helperName("__toESM", self.minify);
-            const toesm_suffix: []const u8 = if (interop == .node) "(), 1)" else "())";
+            const toesm_suffix: []const u8 = if (interop != .node) "())" else if (self.minify) "(),1)" else "(), 1)";
             try self.write(toesm_name);
             try self.write("(");
             try self.write(req_var);
             try self.write(toesm_suffix);
             if (!is_namespace) try self.write(".default");
-            try self.write(";\n");
+            try self.writeEnd();
         } else {
             try self.write(req_var);
             try self.write("()");
             // (#4510) `import { 'foo-bar' as x }` 같은 비-식별자 멤버명은 점 접근이 문법
             // 오류(`req_x()."foo-bar"`) → computed 접근으로 emit.
             try self.writeMemberAccess(imported_name);
-            try self.write(";\n");
+            try self.writeEnd();
         }
     }
 
@@ -295,9 +304,10 @@ pub const PreambleWriter = struct {
     ) !void {
         if (!assign_only) try self.write("var ");
         try self.write(local_name);
-        try self.write(" = ");
+        try self.writeAssign();
         try self.write(req_var);
-        try self.write("();\n");
+        try self.write("()");
+        try self.writeEnd();
     }
 
     pub fn writeDevRequire(self: *PreambleWriter, local_name: []const u8, path: []const u8, suffix: ?[]const u8) !void {
@@ -309,7 +319,7 @@ pub const PreambleWriter = struct {
     pub fn writeDevRequireInterop(self: *PreambleWriter, local_name: []const u8, path: []const u8, suffix: ?[]const u8, to_esm: bool, assign_only: bool) !void {
         if (!assign_only) try self.write("var ");
         try self.write(local_name);
-        try self.write(" = ");
+        try self.writeAssign();
         if (to_esm) try self.write(self.to_esm_name orelse rt_names.helperName("__toESM", self.minify));
         if (to_esm) try self.write("(");
         try self.write("__zntc_require(\"");
@@ -317,7 +327,7 @@ pub const PreambleWriter = struct {
         try self.write("\")");
         if (to_esm) try self.write(")");
         if (suffix) |s| try self.write(s);
-        try self.write(";\n");
+        try self.writeEnd();
     }
 
     pub const NamePair = struct { local: []const u8, imported: []const u8 };
@@ -327,30 +337,31 @@ pub const PreambleWriter = struct {
         named_bindings: []const NamePair,
         path: []const u8,
     ) !void {
-        try self.write("var { ");
+        try self.write(if (self.minify) "var{" else "var { ");
         for (named_bindings, 0..) |nb, i| {
-            if (i > 0) try self.write(", ");
+            if (i > 0) try self.write(if (self.minify) "," else ", ");
             if (!std.mem.eql(u8, nb.imported, nb.local)) {
                 // (#4510) 비-식별자 멤버명은 destructuring 키로도 quote 필요
                 // (`var { "foo-bar": x } = …`). shorthand 는 애초에 불가능.
                 try appendPropertyKey(self.allocator, &self.buf, nb.imported);
-                try self.write(": ");
+                try self.write(if (self.minify) ":" else ": ");
                 try self.write(nb.local);
             } else {
                 try self.write(nb.local);
             }
         }
-        try self.write(" } = __zntc_require(\"");
+        try self.write(if (self.minify) "}=__zntc_require(\"" else " } = __zntc_require(\"");
         try self.write(path);
-        try self.write("\");\n");
+        try self.write("\")");
+        try self.writeEnd();
     }
 
     pub fn writeNamespaceObject(self: *PreambleWriter, var_name: []const u8, object_literal: []const u8, assign_only: bool) !void {
         if (!assign_only) try self.write("var ");
         try self.write(var_name);
-        try self.write(" = ");
+        try self.writeAssign();
         try self.write(object_literal);
-        try self.write(";\n");
+        try self.writeEnd();
     }
 
     /// (#3975) `export * from <CJS>` 의 동적 멤버를 런타임에 namespace 객체로 복사.
@@ -362,8 +373,9 @@ pub const PreambleWriter = struct {
         try self.write(copy_props_name);
         try self.write("(");
         try self.write(ns_name);
-        try self.write(", ");
+        try self.write(if (self.minify) "," else ", ");
         try self.write(req_var);
-        try self.write("());\n");
+        try self.write("())");
+        try self.writeEnd();
     }
 };

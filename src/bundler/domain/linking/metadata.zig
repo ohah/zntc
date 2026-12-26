@@ -409,7 +409,7 @@ fn appendEsmInitCall(
     const guard = self.writesGuard(target_mod);
     if (needs_await) try preamble.write("await ");
     try writeEsmInitExpr(self, preamble, target_mod, guard);
-    try preamble.write(rt.INIT_CALL_END);
+    try preamble.writeEnd();
 }
 
 /// A function that is called at once has neither `require` nor `import`. One error for each module name.
@@ -1010,7 +1010,8 @@ pub fn buildMetadataForAstWithHolderReservations(
                         try cjs_static_init_set.put(self.allocator, target_idx, {});
                         const req_var = try getOrCreateCjsRequireRef(self, &cjs_var_cache, target_idx);
                         try preamble.write(req_var);
-                        try preamble.write("();\n");
+                        try preamble.write("()");
+                        try preamble.writeEnd();
                     },
                     .esm => {
                         if (esm_init_set.contains(target_idx)) continue;
@@ -1187,9 +1188,9 @@ pub fn buildMetadataForAstWithHolderReservations(
                             if (!std.mem.eql(u8, preamble_name, param_name)) {
                                 try preamble.write(declare);
                                 try preamble.write(preamble_name);
-                                try preamble.write(" = ");
+                                try preamble.writeAssign();
                                 try preamble.write(param_name);
-                                try preamble.write(";\n");
+                                try preamble.writeEnd();
                             }
                         } else if (ib.importsDefault()) {
                             if (mp.remote) {
@@ -1199,27 +1200,28 @@ pub fn buildMetadataForAstWithHolderReservations(
                                 // self-assign 가드 불필요.
                                 try preamble.write(declare);
                                 try preamble.write(preamble_name);
-                                try preamble.write(" = ");
+                                try preamble.writeAssign();
                                 try preamble.write(param_name);
-                                try preamble.write(".default;\n");
+                                try preamble.write(".default");
+                                try preamble.writeEnd();
                             } else if (!std.mem.eql(u8, preamble_name, param_name)) {
                                 // import X → UMD: 글로벌 자체가 default. 동일
                                 // 이름이면 self-assign 생략(기존 동작 보존).
                                 try preamble.write(declare);
                                 try preamble.write(preamble_name);
-                                try preamble.write(" = ");
+                                try preamble.writeAssign();
                                 try preamble.write(param_name);
-                                try preamble.write(";\n");
+                                try preamble.writeEnd();
                             }
                         } else {
                             // import { useState } → var useState = React.useState
                             try preamble.write(declare);
                             try preamble.write(preamble_name);
-                            try preamble.write(" = ");
+                            try preamble.writeAssign();
                             try preamble.write(param_name);
                             try preamble.write(".");
                             try preamble.write(ib.imported_name);
-                            try preamble.write(";\n");
+                            try preamble.writeEnd();
                         }
                     } else if (format == .iife and !ib.is_helper) {
                         // #1791 IIFE: 매핑 안 된 unresolved external 은 의미 자체가 성립 안 함
@@ -1392,7 +1394,8 @@ pub fn buildMetadataForAstWithHolderReservations(
                     if (!cjs_static_init_set.contains(@intCast(canonical_mod))) {
                         try cjs_static_init_set.put(self.allocator, @intCast(canonical_mod), {});
                         try preamble.write(req_var);
-                        try preamble.write("();\n");
+                        try preamble.write("()");
+                        try preamble.writeEnd();
                     }
                     continue;
                 }
@@ -1651,7 +1654,9 @@ pub fn buildMetadataForAstWithHolderReservations(
                 );
                 try preamble.write("var ");
                 try preamble.write(shim_name);
-                try preamble.write(" = void 0;\n");
+                try preamble.writeAssign();
+                try preamble.write("void 0");
+                try preamble.writeEnd();
                 continue;
             }
 
@@ -2231,7 +2236,8 @@ pub fn buildMetadataForAstWithHolderReservations(
                     try cjs_static_init_set.put(self.allocator, @intCast(target), {});
                     const req_var = try getOrCreateCjsRequireRef(self, &cjs_var_cache, @intCast(target));
                     try preamble.write(req_var);
-                    try preamble.write("();\n");
+                    try preamble.write("()");
+                    try preamble.writeEnd();
                 },
                 .esm => {
                     const target = @backingInt(target_index);
@@ -2257,7 +2263,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         try preamble.write(init_name);
                         try preamble.write(if (guard) ")" else "()");
                     }
-                    try preamble.write(rt.INIT_CALL_END);
+                    try preamble.writeEnd();
                 },
             }
         }
