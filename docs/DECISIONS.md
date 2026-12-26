@@ -757,6 +757,7 @@
 - **설계**: importer의 def_format(확장자/package.json)으로 interop 모드 결정. ESM importer → Node 모드, 기타 → Babel 모드.
 - **참고**: Rolldown `normal_module.rs:interop()`, esbuild는 `isNodeMode` 인자 생략으로 Babel 모드
 - **외부 패키지에도 같은 규칙** (2026-12-26): `--format=cjs` 출력의 `require("외부 패키지")`에서 default를 읽을 때도 importer가 모드를 정한다. Babel 모드에서는 `__esModule`이 있는 패키지의 default가 `exports.default`다. 전에는 언제나 `module.exports`여서 `import styled from 'styled-components'`가 객체 전체였다. Node 내장 모듈에는 `__esModule`이 없으므로 `require`를 그대로 쓴다. `export { default } from`, `export * as ns from`, 여러 파일을 거친 import도 같다.
+- **외부 이름은 쓸 때마다 모듈에서 읽는다** (2026-12-26): CommonJS 출력에서 `import { x } from "pkg"`는 `import_Pkg.x`로, default는 `value.default`로 적는다. 변수에 한 번 복사하면 나중에 바뀐 값이 보이지 않는다. 함수 호출은 `(0, import_Pkg.x)()`로 적어 모듈이 `this`로 넘어가지 않게 한다. 라이브러리 34개를 minify 해서 재면 복사하던 때보다 0.9% 작다(gzip도 같다).
 - **default만 있는 파일의 모양은 번들과 다르다** (2026-12-26): 번들은 `module.exports = value`로, 파일 하나는 `exports.default = value`에 `__esModule`을 붙여 쓴다. 번들은 그 자체가 패키지라서 `require("pkg")`가 바로 값을 주어야 하고, Rollup과 Rolldown도 그렇게 쓴다. 파일 하나는 다른 도구가 바꾼 파일들이 `require("./file").default`로 읽고, esbuild·Babel·TypeScript가 모두 그렇게 쓴다. `outputExports`를 직접 쓰면 두 출력이 같다.
 - **파일 하나의 CommonJS 출력에도 같은 규칙** (2026-12-26): 이 경우 importer의 종류는 확장자로만 정한다(`.mjs`·`.mts`면 Node 모드). `tsconfig.json`의 `"esModuleInterop": false`는 이 출력에서만 쓰고, 그러면 default를 언제나 `exports.default`로 읽는다. 번들러를 거치지 않는 이유: 번들러를 넣으면 트랜스파일 전용 WASM이 4MB에서 8MB로 커지고, 필요한 것은 심볼을 `import_Pkg.name`으로 적는 표뿐이다(`src/transpile/commonjs.zig`).
 

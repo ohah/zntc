@@ -792,6 +792,11 @@ pub fn buildMetadataForAstWithHolderReservations(
 
     // __esm live binding: __export getter에서 사용할 이름 override
     var export_getter_overrides: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var member_imports: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    errdefer member_imports.deinit(self.allocator);
+    // External modules that the file has loaded already.
+    var required_externals: std.StringHashMapUnmanaged(void) = .empty;
+    defer required_externals.deinit(self.allocator);
     errdefer {
         export_getter_overrides.deinit(self.allocator);
         for (owned_nested_renames.items) |v| self.allocator.free(v);
@@ -1196,7 +1201,25 @@ pub fn buildMetadataForAstWithHolderReservations(
                     } else {
                         // CJS / 그 외: require() preamble 생성.
                         const interop = if (@import("external_default.zig").importNeedsInterop(self, ib, &rec)) cjsInteropMode(self, &m) else null;
-                        if (assigned and ib.kind == .namespace and interop == null) {
+                        // Every use reads the module, whose values can change (`import_pkg.name`).
+                        if (format == .cjs and rec.is_external and !ib.is_helper and ib.kind != .namespace and (interop != null or !ib.importsDefault())) {
+                            const symbol = importBindingLocalSemanticIndex(self, statement, &m, &sem, &module_scope, module_index) orelse return error.InvalidImportLocalSymbol;
+                            // The variable of a default import holds the module, and so do those of a wrapped file.
+                            const own = interop != null or assigned;
+                            const variable = if (own) preamble_name else self.externalNamespace(rec.externalName()) orelse return error.InvalidImportLocalSymbol;
+                            const access = try preamble_writer.allocMemberAccess(self.allocator, ib.imported_name);
+                            defer self.allocator.free(access);
+                            const value = try std.mem.concat(self.allocator, u8, &.{ variable, access });
+                            defer self.allocator.free(value);
+                            if (own or !(try required_externals.getOrPut(self.allocator, rec.externalName())).found_existing) {
+                                if (assigned)
+                                    try preamble.writeUnresolvedRequireAssignOnly(variable, rec.externalName(), ib.imported_name, true, interop)
+                                else
+                                    try preamble.writeUnresolvedRequire(variable, rec.externalName(), ib.imported_name, true, interop);
+                            }
+                            try putOwnedRename(self, &renames, &owned_nested_renames, symbol, value);
+                            try member_imports.put(self.allocator, symbol, {});
+                        } else if (assigned and ib.kind == .namespace and interop == null) {
                             try preamble.writeUnresolvedNamespace(preamble_name, rec.externalName());
                         } else if (assigned) {
                             try preamble.writeUnresolvedRequireAssignOnly(preamble_name, rec.externalName(), ib.imported_name, ib.kind == .namespace, interop);
@@ -2357,6 +2380,7 @@ pub fn buildMetadataForAstWithHolderReservations(
         .ns_inline_objects = ns_inlines,
         .const_values = const_values,
         .export_getter_overrides = export_getter_overrides,
+        .member_imports = member_imports,
         .owned_rename_values = owned_nested_renames,
         .dev_ns_vars = dev_ns_vars,
         .pending_diagnostics = pending_diags_slice,

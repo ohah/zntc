@@ -368,7 +368,7 @@ describe('Node.js 호환 edge case', () => {
 
       const outFile = await bundleCjsNode(f.dir, 'app.ts');
       const out = readFileSync(outFile, 'utf8');
-      expect(out).toContain('new Worker(new URL("./worker-');
+      expect(out).toMatch(/new [\w.]+\.Worker\(new URL\("\.\/worker-/);
       // import.meta.url polyfill 은 codegen 의 IMPORT_META_URL_NODE 와 동일 specifier (`url`).
       expect(out).toContain('require("url").pathToFileURL(__filename).href');
       expect(out).not.toContain('./worker.ts');

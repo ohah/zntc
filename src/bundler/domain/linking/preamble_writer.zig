@@ -214,7 +214,7 @@ pub const PreambleWriter = struct {
     ) !void {
         if (!assign_only) try self.write("var ");
         try self.write(local_name);
-        try self.write(" = ");
+        try self.write(if (self.minify) "=" else " = ");
         if (interop != null) {
             try self.write(self.to_esm_name orelse rt_names.helperName("__toESM", self.minify));
             try self.write("(");
@@ -223,12 +223,12 @@ pub const PreambleWriter = struct {
         try self.write(specifier);
         try self.write("\")");
         if (interop) |mode| {
-            try self.write(if (mode == .node) ", 1)" else ")");
+            try self.write(if (mode != .node) ")" else if (self.minify) ",1)" else ", 1)");
             if (!is_namespace) try self.write(".default");
         } else if (!is_namespace and !std.mem.eql(u8, imported_name, "default")) {
             try self.writeMemberAccess(imported_name);
         }
-        try self.write(";\n");
+        try self.write(if (self.minify) ";" else ";\n");
     }
 
     pub fn writeCjsImport(

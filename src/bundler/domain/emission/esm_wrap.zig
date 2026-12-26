@@ -198,6 +198,13 @@ fn importedFromExternal(module: *const Module, exported: ExportBinding) ?@import
     return null;
 }
 
+/// In CommonJS output the variable of the import holds the module, and `renames` has the way to the value.
+fn importedMember(module: *const Module, binding: @import("../symbol/binding_scanner.zig").ImportBinding, metadata: anytype) !?[]const u8 {
+    const md = metadata orelse return null;
+    const symbol = (try module.checkedImportBindingIdentity(binding)).symbol.semanticIndex() orelse return null;
+    return if (md.member_imports.contains(symbol)) md.renames.get(symbol) else null;
+}
+
 /// Output names may use a scanner-owned source anchor when the cached local
 /// SymbolRef is absent. A present mismatched ref and anchorless analyzed import
 /// still fail closed; the ImportBinding itself is never repaired.
@@ -910,7 +917,8 @@ pub fn emitEsmWrappedModule(
                 if (eb.kind == .local or eb.kind == .re_export) {
                     if (wrapped_external.reExported(module, eb.import_record_index) != null) continue;
                     if (importedFromExternal(module, eb)) |ib| {
-                        try local_entries.append(allocator, .{ .name = eb.exported_name, .getter_value = try checkedImportBindingOutputName(module, ib, linker) });
+                        const value = try importedMember(module, ib, metadata) orelse try checkedImportBindingOutputName(module, ib, linker);
+                        try local_entries.append(allocator, .{ .name = eb.exported_name, .getter_value = value });
                         continue;
                     }
                     if (linker) |l| if (rejectedSelfReExport(l, module, eb)) continue;

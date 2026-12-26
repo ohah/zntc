@@ -1239,7 +1239,7 @@ describe('non-AST plugins preserve the transform semantic graph (#4819)', () => 
         const helperNames = ['jsx', 'jsxs', 'Fragment'].map(
           (helper) =>
             result.outputs[0].match(
-              new RegExp(`var ([A-Za-z_$][\\w$]*) = require\\("react/jsx-runtime"\\)\\.${helper};`),
+              new RegExp(`var ([A-Za-z_$][\\w$]*)=require\\("react/jsx-runtime"\\)\\.${helper};`),
             )?.[1],
         );
         expect(helperNames.every(Boolean)).toBe(true);

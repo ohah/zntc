@@ -797,22 +797,35 @@ pub const Linker = struct {
 
     fn nameExternalNamespaces(self: *Linker) !void {
         var modules = self.graph.modulesIterator();
-        while (modules.next()) |m| for (m.export_bindings) |binding| {
-            const index = binding.import_record_index orelse continue;
-            if (index >= m.import_records.len or !m.import_records[index].is_external) continue;
-            const external = m.import_records[index].externalName();
-            if (self.external_namespaces.contains(external)) continue;
-            const base = try types.specifierToParamName(self.allocator, external);
-            defer self.allocator.free(base);
-            var name = try std.fmt.allocPrint(self.allocator, "import_{s}", .{base});
+        while (modules.next()) |m| {
+            for (m.export_bindings) |binding| if (binding.import_record_index) |index| try self.nameExternalNamespace(m, index);
+            // CommonJS output reads an imported name from the variable at every use.
+            if (self.format == .cjs and m.wrap_kind != .esm) for (m.import_bindings) |binding| {
+                if (binding.kind != .namespace and !binding.importsDefault()) try self.nameExternalNamespace(m, binding.import_record_index);
+            };
+        }
+    }
+
+    fn nameExternalNamespace(self: *Linker, m: *const Module, record_index: u32) !void {
+        if (record_index >= m.import_records.len or !m.import_records[record_index].is_external) return;
+        const external = m.import_records[record_index].externalName();
+        if (self.external_namespaces.contains(external)) return;
+        const base = try types.specifierToParamName(self.allocator, external);
+        defer self.allocator.free(base);
+        var number: u32 = 0;
+        var buf: [8]u8 = undefined;
+        while (true) : (number += 1) {
+            const name = if (self.manglerActive())
+                // Runtime helpers have the names with a dollar at the start.
+                try std.fmt.allocPrint(self.allocator, "{s}$", .{@import("../../../codegen/mangler.zig").base54(@intCast(self.external_namespaces.count() + number), &buf)})
+            else if (number == 0)
+                try std.fmt.allocPrint(self.allocator, "import_{s}", .{base})
+            else
+                try std.fmt.allocPrint(self.allocator, "import_{s}${d}", .{ base, number });
             errdefer self.allocator.free(name);
-            var suffix: u32 = 1;
-            while (self.nameExistsAnywhere(name)) : (suffix += 1) {
-                self.allocator.free(name);
-                name = try std.fmt.allocPrint(self.allocator, "import_{s}${d}", .{ base, suffix });
-            }
-            try self.external_namespaces.put(self.allocator, external, name);
-        };
+            if (!self.nameExistsAnywhere(name)) return self.external_namespaces.put(self.allocator, external, name);
+            self.allocator.free(name);
+        }
     }
 
     /// The variable for all exports of an external module that a bundled file passes on.
