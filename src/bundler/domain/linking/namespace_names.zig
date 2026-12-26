@@ -5,13 +5,16 @@ const std = @import("std");
 const ModuleIndex = @import("../types.zig").ModuleIndex;
 const SymbolRef = @import("../symbol/symbol.zig").SymbolRef;
 const Module = @import("../graph/module.zig").Module;
+const ImportBinding = @import("../symbol/binding_scanner.zig").ImportBinding;
 const Linker = @import("linker.zig").Linker;
 
 /// Finds the variables behind imports. A module is read once, so cycles of `export *` end.
 pub const Collector = struct {
     linker: *const Linker,
-    found: std.ArrayListUnmanaged(SymbolRef) = .empty,
+    found: std.ArrayListUnmanaged(Variable) = .empty,
     seen: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty,
+
+    pub const Variable = struct { symbol: SymbolRef, owner: ModuleIndex, exported: []const u8 };
 
     pub fn deinit(self: *Collector) void {
         self.found.deinit(self.linker.allocator);
@@ -23,13 +26,19 @@ pub const Collector = struct {
     pub fn export_(self: *Collector, module: ModuleIndex, name: []const u8) std.mem.Allocator.Error!void {
         const chain = self.linker.resolveExportChain(module, name, 0) orelse return;
         const owner = self.linker.graph.getModule(chain.module_index) orelse return;
-        for (owner.export_bindings) |binding| {
-            if (!std.mem.eql(u8, binding.exported_name, chain.export_name)) continue;
-            if (binding.symbol == .semantic) try self.found.append(self.linker.allocator, binding.symbol);
-            const record = if (binding.kind == .re_export_namespace) binding.import_record_index else namespaceImport(owner, binding.symbol);
-            if (record) |index| if (index < owner.import_records.len) try self.all(owner.import_records[index].resolved);
-            return;
-        }
+        const binding = owner.findExportBinding(chain.export_name) orelse return;
+        if (binding.symbol == .semantic)
+            try self.found.append(self.linker.allocator, .{ .symbol = binding.symbol, .owner = owner.index, .exported = binding.exported_name });
+        const record = if (binding.kind == .re_export_namespace) binding.import_record_index else namespaceImport(owner, binding.symbol);
+        if (record) |index| if (index < owner.import_records.len) try self.all(owner.import_records[index].resolved);
+    }
+
+    /// The members that the file can read of the namespace that `binding` imports.
+    pub fn members(self: *Collector, importer: *const Module, binding: ImportBinding) std.mem.Allocator.Error!void {
+        if (binding.import_record_index >= importer.import_records.len) return;
+        const module = importer.import_records[binding.import_record_index].resolved;
+        const names = binding.usedNames() orelse return self.all(module);
+        for (names) |name| try self.export_(module, name);
     }
 
     /// Every member of `import * as ns from module`, also those behind `export *`. For a

@@ -4984,87 +4984,109 @@ pub const Linker = struct {
     /// nested(scope 1+) 바인딩**을 리네임(#4566). false(글로벌 computeRenames, 비-splitting)는 단일
     /// 번들이라 항상 target-rename(기존 동작).
     fn resolveNestedShadowForModule(self: *Linker, mod_i: u32, name_to_owners: *const NameToOwnersMap, per_chunk: bool) !void {
-        const helper_modules = @import("../../../runtime_helper_modules.zig");
         const m = self.getModule(mod_i) orelse return;
+        var members: @import("namespace_names.zig").Collector = .{ .linker = self };
+        defer members.deinit();
         for (m.import_bindings) |ib| {
             if (ib.callsite_target != null) {
                 try self.resolveCallsiteReadShadows(m, ib, name_to_owners);
                 continue;
             }
-            if (ib.kind == .namespace) continue;
-            const resolved = self.getResolvedBinding(mod_i, ib.local_span) orelse continue;
-            const cmod: u32 = @intCast(@backingInt(resolved.canonical.module_index));
-
-            // target 이 이 청크(리네임 가능)인가. (module_to_chunk==null 이면 chunkOfModule 이 .none 이라
-            // 아래 isNone 가드가 false → per_chunk 여도 same-chunk 아님.)
-            const target_same_chunk = per_chunk and blk: {
-                const cc = self.chunkOfModule(mod_i);
-                const pc = self.chunkOfModule(cmod);
-                break :blk !cc.isNone() and !pc.isNone() and cc == pc;
-            };
-            // 소비자 본문이 이 import 를 참조하는 **이름**: cross-chunk(다른 청크)면 전역 공개명(import 로
-            // 그 이름을 들여옴), same-chunk/글로벌이면 canonical **local**(같은 청크 참조는 로컬명). 이
-            // 이름과 동명인 nested 바인딩이 self-TDZ 를 낸다. ⚠️ same-chunk 에 전역명을 쓰면(local!=global)
-            // 로컬명 shadow 를 놓쳐 #4563 이 회귀(code-review).
-            const ref_name = (if (per_chunk and !target_same_chunk)
-                (self.getCrossChunkGlobalName(cmod, resolved.canonical.export_name) orelse self.resolveToLocalName(resolved.canonical))
-            else
-                self.resolveToLocalName(resolved.canonical)) orelse continue;
-
-            // Ordinary imports cannot retain a reference through a same-name nested binding,
-            // so equal local/canonical spellings need no repair for them. Generated helper
-            // references bypass lexical resolution by SymbolId and can be captured in output.
-            if (!ib.is_helper and std.mem.eql(u8, ib.local_name, ref_name)) continue;
-            if (!self.hasNestedBinding(mod_i, ref_name) and !self.helperFactoryScopeZeroShadow(m, ib, ref_name)) continue;
-
-            // (#4566 C) same-chunk 라도 target 이 **cross-chunk-export** 되면, dev-split 의 lazy override
-            // (computeRenamesForModules 2.5)가 target canonical 을 전역 공개명으로 되돌려 target-rename 이
-            // 무효화(shadow 부활 → self-TDZ)된다. 그 경우 target 대신 **consumer** 를 리네임(2.5 는 target
-            // 만 건드리므로 consumer-rename 은 안전). cross-chunk-export 여부 = 전역명 맵에 있는가.
-            const target_cross_exported = per_chunk and
-                self.getCrossChunkGlobalName(cmod, resolved.canonical.export_name) != null;
-            const use_target_rename = !per_chunk or (target_same_chunk and !target_cross_exported);
-
-            if (use_target_rename) {
-                // target canonical 을 한 단계 더 rename (글로벌 경로 / same-chunk splitting, #4563).
-                const target_module = self.getModule(cmod) orelse continue;
-                if (helper_modules.isVirtualId(target_module.path)) {
-                    // A runtime helper has one shared output SymbolId across all importers.
-                    // Choose its alias against every source scope so a user parameter (including
-                    // one visible to direct eval) keeps its spelling and cannot capture calls.
-                    const export_local = self.getExportLocalName(cmod, resolved.canonical.export_name) orelse resolved.canonical.export_name;
-                    const helper_inner = target_module.findLocalExportSemanticIndex(resolved.canonical.export_name) orelse continue;
-                    const helper_id = bundler_symbol.SymbolID.make(target_module.index, helper_inner);
-                    const helper_name = try self.calculateGraphWideRuntimeHelperName(helper_id, export_local, resolved.canonical.export_name);
-                    self.allocator.free(helper_name);
-                    continue;
-                }
-                // A CJS export is a runtime object property, not a lexical
-                // local carrying this public name. In a single bundle the
-                // property read cannot be captured by a consumer's nested
-                // binding, and the CJS module may contain an unrelated local
-                // with the same spelling. Never resolve a lexical SID from
-                // the public property name. Cross-chunk consumers take the
-                // other branch and rename their exact nested SID.
-                if (target_module.wrap_kind == .cjs) continue;
-                var suffix: u32 = 1;
-                const candidate = try self.findAvailableCandidate(ref_name, cmod, &suffix, name_to_owners);
-                if (try self.putCanonicalNameForLocalExport(cmod, resolved.canonical.export_name, candidate)) continue;
-                // A non-local export (for example `export * as math`) has no lexical
-                // provider SID. Do not recover one from its public spelling; free the
-                // unused candidate and rename the consumer's exact nested binding below.
-                self.allocator.free(candidate);
+            if (ib.kind == .namespace) {
+                try members.members(m, ib);
+                continue;
             }
-
-            // (#4566) Cross-chunk/preserve-modules targets and non-local export aliases
-            // have no target lexical SID to rename. Rename the consumer's exact nested
-            // binding instead (same machine as resolveWrapperConsumerShadows). Minify
-            // supplies unique names; direct eval/`with` consumers keep dynamic spellings.
-            if (self.manglerActive()) continue;
-            const csem = if (m.semantic) |*s| s else continue;
-            if (csem.scopes.len > 0 and csem.scopes[0].blocksMangling()) continue;
-            try self.renameConsumerScopeBindings(mod_i, m, csem, ref_name, name_to_owners, 1);
+            const resolved = self.getResolvedBinding(mod_i, ib.local_span) orelse continue;
+            const known = members.found.items.len;
+            try members.export_(resolved.canonical.module_index, resolved.canonical.export_name);
+            if (members.found.items.len > known) {
+                const first = members.found.items[known];
+                if (first.owner == resolved.canonical.module_index and std.mem.eql(u8, first.exported, resolved.canonical.export_name))
+                    _ = members.found.orderedRemove(known);
+            }
+            try self.keepReadVisible(m, ib, resolved.canonical, name_to_owners, per_chunk);
         }
+        // `space.parse()` becomes `parse()`, a name that the source did not have to keep free.
+        for (members.found.items) |variable| {
+            try self.keepReadVisible(m, null, .{ .module_index = variable.owner, .export_name = variable.exported }, name_to_owners, per_chunk);
+        }
+    }
+
+    /// Renames `canonical`, or what hides it in a function of `m`. `import`: the import that names it, null for a member.
+    fn keepReadVisible(self: *Linker, m: *const Module, import: ?ImportBinding, canonical: SymbolRef, name_to_owners: *const NameToOwnersMap, per_chunk: bool) !void {
+        const helper_modules = @import("../../../runtime_helper_modules.zig");
+        const mod_i = m.index.toU32();
+        const cmod: u32 = @intCast(@backingInt(canonical.module_index));
+
+        // target 이 이 청크(리네임 가능)인가. (module_to_chunk==null 이면 chunkOfModule 이 .none 이라
+        // 아래 isNone 가드가 false → per_chunk 여도 same-chunk 아님.)
+        const target_same_chunk = per_chunk and blk: {
+            const cc = self.chunkOfModule(mod_i);
+            const pc = self.chunkOfModule(cmod);
+            break :blk !cc.isNone() and !pc.isNone() and cc == pc;
+        };
+        // 소비자 본문이 이 import 를 참조하는 **이름**: cross-chunk(다른 청크)면 전역 공개명(import 로
+        // 그 이름을 들여옴), same-chunk/글로벌이면 canonical **local**(같은 청크 참조는 로컬명). 이
+        // 이름과 동명인 nested 바인딩이 self-TDZ 를 낸다. ⚠️ same-chunk 에 전역명을 쓰면(local!=global)
+        // 로컬명 shadow 를 놓쳐 #4563 이 회귀(code-review).
+        const ref_name = (if (per_chunk and !target_same_chunk)
+            (self.getCrossChunkGlobalName(cmod, canonical.export_name) orelse self.resolveToLocalName(canonical))
+        else
+            self.resolveToLocalName(canonical)) orelse return;
+
+        // Ordinary imports cannot retain a reference through a same-name nested binding,
+        // so equal local/canonical spellings need no repair for them. Generated helper
+        // references bypass lexical resolution by SymbolId and can be captured in output.
+        if (import) |ib| if (!ib.is_helper and std.mem.eql(u8, ib.local_name, ref_name)) return;
+        if (!self.hasNestedBinding(mod_i, ref_name) and (import == null or !self.helperFactoryScopeZeroShadow(m, import.?, ref_name))) return;
+
+        // (#4566 C) same-chunk 라도 target 이 **cross-chunk-export** 되면, dev-split 의 lazy override
+        // (computeRenamesForModules 2.5)가 target canonical 을 전역 공개명으로 되돌려 target-rename 이
+        // 무효화(shadow 부활 → self-TDZ)된다. 그 경우 target 대신 **consumer** 를 리네임(2.5 는 target
+        // 만 건드리므로 consumer-rename 은 안전). cross-chunk-export 여부 = 전역명 맵에 있는가.
+        const target_cross_exported = per_chunk and
+            self.getCrossChunkGlobalName(cmod, canonical.export_name) != null;
+        const use_target_rename = !per_chunk or (target_same_chunk and !target_cross_exported);
+
+        if (use_target_rename) {
+            // target canonical 을 한 단계 더 rename (글로벌 경로 / same-chunk splitting, #4563).
+            const target_module = self.getModule(cmod) orelse return;
+            if (helper_modules.isVirtualId(target_module.path)) {
+                // A runtime helper has one shared output SymbolId across all importers.
+                // Choose its alias against every source scope so a user parameter (including
+                // one visible to direct eval) keeps its spelling and cannot capture calls.
+                const export_local = self.getExportLocalName(cmod, canonical.export_name) orelse canonical.export_name;
+                const helper_inner = target_module.findLocalExportSemanticIndex(canonical.export_name) orelse return;
+                const helper_id = bundler_symbol.SymbolID.make(target_module.index, helper_inner);
+                const helper_name = try self.calculateGraphWideRuntimeHelperName(helper_id, export_local, canonical.export_name);
+                self.allocator.free(helper_name);
+                return;
+            }
+            // A CJS export is a runtime object property, not a lexical
+            // local carrying this public name. In a single bundle the
+            // property read cannot be captured by a consumer's nested
+            // binding, and the CJS module may contain an unrelated local
+            // with the same spelling. Never resolve a lexical SID from
+            // the public property name. Cross-chunk consumers take the
+            // other branch and rename their exact nested SID.
+            if (target_module.wrap_kind == .cjs) return;
+            var suffix: u32 = 1;
+            const candidate = try self.findAvailableCandidate(ref_name, cmod, &suffix, name_to_owners);
+            if (try self.putCanonicalNameForLocalExport(cmod, canonical.export_name, candidate)) return;
+            // A non-local export (for example `export * as math`) has no lexical
+            // provider SID. Do not recover one from its public spelling; free the
+            // unused candidate and rename the consumer's exact nested binding below.
+            self.allocator.free(candidate);
+        }
+
+        // (#4566) Cross-chunk/preserve-modules targets and non-local export aliases
+        // have no target lexical SID to rename. Rename the consumer's exact nested
+        // binding instead (same machine as resolveWrapperConsumerShadows). Minify
+        // supplies unique names; direct eval/`with` consumers keep dynamic spellings.
+        if (self.manglerActive()) return;
+        const csem = if (m.semantic) |*s| s else return;
+        if (csem.scopes.len > 0 and csem.scopes[0].blocksMangling()) return;
+        try self.renameConsumerScopeBindings(mod_i, m, csem, ref_name, name_to_owners, 1);
     }
 
     /// A CJS factory emits source scope zero inside a function. Its user
@@ -5124,7 +5146,7 @@ pub const Linker = struct {
         defer variable.deinit();
         try variable.export_(m.import_records[binding.import_record_index].resolved, binding.imported_name);
         if (variable.found.items.len != 1) return false;
-        const found = variable.found.items[0].semantic;
+        const found = variable.found.items[0].symbol.semantic;
         const owner = self.graph.getModule(found.module) orelse return false;
         const semantic = owner.semantic orelse return false;
         const id = @backingInt(found.symbol);
@@ -5646,10 +5668,9 @@ pub const Linker = struct {
                         members.seen.clearRetainingCapacity();
                         if (ib.kind != .namespace)
                             try members.export_(tgt, ib.imported_name)
-                        else if (ib.usedNames()) |props| {
-                            for (props) |p| try members.export_(tgt, p);
-                        } else try members.all(tgt);
-                        for (members.found.items) |sr| try appendSem(self.allocator, &ir_buf, self.graph, sr, local_symbol);
+                        else
+                            try members.members(m, ib);
+                        for (members.found.items) |variable| try appendSem(self.allocator, &ir_buf, self.graph, variable.symbol, local_symbol);
                         if (ib.kind == .namespace or members.found.items.len > 0) continue;
                     }
                     // fallback: 미해결/순환/non-semantic 은 외부·shim 이라 mangle 대상이
