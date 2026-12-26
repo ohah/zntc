@@ -1795,8 +1795,8 @@ pub const TreeShaker = struct {
         return null;
     }
 
-    /// The files through which a name comes run their statements that are no declarations, also when
-    /// nothing else is needed of them (passed_files.zig).
+    /// The files through which a name comes run some of their statements, also when nothing else is
+    /// needed of them (passed_files.zig).
     fn runOnTheWay(
         self: *TreeShaker,
         module: u32,

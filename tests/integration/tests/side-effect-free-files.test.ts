@@ -119,10 +119,28 @@ export var E;\n(function (E) { E[(E.A = b)] = 'A'; })(E || (E = {}));`,
     more: { 'node_modules/barrel/part.js': "import 'effect';\nexport const part = 1;" },
     runs: false,
   },
-  // A statement that declares nothing stands there for its effect, so it is run.
-  'a call of its own': { index: `export { a } from 'pure';\n${call}`, runs: true },
+  // Vue and Angular ask in such statements whether they run in development. An import of `ref` alone
+  // must not bring the rest of Vue.
   'a condition of its own': {
     index: `export * from 'pure';\nif (globalThis.process) { ${call} }`,
+    runs: false,
+  },
+  'a condition of its own as an expression': {
+    index: `export * from 'pure';\nglobalThis.process && console.log('effect');`,
+    runs: false,
+  },
+  'a loop and a block of its own': {
+    index: `export * from 'pure';\nfor (const one of [1]) { ${call} }\n{ ${call} }`,
+    runs: false,
+  },
+  'a function of its own that is called at once': {
+    index: `export * from 'pure';\n(() => { ${call} })();`,
+    runs: false,
+  },
+  // A statement that only calls or assigns stands there for its effect, so it is run.
+  'a call of its own': { index: `export { a } from 'pure';\n${call}`, runs: true },
+  'an assignment of its own': {
+    index: `export { a } from 'pure';\nimport { b } from 'effect';\nglobalThis.b = b;`,
     runs: true,
   },
   'a call that needs a declaration': {

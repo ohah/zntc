@@ -114,9 +114,9 @@ const graphs: Record<string, { modes: string[][]; files: Files[] }> = {
       'class Y extends C {}',
       'export { f };const y = `${C.name}`;',
     ].flatMap((code) =>
-      // The statements that are no declarations run in both (docs/DECISIONS.md, D114). A plain number would be
-      // copied into its reader, and then no name comes through the file.
-      ['["index.js"]', 'false'].map((sideEffects) => ({
+      // A call or an assignment runs in both, a condition only in the first (docs/DECISIONS.md, D114). A plain
+      // number would be copied into its reader, and then no name comes through the file.
+      (code.startsWith('if') ? ['["index.js"]'] : ['["index.js"]', 'false']).map((sideEffects) => ({
         'e.cjs':
           "globalThis.log=[];const {read}=require('./user.mjs');console.log(read(),log.join());\n",
         'user.mjs': "import {a} from 'pkg';export const read=()=>a;\n",

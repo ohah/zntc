@@ -990,10 +990,11 @@
 - **크기** (`import()` 를 한 파일로, minify, 전 → 후 / 비교용 esbuild 0.28): `date-fns` 126,018 → 82,364 / 82,186, `lodash-es` 181,318 → 119,847 / 118,843, `rxjs` 101,395 → 77,571 / 73,523, `d3` 407,287 → 334,849 / 299,942. 앞 단계(읽지 않는 exports 객체를 빼는 변경)의 몫이 함께 들어 있다.
 - **지키는 테스트**: `tests/integration/tests/plain-modules.test.ts`, `import-order-in-wrappers.test.ts`.
 
-### D114: 이름이 지나가는 파일은 선언이 아닌 문장을 실행한다 (2026-12-26)
-- **결정**: `"sideEffects": false` 인 파일에서 남의 이름만 가져다 쓰면 그 파일은 필요 없다. 다만 이름이 지나온 파일마다, 선언이 아니면서 해로울 수 있는(D109) 문장은 실행한다. 그 문장이 읽는 것과 그 파일이 import 하는 것도 함께 실행한다. 판정은 `src/bundler/domain/tree_shaking/passed_files.zig` 한 곳이다.
+### D114: 이름이 지나가는 파일은 호출이나 대입뿐인 문장을 실행한다 (2026-12-26)
+- **결정**: `"sideEffects": false` 인 파일에서 남의 이름만 가져다 쓰면 그 파일은 필요 없다. 다만 이름이 지나온 파일마다, 호출이나 대입 하나뿐이면서 해로울 수 있는(D109) 문장은 실행한다. 그 문장이 읽는 것과 그 파일이 import 하는 것도 함께 실행한다. 판정은 `src/bundler/domain/tree_shaking/passed_files.zig` 한 곳이다.
 - **선언은 이유가 아니다**: `export const { parse } = syntax`, `const own = make()`, 클래스와 함수. 값을 쓰는 곳이 있으면 그때 남는다.
 - **자기 선언만 바꾸는 문장도 이유가 아니다**: `Foo.displayName = 'Foo'`, `Foo.prototype.m = …`, 낮춘 enum 과 namespace 의 본문, `Object.defineProperty(Foo, …)`, 데코레이터 같은 헬퍼 호출. 그 선언을 쓰지 않으면 아무도 보지 못한다. 남의 이름을 바꾸는 문장(`Table.Column = Column`)은 실행한다.
+- **조건 · 반복 · 블록 · 바로 부르는 함수는 이유가 아니다**: `if (…) { … }`, `a && b()`, `for (…) { … }`, `(() => { … })()` 의 안쪽은 보지 않는다. 이런 문장은 보통 지금 어디서 도는지(개발 모드, 브라우저)를 묻는다. 처음에는 이것들도 실행했는데, `import { ref } from 'vue'` 가 12KB 에서 31KB 로(0.1.10 은 12KB), `@angular/core` 의 이름 하나가 37KB 에서 334KB 로 커졌다. 다시 넓히지 않는다.
 - **상수는 지나가지 않는다**: `export const version = '1.0'` 같은 값은 읽는 곳에 옮겨 적는다. 그 파일에서 쓰는 이름이 그것뿐이면 파일을 실행하지 않는다.
 - **이유**: 2026-12-26 에 "이름만 지나가는 파일은 실행하지 않는다"(d3, css-tree)로 바꾸면서 zod 의 오류 문구가 사라졌다. zod 는 `"sideEffects": false` 이면서 배럴에 `config(en());` 를 둔다. 개발할 때는 번들하지 않으니 `Invalid input` 은 배포한 뒤에야 보인다. 부르기만 하는 문장은 그 효과 때문에 있는 것이다.
 - **비교**: Rolldown · Rspack · webpack 은 이런 문장도 건너뛴다. esbuild 는 `import { z }` 에서는 실행하고 `import * as z` 에서는 건너뛴다. 0.1.10 은 실행했다(`--minify` 를 붙이면 zod 가 다른 이유로 아예 멈췄다).
