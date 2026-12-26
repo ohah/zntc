@@ -33,6 +33,15 @@ describe('CLI: transpile', () => {
     expect(existsSync(join(outDir, 'input.js'))).toBe(true);
   });
 
+  test('several files are not cut down to the first one', () => {
+    const files = [fixture.path('input.ts'), fixture.path('types.ts')];
+    const { stdout, stderr, exitCode } = runCli([...files, '--outdir', fixture.path('several')]);
+    expect(exitCode).toBe(1);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('several files need --bundle');
+    expect(existsSync(fixture.path('several'))).toBe(false);
+  });
+
   test('타입/인터페이스만 있는 파일 → 빈 출력', () => {
     const { stdout, exitCode } = runCli([fixture.path('types.ts')]);
     expect(exitCode).toBe(0);

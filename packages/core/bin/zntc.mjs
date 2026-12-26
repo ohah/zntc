@@ -95,6 +95,7 @@ const {
   tokenize,
   configureProfile,
   profileReport,
+  configForPage,
   refusedPageOptions,
   validateTsConfigRaw,
   warnUnknownKeys,
@@ -804,12 +805,11 @@ function dropCallerPreWarmedCssPlugin(plugins) {
   return plugins.filter((p) => !(p?.name === '@zntc/web/css' && p?.__cssOptions !== undefined));
 }
 
-/** What a page cannot use is an error: nobody should have to find out in a browser. */
-function refuseForPage(opts, config) {
-  const given = Object.entries(opts).filter(([, value]) => value !== undefined);
+/** A flag that a page cannot use is an error: nobody should have to find out in a browser. */
+function refuseForPage(opts) {
   const refused = [
     ...unusedFlags(opts._usedFlags, `zntc ${opts.appCommand}`),
-    ...refusedPageOptions({ ...config, ...Object.fromEntries(given) }),
+    ...refusedPageOptions(opts),
   ];
   if (refused.length > 0) throw new Error(refused.join('\n'));
 }
@@ -828,7 +828,7 @@ async function collectPlugins(opts, config) {
 }
 
 async function runAppBuild(opts, config, configEnv) {
-  refuseForPage(opts, config);
+  refuseForPage(opts);
   opts.splitting ??= true;
   const appPlugins = await collectPlugins(opts, config);
   opts._resolvedPlugins = appPlugins;
@@ -935,7 +935,7 @@ async function runAppBuild(opts, config, configEnv) {
 // (web 의 dist 에 server 가 inline). #2539 PR #6a cut over.
 
 async function runAppDev(opts, config, configEnv) {
-  refuseForPage(opts, config);
+  refuseForPage(opts);
   printZntcBanner({
     flavor: 'web',
     version: getCliVersion(),
@@ -1324,6 +1324,7 @@ function looksLikeAssetPath(pathname) {
 
 /** Returns the number of errors. As with tsc, the code is written out even with semantic errors. */
 async function runTranspile(opts) {
+  if (opts.entryPoints.length > 1) throw new Error('several files need --bundle');
   let source;
   if (opts.stdin) {
     // stdin 읽기
@@ -1507,6 +1508,22 @@ async function loadDirectoryConfig(paths, env, onInput) {
     const reason = err instanceof Error ? err.message : String(err);
     throw new Error(`failed to load config — ${reason}`);
   }
+}
+
+const warnedForPage = new Set();
+
+/** The part of a config that the command can use. What a page decides itself is only reported once. */
+function configForCommand(opts, config) {
+  const isPage =
+    opts.appCommand === 'build' ||
+    (opts.appCommand === 'dev' && (opts.platform ?? config?.platform) !== 'react-native');
+  if (!config || !isPage) return config;
+  const logLevel = opts.logLevel ?? config.logLevel;
+  return configForPage(config, (message) => {
+    if (logLevel === 'silent' || logLevel === 'error' || warnedForPage.has(message)) return;
+    warnedForPage.add(message);
+    console.error(`warning: ${message}`);
+  });
 }
 
 function applyCliConfig(opts, config, environment) {
@@ -3450,7 +3467,10 @@ async function runWorkspace(opts, workspacePath, onInput) {
     if (opts.logLevel !== 'silent') {
       console.error(`\n--- workspace: ${w.name} (cwd=${w.cwd}, source=${w.source}) ---`);
     }
-    const merged = rootConfig ? mergeUserConfigs(rootConfig, w.config) : w.config;
+    const merged = configForCommand(
+      opts,
+      rootConfig ? mergeUserConfigs(rootConfig, w.config) : w.config,
+    );
 
     if (opts.logLevel !== 'silent' && Object.keys(w.config).length > 0) {
       warnUnknownKeys(w.config, KNOWN_CONFIG_KEYS, { sourceLabel: `workspace[${w.name}]` });
@@ -3591,7 +3611,7 @@ async function runConfigured(opts, onInput) {
     process.exit(1);
   }
   const environment = loadCliEnvironment(opts, cwd, onInput);
-  const config = await loadDirectoryConfig(paths, environment.env, onInput);
+  const config = configForCommand(opts, await loadDirectoryConfig(paths, environment.env, onInput));
   if (config && opts.logLevel !== 'silent') {
     warnUnknownKeys(config, KNOWN_CONFIG_KEYS, { sourceLabel: 'zntc.config' });
   }

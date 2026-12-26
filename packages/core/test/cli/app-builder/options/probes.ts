@@ -671,3 +671,19 @@ export const PROBES: Record<string, Probe> = {
     notInDev: FINISHED,
   },
 };
+
+/** What a page decides itself, with a value that somebody could ask for. */
+export const REFUSED: Record<string, { flag?: string[]; config?: unknown }> = {
+  entryPoints: { config: ['src/main.js'] },
+  format: { flag: ['--format=cjs'], config: 'cjs' },
+  globalName: { flag: ['--global-name=App'], config: 'App' },
+  globals: { flag: ['--global:react=React'], config: { react: 'React' } },
+  outfile: { flag: ['--outfile', 'app.js'], config: 'app.js' },
+  output: { config: [{ format: 'cjs' }] },
+  outputExports: { flag: ['--output-exports=named'], config: 'named' },
+  platform: { flag: ['--platform=node'], config: 'node' },
+  preserveModules: { flag: ['--preserve-modules'], config: true },
+  preserveModulesRoot: { flag: ['--preserve-modules-root=src'], config: 'src' },
+  rnVersion: { flag: ['--rn-version=0.80'], config: '0.80' },
+  scopeHoist: { flag: ['--no-scope-hoist'], config: false },
+};

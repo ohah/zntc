@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { PROBES } from '../../../packages/core/test/cli/app-builder/options/probes';
+import { PROBES, REFUSED } from '../../../packages/core/test/cli/app-builder/options/probes';
 import { type By, run } from '../../../packages/core/test/cli/app-builder/options/run';
 import { createFixture, runZntcInDir, ZNTC_BIN } from './helpers';
 
@@ -35,6 +35,21 @@ describe('options of a page on the native command line', () => {
         expect(answers.slice(1), outcomes.map(({ stderr }) => stderr).join('---\n')).not.toContain(
           'nothing',
         );
+      }, 180_000);
+    }
+
+    for (const [name, { flag, config }] of Object.entries(REFUSED)) {
+      test.concurrent(`zntc ${command}: the page decides ${name}`, async () => {
+        const probe = { flag, config, shows: () => true };
+        if (flag) {
+          const { stderr, names } = await run(command, name, probe, 'flag', ZNTC_BIN);
+          expect(stderr).toMatch(/cannot be set for an HTML page: |unknown option: /);
+          expect(names).toEqual([]);
+        }
+        const { stderr, js } = await run(command, name, probe, 'config', ZNTC_BIN);
+        const message = `warning: '${name}' of the config has no effect on an HTML page: `;
+        expect(stderr.split(message), stderr).toHaveLength(2);
+        expect(js).toContain('MAIN');
       }, 180_000);
     }
   }

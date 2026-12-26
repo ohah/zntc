@@ -64,7 +64,7 @@ CSS Modules + Sass 도입 (PR #2225) 후 식별된 후속 작업.
 | 76 | HTML과 HTML이 거는 CSS에 적은 이미지에는 해시가 없다 | `logo.png`, `bg.png`. JS와 JS가 import한 CSS의 자산에는 있다. 배포 뒤 옛 이미지가 캐시에 남을 수 있다 |
 | 77 | ES5에서 쓰지 않는 값이 도우미 호출 때문에 남는다 | 템플릿 문자열은 `"a " + __toPropertyKey(x)`, 객체 spread는 `__spreadValues(…)`가 된다. 이 도우미들은 해롭지 않은 호출로 표시되어 있지 않다. 크기만의 문제다 (D109) |
 | 79 | `verbatimModuleSyntax`가 진입 파일에만 지켜진다 | `main.js`가 `v.ts`를 import하고 `v.ts`에 `import { Type } from './types.ts'`가 있으면 `types.ts`가 실행되지 않는다. `v.ts`가 진입 파일이면 실행된다 |
-| 80 | `--scope-hoist=false` 번들이 실행되지 않는다 | 번들 안에 소스 파일의 `import … from './part.js'`가 그대로 남는다. HTML 페이지에서는 이유를 적은 에러로 거절한다 |
+| 80 | `--scope-hoist=false` 번들이 실행되지 않는다 | 번들 안에 소스 파일의 `import … from './part.js'`가 그대로 남는다. HTML 페이지는 이 옵션을 쓰지 않는다(플래그는 에러, 설정 파일은 경고) |
 
 ---
 

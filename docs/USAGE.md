@@ -51,9 +51,10 @@ HTML이나 HTML이 거는 CSS에 적은 이미지는 `logo.png`처럼 원래 이
 > `zntc <파일>` (한 파일 변환) / `zntc bundle <진입 파일>` (라이브러리 번들) 은 web 불필요.
 
 **번들 옵션은 모두 쓸 수 있다.** `--target`, `--browserslist`, `--external`, `--loader`, `--drop`, `--conditions`, `--inject` 등
-`zntc bundle`이 받는 옵션을 `zntc build`와 `zntc dev`도 플래그와 설정 파일로 받는다. 페이지가 스스로 정하는 것은 오류로 거절한다:
+`zntc bundle`이 받는 옵션을 `zntc build`와 `zntc dev`도 플래그와 설정 파일로 받는다. 페이지가 스스로 정하는 것은 플래그로 주면
+오류이고, 설정 파일에 있으면 이름마다 한 번 경고하고 넘어간다. 그래서 `zntc bundle`과 `zntc build`가 설정 파일 하나를 함께 쓸 수 있다:
 `entryPoints`(HTML에 적은 스크립트가 진입점이다), `format`·`outputExports`·`globalName`·`globals`(ES 모듈이다), `platform`·`rnVersion`
-(브라우저에서 돈다), `outfile`·`output`·`preserveModules`(`--outdir`만 고를 수 있다), `scopeHoist: false`.
+(항상 브라우저용이다), `outfile`·`output`(`--outdir`만 고를 수 있다), `preserveModules`·`scopeHoist: false`(스크립트를 항상 합친다).
 
 설정 파일은 두 명령이 함께 읽으므로, 한쪽에만 뜻이 있는 설정은 다른 쪽에서 조용히 넘어간다. 예를 들어 `entryNames`와 `metafile`은
 `zntc build`에만, `server`는 `zntc dev`에만 쓰인다. 플래그로 주면 그 명령에 효과가 없다는 오류가 난다. `zntc dev`는 소스맵을 항상 제공한다.

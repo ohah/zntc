@@ -1,6 +1,8 @@
-const ESM = 'the scripts of a page are ES modules';
-const BROWSER = 'a page runs in a browser';
+// Each says what happens instead.
+const ESM = 'the scripts of a page are always ES modules';
+const BROWSER = 'a page is always built for a browser';
 const FILES = 'a page has several files with names of their own, --outdir says where they go';
+const JOINED = 'the scripts of a page are always joined';
 
 type DecidedByPage =
   | 'entryPoints'
@@ -29,11 +31,11 @@ const DECIDED_BY_PAGE: Readonly<Record<DecidedByPage, readonly [reason: string, 
     rnVersion: [BROWSER],
     outfile: [FILES],
     output: [FILES],
-    preserveModules: [FILES],
-    preserveModulesRoot: [FILES],
+    preserveModules: [JOINED],
+    preserveModulesRoot: [JOINED],
     // Without it every script would go on importing source files.
-    scopeHoist: ['its scripts are joined', true],
-    write: ['it is always written', true],
+    scopeHoist: [JOINED, true],
+    write: ['a page is always written', true],
   };
 
 type Development =
@@ -79,9 +81,29 @@ const isUnset = (value: unknown, same: unknown): boolean =>
   (value === false && same !== true) ||
   (typeof value === 'object' && Object.keys(value).length === 0);
 
-/** Why options cannot be used for an HTML page, one line for each. */
-export function refusedPageOptions(options: Readonly<Record<string, unknown>>): string[] {
+/** The options that ask for something else than the page decides, and what it decides. */
+function against(options: Readonly<Record<string, unknown>>): [name: string, reason: string][] {
   return Object.entries(DECIDED_BY_PAGE)
     .filter(([name, [, same]]) => !isUnset(options[name], same))
-    .map(([name, [reason]]) => `'${name}' cannot be set for an HTML page: ${reason}`);
+    .map(([name, [reason]]) => [name, reason]);
+}
+
+/** Why options cannot be used for an HTML page, one line for each. */
+export function refusedPageOptions(options: Readonly<Record<string, unknown>>): string[] {
+  return against(options).map(
+    ([name, reason]) => `'${name}' cannot be set for an HTML page: ${reason}`,
+  );
+}
+
+/** One config serves several commands. What the page decides itself is left out, and `warn` hears why. */
+export function configForPage<T extends Readonly<Record<string, unknown>>>(
+  config: T,
+  warn: (message: string) => void,
+): T {
+  const rest: Record<string, unknown> = { ...config };
+  for (const [name, reason] of against(config)) {
+    delete rest[name];
+    warn(`'${name}' of the config has no effect on an HTML page: ${reason}`);
+  }
+  return rest as T;
 }

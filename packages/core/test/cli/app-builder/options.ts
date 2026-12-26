@@ -2,7 +2,7 @@ import { FLAG_REGISTRY } from '../../../bin/cli-flags.mjs';
 import { DEVELOPMENT_OPTIONS } from '../../../src/page-options';
 import { KNOWN_CONFIG_KEYS } from '../../../src/typo-suggest';
 import { describe, expect, test } from './helpers';
-import { type Outcome, PROBES } from './options/probes';
+import { type Outcome, PROBES, REFUSED } from './options/probes';
 import { type By, run } from './options/run';
 
 // Every option that the command line or the config knows either shows in what `zntc build` and
@@ -11,21 +11,6 @@ describe('CLI: Vite-style app builder > options', () => {
   type Spec = { flag: string; target: string; only?: string[]; kind: string };
   const flags = FLAG_REGISTRY as unknown as Spec[];
 
-  /** What a page decides itself, with a value that somebody could ask for. */
-  const REFUSED: Record<string, { flag?: string[]; config?: unknown }> = {
-    entryPoints: { config: ['src/main.js'] },
-    format: { flag: ['--format=cjs'], config: 'cjs' },
-    globalName: { flag: ['--global-name=App'], config: 'App' },
-    globals: { flag: ['--global:react=React'], config: { react: 'React' } },
-    outfile: { flag: ['--outfile', 'app.js'], config: 'app.js' },
-    output: { config: [{ format: 'cjs' }] },
-    outputExports: { flag: ['--output-exports=named'], config: 'named' },
-    platform: { flag: ['--platform=node'], config: 'node' },
-    preserveModules: { flag: ['--preserve-modules'], config: true },
-    preserveModulesRoot: { flag: ['--preserve-modules-root=src'], config: 'src' },
-    rnVersion: { flag: ['--rn-version=0.80'], config: '0.80' },
-    scopeHoist: { flag: ['--no-scope-hoist'], config: false },
-  };
   /** No probe can see these. */
   const INVISIBLE: Record<string, string> = {
     allowOverwrite: 'covered in styles/build-collision',
@@ -106,14 +91,19 @@ describe('CLI: Vite-style app builder > options', () => {
       }, 180_000);
     }
 
-    for (const [name, probe] of Object.entries(REFUSED)) {
-      test.concurrent(`zntc ${command} refuses ${name} and says why`, async () => {
-        for (const by of ['flag', 'config'] as const) {
-          if (!probe[by]) continue;
-          const outcome = await run(command, name, { ...probe, shows: () => true }, by);
-          expect(outcome.stderr).toContain(`'${name}' cannot be set for an HTML page: `);
-          expect(outcome.names).toEqual([]);
+    for (const [name, { flag, config }] of Object.entries(REFUSED)) {
+      test.concurrent(`zntc ${command} decides ${name} itself and says why`, async () => {
+        const probe = { flag, config, shows: () => true };
+        if (flag) {
+          const refused = await run(command, name, probe, 'flag');
+          expect(refused.stderr).toContain(`'${name}' cannot be set for an HTML page: `);
+          expect(refused.names).toEqual([]);
         }
+        // One config serves several commands.
+        const warned = await run(command, name, probe, 'config');
+        const message = `warning: '${name}' of the config has no effect on an HTML page: `;
+        expect(warned.stderr.split(message), describeAll([warned])).toHaveLength(2);
+        expect(warned.js, describeAll([warned])).toContain('MAIN');
       }, 180_000);
     }
 

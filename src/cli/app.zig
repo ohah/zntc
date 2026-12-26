@@ -6,6 +6,7 @@ const lib = @import("zntc_lib");
 const app_build = lib.app.build;
 const bundle_cli = @import("bundle.zig");
 const cli_options = @import("options.zig");
+const page_options = @import("page_options.zig");
 const CliOptions = cli_options.CliOptions;
 
 pub const Command = enum { dev, build, preview };
@@ -104,9 +105,10 @@ pub fn parseArgs(allocator: std.mem.Allocator, io: std.Io, command: Command, arg
     }
 
     // The folder of the page is known after a first look, and its config after the second one.
-    const start: CliOptions = switch (command) {
+    var start: CliOptions = switch (command) {
         .preview => .{},
         .dev, .build => .{
+            .for_page = true,
             .is_bundle = true,
             .dev = command == .dev,
             .splitting = app_build.default_bundle.code_splitting,
@@ -122,30 +124,29 @@ pub fn parseArgs(allocator: std.mem.Allocator, io: std.Io, command: Command, arg
         std.process.exit(1);
     }
     const config_dir = if (command == .preview) null else opts.root_or_outdir orelse ".";
+    start.log_level = first.log_level;
     opts.bundle = (try cli_options.parseFrom(start, config_dir, rest.items, allocator, io)).?;
     if (command == .preview) return opts;
 
+    // What the config said about these is left out already.
     var refused = false;
     const bundle = &opts.bundle;
-    const esm = "the scripts of a page are ES modules";
-    const browser = "a page runs in a browser";
-    const files = "a page has several files with names of their own, --outdir says where they go";
-    for ([_]struct { []const u8, bool, []const u8 }{
-        .{ "entryPoints", bundle.configured_entries.len > 0, "the scripts that the page names are the entries" },
-        .{ "format", bundle.bundle_format_explicit and bundle.bundle_format != .esm, esm },
-        .{ "outputExports", (bundle.output_exports orelse .auto) != .auto, esm },
-        .{ "globalName", bundle.global_name != null, esm },
-        .{ "globals", bundle.globals_list.items.len > 0, esm },
-        .{ "platform", bundle.platform != .browser, browser },
-        .{ "rnVersion", bundle.rn_version != null, browser },
-        .{ "outfile", bundle.output_file != null, files },
-        .{ "preserveModules", bundle.preserve_modules, files },
-        .{ "preserveModulesRoot", bundle.preserve_modules_root != null, files },
+    inline for (.{
+        .{ "format", bundle.bundle_format_explicit and bundle.bundle_format != .esm },
+        .{ "outputExports", (bundle.output_exports orelse .auto) != .auto },
+        .{ "globalName", bundle.global_name != null },
+        .{ "globals", bundle.globals_list.items.len > 0 },
+        .{ "platform", bundle.platform != .browser },
+        .{ "rnVersion", bundle.rn_version != null },
+        .{ "outfile", bundle.output_file != null },
+        .{ "preserveModules", bundle.preserve_modules },
+        .{ "preserveModulesRoot", bundle.preserve_modules_root != null },
     }) |option| {
-        const name, const is_set, const reason = option;
-        if (!is_set) continue;
-        refused = true;
-        try stderr.print("zntc {s}: '{s}' cannot be set for an HTML page: {s}\n", .{ @tagName(command), name, reason });
+        const name, const is_set = option;
+        if (is_set) {
+            refused = true;
+            try stderr.print("zntc {s}: '{s}' cannot be set for an HTML page: {s}\n", .{ @tagName(command), name, comptime page_options.reasonFor(name) });
+        }
     }
     if (refused) std.process.exit(1);
     return opts;

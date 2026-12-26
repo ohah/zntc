@@ -3,6 +3,7 @@ const lib = @import("zntc_lib");
 const BundleOptions = lib.bundler.BundleOptions;
 const usage_cli = @import("usage.zig");
 const config_flags = @import("config_flags.zig");
+const page_options = @import("page_options.zig");
 /// mf DTO→Bundle 변환 + seam 유도 단일 소스(CLI·NAPI 공용). 과거
 /// 이 로직이 cli/options.zig 에만 있어 NAPI 가 silent drift → 발행
 /// @zntc/core 에서 MF 미동작했던 갭을 구조적으로 봉인(#3318).
@@ -142,6 +143,8 @@ pub const CliOptions = struct {
     source_root: ?[]const u8 = null,
     sources_content: bool = true,
     log_level: LogLevel = .info,
+    /// For an HTML page, which decides some of the options itself.
+    for_page: bool = false,
     charset_utf8: bool = false,
     // PR B-4b sub-2: default `[name]` → `[dir]/[name]` (esbuild parity).
     entry_names: []const u8 = "[dir]/[name]",
@@ -507,10 +510,16 @@ fn applyZntcConfigJson(opts: *CliOptions, io: std.Io, allocator: std.mem.Allocat
     // The arguments live as long as the options, so they do not go into the arena of this function.
     var config = std.json.parseFromSliceLeaky(std.json.Value, allocator, content, .{ .allocate = .alloc_always }) catch return error.InvalidConfig;
     if (config != .object) return error.InvalidConfig;
+    const level = if (config.object.get("logLevel")) |value| if (value == .string) std.meta.stringToEnum(CliOptions.LogLevel, value.string) else null else null;
+    var nobody: std.Io.Writer.Discarding = .init(&.{});
+    const warnings = for ([_]CliOptions.LogLevel{ opts.log_level, level orelse .info }) |each| {
+        if (each == .silent or each == .@"error") break &nobody.writer;
+    } else stderr;
+    if (opts.for_page) try page_options.drop(&config.object, warnings);
     if (config.object.get("entryPoints")) |entries| {
         opts.configured_entries = std.json.parseFromValueLeaky([]const []const u8, allocator, entries, .{}) catch return error.InvalidConfig;
     }
-    const args = try config_flags.take(allocator, &config.object, stderr);
+    const args = try config_flags.take(allocator, &config.object, warnings);
     const dto = std.json.parseFromValueLeaky(
         lib.transpile.ConfigOptionsDto,
         arena_alloc,
@@ -1368,7 +1377,8 @@ pub fn parseFrom(defaults: CliOptions, config_dir: ?[]const u8, all_args: []cons
         opts.module_format = named_format orelse opts.module_format;
         opts.bundle_format = lib.bundler.defaultFormat(bundle_platform, opts.splitting, opts.preserve_modules, output_name);
     }
-    if (opts.is_bundle) if (lib.bundler.splittingConflict(bundle_platform, opts.bundle_format, opts.splitting, opts.preserve_modules, opts.dev)) |message| {
+    // A page refuses the platform itself.
+    if (opts.is_bundle and !opts.for_page) if (lib.bundler.splittingConflict(bundle_platform, opts.bundle_format, opts.splitting, opts.preserve_modules, opts.dev)) |message| {
         try stderr.print("zntc: {s}\n", .{message});
         std.process.exit(1);
     };
@@ -1438,6 +1448,7 @@ const DefineEntry = lib.transformer.DefineEntry;
 
 test {
     _ = config_flags;
+    _ = page_options;
     _ = @import("options_test.zig");
 }
 
