@@ -467,6 +467,9 @@ pub const Transformer = struct {
     /// Transient producer receipts for a fresh wrapper-local class self.
     /// These are consumed before publication; no cache or source identity is inferred.
     wrapper_class_self_bindings: std.AutoHashMapUnmanaged(NodeIndex, WrapperClassSelf) = .empty,
+    /// The wrapper and the declaration of such a receipt, with its source class. The content of a static
+    /// block is visited again when the block itself is lowered, and both nodes are copied then.
+    wrapper_class_self_nodes: std.AutoHashMapUnmanaged(NodeIndex, NodeIndex) = .empty,
 
     /// Anonymous default class declarations lower to an outer synthetic var.
     /// Keep its exact binding node so the export reference targets its SymbolId.
@@ -1390,6 +1393,12 @@ pub const Transformer = struct {
         // the same parameter-capture role on the final statement identity.
         if (!new_idx.isNone() and self.parameter_capture_statements.contains(@backingInt(idx)))
             try self.parameter_capture_statements.put(self.allocator, @backingInt(new_idx), {});
+        if (self.wrapper_class_self_nodes.count() != 0 and new_idx != idx and !new_idx.isNone()) if (self.wrapper_class_self_nodes.get(idx)) |source| {
+            const birth = self.wrapper_class_self_bindings.getPtr(source).?;
+            if (birth.wrapper == idx) birth.wrapper = new_idx;
+            if (birth.declaration == idx) birth.declaration = new_idx;
+            try self.wrapper_class_self_nodes.put(self.allocator, new_idx, source);
+        };
         // symbol_id 전파: 원본 node_idx → 새 node_idx
         try self.propagateSymbolId(idx, new_idx);
         // The naming call evaluates in the enclosing scope, not in the

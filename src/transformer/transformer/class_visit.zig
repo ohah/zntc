@@ -798,6 +798,8 @@ pub fn wrapClassExprInIIFE(
                 return giveUp(self, "fresh class wrapper self receipt changed during construction", .{});
             birth.declaration = class_decl;
             birth.wrapper = arrow;
+            try self.wrapper_class_self_nodes.put(self.allocator, class_decl, source_idx);
+            try self.wrapper_class_self_nodes.put(self.allocator, arrow, source_idx);
         }
         const result = try es_helpers.makeCallExpr(self, arrow, &.{}, span);
         try class_private_fields.PrivateFields(Transformer).trackPrivateMethodSymbols(
