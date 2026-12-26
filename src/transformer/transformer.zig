@@ -670,6 +670,9 @@ pub const Transformer = struct {
     default_export_copies: std.ArrayListUnmanaged(@import("module_lexical_initialization.zig").DefaultExportCopy) = .empty,
     /// Source initializer NodeIndex -> original inferred function/class name.
     parameter_inferred_names: std.AutoHashMapUnmanaged(u32, Span) = .empty,
+    /// Output that stands in code which is still to be visited, like the fields of a class in its
+    /// constructor. A second visit would lower what is lowered already.
+    finished_nodes: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Classes without effects, see `pure_classes.zig`.
     pure_classes: @import("pure_classes.zig").Set = .empty,
     /// Nodes that a define must not replace, see `define.zig`. Collected at the first match.
@@ -1303,6 +1306,7 @@ pub const Transformer = struct {
 
     pub fn visitNode(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
         if (idx.isNone()) return .none;
+        if (self.finished_nodes.count() != 0 and self.finished_nodes.contains(@backingInt(idx))) return idx;
         if (self.class_key_super_contexts.count() != 0) {
             if (self.class_key_super_contexts.get(@backingInt(idx))) |outer| {
                 const inner = self.saveSuperContext();

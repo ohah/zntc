@@ -311,6 +311,7 @@ pub fn deinitExceptAst(self: *Transformer) void {
     self.parameter_inferred_names.deinit(self.allocator);
     if (self.define_names) |*names| names.deinit();
     self.pure_classes.deinit(self.allocator);
+    self.finished_nodes.deinit(self.allocator);
     self.class_inferred_names.deinit(self.allocator);
     self.runtime_key_class_names.deinit(self.allocator);
     self.synthetic_names.deinit(self.allocator);

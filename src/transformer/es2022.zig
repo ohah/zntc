@@ -832,6 +832,12 @@ pub fn ES2022(comptime Transformer: type) type {
 
             // ctor 주입: 기존 constructor에 prepend, 없으면 새로 생성.
             try ctor_init_stmts.insertSlice(self.allocator, 0, brands.items);
+            // The caller visits the members, and the constructor with these statements among them.
+            if (skip_visit_and_keep_private) for (ctor_init_stmts.items) |statement| {
+                try self.finished_nodes.put(self.allocator, @backingInt(statement), {});
+                const node = self.ast.getNode(statement);
+                if (node.tag == .expression_statement) try self.finished_nodes.put(self.allocator, @backingInt(node.data.unary.operand), {});
+            };
             if (ctor_init_stmts.items.len > 0) {
                 if (!self.options.unsupported.class)
                     try @import("native_constructor_timing.zig").registerPlacementOwner(self, constructor_scope);
