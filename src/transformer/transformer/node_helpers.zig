@@ -231,7 +231,8 @@ pub fn buildBlockRenameMap(self: anytype) Error!void {
         var globals = unresolved.keyIterator();
         while (globals.next()) |name| try reserved.put(self.allocator, try canonicalIdentifier(arena, name.*), {});
     }
-    const LivePlan = struct { id: u32, name: []const u8, owner: NodeIndex };
+    const live_arguments = @import("../live_arguments.zig");
+    const LivePlan = struct { id: u32, name: []const u8, owner: live_arguments.Owner };
     var live_plans: std.ArrayList(LivePlan) = .empty;
     defer live_plans.deinit(self.allocator);
     // 심볼 번호 순서로 이름을 매겨 결정적으로 만든다.
@@ -251,17 +252,17 @@ pub fn buildBlockRenameMap(self: anytype) Error!void {
         // Explicit lexical bindings do not use a function's implicit arguments
         // object. Give that exact binding a non-special spelling so generated
         // ordinary functions can close over its live cell, including writes.
-        const engine_owner: ?NodeIndex = if (self.semantic_edit_enabled and lower_lexical_arguments and
+        const engine_owner: ?live_arguments.Owner = if (self.semantic_edit_enabled and lower_lexical_arguments and
             sym.synthetic_kind == .implicit_arguments and sym.scope_id.toIndex() < scopes.len and !scopes[sym.scope_id.toIndex()].blocksMangling())
         blk: {
             if (capture_scopes_complete and
-                !@import("../live_arguments.zig").requiresLiveCell(@intCast(i), &arguments_capture_scopes)) break :blk null;
-            break :blk @import("../live_arguments.zig").unsplitOwner(self, sym.scope_id);
+                !live_arguments.requiresLiveCell(@intCast(i), &arguments_capture_scopes)) break :blk null;
+            break :blk live_arguments.cellOwner(self, sym.scope_id);
         } else null;
         const namespace_property = if (self.namespace_member_owners) |members| members.contains(@intCast(i)) else false;
         const arguments_rename = engine_owner != null or (lower_lexical_arguments and sym.synthetic_kind == null and !namespace_property and
             (sym.kind == .parameter or sym.kind == .variable_let or sym.kind == .variable_const or
-                (sym.kind == .variable_var and @import("../live_arguments.zig").isArrowLocal(self, sym.scope_id))) and
+                (sym.kind == .variable_var and live_arguments.isArrowLocal(self, sym.scope_id))) and
             sym.scope_id.toIndex() < scopes.len and !scopes[sym.scope_id.toIndex()].blocksMangling() and
             std.mem.eql(u8, try canonicalIdentifier(arena, self.ast.getText(sym.name)), "arguments"));
         if (!block_rename and !parameter_rename and !arguments_rename and !runtime_global_rename) continue;
@@ -282,7 +283,7 @@ pub fn buildBlockRenameMap(self: anytype) Error!void {
             }
         }
     }
-    for (live_plans.items) |plan| try @import("../live_arguments.zig").prepare(self, plan.id, plan.name, plan.owner);
+    for (live_plans.items) |plan| try live_arguments.prepare(self, plan.id, plan.name, plan.owner);
     self.block_rename_map = map;
     try @import("../parameter_environment.zig").collectInferredNames(self, &parameter_renames);
     try @import("../parameter_environment.zig").collectInferredNames(self, &runtime_global_renames);

@@ -88,9 +88,9 @@ pub fn collectCaptureScopes(self: anytype, allocator: std.mem.Allocator, result:
                 requires_cell = true;
                 break;
             }
+            if (result.extracted_owners.contains(raw_scope)) requires_cell = true;
             if (cursor == symbol.scope_id) {
                 reached_owner = true;
-                requires_cell = result.extracted_owners.contains(raw_scope);
                 break;
             }
             cursor = scopes[raw_scope].parent;
@@ -115,7 +115,7 @@ pub const Cell = struct {
 
 /// A split native parameter environment owns arguments above the body and
 /// cannot use a body cell. The actual ordinary owner supplies this distinction.
-pub fn unsplitOwner(self: anytype, scope: ScopeId) ?NodeIndex {
+fn unsplitOwner(self: anytype, scope: ScopeId) ?NodeIndex {
     var owner: ?NodeIndex = null;
     var iter = self.scope_owner_map.iterator();
     while (iter.next()) |entry| {
@@ -146,6 +146,44 @@ pub fn unsplitOwner(self: anytype, scope: ScopeId) ?NodeIndex {
     return owner;
 }
 
+pub const Owner = struct {
+    function: NodeIndex,
+    /// The scope that declares the cell.
+    body: ScopeId,
+};
+
+/// The function that declares a cell for the `arguments` of `scope`.
+pub fn cellOwner(self: anytype, scope: ScopeId) ?Owner {
+    if (unsplitOwner(self, scope)) |function| return .{ .function = function, .body = scope };
+    return asyncGeneratorBody(self, scope);
+}
+
+/// The body of an async generator moves into a function of its own, and `arguments` there is another
+/// one. When defaults stay as they are, it belongs to the scope of the parameters above the body.
+fn asyncGeneratorBody(self: anytype, scope: ScopeId) ?Owner {
+    if (self.options.unsupported.default_params or !self.options.unsupported.async_generator) return null;
+    var owners = self.scope_owner_map.iterator();
+    while (owners.next()) |entry| {
+        const raw = entry.key_ptr.*;
+        const body = entry.value_ptr.*;
+        if (raw >= self.parser_node_count or raw >= self.ast.nodes.items.len or body >= self.scopes.len) continue;
+        const node = self.ast.nodes.items[raw];
+        const flags = switch (node.tag) {
+            .function_declaration, .function_expression, .function => self.ast.readExtra(node.data.extra, ast_mod.FunctionExtra.flags),
+            .method_definition => ast_mod.methodFlagsToFunctionFlags(self.ast.readExtra(node.data.extra, ast_mod.MethodExtra.flags)),
+            else => continue,
+        };
+        if (flags & ast_mod.FunctionFlags.is_async == 0 or flags & ast_mod.FunctionFlags.is_generator == 0) continue;
+        if (body != @backingInt(scope)) {
+            const params = self.ast.readExtraNode(node.data.extra, ast_mod.FunctionExtra.params);
+            if (params.isNone() or self.scope_owner_map.get(@backingInt(params)) != @as(?u32, @backingInt(scope)) or
+                self.scopes[body].parent != scope) continue;
+        }
+        return .{ .function = @fromBackingInt(raw), .body = @fromBackingInt(body) };
+    }
+    return null;
+}
+
 pub fn isArrowLocal(self: anytype, scope: ScopeId) bool {
     var owners = self.scope_owner_map.iterator();
     while (owners.next()) |entry| {
@@ -156,7 +194,7 @@ pub fn isArrowLocal(self: anytype, scope: ScopeId) bool {
     return false;
 }
 
-pub fn prepare(self: anytype, source_id: u32, name: []const u8, owner: NodeIndex) std.mem.Allocator.Error!void {
+pub fn prepare(self: anytype, source_id: u32, name: []const u8, owner: Owner) std.mem.Allocator.Error!void {
     try @import("transformer/semantic_edit.zig").renameParameterEnvironmentBinding(self, source_id, name);
     const editor = &self.semantic_editor.?;
     const scope = editor.symbols.items[source_id].scope_id;
@@ -171,7 +209,7 @@ pub fn prepare(self: anytype, source_id: u32, name: []const u8, owner: NodeIndex
         .origin_scope = scope,
         .kind = .parameter,
         .decl_flags = symbols.SymbolKind.parameter.declFlags(),
-        .declaration_span = self.ast.getNode(owner).span,
+        .declaration_span = self.ast.getNode(owner.function).span,
         .synthetic_kind = .implicit_arguments,
         .synthetic_name = "arguments",
     });
@@ -182,6 +220,7 @@ pub fn prepare(self: anytype, source_id: u32, name: []const u8, owner: NodeIndex
         else => std.debug.panic("native arguments engine declaration lost its exact scope: {s}", .{@errorName(err)}),
     };
     try @import("native_arguments.zig").record(self, engine_id, scope);
+    if (owner.body != scope) try moveIntoBody(self, @fromBackingInt(source_id), engine_id, owner.body);
     const cell = &editor.symbols.items[source_id];
     cell.kind = .variable_var;
     cell.decl_flags = symbols.SymbolKind.variable_var.declFlags();
@@ -189,7 +228,31 @@ pub fn prepare(self: anytype, source_id: u32, name: []const u8, owner: NodeIndex
     // A second late capture-name selection would conflict with that choice.
     cell.synthetic_kind = null;
     cell.output_name_hint = "";
-    try self.live_arguments_cells.put(self.allocator, source_id, .{ .scope = scope, .engine_id = engine_id, .name = name, .source_has_binding = source_has_binding });
+    try self.live_arguments_cells.put(self.allocator, source_id, .{ .scope = owner.body, .engine_id = engine_id, .name = name, .source_has_binding = source_has_binding });
+}
+
+/// The defaults run before the body declares its cell, so what they read is the engine's `arguments`.
+fn moveIntoBody(self: anytype, cell: symbols.SymbolId, engine: symbols.SymbolId, body: ScopeId) std.mem.Allocator.Error!void {
+    const editor = &self.semantic_editor.?;
+    for (0..editor.references.items.len) |index| {
+        const row = editor.references.items[index];
+        if (row.symbol_id != cell or row.flags.declare or isInside(editor.scopes.items, row.scope_id, body)) continue;
+        editor.rebindReference(row.node_index, engine) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => std.debug.panic("a default lost its arguments: {s}", .{@errorName(err)}),
+        };
+        self.symbol_ids.items[@backingInt(row.node_index)] = @backingInt(engine);
+    }
+    editor.relocateSymbol(cell, body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => std.debug.panic("the cell for arguments cannot enter its body: {s}", .{@errorName(err)}),
+    };
+}
+
+fn isInside(scopes: anytype, inner: ScopeId, outer: ScopeId) bool {
+    var cursor = inner;
+    while (!cursor.isNone() and cursor.toIndex() < scopes.len) : (cursor = scopes[cursor.toIndex()].parent) if (cursor == outer) return true;
+    return false;
 }
 
 pub fn noteReference(self: anytype, source: NodeIndex) void {
