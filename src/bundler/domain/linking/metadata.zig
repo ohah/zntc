@@ -2544,7 +2544,11 @@ pub fn selectedFinalImportLocal(self: *const Linker, module_index: u32, pair: Ns
     const canonical = self.resolveExportChain(@fromBackingInt(@intCast(module_index)), pair.exported, 0) orelse return null;
     if (canonical.synthetic_member != null or
         !self.isCrossChunkConsumer(module_index, canonical.module_index.toU32())) return null;
-    if (pair.canonical_import) |handle| {
+    // 나뉜 청크는 다른 청크의 이름을 이 이름으로 가져온다.
+    const imported_as = if (self.graph.preserve_modules) null else self.getCrossChunkGlobalName(canonical.module_index.toU32(), canonical.export_name);
+    if (imported_as != null) {
+        // 어느 파일을 거쳐 왔든 변수는 하나다.
+    } else if (pair.canonical_import) |handle| {
         if (canonical.module_index != handle.canonical.module_index or
             !std.mem.eql(u8, canonical.export_name, handle.canonical.export_name)) return null;
         const provider = handle.provider;
@@ -2561,6 +2565,7 @@ pub fn selectedFinalImportLocal(self: *const Linker, module_index: u32, pair: Ns
         if (!self.graph.preserve_modules or module.findExportBinding(pair.exported) != null) return null;
     }
     if (self.splitLexicalRead(module_index, canonical.module_index.toU32(), canonical.export_name)) |live| return live;
+    if (imported_as) |name| return name;
     const target = self.getConsumerImportTarget(canonical.module_index.toU32(), canonical.export_name) orelse return null;
     if (target.role == .namespace_member_expression) {
         // Only the physical PM require producer authorizes a getter value;
