@@ -413,7 +413,8 @@ pub const Plan = struct {
         }
         var module_cells = plan.cells.iterator();
         while (module_cells.next()) |entry| {
-            if (try @import("module_lexical_initialization.zig").prepare(self, entry.value_ptr.binding)) |flag| {
+            const holds_marker = entry.value_ptr.demand and !entry.value_ptr.written;
+            if (try @import("module_lexical_initialization.zig").prepare(self, entry.value_ptr.binding, holds_marker)) |flag| {
                 try plan.module_flags.put(allocator, entry.key_ptr.*, flag);
                 self.runtime_helpers.tdz = true;
             }

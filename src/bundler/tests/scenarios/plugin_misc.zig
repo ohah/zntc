@@ -3983,7 +3983,7 @@ test "entry_error_guard #16: guard 호출 형식 — esm_wrap / metadata 두 사
     // 두 사이트가 같은 모양으로 emit 해야 한다. helper 는 함수를 받아 인자 없이 부른다.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeFile(tmp.dir, "leaf.js", "export const v = getV();\nfunction getV() { return 1; }\n");
+    try writeFile(tmp.dir, "leaf.js", "export const v = getV();\nfunction getV() { return 1; }\nexport function late() { return v; }\n");
     try writeFile(tmp.dir, "entry.js",
         \\import './leaf.js';
         \\import { v } from './leaf.js';
@@ -4132,7 +4132,7 @@ test "entry_error_guard #19: dev_mode + entry import chain — __zntc_modules[\"
     // chain도 entry factory 내부에 남기되 동일한 guard lambda 형식을 유지해야 한다.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeFile(tmp.dir, "dep.js", "export const d = getD();\nfunction getD() { return 1; }\n");
+    try writeFile(tmp.dir, "dep.js", "export const d = getD();\nfunction getD() { return 1; }\nexport function late() { return d; }\n");
     try writeFile(tmp.dir, "entry.js",
         \\import { d } from './dep.js';
         \\globalThis.__zntcGuardDevValue = d;
@@ -4460,6 +4460,7 @@ test "react_native inlineRequires: defer function-only ESM imports across select
         \\export { watchers } from './sagas';
     );
     try writeFile(tmp.dir, "sellerModule/module.js",
+        \\export function late() { return sellerInitialState; }
         \\export const sellerInitialState = { ready: true };
     );
     try writeFile(tmp.dir, "sellerModule/sagas.js",
@@ -5212,6 +5213,7 @@ test "react_native inlineRequires: object parameter default visits ESM value imp
         \\globalThis.__zntcParamDefaultResult = TabTemplate({});
     );
     try writeFile(tmp.dir, "tokens.js",
+        \\export function late() { return COLOR_TOKENS; }
         \\export const COLOR_TOKENS = { bgPrimary: 'primary-bg' };
     );
     try writeFile(tmp.dir, "template.js",

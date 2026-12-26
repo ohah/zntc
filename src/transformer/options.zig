@@ -106,6 +106,9 @@ pub const TransformOptions = struct {
     /// capability to actual entry files (including preserve-modules files),
     /// rather than moving initializers in every dependency.
     tla_entry_exports_awaited: bool = false,
+    /// React Native: 아직 초기화되지 않은 export 를 다른 모듈이 읽으면 오류가 아니라
+    /// `undefined` 다. 그런 export 에는 초기화 여부를 기록할 필요가 없다.
+    early_export_reads_undefined: bool = false,
     /// #4598: es5 등 async 문법이 없는 타겟 + 비-ESM 출력. 최상위 await 를 기다릴 수단이
     /// async 초기화 함수(`__esm({ async "m"() {…} })` + `await init_m()`)뿐이라, webpack 처럼
     /// 그 래퍼만 네이티브 async 로 내고 경고한다. 모듈 본문은 그대로 타겟에 맞게 낮춘다.

@@ -94,8 +94,11 @@ fn hasLiveEsmExport(self: anytype, sid: u32) !bool {
     return false;
 }
 
-pub fn prepare(self: anytype, binding: NodeIndex) !?NodeIndex {
+/// `holds_marker`: the variable starts with the value that marks it as not initialized.
+pub fn prepare(self: anytype, binding: NodeIndex, holds_marker: bool) !?NodeIndex {
     if (!self.options.emit_runtime_helper_imports or !self.options.unsupported.block_scoping) return null;
+    // A plain `var` already reads as undefined before its initialization.
+    if (self.options.early_export_reads_undefined and !holds_marker) return null;
     const sid = self.getSymbolIdAt(binding) orelse return null;
     const symbols = if (self.semantic_editor) |*value| value.symbols.items else self.symbols;
     if (sid >= symbols.len) @panic("module initialization source lost its SymbolId");
@@ -146,7 +149,7 @@ pub fn prepareClasses(self: anytype, plan: anytype) !void {
         // The general TDZ cell producer may already have registered this exact
         // class outer binding. It owns the same initialization flag pair.
         if (plan.module_flags.contains(source)) continue;
-        if (try prepare(self, binding)) |flag| {
+        if (try prepare(self, binding, false)) |flag| {
             try plan.module_flags.put(plan.arena.allocator(), source, flag);
             self.runtime_helpers.tdz = true;
         }
@@ -178,7 +181,7 @@ pub fn prepareFacades(self: anytype, plan: anytype) !void {
             // staging name for the original anonymous default function value.
             try self.parameter_inferred_names.put(self.allocator, function, try self.ast.addString("default"));
         }
-        if (try prepare(self, source)) |flag| {
+        if (try prepare(self, source, false)) |flag| {
             try plan.module_flags.put(plan.arena.allocator(), sid, flag);
             self.runtime_helpers.tdz = true;
         }

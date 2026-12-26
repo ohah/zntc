@@ -692,7 +692,19 @@ test "Mixed: destructuring in import and export" {
     const entry = try absPath(&tmp, "entry.ts");
     defer std.testing.allocator.free(entry);
 
-    const options: @import("../../composition.zig").BundleOptions = .{ .entry_points = &.{entry}, .platform = .react_native };
+    {
+        var native = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .react_native });
+        defer native.deinit();
+        const native_result = try native.bundle(std.testing.io);
+        defer native_result.deinit(std.testing.allocator);
+        try std.testing.expect(!native_result.hasErrors());
+        try test_helpers.expectOutputRuntime(native_result.output, "10 20\n");
+    }
+    // Only other platforms note that an export is initialized.
+    const compat = @import("../../../transformer/transformer.zig").TransformOptions.compat;
+    var unsupported = compat.fromHermesPreset();
+    unsupported.destructuring = false;
+    const options: @import("../../composition.zig").BundleOptions = .{ .entry_points = &.{entry}, .platform = .browser, .format = .iife, .unsupported = unsupported };
     var cache = Bundler.initResolveCacheFromOptions(std.testing.allocator, options);
     defer cache.deinit();
     var graph = ModuleGraph.init(std.testing.allocator, &cache);

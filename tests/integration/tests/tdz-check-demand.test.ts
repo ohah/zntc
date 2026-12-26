@@ -138,3 +138,87 @@ describe('a read is only checked when it can come before the initialization', ()
     expect(/\b__tdz\("/.test(bundle)).toBe(early);
   });
 });
+
+// An export that is not initialized yet reads as undefined in React Native bundles.
+test('only an export with a check of its own needs a flag', async () => {
+  const fixture = await createFixture({
+    'a.js': `
+      import { seen } from './b.js';
+      const before = seen;
+      export const plain = 'plain';
+      export function early() { return checked; }
+      export const checked = 'checked';
+      export class Named {}
+      export default (() => 'default')();
+      export const all = () => [...before, plain, checked, typeof Named];
+    `,
+    'b.js': `
+      import text, { plain, checked, early, Named } from './a.js';
+      export const seen = [() => plain, () => checked, () => Named, () => text, early].map((read) => {
+        try { return String(read()); } catch (error) { return error.name; }
+      });
+    `,
+    'entry.js': "import { all } from './a.js'; console.log(all().join());",
+  });
+  try {
+    for (const minify of [[], ['--minify-syntax']]) {
+      const built = await runZntcInDir(fixture.dir, [
+        '--bundle',
+        'entry.js',
+        '--platform=react-native',
+        ...minify,
+        '-o',
+        'out.js',
+      ]);
+      expect(built.exitCode, built.stderr).toBe(0);
+      const child = spawnSync('node', ['out.js'], { cwd: fixture.dir, encoding: 'utf8' });
+      expect(child.stderr + child.stdout).toBe(
+        'undefined,undefined,undefined,undefined,ReferenceError,plain,checked,function\n',
+      );
+      const code = await Bun.file(join(fixture.dir, 'out.js')).text();
+      expect(new Set(code.match(/\b__initialized\w*(\$\d+)?/g)).size).toBe(1);
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+// The flag was read before the module was started, so each of these was undefined.
+test.each([
+  ['cjs', []],
+  ['esm', []],
+  ['cjs', ['--minify']],
+  ['esm', ['--minify']],
+])('preserved modules for React Native read through a barrel: %s %p', async (format, more) => {
+  const fixture = await createFixture({
+    'package.json': '{"type":"module"}',
+    'local.js':
+      "export const other = 'local'; export class Kind { static k = 'K'; } export default () => 'made';",
+    'star.js': "export * from './local.js';",
+    'named.js': "export { other, Kind, default as made } from './local.js';",
+    'two.js': "export * from './star.js'; export { made } from './named.js';",
+    'a.js': "import { other } from './star.js'; console.log(other);",
+    'b.js': "import { made } from './named.js'; console.log(made());",
+    'c.js': "import { Kind } from './two.js'; console.log(Kind.k);",
+    'd.js': "import { made } from './two.js'; console.log(made());",
+  });
+  try {
+    for (const [entry, value] of [
+      ['a.js', 'local'],
+      ['b.js', 'made'],
+      ['c.js', 'K'],
+      ['d.js', 'made'],
+    ]) {
+      const args = ['--bundle', entry, '--platform=react-native', `--format=${format}`];
+      args.push('--preserve-modules', '--outdir', 'out', ...more);
+      const built = await runZntcInDir(fixture.dir, args);
+      expect(built.exitCode, built.stderr).toBe(0);
+      const type = format === 'esm' ? 'module' : 'commonjs';
+      await Bun.write(join(fixture.dir, 'out/package.json'), `{"type":"${type}"}`);
+      const child = spawnSync('node', [`out/${entry}`], { cwd: fixture.dir, encoding: 'utf8' });
+      expect(child.stderr + child.stdout).toBe(`${value}\n`);
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});

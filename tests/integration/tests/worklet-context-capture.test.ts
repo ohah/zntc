@@ -170,6 +170,20 @@ describe('worklets keep the names they read from outside', () => {
     ]);
   });
 
+  test('a worklet class next to a default export of a variable', async () => {
+    expect(
+      await run(
+        "import App from './app'; const C = (App as any)();",
+        '',
+        '[new C().m(), new (C.C__classFactory())().m()]',
+        {
+          'app.ts':
+            'class C { __workletClass = true; m() { return 4; } }\nconst App = () => C;\nexport default App;',
+        },
+      ),
+    ).toEqual([4, 4]);
+  });
+
   test('a worklet class rebuilds itself from its factory', async () => {
     expect(
       await run(

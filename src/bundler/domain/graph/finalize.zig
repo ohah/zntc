@@ -126,7 +126,9 @@ pub fn promoteExportsKinds(self: *ModuleGraph, seen_eager: *std.DynamicBitSet) v
                 for (target.export_bindings) |binding| {
                     if (binding.kind != .local) continue;
                     const sid = target.exportBindingSemanticIndex(binding) orelse continue;
-                    if (semantic.symbols.items[sid].lexical_initialization.state != .lowered_module) continue;
+                    // React Native bundles have no flag for most exports, and the read would be undefined.
+                    if (!self.transform_options_base.early_export_reads_undefined and
+                        semantic.symbols.items[sid].lexical_initialization.state != .lowered_module) continue;
                     _ = promoteToEsmWrap(target);
                     break;
                 }

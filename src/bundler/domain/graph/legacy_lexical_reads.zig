@@ -38,7 +38,7 @@ pub const Receipt = struct {
 /// React Native libraries read exports of modules that are still loading, and expect
 /// `undefined`: its own `fetch` module does so through the lazy global `fetch`.
 pub fn earlyReadIsUndefined(graph: *const @import("graph.zig").ModuleGraph) bool {
-    return graph.resolve_cache.platform == .react_native;
+    return graph.transform_options_base.early_export_reads_undefined;
 }
 
 pub fn lower(graph: *@import("graph.zig").ModuleGraph, linker: *@import("../linking/linker.zig").Linker, early: @import("early_reads.zig").EarlyFiles) !bool {

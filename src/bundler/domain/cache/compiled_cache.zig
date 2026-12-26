@@ -318,6 +318,7 @@ pub fn hashEmitOptions(h: *InputHasher, options: *const EmitOptions) void {
     h.addBool(options.transform_options_base.keep_names);
     h.addBool(options.transform_options_base.tla_entry_exports_awaited);
     h.addBool(options.transform_options_base.native_async_module_boundaries);
+    h.addBool(options.transform_options_base.early_export_reads_undefined);
     h.addU64(@bitCast(options.transform_options_base.unsupported));
     // #4598 `tla_chunk_wrapped` 는 여기 따로 안 넣는다 — `format`·`code_splitting`·
     // `unsupported` 로 **완전히 결정되는 파생값**이고 셋 다 이미 위에서 해싱된다.

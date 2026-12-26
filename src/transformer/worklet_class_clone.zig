@@ -242,7 +242,8 @@ pub fn publishChecked(self: anytype, root: ast.NodeIndex) !void {
         try selected.append(self.allocator, reference);
         try indices.append(self.allocator, index);
     }
-    const view = .{ .references = selected.items, .symbols = editor.symbols, .scopes = editor.scopes.items, .symbol_ids = editor.symbol_ids.items, .scope_owner_map = current_owners, .class_self_symbol_map = self.class_self_symbol_map };
+    // The editor does not know the new `export default` statement yet.
+    const view = .{ .references = selected.items, .symbols = editor.symbols, .scopes = editor.scopes.items, .symbol_ids = self.symbol_ids.items, .scope_owner_map = current_owners, .class_self_symbol_map = self.class_self_symbol_map };
     const updated = (try projection.project(self.allocator, self.ast, root, &view)) orelse return error.InvalidWorkletStatementOwner;
     defer self.allocator.free(updated);
     var next_publications: std.AutoHashMapUnmanaged(u32, state.WorkletClassPublication) = .empty;

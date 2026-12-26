@@ -234,7 +234,8 @@ test "split entry guard bootstrap uses a distinct artifact scope and exact forei
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try helpers.writeFile(tmp.dir, "entry.mjs", "import {value} from './dep.mjs';console.log(value);");
-    try helpers.writeFile(tmp.dir, "dep.mjs", "export const value=42;");
+    // `late` can read the value too early, so the value has a flag.
+    try helpers.writeFile(tmp.dir, "dep.mjs", "export function late(){return value;}export const value=42;");
     try helpers.writeFile(tmp.dir, "second.mjs", "export function second(){return 43;}globalThis.second=second();");
     const entry = try helpers.absPath(&tmp, "entry.mjs");
     defer std.testing.allocator.free(entry);

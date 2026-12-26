@@ -866,6 +866,7 @@ test "Default: export default from namespace import assigns ns var" {
     // ZNTC가 var X$N을 호이스팅하지만 값 할당이 누락되던 버그 회귀 방지.
     // Reanimated/GestureDetector가 `Reanimated.default.createAnimatedComponent`로
     // 접근할 때 default getter가 undefined 반환 → 드래그 동작 실패 (#1208).
+    // A React Native bundle keeps the export as it is; ES5 gives it a checked variable.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "entry.ts",
@@ -883,7 +884,16 @@ test "Default: export default from namespace import assigns ns var" {
     const entry = try absPath(&tmp, "entry.ts");
     defer std.testing.allocator.free(entry);
 
-    const options: @import("../../composition.zig").BundleOptions = .{ .entry_points = &.{entry}, .platform = .react_native };
+    const compat = @import("../../../transformer/transformer.zig").TransformOptions.compat;
+    {
+        var native = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .platform = .react_native });
+        defer native.deinit();
+        const native_result = try native.bundle(std.testing.io);
+        defer native_result.deinit(std.testing.allocator);
+        try std.testing.expect(!native_result.hasErrors());
+        try expectDefaultRuntimeOutput(native_result.output, "barvalue barvalue\n");
+    }
+    const options: @import("../../composition.zig").BundleOptions = .{ .entry_points = &.{entry}, .platform = .browser, .format = .iife, .unsupported = compat.fromESTarget(.es5) };
     var cache = Bundler.initResolveCacheFromOptions(std.testing.allocator, options);
     defer cache.deinit();
     var graph = ModuleGraph.init(std.testing.allocator, &cache);

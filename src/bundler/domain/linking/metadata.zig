@@ -2843,6 +2843,8 @@ pub fn buildCrossModuleConstValuesProfiled(
     if (m.import_bindings.len == 0) return const_values;
     // An update replaces the file that exports the constant, and not this one.
     if (self.useDevModuleRegistry()) return const_values;
+    // On React Native the first read of an import loads its module.
+    if (self.graph.transform_options_base.early_export_reads_undefined) return const_values;
     for (m.import_bindings) |ib| {
         // Namespace-holder P edges keep their graph-local provider witness
         // through tree-shaker output validation. Inlining the constant here

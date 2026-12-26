@@ -1322,6 +1322,7 @@ pub fn Build(comptime Host: type) type {
                         !self.options.code_splitting and
                         !self.options.preserve_modules and
                         format == .esm,
+                    .early_export_reads_undefined = self.options.platform == .react_native,
                     .native_async_module_boundaries = format == .esm and !self.options.dev_mode and
                         !self.options.code_splitting and !self.options.preserve_modules and
                         !self.options.unsupported.using and !self.options.unsupported.top_level_await and
