@@ -745,6 +745,35 @@ pub fn emitComputedKey(self: anytype, node: Node) !void {
     try self.writeByte(']');
 }
 
+fn writeMemberRead(self: anytype, text: []const u8, flags: ExprFlags) !void {
+    // `new ns.X()`: a call in the callee would take the arguments of `new`.
+    const wrapped = (text.len > 0 and text[0] == '{') or (flags.forbid_call and std.mem.indexOfScalar(u8, text, '(') != null);
+    if (wrapped) try self.writeByte('(');
+    try self.write(text);
+    if (wrapped) try self.writeByte(')');
+}
+
+/// What `z.inner.used` reads when `inner` is a namespace inside of the namespace `z`.
+fn innerNamespaceRead(self: anytype, meta: anytype, object: NodeIndex, property: NodeIndex) ?[]const u8 {
+    if (meta.ns_member_rewrites.entries.len == 0 or self.ast.getNode(object).tag != .static_member_expression) return null;
+    const paths = @import("../bundler/domain/symbol/namespace_path.zig");
+    var root = object;
+    while (self.ast.getNode(root).tag == .static_member_expression) root = self.ast.readExtraNode(self.ast.getNode(root).data.extra, 0);
+    if (root.isNone() or @backingInt(root) >= meta.symbol_ids.len) return null;
+    const members = meta.ns_member_rewrites.get(meta.symbol_ids[@backingInt(root)] orelse return null) orelse return null;
+    var buffer: [paths.max_length]u8 = undefined;
+    return members.get(memberPath(self, object, property, &buffer) orelse return null);
+}
+
+fn memberPath(self: anytype, object: NodeIndex, property: NodeIndex, buffer: *[@import("../bundler/domain/symbol/namespace_path.zig").max_length]u8) ?[]const u8 {
+    const name = self.ast.getText(self.ast.getNode(property).span);
+    const node = self.ast.getNode(object);
+    if (node.tag != .static_member_expression) return name;
+    var outer: [buffer.len]u8 = undefined;
+    const front = memberPath(self, self.ast.readExtraNode(node.data.extra, 0), self.ast.readExtraNode(node.data.extra, 1), &outer) orelse return null;
+    return @import("../bundler/domain/symbol/namespace_path.zig").join(buffer, front, name);
+}
+
 pub fn emitStaticMember(self: anytype, node: Node, level: Level, flags: ExprFlags) !void {
     _ = level; // PR6: optional-chain 끊기 wrap
     try self.addSourceMapping(node.span);
@@ -761,6 +790,7 @@ pub fn emitStaticMember(self: anytype, node: Node, level: Level, flags: ExprFlag
     self.member_assign_target = false;
 
     if (self.options.linking_metadata) |meta| {
+        if (innerNamespaceRead(self, meta, object, property)) |text| return writeMemberRead(self, text, flags);
         // optional chain(`ns?.prop`)도 포함한다. module namespace 객체는 절대 nullish 가
         // 아니므로 ns 위치의 선행 `?.` 는 단락(short-circuit)되지 않는 no-op — 치환 시
         // `?.` 를 안전히 제거할 수 있다(`ns?.x` ≡ `ns.x`). 체인 뒤쪽(`ns?.a?.b`)의 `?.`
@@ -772,19 +802,7 @@ pub fn emitStaticMember(self: anytype, node: Node, level: Level, flags: ExprFlag
                 if (meta.ns_member_rewrites.get(obj_sym_id)) |inner_map| {
                     const prop_node = self.ast.getNode(property);
                     const prop_text = self.ast.getText(prop_node.data.string_ref);
-                    if (inner_map.get(prop_text)) |canonical_name| {
-                        // `new ns.X()`: a call in the callee would take the arguments of `new`.
-                        if ((canonical_name.len > 0 and canonical_name[0] == '{') or
-                            (flags.forbid_call and std.mem.indexOfScalar(u8, canonical_name, '(') != null))
-                        {
-                            try self.writeByte('(');
-                            try self.write(canonical_name);
-                            try self.writeByte(')');
-                        } else {
-                            try self.write(canonical_name);
-                        }
-                        return;
-                    }
+                    if (inner_map.get(prop_text)) |canonical_name| return writeMemberRead(self, canonical_name, flags);
                     // 멤버가 rewrite map 에 없음 = 그 export 가 존재하지 않음(static ESM).
                     // ns 객체가 member-rewrite 로 materialize 되지 않았다면(ns_inline_objects
                     // 미등록) `ns.prop` 은 선언된 적 없는 ns 식별자를 참조해 ReferenceError 가

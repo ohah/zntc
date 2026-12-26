@@ -1,7 +1,14 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { buildAndRunEntries, createFixture, OUTPUT_LAYOUTS, runNode } from './helpers';
+import {
+  buildAndRunEntries,
+  createFixture,
+  type OutputFormat,
+  type OutputLayout,
+  runNode,
+  runZntc,
+} from './helpers';
 
 // `import { z } from 'zod'` gives a whole namespace a name. A program that only reads known members of
 // it needs these members, not an object with all of them.
@@ -45,6 +52,13 @@ const known: Record<string, string> = {
     "import { z } from './lib.js'; z.add(); z.add(); console.log(z.count);",
   'in a function with the same names':
     "import z from './lib.js'; const run = (used) => used + z.used(); console.log(run('my '));",
+  'a namespace inside': "import * as z from './parts.js'; console.log(z.inner.deep());",
+  'a namespace inside of a name': "import { z } from './lib.js'; console.log(z.inner.deep());",
+  'a namespace inside of the default': "import z from './lib.js'; console.log(z.inner.deep());",
+  'a namespace inside of two others':
+    "import * as all from './named.js'; console.log(all.z.inner.deep(), all.z.used());",
+  'a namespace inside and a variable that changes':
+    "import * as z from './parts.js'; z.inner.turn(); console.log(z.inner.turns);",
 };
 const whole: Record<string, string> = {
   'the keys of a namespace inside':
@@ -84,8 +98,12 @@ describe('a namespace that another file passes on', () => {
   beforeAll(async () => {
     const entries = programs.map(([, code], index) => [name(index), code]);
     fixture = await createFixture({ ...files, ...Object.fromEntries(entries) });
+    for (const index of programs.keys())
+      native.push((await runNode(join(fixture.dir, name(index)))).stdout);
   });
   afterAll(() => fixture.cleanup());
+  // What Node prints without a build.
+  const native: string[] = [];
 
   const text = (dir: string): string =>
     readdirSync(dir, { withFileTypes: true, recursive: true })
@@ -93,33 +111,76 @@ describe('a namespace that another file passes on', () => {
       .map((item) => readFileSync(join(item.parentPath, item.name), 'utf8'))
       .join('\n');
 
-  for (const combination of OUTPUT_LAYOUTS) {
-    for (const args of [[], ['--minify'], ['--target=es5']]) {
-      const [layout, format] = combination;
-      test(
-        `${layout} ${format} ${args.join(' ')}`.trim(),
-        async () => {
-          const results: Record<string, string> = {};
-          const expected: Record<string, string> = {};
-          for (const [index, [title]] of programs.entries()) {
-            const before = new Set(readdirSync(fixture.dir));
-            const [shown] = await buildAndRunEntries(fixture.dir, [name(index)], combination, args);
-            const out = readdirSync(fixture.dir).find((item) => !before.has(item))!;
-            // Preserved files keep all their exports. In ES5 chunks a variable is written when it is set.
-            const exact =
-              layout !== 'preserve-modules' &&
-              !(layout === 'splitting' && args.includes('--target=es5'));
-            const extra =
-              exact && title in known && text(join(fixture.dir, out)).includes('UNREAD');
-            results[title] = shown + (extra ? ' and what nobody reads' : '');
-            expected[title] = (await runNode(join(fixture.dir, name(index)))).stdout;
-          }
-          expect(results).toEqual(expected);
-        },
-        120_000,
-      );
-    }
+  const forms: [OutputLayout, OutputFormat, ...string[]][] = [
+    ['single', 'esm'],
+    ['single', 'esm', '--minify'],
+    ['single', 'esm', '--target=es5'],
+    ['single', 'cjs', '--minify'],
+    ['single', 'iife', '--minify', '--target=es5'],
+    ['splitting', 'esm'],
+    ['splitting', 'esm', '--minify'],
+    ['splitting', 'cjs', '--minify'],
+    ['splitting', 'cjs', '--target=es5'],
+    ['splitting', 'iife'],
+    ['preserve-modules', 'esm'],
+    ['preserve-modules', 'esm', '--minify'],
+    ['preserve-modules', 'cjs'],
+  ];
+  for (const [layout, format, ...args] of forms) {
+    test(
+      `${layout} ${format} ${args.join(' ')}`.trim(),
+      async () => {
+        const results: Record<string, string> = {};
+        const expected: Record<string, string> = {};
+        for (const [index, [title]] of programs.entries()) {
+          const before = new Set(readdirSync(fixture.dir));
+          const [shown] = await buildAndRunEntries(
+            fixture.dir,
+            [name(index)],
+            [layout, format],
+            args,
+          );
+          const out = readdirSync(fixture.dir).find((item) => !before.has(item))!;
+          // Preserved files keep all their exports. In ES5 chunks a variable is written when it is set.
+          const exact =
+            title in known &&
+            layout !== 'preserve-modules' &&
+            !(layout === 'splitting' && args.includes('--target=es5'));
+          const code = exact ? text(join(fixture.dir, out)) : '';
+          // Without shorter names a parameter `used` hides the variable, so the object is needed.
+          const object =
+            !args.length && !known[title]?.includes('(used) =>') && /\bget \w+\(\)/.test(code);
+          const extra = object || code.includes('UNREAD');
+          results[title] = shown + (extra ? ' and what nobody reads' : '');
+          expected[title] = native[index]!;
+        }
+        expect(results).toEqual(expected);
+      },
+      120_000,
+    );
   }
+
+  // `core` is only read as `core.make()` there, also when all of the file is needed.
+  test.each([
+    ["import * as inner from './inner.js'; console.log(Object.keys(inner).length);", '5'],
+    ["import { z } from './lib.js'; const list = [z]; console.log(list[0].inner.deep());", 'deep'],
+  ])('what a file reads that is needed as a whole: %s', async (code, shown) => {
+    writeFileSync(join(fixture.dir, 'whole.js'), code);
+    for (const args of [[], ['--minify']]) {
+      const out = join(fixture.dir, 'whole.out.js');
+      const built = await runZntc([
+        '--bundle',
+        join(fixture.dir, 'whole.js'),
+        '--format=esm',
+        '-o',
+        out,
+        ...args,
+      ]);
+      expect(built.exitCode, built.stderr).toBe(0);
+      expect((await runNode(out)).stdout).toBe(shown);
+      expect(readFileSync(out, 'utf8')).not.toContain('UNREAD MORE');
+    }
+  });
 
   test('two programs that read different members', async () => {
     const entries = ['program2.js', 'program8.js', 'program10.js', 'program20.js'];

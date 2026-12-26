@@ -92,7 +92,7 @@ describe('one object for a namespace', () => {
       ...Object.fromEntries(
         readers.map((file) => [
           file,
-          "import { z } from './index.js'; export const read = () => z.iso.date();",
+          "import { z } from './index.js'; export const read = () => Object(z.iso).date();",
         ]),
       ),
       'main.js': readers

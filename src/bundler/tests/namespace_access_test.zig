@@ -313,6 +313,7 @@ fn runAccessWithFallback(
         &.{},
         &index,
         ns_name,
+        null,
     );
     return .{ .scanner = scanner, .parser = parser, .analyzer = analyzer, .access = access };
 }

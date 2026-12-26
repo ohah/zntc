@@ -235,7 +235,7 @@ test "namespace barrel re-export: import * as X; export { X } (fp-ts pattern)" {
     // #455 regression 방지.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeFile(tmp.dir, "entry.ts", "import * as pkg from './barrel';\nconsole.log(pkg.sub.x, pkg.sub.y);");
+    try writeFile(tmp.dir, "entry.ts", "import * as pkg from './barrel';\nconst list = [pkg.sub];\nconsole.log(list[0].x, list[0].y);");
     try writeFile(tmp.dir, "barrel.ts", "import * as sub from './sub';\nexport { sub };");
     try writeFile(tmp.dir, "sub.ts", "export const x = 1;\nexport const y = 2;");
 

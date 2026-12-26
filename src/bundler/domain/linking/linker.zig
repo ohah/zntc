@@ -74,6 +74,7 @@ const CompiledModule = @import("../cache/compiled_module.zig").CompiledModule;
 const rt_names = @import("../../../runtime_helper_names.zig");
 const preamble_writer = @import("preamble_writer.zig");
 const namespace_access = @import("namespace_access.zig");
+const namespace_path = @import("../symbol/namespace_path.zig");
 const shared_namespace = @import("shared_namespace.zig");
 const external_reexport = @import("external_reexport.zig");
 pub const PreambleWriter = preamble_writer.PreambleWriter;
@@ -801,6 +802,29 @@ pub const Linker = struct {
         const nsReExportTarget = @import("../chunk/chunk.zig").nsReExportTarget;
         const canonical = self.resolveExportChain(module, name, 0) orelse return nsReExportTarget(self.graph, module, name);
         return nsReExportTarget(self.graph, canonical.module_index, canonical.export_name);
+    }
+
+    /// Whether the export `name` of `module` is a namespace of a plain file of which all names are known.
+    pub fn readableNamespace(self: *const Linker, module: ModuleIndex, name: []const u8) bool {
+        const target = self.exportedNamespace(module, name) orelse return false;
+        const file = self.graph.getModule(target) orelse return false;
+        return file.wrap_kind == .none and @import("../chunk/chunk.zig").hasKnownExports(self.graph, target, 0);
+    }
+
+    /// Whether a member of an inner namespace (namespace_path.zig) is a variable of a plain file.
+    pub fn readableMember(self: *const Linker, module: ModuleIndex, name: []const u8) bool {
+        const path = namespace_path.split(name) orelse return false;
+        const object = self.exportedNamespace(module, path.object) orelse return false;
+        if (self.isAmbiguousStarExport(object, path.member)) return false;
+        const canonical = self.resolveExportChain(object, path.member, 0) orelse return false;
+        const file = self.graph.getModule(canonical.module_index) orelse return false;
+        return file.wrap_kind == .none and canonical.synthetic_member == null and file.findExportBinding(canonical.export_name) != null;
+    }
+
+    fn readsInnerNamespaces(module: *const Module) bool {
+        for (module.import_bindings) |binding| for (binding.namespace_used_properties orelse continue) |name|
+            if (namespace_path.split(name) != null) return true;
+        return false;
     }
 
     /// 링킹 실행: export 맵 구축 → import 바인딩 해결.
@@ -6922,6 +6946,10 @@ pub const Linker = struct {
         depth: u32,
     ) ?SymbolRef {
         if (depth > max_chain_depth) return null;
+        if (namespace_path.split(name)) |path| {
+            const object = self.exportedNamespace(module_idx, path.object) orelse return null;
+            return self.resolveExportChain(object, path.member, depth + 1);
+        }
 
         const mod_i = @backingInt(module_idx);
         if (mod_i >= self.graph.moduleCount()) return null;
@@ -7506,8 +7534,8 @@ pub const Linker = struct {
 
         const mod_count = self.graph.moduleCount();
         for (0..mod_count) |i| {
-            if (recompute) |r| if (!r.contains(@intCast(i))) continue;
             const importer = self.moduleAtMut(@intCast(i)) orelse continue;
+            if (recompute) |r| if (!r.contains(@intCast(i)) and !readsInnerNamespaces(importer)) continue;
             const sem = importer.semantic orelse continue;
             const ast = if (importer.ast) |*a| a else continue;
             // 결과 슬라이스는 module.parse_arena가 소유 — 모듈 수명 동안 유효하고
@@ -7555,6 +7583,8 @@ pub const Linker = struct {
                 break :spans_blk spans_buf;
             } else null;
 
+            var inner_names: ?std.StringHashMapUnmanaged(void) = null;
+            defer if (inner_names) |*names| names.deinit(self.allocator);
             for (importer.import_bindings) |*ib| {
                 const is_namespace = ib.kind == .namespace;
                 if (ib.import_record_index >= importer.import_records.len) continue;
@@ -7585,6 +7615,8 @@ pub const Linker = struct {
                     continue;
                 };
 
+                var plain: std.StringHashMapUnmanaged(void) = .empty;
+                defer plain.deinit(self.allocator);
                 // 분석은 linker.allocator에서 임시로 (내부 HashMap 용), 결과 슬라이스만 arena.
                 var access = namespace_access.analyzeNamespaceAccessWithIndex(
                     self.allocator,
@@ -7595,6 +7627,28 @@ pub const Linker = struct {
                     sem.references,
                     ns_index_ptr,
                     ib.local_name,
+                    // Development modules and preserved files read the objects of other files.
+                    if (if (self.dev_mode or self.graph.dev_mode or self.graph.preserve_modules or is_cjs_default_candidate)
+                        null
+                    else if (is_namespace) source.index else self.exportedNamespace(source.index, ib.imported_name)) |namespace|
+                        .{
+                            .linker = self,
+                            .target = namespace,
+                            .arena = arena,
+                            .plain = &plain,
+                            .hidden = if (self.nsMemberRewriteSafe()) null else blk: {
+                                if (inner_names == null) {
+                                    inner_names = .empty;
+                                    for (sem.scope_maps[1..]) |scope_map| {
+                                        var names = scope_map.keyIterator();
+                                        while (names.next()) |name| inner_names.?.put(self.allocator, name.*, {}) catch continue;
+                                    }
+                                }
+                                break :blk &inner_names.?;
+                            },
+                        }
+                    else
+                        null,
                 ) catch continue;
                 defer access.deinit(self.allocator);
                 ib.addCalled(arena, access.called.keys()) catch continue;
@@ -7634,7 +7688,13 @@ pub const Linker = struct {
                     var mit = access.members.iterator();
                     while (mit.next()) |e| merged.put(self.allocator, e.key_ptr.*, {}) catch {};
                     if (ib.namespace_used_properties) |prev| {
-                        for (prev) |name| merged.put(self.allocator, name, {}) catch {};
+                        // The scan of the text knows `inner` only, not what is read of it.
+                        next: for (prev) |name| {
+                            const known = namespace_path.first(name);
+                            var found = access.members.keyIterator();
+                            while (found.next()) |read| if (std.mem.eql(u8, namespace_path.first(read.*), known)) continue :next;
+                            merged.put(self.allocator, known, {}) catch {};
+                        }
                     }
                 }
                 const count = merged.count();

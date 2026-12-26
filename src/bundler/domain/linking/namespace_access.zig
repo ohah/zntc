@@ -94,12 +94,12 @@ pub const NamespaceAccess = struct {
 /// `analyzeNamespaceAccess` 의 ns_sym_id-독립 인덱스.
 /// 같은 AST 를 여러 namespace import 로 분석할 때 공유해 AST 전체 순회를 줄인다 (#1735).
 pub const NamespaceAccessIndex = struct {
-    /// obj_node_idx → prop_node_idx 매핑.
+    /// obj_node_idx → 그 obj 의 멤버를 읽는 노드.
     /// 대상: `static_member_expression` / `private_field_expression` / (#4596)
     /// `jsx_member_expression`. **key/value 노드가 `identifier_reference` 라고 가정하지 말 것** —
     /// JSX 항목은 `jsx_identifier` 이고 symbol_id 가 안 붙어 있을 수 있다.
-    prop_by_obj: std.AutoHashMapUnmanaged(u32, u32) = .empty,
-    /// `obj.prop()` 와 `obj.prop\`\`` 의 obj_node_idx.
+    member_by_obj: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// `obj.prop()` 와 `obj.prop``` 의 obj_node_idx.
     called_objects: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// import declaration span 범위 — 이 안의 identifier_reference 는 선언이므로 skip.
     decl_ranges: std.ArrayListUnmanaged(DeclRange) = .empty,
@@ -114,7 +114,7 @@ pub const NamespaceAccessIndex = struct {
     /// escape 색인 (F1 fix): `text → [(node_idx, span_start)...]`.
     /// 대상: 모든 `identifier_reference` + (#4596) JSX 태그 root 인 `jsx_identifier`
     /// (bare `<NS/>` = 값 위치. 소문자 시작 intrinsic 태그는 제외).
-    /// text fallback 진입 시 `idents_by_text[local_name]` 의 각 node_idx 가 `prop_by_obj` 에
+    /// text fallback 진입 시 `idents_by_text[local_name]` 의 각 node_idx 가 `member_by_obj` 에
     /// 있으면 member-obj, 없으면 escape (value position) — opaque return 으로 over-prune 회피.
     /// **node_idx 가 `identifier_reference` 라고 가정하지 말 것** — `jsx_identifier` 항목이 섞여
     /// 있고 symbol_ids/rename 테이블에 그대로 넘기면 symbol 이 null 이라 판정이 뒤집힌다.
@@ -150,7 +150,7 @@ pub const NamespaceAccessIndex = struct {
     /// 그 set 에 있는 text 만 색인 — 큰 모듈 (10k+ LOC, 5-20k unique ident text) 에서
     /// `idents_by_text` / `accesses_by_obj_text` / `computed_by_obj_text` 메모리 X10~X100 절감.
     /// null 이면 옛 동작 (모든 text 색인).
-    /// `prop_by_obj` 와 `decl_ranges` 는 interest 무관 (정확성 필요).
+    /// `member_by_obj` 와 `decl_ranges` 는 interest 무관 (정확성 필요).
     pub fn buildOpt(
         allocator: std.mem.Allocator,
         ast: *const Ast,
@@ -203,7 +203,7 @@ pub const NamespaceAccessIndex = struct {
                 const obj_idx = ast.readExtra(e, 0);
                 const prop_idx = ast.readExtra(e, 1);
                 if (obj_idx >= node_count or prop_idx >= node_count) continue;
-                try self.prop_by_obj.put(allocator, obj_idx, prop_idx);
+                try self.member_by_obj.put(allocator, obj_idx, node_i);
                 // text fallback 색인: obj 가 identifier_reference 인 경우만.
                 const obj_node = ast.nodes.items[obj_idx];
                 if (obj_node.tag != .identifier_reference) continue;
@@ -233,7 +233,7 @@ pub const NamespaceAccessIndex = struct {
                 const obj_idx: u32 = @backingInt(node.data.binary.left);
                 const prop_idx: u32 = @backingInt(node.data.binary.right);
                 if (obj_idx >= node_count or prop_idx >= node_count) continue;
-                try self.prop_by_obj.put(allocator, obj_idx, prop_idx);
+                try self.member_by_obj.put(allocator, obj_idx, node_i);
                 // text fallback 색인: object 가 root 식별자(jsx_identifier)인 경우만. 중첩
                 // `<NS.A.B>` 의 바깥 노드는 object 가 다시 jsx_member 라 skip — 안쪽 노드가 NS→A 를
                 // 이미 기록한다(static_member 의 non-identifier obj skip 과 동일 규칙).
@@ -256,7 +256,7 @@ pub const NamespaceAccessIndex = struct {
                 // 집합이 non-empty 가 된 뒤에도 이 escape 를 못 보면, `<NS.Root/>` 하나 때문에
                 // member_only{Root} 로 좁혀지고 `<NS/>` 는 멤버가 사라진 객체를 받아 undefined
                 // 컴포넌트가 된다. 그래서 태그 root 를 escape 후보로 색인한다 — 멤버 접근의
-                // object 였다면 `prop_by_obj` 에 있어 escape 로 세지 않는다(검사 로직 그대로).
+                // object 였다면 `member_by_obj` 에 있어 escape 로 세지 않는다(검사 로직 그대로).
                 //
                 // `jsx_element` extras[0] = tag_name. tag_name 이 `jsx_member_expression` 이면
                 // 위 브랜치가 이미 처리하므로 여기선 bare `jsx_identifier` 만 본다.
@@ -321,7 +321,7 @@ pub const NamespaceAccessIndex = struct {
     }
 
     pub fn deinit(self: *NamespaceAccessIndex, allocator: std.mem.Allocator) void {
-        self.prop_by_obj.deinit(allocator);
+        self.member_by_obj.deinit(allocator);
         self.called_objects.deinit(allocator);
         self.decl_ranges.deinit(allocator);
         var it = self.accesses_by_obj_text.valueIterator();
@@ -358,7 +358,7 @@ pub fn analyzeNamespaceAccess(
 ) std.mem.Allocator.Error!NamespaceAccess {
     var index = try NamespaceAccessIndex.build(allocator, ast);
     defer index.deinit(allocator);
-    return analyzeNamespaceAccessWithIndex(allocator, ast, symbol_ids, ns_sym_id, stmt_spans, &.{}, &index, null);
+    return analyzeNamespaceAccessWithIndex(allocator, ast, symbol_ids, ns_sym_id, stmt_spans, &.{}, &index, null, null);
 }
 
 /// `analyzeNamespaceAccess` 의 ns_sym_id-의존 후반부만 분리.
@@ -383,6 +383,8 @@ pub fn analyzeNamespaceAccessWithIndex(
     references: []const Reference,
     index: *const NamespaceAccessIndex,
     ns_local_name: ?[]const u8,
+    /// Knows which members are namespaces themselves. Their members are recorded as paths.
+    inner: ?Inner,
 ) std.mem.Allocator.Error!NamespaceAccess {
     const node_count = ast.nodes.items.len;
     var access: NamespaceAccess = .{ .kind = .member_only };
@@ -417,9 +419,11 @@ pub fn analyzeNamespaceAccessWithIndex(
         if (isInDecl(node.span.start, node.span.end, index.decl_ranges.items)) continue;
 
         symbol_matched += 1;
-        if (index.prop_by_obj.get(@intCast(node_i))) |prop_node_idx| {
-            try recordAccessInStmt(allocator, &access, ast, prop_node_idx, node.span.start, stmt_spans, stmt_by_node.get(@intCast(node_i)));
-            if (index.called_objects.contains(@intCast(node_i))) try access.called.put(allocator, ast.getText(ast.nodes.items[prop_node_idx].span), {});
+        if (index.member_by_obj.get(@intCast(node_i))) |member| {
+            const own = memberName(ast, member);
+            const name = if (inner) |namespaces| try namespaces.path(ast, index, member) else own;
+            try recordNameInStmt(allocator, &access, name, node.span.start, stmt_spans, stmt_by_node.get(@intCast(node_i)));
+            if (name.len == own.len and index.called_objects.contains(@intCast(node_i))) try access.called.put(allocator, name, {});
         } else {
             access.makeOpaque(allocator);
         }
@@ -431,14 +435,14 @@ pub fn analyzeNamespaceAccessWithIndex(
         if (ns_local_name) |local_name| {
             if (local_name.len > 0) {
                 // F1 fix: escape 검사 — `idents_by_text[local]` 의 어떤 identifier_reference 가
-                // `prop_by_obj` 에 없으면 (member-obj 아닌 value-position 사용) opaque 로 처리.
+                // `member_by_obj` 에 없으면 (member-obj 아닌 value-position 사용) opaque 로 처리.
                 // 예: `import * as M from 'x'; const ref = M; ref.foo()` — `M` 이 const init 의
                 // RHS 로 escape. 안 잡으면 over-prune 으로 dangling.
                 if (index.idents_by_text.get(local_name)) |refs| {
                     for (refs.items) |ir| {
                         // decl range 안의 identifier (import specifier 자체 등) 는 skip.
                         if (isInDecl(ir.span_start, ir.span_start + 1, index.decl_ranges.items)) continue;
-                        if (!index.prop_by_obj.contains(ir.node_idx)) {
+                        if (!index.member_by_obj.contains(ir.node_idx)) {
                             // escape detected — over-prune 방지 위해 opaque.
                             access.makeOpaque(allocator);
                             break;
@@ -500,7 +504,7 @@ pub fn analyzeNamespaceAccessTextOnly(
     if (index.idents_by_text.get(ns_local_name)) |refs| {
         for (refs.items) |ir| {
             if (isInDecl(ir.span_start, ir.span_start + 1, index.decl_ranges.items)) continue;
-            if (!index.prop_by_obj.contains(ir.node_idx)) {
+            if (!index.member_by_obj.contains(ir.node_idx)) {
                 access.makeOpaque(allocator);
                 break;
             }
@@ -526,25 +530,70 @@ fn recordAccess(
     found: NamespaceAccessIndex.IdentAccess,
     stmt_spans: ?[]const Span,
 ) std.mem.Allocator.Error!void {
-    try recordAccessInStmt(allocator, access, ast, found.prop_node_idx, found.obj_span_start, stmt_spans, null);
+    try recordNameInStmt(allocator, access, ast.getText(ast.nodes.items[found.prop_node_idx].span), found.obj_span_start, stmt_spans, null);
     if (index.called_objects.contains(found.obj_node_idx)) try access.called.put(allocator, ast.getText(ast.nodes.items[found.prop_node_idx].span), {});
 }
+
+/// The name that `member` reads, an `object.name` or `<object.name>`.
+fn memberName(ast: *const Ast, member: u32) []const u8 {
+    const node = ast.nodes.items[member];
+    const name = if (node.tag == .jsx_member_expression) @backingInt(node.data.binary.right) else ast.readExtra(node.data.extra, 1);
+    return ast.getText(ast.nodes.items[name].span);
+}
+
+/// Follows members that are namespaces themselves: `z.inner.used` is one read of `z`.
+pub const Inner = struct {
+    linker: *const @import("linker.zig").Linker,
+    /// The file whose namespace is read.
+    target: @import("../types.zig").ModuleIndex,
+    arena: std.mem.Allocator,
+    /// The names inside of functions, where they could hide a variable (null: they get other names).
+    hidden: ?*const std.StringHashMapUnmanaged(void),
+    /// The members that are known to be no namespaces.
+    plain: *std.StringHashMapUnmanaged(void),
+
+    fn path(self: Inner, ast: *const Ast, index: *const NamespaceAccessIndex, member: u32) std.mem.Allocator.Error![]const u8 {
+        const paths = @import("../symbol/namespace_path.zig");
+        var name = memberName(ast, member);
+        var node = member;
+        while (!self.plain.contains(name)) {
+            if (!self.linker.readableNamespace(self.target, name)) {
+                try self.plain.put(self.linker.allocator, name, {});
+                break;
+            }
+            const outer = index.member_by_obj.get(node) orelse break;
+            // JSX that stays JSX keeps its names.
+            if (ast.nodes.items[node].tag != .static_member_expression or ast.nodes.items[outer].tag != .static_member_expression) break;
+            var buffer: [paths.max_length]u8 = undefined;
+            const read = memberName(ast, outer);
+            if (self.hidden) |names| if (names.contains(read)) break;
+            // A function that reads `this` is called on its namespace.
+            if (index.called_objects.contains(node)) {
+                const object = self.linker.exportedNamespace(self.target, name) orelse break;
+                if (@import("../graph/export_reads_this.zig").ofExport(self.linker.graph, object, read) == .yes) break;
+            }
+            // The linker keeps the names of its answers.
+            const longer = try self.arena.dupe(u8, paths.join(&buffer, name, read) orelse break);
+            if (!self.linker.readableMember(self.target, longer)) break;
+            name = longer;
+            node = outer;
+        }
+        return name;
+    }
+};
 
 /// `known_stmt` 가 있으면(분석기 참조로 찾은 문장) 그것을, 없으면 span 으로 찾은 문장을 기록한다.
 /// span 은 소스 위치라 변환이 앞에 끼워 넣은 문장(`var _a;`·`_a = ns.x;`)에서는 원래 위치를 가리켜
 /// 엉뚱한 문장이 나온다 — 그러면 트리 셰이커가 실제 사용 문장에서 이 멤버를 못 보고 export 를 지운다.
-fn recordAccessInStmt(
+fn recordNameInStmt(
     allocator: std.mem.Allocator,
     access: *NamespaceAccess,
-    ast: *const Ast,
-    prop_node_idx: u32,
+    name: []const u8,
     obj_span_start: u32,
     stmt_spans: ?[]const Span,
     known_stmt: ?u32,
 ) std.mem.Allocator.Error!void {
     if (access.kind == .@"opaque") return;
-    const prop_node = ast.nodes.items[prop_node_idx];
-    const name = ast.getText(prop_node.span);
     if (name.len == 0) return;
 
     const gop = try access.members.getOrPut(allocator, name);

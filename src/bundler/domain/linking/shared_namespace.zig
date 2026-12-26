@@ -257,6 +257,82 @@ fn cjsDefaultMember(self: *const Linker, exp: NsExportPair, owned_values: *std.A
     return expr;
 }
 
+/// The members of the namespace of `target`, in the order of their names.
+fn namespaceExports(self: *const Linker, target_mod_idx: u32) WrapperNameError![]const NsExportPair {
+    const mutable_self = @constCast(self);
+
+    // Fast path: lock 으로 캐시 조회. 히트 시 즉시 반환, 미스 시 lock 밖에서 DFS 수행 후
+    // double-check 로 put. DFS 자체는 lock 밖 — 다른 스레드가 먼저 같은 target 을
+    // 계산할 경우 중복 수행되지만 최종적으로 하나만 캐시에 남음 (두 번째는 폐기).
+    mutable_self.ns_cache_mutex.lock();
+    const cache_hit: ?[]NsExportPair = self.ns_export_cache.get(target_mod_idx);
+    mutable_self.ns_cache_mutex.unlock();
+
+    if (cache_hit) |cached| return cached;
+    {
+        var exports: std.ArrayList(NsExportPair) = .empty;
+        // 에러 시에만 정리 — 정상 경로에서는 캐시로 소유권 이동
+        errdefer {
+            for (exports.items) |exp| {
+                if (exp.owned) self.allocator.free(exp.local);
+            }
+            exports.deinit(self.allocator);
+        }
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(self.allocator);
+        var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer visited.deinit(self.allocator);
+        try self.collectExportsRecursive(&exports, &seen, &visited, @fromBackingInt(@intCast(target_mod_idx)), 0);
+        // Module namespace keys are sorted by code unit (ModuleNamespaceCreate);
+        // the getter object's key order is what `Object.keys(ns)` returns (#5633).
+        try sortNamespaceExports(self.allocator, exports.items);
+
+        mutable_self.ns_cache_mutex.lock();
+        defer mutable_self.ns_cache_mutex.unlock();
+        // double-check: 다른 스레드가 먼저 put 했을 수 있음 — 내 계산 폐기
+        if (self.ns_export_cache.get(target_mod_idx)) |raced| {
+            for (exports.items) |exp| {
+                if (exp.owned) self.allocator.free(exp.local);
+            }
+            exports.deinit(self.allocator);
+            return raced;
+        }
+        const owned_slice = try self.allocator.dupe(NsExportPair, exports.items);
+        exports.deinit(self.allocator);
+        try mutable_self.ns_export_cache.put(self.allocator, target_mod_idx, owned_slice);
+        return owned_slice;
+    }
+}
+
+/// A read of the importer: the member `exp` of the file `source`, under the name `key`.
+const MemberRead = struct { key: []const u8, source: u32, exp: NsExportPair };
+
+/// The members of inner namespaces (namespace_path.zig) that the importer reads. A read that has no
+/// variable of its own needs the object, whose name goes to `objects`.
+fn innerReads(
+    self: *const Linker,
+    target: u32,
+    used: []const []const u8,
+    hidden: ?*const std.StringHashMapUnmanaged(void),
+    objects: *std.ArrayListUnmanaged([]const u8),
+) WrapperNameError!std.ArrayListUnmanaged(MemberRead) {
+    const paths = @import("../symbol/namespace_path.zig");
+    var reads: std.ArrayListUnmanaged(MemberRead) = .empty;
+    errdefer reads.deinit(self.allocator);
+    next: for (used) |name| {
+        const path = paths.split(name) orelse continue;
+        if (hidden == null or !hidden.?.contains(path.member)) if (self.exportedNamespace(@fromBackingInt(target), path.object)) |object| {
+            if (self.readableMember(@fromBackingInt(target), name)) for (try namespaceExports(self, object.toU32())) |exp| {
+                if (!std.mem.eql(u8, exp.exported, path.member)) continue;
+                try reads.append(self.allocator, .{ .key = name, .source = object.toU32(), .exp = exp });
+                continue :next;
+            };
+        };
+        try objects.append(self.allocator, paths.first(name));
+    }
+    return reads;
+}
+
 pub fn registerNamespaceRewrites(
     self: *const Linker,
     ns_rewrite_list: *std.ArrayList(LinkingMetadata.NsMemberRewrites.Entry),
@@ -283,48 +359,7 @@ pub fn registerNamespaceRewrites(
     var scope = profile.begin(.metadata_register_ns_rewrites);
     defer scope.end();
 
-    const mutable_self = @constCast(self);
-
-    // Fast path: lock 으로 캐시 조회. 히트 시 즉시 반환, 미스 시 lock 밖에서 DFS 수행 후
-    // double-check 로 put. DFS 자체는 lock 밖 — 다른 스레드가 먼저 같은 target 을
-    // 계산할 경우 중복 수행되지만 최종적으로 하나만 캐시에 남음 (두 번째는 폐기).
-    mutable_self.ns_cache_mutex.lock();
-    const cache_hit: ?[]NsExportPair = self.ns_export_cache.get(target_mod_idx);
-    mutable_self.ns_cache_mutex.unlock();
-
-    const cached_exports = if (cache_hit) |cached| cached else blk: {
-        var exports: std.ArrayList(NsExportPair) = .empty;
-        // 에러 시에만 정리 — 정상 경로에서는 캐시로 소유권 이동
-        errdefer {
-            for (exports.items) |exp| {
-                if (exp.owned) self.allocator.free(exp.local);
-            }
-            exports.deinit(self.allocator);
-        }
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
-        defer seen.deinit(self.allocator);
-        var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        defer visited.deinit(self.allocator);
-        try self.collectExportsRecursive(&exports, &seen, &visited, @fromBackingInt(@intCast(target_mod_idx)), 0);
-        // Module namespace keys are sorted by code unit (ModuleNamespaceCreate);
-        // the getter object's key order is what `Object.keys(ns)` returns (#5633).
-        try sortNamespaceExports(self.allocator, exports.items);
-
-        mutable_self.ns_cache_mutex.lock();
-        defer mutable_self.ns_cache_mutex.unlock();
-        // double-check: 다른 스레드가 먼저 put 했을 수 있음 — 내 계산 폐기
-        if (self.ns_export_cache.get(target_mod_idx)) |raced| {
-            for (exports.items) |exp| {
-                if (exp.owned) self.allocator.free(exp.local);
-            }
-            exports.deinit(self.allocator);
-            break :blk raced;
-        }
-        const owned_slice = try self.allocator.dupe(NsExportPair, exports.items);
-        exports.deinit(self.allocator);
-        try mutable_self.ns_export_cache.put(self.allocator, target_mod_idx, owned_slice);
-        break :blk owned_slice;
-    };
+    const cached_exports = try namespaceExports(self, target_mod_idx);
 
     var seen_exports: std.StringHashMapUnmanaged(void) = .empty;
     defer seen_exports.deinit(self.allocator);
@@ -421,9 +456,22 @@ pub fn registerNamespaceRewrites(
     // (#3982) 2+ `export *` 소스가 있는 barrel 만 ambiguity 검사(흔한 0~1 star 는 비용 0).
     const ambiguity_possible = self.starReExportCount(@fromBackingInt(@intCast(target_mod_idx))) >= 2;
 
-    if (!from_object) for (cached_exports) |exp| {
+    var needed: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer needed.deinit(self.allocator);
+    var inner_reads: std.ArrayListUnmanaged(MemberRead) = .empty;
+    defer inner_reads.deinit(self.allocator);
+    if (!from_object) if (used_properties) |used| {
+        inner_reads = try innerReads(self, target_mod_idx, used, if (ns_rewrite) null else if (nested_bindings_cache.*) |*names| names else null, &needed);
+    };
+
+    if (!from_object) for (0..cached_exports.len + inner_reads.items.len) |position| {
+        const read: MemberRead = if (position < cached_exports.len)
+            .{ .key = cached_exports[position].exported, .source = target_mod_idx, .exp = cached_exports[position] }
+        else
+            inner_reads.items[position - cached_exports.len];
+        const exp = read.exp;
         const is_shadow = blk: {
-            if (binding.needsReceiver(exp.exported)) break :blk true;
+            if (binding.needsReceiver(read.key)) break :blk true;
             if (ns_rewrite) break :blk false;
             const nb = nested_bindings_cache.* orelse break :blk false;
             break :blk nb.contains(exp.exported);
@@ -436,8 +484,8 @@ pub fn registerNamespaceRewrites(
         // (#3982) 같은 이름이 2+ distinct star 소스에서 도달하면 ESM spec 상 ambiguous —
         // namespace 멤버는 undefined. `void 0` 으로 매핑하면 emitStaticMember 가 access
         // 를 `void 0` 으로 재작성(materialize 안 된 inline ns 의 dangling 참조 방지).
-        if (ambiguity_possible and self.isAmbiguousStarExport(@fromBackingInt(@intCast(target_mod_idx)), exp.exported)) {
-            try inner_map.put(self.allocator, exp.exported, "void 0");
+        if (ambiguity_possible and read.source == target_mod_idx and self.isAmbiguousStarExport(@fromBackingInt(@intCast(target_mod_idx)), exp.exported)) {
+            try inner_map.put(self.allocator, read.key, "void 0");
             continue;
         }
         if (!self.dev_mode and exports_object == null) if (exp.cjs_interop) |ref| if (std.mem.eql(u8, ref.export_name, @import("linker.zig").CJS_NS_EXPORT_NAME)) {
@@ -466,7 +514,9 @@ pub fn registerNamespaceRewrites(
             // Nobody reads it here, and an object for it would only be dead code.
             if (used_properties) |used| {
                 for (used) |name| {
-                    if (std.mem.eql(u8, name, exp.exported)) break;
+                    if (std.mem.eql(u8, name, read.key)) break;
+                } else for (needed.items) |name| {
+                    if (std.mem.eql(u8, name, read.key)) break;
                 } else continue;
             }
             // (#3975) target 이 CJS 면 정적 ns-object(buildInlineObjectStr=빈 {})로는
@@ -483,7 +533,7 @@ pub fn registerNamespaceRewrites(
                     const expr = try std.fmt.allocPrint(self.allocator, "{s}({s}())", .{ toesm, req });
                     errdefer self.allocator.free(expr);
                     try owned_rewrite_values.append(self.allocator, expr);
-                    try inner_map.put(self.allocator, exp.exported, expr);
+                    try inner_map.put(self.allocator, read.key, expr);
                     continue;
                 }
             }
@@ -521,16 +571,16 @@ pub fn registerNamespaceRewrites(
             // inner_map 은 ns_inline_list.entry.var_name pointer 를 borrow — ns_inline
             // 이 owner. inner_map.deinit 은 backing 만 해제, value pointer 는 안 건드림 →
             // 같은 메모리 double-free 없음.
-            try inner_map.put(self.allocator, exp.exported, ns_var);
+            try inner_map.put(self.allocator, read.key, ns_var);
             continue;
         }
         // #4101 ns collision: target inner const 가 다른 ns 의 동명 const 와 deconflict(`k`/`k$1`)
         // 되면 이 멤버 재작성(`ns.k`→local)이 잘못된 const 를 가리킨다. cross-chunk 전역명(emit 前
         // 글로벌 패스로 확정)을 써 provider·consumer 양쪽 일치. 배럴 재-export·renamed re-export·
         // synthetic 는 crossChunkNsMemberName 이 canonical 해석으로 커버. 없으면 exp.local (#4564).
-        const getter = try selectedNamespaceGetter(self, importer_mod_idx, target_mod_idx, exp);
+        const getter = try selectedNamespaceGetter(self, importer_mod_idx, read.source, exp);
         // A chunk has no variable for a value of a wrapped module in another chunk.
-        if (getter == null and self.usesCjsLiveWrapperNamespaces()) if (self.resolveExportChain(@fromBackingInt(@intCast(target_mod_idx)), exp.exported, 0)) |canonical| {
+        if (getter == null and self.usesCjsLiveWrapperNamespaces()) if (self.resolveExportChain(@fromBackingInt(@intCast(read.source)), exp.exported, 0)) |canonical| {
             const owner_index = canonical.module_index.toU32();
             if (self.exportsAreNamespace(owner_index) and self.isCrossChunkConsumer(importer_mod_idx, owner_index)) {
                 const object = try ownExportsNamespace(self, owner_index, owned_rewrite_values);
@@ -546,7 +596,7 @@ pub fn registerNamespaceRewrites(
                 return err;
             };
             break :owned_getter owned;
-        } else (try crossChunkNsMemberName(self, importer_mod_idx, target_mod_idx, exp.exported, owned_rewrite_values)) orelse
+        } else (try crossChunkNsMemberName(self, importer_mod_idx, read.source, exp.exported, owned_rewrite_values)) orelse
             (try cjsDefaultMember(self, exp, owned_rewrite_values)) orelse exp.local;
         // init 식이 필요한 경로(dev/force_target_init/ESM source)는 그 식에 member_name 을 embed.
         if (try allocNamespaceMemberRewriteValue(self, target_init, target_mod_idx, exp, member_name, &source_init_cache)) |rewrite_value| {
@@ -556,10 +606,10 @@ pub fn registerNamespaceRewrites(
             // LinkingMetadata.owned_rename_values 로 이전해 metadata deinit 에서 해제한다.
             try owned_rewrite_values.append(self.allocator, rewrite_value);
             owned_by_list = true;
-            try inner_map.put(self.allocator, exp.exported, rewrite_value);
+            try inner_map.put(self.allocator, read.key, rewrite_value);
             continue;
         }
-        try inner_map.put(self.allocator, exp.exported, member_name);
+        try inner_map.put(self.allocator, read.key, member_name);
     };
     if (used_properties) |used| for (used) |name| {
         if (inner_map.contains(name)) continue;

@@ -27,7 +27,7 @@ const readers: Record<string, [string, string[]]> = {
   ],
   'a namespace in a namespace': [
     "import * as more from './more.js'; console.log(more.inner.name4());",
-    [],
+    ['name4'],
   ],
   'the whole namespace': [
     "import * as many from './many.js'; console.log(Object.keys(many).length, many.name5(), many === globalThis.all?.[0]);",

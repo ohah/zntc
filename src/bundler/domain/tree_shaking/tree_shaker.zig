@@ -1806,6 +1806,12 @@ pub const TreeShaker = struct {
         module_stmt_infos: []?StmtInfos,
         reachable_stmts: []?std.DynamicBitSet,
     ) std.mem.Allocator.Error!void {
+        if (@import("../symbol/namespace_path.zig").split(name)) |path| {
+            const holder = self.links.resolveExportChain(@fromBackingInt(module), path.object, 0) orelse return;
+            try self.runOnTheWay(module, path.object, .{ .module = holder.module_index.toU32(), .name = holder.export_name }, queue, module_stmt_infos, reachable_stmts);
+            const object = @import("../chunk/chunk.zig").nsReExportTarget(self.graph, holder.module_index, holder.export_name) orelse return;
+            return self.runOnTheWay(object.toU32(), path.member, canonical, queue, module_stmt_infos, reachable_stmts);
+        }
         var step: ExportStep = .{ .module = module, .name = name };
         for (0..self.graph.moduleCount()) |_| {
             const file = self.getModule(step.module) orelse return;
@@ -1817,8 +1823,9 @@ pub const TreeShaker = struct {
                     if (!statement.has_side_effects or !@import("passed_files.zig").runs(file, @fromBackingInt(statement.node_idx))) continue;
                     if (reachable_stmts[step.module] == null)
                         reachable_stmts[step.module] = try std.DynamicBitSet.initEmpty(self.allocator, infos.stmts.len);
+                    // The name itself is not needed here: it can stand for a namespace of which one member is read.
                     self.included.set(step.module);
-                    try self.markExportUsed(step.module, step.name);
+                    if (step.module < self.has_direct_used_export.len) self.has_direct_used_export[step.module] = true;
                     try self.enqueue(step.module, @intCast(i), reachable_stmts, queue);
                 }
             }
@@ -2377,9 +2384,10 @@ pub const TreeShaker = struct {
                 try self.seedExport(src, m.exportBindingLocalName(eb), queue, module_stmt_infos, reachable_stmts);
             }
         }
-        // namespace import 전파: import * as X에서 X가 사용되면 소스 모듈도 시드
+        // namespace import 전파: 어떤 멤버를 읽는지 모르면 소스 모듈도 전부 시드한다. 알면 위에서 넣은 문장이
+        // 읽는 멤버만 따라간다.
         for (m.import_bindings) |ib| {
-            if (ib.kind != .namespace) continue;
+            if (ib.kind != .namespace or ib.usedNames() != null) continue;
             if (ib.import_record_index >= m.import_records.len) continue;
             const rec = m.import_records[ib.import_record_index];
             if (rec.resolved.isNone()) continue;
@@ -2752,10 +2760,15 @@ pub const TreeShaker = struct {
                             usage.opaque_all = true;
                             continue;
                         };
-                        // `import * as Lib from './barrel'; Lib.NsA` only proves that
-                        // NsA itself is used. Member depth inside NsA is opaque, so the
-                        // matching re-export namespace must fall back to markAll.
-                        for (props) |prop| try usage.markOpaque(self.allocator, prop);
+                        // `import * as Lib from './barrel'; Lib.NsA` needs all of NsA, `Lib.NsA.used`
+                        // is recorded with the member.
+                        const paths = @import("../symbol/namespace_path.zig");
+                        for (props) |prop| {
+                            if (paths.rest(prop)) |member|
+                                try usage.addProps(self.allocator, paths.first(prop), &.{member})
+                            else
+                                try usage.markOpaque(self.allocator, prop);
+                        }
                     },
                     .default => {},
                 }

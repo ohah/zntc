@@ -634,6 +634,12 @@ pub const CjsExportFact = struct {
 
 ES5 로 낮춘 `ns.f(...args)`(`ns.f.apply(ns, args)`)와 ES2019 이하의 `ns.f?.()` 도 같은 기준이다. `this` 를 쓰는 함수가 아니면 `ns` 대신 `void 0` 을 넘긴다 (`namespace_receivers.zig`).
 
+### 이름공간 안의 이름공간 (`namespace_path.zig`)
+
+`import * as z` 의 `z.inner.used()` 는 `inner` 를 이름공간으로 내보내는 파일이 있으면 `used` 하나를 읽은 것으로 센다. `inner` 의 객체는 만들지 않고, `used` 의 변수를 바로 쓴다. 이름은 `resolveExportChain` 이 푼다. `inner` 자체를 값으로 쓰거나(`Object.keys(z.inner)`, `z.inner[name]`), 없는 이름을 읽거나, `this` 를 읽는 함수를 부르면 객체가 필요하다.
+
+파일이 문장 하나도 출력하지 않으면(`writesNothing`) 그 파일이 넘기기만 하는 이름공간의 객체도 만들지 않는다. `import * as z from './x'; export default z` 의 기본값은 이름공간 자체의 다른 이름이다(`default_export_alias.zig`).
+
 ### 한계
 
 - **Namespace import barrel**: `import * as X; export { X }` / `re_export_namespace` 처리 완료 (`requested_exports.zig` + `linker.zig:1237` + `tree_shaker.zig:1220`). 남은 정밀화는 **wrapper-barrel body mutation** — lodash-es `lodash.default.js` 처럼 imported binding 을 mutate 하는 패턴은 `isWrapperBarrel` 가 lazy 통째 비활성화 (보수적). default import 의 부분 method 사용 시에도 모든 mutation 이 link 됨.
