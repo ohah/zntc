@@ -1522,7 +1522,7 @@ pub fn emitWithTreeShaking(
         // `import("./x")` 를 `Promise.resolve().then(() => (init_x(), exports_x))`
         // 로 변환 → bundle self-contained (외부 sibling 파일 fallback 제거).
         if (module_mappings) |maps| moved_mappings.reset(maps);
-        const rewritten = chunks.rewriteDynamicImportsSingleFile(allocator, code, m, graph, options.platform == .react_native, linker, options.minify_whitespace, !options.unsupported.arrow, if (module_mappings != null) &moved_mappings else null) catch failed: {
+        const rewritten = chunks.rewriteDynamicImportsSingleFile(allocator, code, m, graph, options.platform == .react_native, linker, !options.unsupported.arrow, if (module_mappings != null) &moved_mappings else null) catch failed: {
             if (module_mappings) |maps| moved_mappings.reset(maps);
             break :failed null;
         };

@@ -2741,7 +2741,7 @@ pub fn buildFinalExports(
                 }
                 // minify_whitespace 시 helper 이름이 `$tE`(축약)라야 — `__toESM` 고정이면 minified
                 // 번들에 `__toESM` 미정의(ReferenceError). preamble/metadata 와 동일 게이트.
-                const expr = try self.cjsInteropAccessExpr(self.allocator, cjs_mod, canon.export_name, self.minify_whitespace);
+                const expr = try self.cjsInteropAccessExpr(self.allocator, cjs_mod, canon.export_name, self.interopBehindExport(self.getModule(module_index).?, p.exported, cjs_mod));
                 if (self.format == .esm) {
                     defer self.allocator.free(expr);
                     // materialize 를 export 문 앞에 깐다. 같은 멤버를 두 이름으로 내보내면 변수는 하나다.

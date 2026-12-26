@@ -7177,8 +7177,8 @@ test "reuse: #4538 shadow 이름이 scope-0↔nested 이동해도 fingerprint �
     try std.testing.expect(!r2.linker.renameReuseGuard(&snap));
 }
 
-// #4545 hole 2: CJS provider 의 interop 모드(node `__toESM(...,1)` vs babel `__toESM(...)`)는
-// provider 의 **첫 importer def_format**(cjsInteropIsNode)으로 정해진다. 이 importer-방향 입력이
+// #4545 hole 2: CJS provider 가 다른 청크에 넘기는 default 의 interop 모드(node `__toESM(...,1)` vs babel
+// `__toESM(...)`)는 그것을 읽는 importer 들의 def_format(sharedCjsInterop)으로 정해진다. 이 importer-방향 입력이
 // flip 되면 provider 를 소비하는 **다른** 소비자 emit 이 바뀌므로 provider 의 emitFingerprint 가
 // 반응해야(deep-fold → 소비자 invalidation). 무관 모듈(other)은 그 flip 에 안 바뀌어야(targeted).
 test "reuse #4545 hole 2: cjs provider interop 모드 flip → provider emitFingerprint 변화 (무관 모듈 불변)" {
@@ -7187,9 +7187,9 @@ test "reuse #4545 hole 2: cjs provider interop 모드 flip → provider emitFing
     try writeFile(tmp.dir, "p.cjs", "module.exports.x = 1;\n");
     try writeFile(tmp.dir, "other.mjs", "export const o = 1;\n");
     try writeFile(tmp.dir, "main.mjs",
-        \\import { x } from './p.cjs';
+        \\import p from './p.cjs';
         \\import { o } from './other.mjs';
-        \\console.log(x, o);
+        \\console.log(p, o);
         \\
     );
     var r = try buildAndLink(std.testing.allocator, &tmp, "main.mjs");
@@ -7202,18 +7202,48 @@ test "reuse #4545 hole 2: cjs provider interop 모드 flip → provider emitFing
     try std.testing.expectEqual(types.WrapKind.cjs, p.wrap_kind);
     const other = r.graph.getModule(findModuleIdx(r.graph, "other.mjs").?).?;
     const main_mut = r.graph.moduleAtMut(findModuleIdx(r.graph, "main.mjs").?).?;
-    // 첫 importer(main) def_format esm → node interop.
+    // importer(main) def_format esm → node interop.
     main_mut.def_format = .esm_mjs;
     const fp_p_node = r.linker.emitFingerprint(p);
     const fp_other_a = r.linker.emitFingerprint(other);
-    // 첫 importer def_format cjs → babel interop.
+    // importer def_format cjs → babel interop.
     main_mut.def_format = .cjs;
     const fp_p_babel = r.linker.emitFingerprint(p);
     const fp_other_b = r.linker.emitFingerprint(other);
-    // 핵심: CJS provider 의 fp 는 첫-importer interop 모드에 반응한다(cjsInteropIsNode; fix 전엔 불변→stale).
+    // 핵심: CJS provider 의 fp 는 importer 의 interop 모드에 반응한다(fix 전엔 불변→stale).
     try std.testing.expect(fp_p_node != fp_p_babel);
     // targeted: main 의 def_format flip 은 무관 ESM 모듈 other 의 fp 를 안 바꾼다(spurious invalidation 없음).
     try std.testing.expectEqual(fp_other_a, fp_other_b);
+}
+
+test "how a CommonJS file is read: each importer counts, in whatever order they were found" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "p.cjs", "exports.__esModule = true; exports.default = 1; exports.x = 2;\n");
+    try writeFile(tmp.dir, "node.mjs", "import p from './p.cjs';\nconsole.log(p);\n");
+    try writeFile(tmp.dir, "babel.js", "import * as p from './p.cjs';\nconsole.log(p);\n");
+    try writeFile(tmp.dir, "names.js", "import { x } from './p.cjs';\nconsole.log(x);\n");
+    try writeFile(tmp.dir, "main.js", "import './node.mjs';\nimport './names.js';\nimport './babel.js';\nimport('./p.cjs');\n");
+    var r = try buildAndLink(std.testing.allocator, &tmp, "main.js");
+    defer r.linker.deinit();
+    defer r.destroyGraph();
+    defer r.cache.deinit();
+
+    const p = r.graph.moduleAtMut(findModuleIdx(r.graph, "p.cjs").?).?;
+    for (0..2) |_| {
+        // A name of the file is the same for all, the default is not.
+        try std.testing.expectEqual(types.Interop.babel, r.linker.sharedCjsInterop(p, "x"));
+        try std.testing.expectEqual(null, r.linker.sharedCjsInterop(p, "default"));
+        try std.testing.expectEqual(types.Interop.babel, r.linker.importCallInterop(p));
+        std.mem.reverse(ModuleIndex, p.importers.items);
+    }
+    // Who reads only names has no say.
+    const babel = findModuleIdx(r.graph, "babel.js").?;
+    for (p.importers.items, 0..) |importer, i| if (importer == babel) {
+        _ = p.importers.orderedRemove(i);
+        break;
+    };
+    try std.testing.expectEqual(types.Interop.node, r.linker.sharedCjsInterop(p, "default"));
 }
 
 // #4545 code-review [1]: 소비자 **자기** def_format(=`.js` 는 package.json "type" 파생)이 flip 되면

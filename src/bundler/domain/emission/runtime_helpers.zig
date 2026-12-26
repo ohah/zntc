@@ -707,6 +707,7 @@ pub fn emitChunkRuntimeHelpers(
     var needs_to_esm_runtime = false;
     var needs_to_binary = false;
     var reads_external_default = false;
+    var converts_namespace = false;
     for (chunk.modules.items) |mod_idx| {
         const m = graph.getModule(mod_idx) orelse continue;
         if (linker) |l| if (try @import("../linking/external_default.zig").fileNeedsInterop(l, m)) {
@@ -739,6 +740,12 @@ pub fn emitChunkRuntimeHelpers(
         // `.then((m)=>__toESM(m.require_X()))` 로 namespace 를 합성한다(chunks.zig pm_dyn_cjs)
         // → 헬퍼가 **소비자 청크**에 필요하다. same-chunk 판정을 보는 위 검사로는 못 잡는다.
         if (options.preserve_modules and moduleDynamicallyImportsCjs(m, graph)) needs_to_esm_runtime = true;
+        if (!options.preserve_modules) if (linker) |l| for (m.import_records) |record| {
+            if (record.kind != .dynamic_import or record.resolved.isNone()) continue;
+            const target = graph.getModule(record.resolved) orelse continue;
+            if (target.wrap_kind == .cjs and chunks.convertsCjsNamespace(l, m, target)) converts_namespace = true;
+        };
+        if (converts_namespace) needs_to_esm_runtime = true;
         // (#4524) preserve-modules: **다른 파일**의 ESM-wrap 모듈을 정적으로 가져오면 소비자
         // preamble 이 `(init_X(), __toCommonJS(exports_X))` 를 낸다 — `__toCommonJS` 는
         // ESM-wrap 런타임 소속이라 이 청크에 그 런타임이 있어야 한다. 소비자 청크 자체엔
@@ -805,7 +812,7 @@ pub fn emitChunkRuntimeHelpers(
             try rt.appendToEsmRuntimeWithInternalNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, leavesOutName(graph, linker, options), helper_names, internal_names);
             interop_emitted.* = true;
         }
-    } else if ((options.preserve_modules or reads_external_default or takesCommonJs(graph, chunk)) and needs_to_esm_runtime and graph.interop_ast_provider == null) {
+    } else if ((options.preserve_modules or reads_external_default or converts_namespace or takesCommonJs(graph, chunk)) and needs_to_esm_runtime and graph.interop_ast_provider == null) {
         // (#4524) preserve-modules 의 소비자 청크는 CJS 도 ESM-wrap 도 없는 **순수 ESM 파일**
         // 인데, 다른 파일의 CJS 를 동적 import 하면 자기가 `__toESM(m.default)` 로 namespace 를
         // 합성한다 — 위 게이트만으론 그 청크를 통째로 건너뛰어 `__toESM is not defined` 다.

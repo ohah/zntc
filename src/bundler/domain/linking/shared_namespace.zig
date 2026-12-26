@@ -238,7 +238,7 @@ fn crossChunkNsMemberName(
 }
 
 /// The default export of a CommonJS module is no variable. A namespace reads it from the module.
-fn cjsDefaultMember(self: *const Linker, exp: NsExportPair, owned_values: *std.ArrayListUnmanaged([]const u8)) WrapperNameError!?[]const u8 {
+fn cjsDefaultMember(self: *const Linker, target: u32, exp: NsExportPair, owned_values: *std.ArrayListUnmanaged([]const u8)) WrapperNameError!?[]const u8 {
     const ref = exp.cjs_interop orelse return null;
     if (!std.mem.eql(u8, ref.export_name, "default")) return null;
     const module = self.getModule(ref.module_index.toU32()) orelse return null;
@@ -250,7 +250,7 @@ fn cjsDefaultMember(self: *const Linker, exp: NsExportPair, owned_values: *std.A
         try std.fmt.allocPrint(self.allocator, "{s}({s}(){s}).default", .{
             (try self.currentEsmInteropRuntimeNames()).get(.to_esm),
             require_name,
-            if (self.cjsInteropIsNodeForCallsite(module)) ", 1" else "",
+            if (self.interopBehindExport(self.getModule(target).?, exp.exported, module) == .node) ", 1" else "",
         });
     errdefer self.allocator.free(expr);
     try owned_values.append(self.allocator, expr);
@@ -596,7 +596,7 @@ pub fn registerNamespaceRewrites(
             };
             break :owned_getter owned;
         } else (try crossChunkNsMemberName(self, importer_mod_idx, read.source, exp.exported, owned_rewrite_values)) orelse
-            (try cjsDefaultMember(self, exp, owned_rewrite_values)) orelse exp.local;
+            (try cjsDefaultMember(self, read.source, exp, owned_rewrite_values)) orelse exp.local;
         // init 식이 필요한 경로(dev/force_target_init/ESM source)는 그 식에 member_name 을 embed.
         if (try allocNamespaceMemberRewriteValue(self, target_init, target_mod_idx, exp, member_name, &source_init_cache)) |rewrite_value| {
             var owned_by_list = false;
@@ -1584,7 +1584,7 @@ pub fn buildInlineObjectStr(
             defer if (wrapped) |text| self.allocator.free(text);
             const gmember = selected orelse wrapped orelse
                 (try crossChunkNsMemberName(self, emitter_mod_idx, target_mod_idx, exp.exported, &owned_member_exprs)) orelse
-                (try cjsDefaultMember(self, exp, &owned_member_exprs)) orelse exp.local;
+                (try cjsDefaultMember(self, target_mod_idx, exp, &owned_member_exprs)) orelse exp.local;
             // The exports of a wrapped module come with the call that runs it.
             if (if (wrapped == null) try allocNamespaceGetterValue(self, exp, gmember) else null) |value| {
                 defer self.allocator.free(value);

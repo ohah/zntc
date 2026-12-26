@@ -1680,10 +1680,12 @@ fn addCrossChunkSymbol(
     if (!gop.found_existing)
         try chunk.cross_chunk_imports.append(allocator, src_chunk_idx);
 
+    if (!chunk_graph.preserve_modules and !lnk.useDevModuleRegistry()) if (lnk.getModule(canonical_module)) |provider| {
+        if (provider.wrap_kind == .cjs and !sharesCjsMember(lnk, chunk_graph, provider, export_name))
+            return addWrapperCrossSymbol(allocator, chunk_graph, chunk, seen_static, src_chunk_idx, provider, .cjs_require, false);
+    };
     if (lnk.usesCjsLiveWrapperNamespaces()) {
         if (lnk.getModule(canonical_module)) |provider| {
-            if (provider.wrap_kind == .cjs and !cjsChunkSharesValues(lnk, chunk_graph, src_chunk_idx))
-                return addWrapperCrossSymbol(allocator, chunk_graph, chunk, seen_static, src_chunk_idx, provider, .cjs_require, false);
             if (provider.wrap_kind == .esm) {
                 try addWrapperCrossSymbol(allocator, chunk_graph, chunk, seen_static, src_chunk_idx, provider, .esm_init, false);
                 try addWrapperCrossSymbol(allocator, chunk_graph, chunk, seen_static, src_chunk_idx, provider, .esm_namespace, false);
@@ -2438,14 +2440,16 @@ fn cjsCrossChunkProviderOk(
 ) ?SymbolRef {
     const cjs_chunk = chunk_graph.getModuleChunk(canon.module_index);
     if (cjs_chunk.isNone()) return null;
-    if (!cjsChunkSharesValues(lnk, chunk_graph, cjs_chunk)) return null;
+    if (!sharesCjsMember(lnk, chunk_graph, lnk.graph.getModule(canon.module_index) orelse return null, canon.export_name)) return null;
     return canon;
 }
 
-/// 청크가 CommonJS 모듈에서 읽은 값을 이름마다 내보낼 수 있는가. ESM 이 아닌 entry 청크의 `exports` 는 그 entry 의
-/// 공개 값이라, 다른 청크는 썽크(`require_x`)를 받아 직접 읽는다.
-fn cjsChunkSharesValues(lnk: *const Linker, chunk_graph: *const ChunkGraph, index: ChunkIndex) bool {
-    return lnk.format == .esm or chunk_graph.getChunk(index).kind != .entry_point;
+/// CommonJS 모듈의 청크가 `member` 를 값으로 내보낼 수 있는가. 아니면 다른 청크는 썽크(`require_x`)를 받아 직접 읽는다.
+/// ESM 이 아닌 entry 청크의 `exports` 는 그 entry 의 공개 값이다. default 를 읽는 방식이 importer 마다 다르면 하나의
+/// 값으로는 모두에게 맞을 수 없다.
+fn sharesCjsMember(lnk: *const Linker, chunk_graph: *const ChunkGraph, provider: *const Module, member: []const u8) bool {
+    if (lnk.format != .esm and chunk_graph.getChunk(chunk_graph.getModuleChunk(provider.index)).kind == .entry_point) return false;
+    return lnk.sharedCjsInterop(provider, member) != null;
 }
 
 /// The import that a file does not use still runs the other file, unless it is a type of TypeScript.
@@ -2605,7 +2609,7 @@ pub fn computeCrossChunkLinks(
                             // An import that the compiler added, such as `jsx` of the automatic JSX runtime,
                             // is read by a call in this chunk (`require_x().jsx`), so it needs the thunk.
                             if (provider.wrap_kind == .cjs and !source_chunk.isNone() and source_chunk != chunk.index and
-                                (ib.is_helper or (!chunk_graph.preserve_modules and !cjsChunkSharesValues(lnk, chunk_graph, source_chunk) and !isElided(lnk, m, ib))))
+                                (ib.is_helper or (!chunk_graph.preserve_modules and !sharesCjsMember(lnk, chunk_graph, provider, if (ib.kind == .namespace) linker_mod.CJS_NS_EXPORT_NAME else ib.imported_name) and !isElided(lnk, m, ib))))
                                 try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .cjs_require, false);
                         };
                     }

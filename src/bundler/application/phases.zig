@@ -337,6 +337,7 @@ pub fn prepareEmission(io: std.Io, graph: *ModuleGraph, linker: *Linker, options
         .mangle = options.minify_identifiers,
         .dynamic = if (graph.dynamic_import_ast_provider) |provider| provider.active else false,
     });
+    try linker.collectCjsImporters();
     const shared_cjs_imports = @import("../domain/linking/shared_cjs_imports.zig");
     const one_file = !options.code_splitting and !options.preserve_modules;
     if (one_file) {

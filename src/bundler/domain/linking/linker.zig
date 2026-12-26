@@ -336,6 +336,9 @@ pub const Linker = struct {
     /// 조회는 const(레이스 없음). 캐시 미존재(per-chunk/빌드 전) 는 소스 이름만 스캔한다.
     nested_binding_cache: std.AutoHashMapUnmanaged(u32, std.StringHashMapUnmanaged(void)) = .empty,
 
+    /// How the CommonJS files are imported. See `collectCjsImporters`.
+    cjs_importers: std.AutoHashMapUnmanaged(ModuleIndex, CjsImporters) = .empty,
+
     /// computeRenames 동안만 사는 메모이즈: 그래프 전체의 소스 이름. 런타임 헬퍼는 어떤 스코프의
     /// 이름과도 겹치면 안 되는데, 헬퍼 이름을 정할 때마다 모든 스코프를 다시 모으면
     /// O(헬퍼 수 × 그래프) 가 된다. 이 구간에서 소스 이름은 바뀌지 않는다.
@@ -692,6 +695,7 @@ pub const Linker = struct {
         // nested-binding 캐시: inner set 해제(computeRenames 에러 경로 안전망; 정상 경로는 defer 가 이미 clear).
         self.clearNestedBindingCache();
         self.nested_binding_cache.deinit(self.allocator);
+        self.cjs_importers.deinit(self.allocator);
         self.nonminify_nested_shadow_modules.deinit(self.allocator);
         self.redirected.deinit(self.allocator);
         // cross-chunk 전역 이름(#4101): owned value 해제 + inner/outer 맵 deinit.
@@ -6285,23 +6289,23 @@ pub const Linker = struct {
         // 가 이미 해시) + path-set clear(incremental.zig)로 커버된다.
         h = h *% 31 +% @as(u64, @intFromBool(m.uses_top_level_await));
         h = h *% 31 +% @as(u64, @intFromBool(m.isInCycle()));
-        // #4545 (hole 2): CJS provider 의 interop 모드(node `__toESM(...,1)` vs babel `__toESM(...)`)는
-        // `cjsInteropIsNode` = provider 의 **첫 importer def_format** 로 정해진다. 이건 **importer 방향**
-        // 의존이라 dep-방향 Merkle deep-fold 가 못 잡는다: 첫 importer 의 def_format(esm↔cjs) 이 flip
-        // 되면 이 CJS provider 를 소비하는 **다른 소비자**의 interop 식이 바뀌는데 그 소비자 source/fp 는
-        // 그대로라 stale-hit. provider 의 local fp 에 접으면 own-index fold 가 provider 자기 청크의
-        // materialize(writeCjsInteropMaterialize)를, per-record/deep fold 가 소비자를 invalidation 한다.
-        // ⚠️ 게이트/술어는 emit 이 실제 쓰는 `cjsInteropAccessExpr`(wrap_kind==.cjs 인 provider 에만
-        // 호출) + 동일 `cjsInteropIsNode` 라 over/under 없음. importers 는 emit 前 확정이라 fp 시점 호출 안전.
+        // #4545 (hole 2): CJS provider 가 다른 청크에 넘기는 값의 interop 모드(node `__toESM(...,1)` vs babel
+        // `__toESM(...)`)와, 값을 넘길 수 있는지는 importer **모두**가 정한다(`sharedCjsInterop`). 이건
+        // **importer 방향** 의존이라 dep-방향 Merkle deep-fold 가 못 잡는다: 한 importer 의 def_format
+        // (esm↔cjs) 이 flip 되면 이 CJS provider 를 소비하는 **다른 소비자**의 식이 바뀌는데 그 소비자
+        // source/fp 는 그대로라 stale-hit. provider 의 local fp 에 접으면 own-index fold 가 provider 자기
+        // 청크의 materialize(writeCjsInteropMaterialize)를, per-record/deep fold 가 소비자를 invalidation 한다.
+        // importers 는 emit 前 확정이라 fp 시점 호출 안전.
         if (m.wrap_kind == .cjs) {
-            h = h *% 31 +% @as(u64, @intFromBool(self.cjsInteropIsNode(m)));
+            const importers = self.cjsImporters(m);
+            h = h *% 31 +% @as(u64, @backingInt(importers.static)) * 4 + @backingInt(importers.dynamic);
         }
         // #4545 code-review [1]: 소비자 **자기** def_format 기반 interop(`cjsInteropMode`, metadata.zig
         // — `__toESM(require_P(),1)`↔`__toESM(require_P())`)는 per-module preamble 에 박혀 compiled_cache
         // 로 캐시된다. `.js` 소비자의 def_format 은 package.json "type" 에서 파생되므로 source/mtime 이
         // 불변인 채 "type"(module↔commonjs)만 바뀌면 interop 모드가 flip → default import 오바인딩
         // (`module.exports` 전체 vs `.default`). def_format 을 자기 fp 에 접어 own-index fold 로 re-emit.
-        // (provider-side cjsInteropIsNode 는 cross-chunk/entry 경로용으로 위에서 별도 접음.) 단조 안전.
+        // (provider 쪽 `cjsImporters` 는 cross-chunk/entry 경로용으로 위에서 별도 접음.) 단조 안전.
         h = h *% 31 +% @as(u64, @backingInt(m.def_format));
         // 2. 래퍼명(cross-chunk deconflict 결과 — 소비자 preamble 이 이 이름을 호출/참조).
         if (m.getRequireName(&self.rename_table)) |n| h ^= std.hash.Wyhash.hash(0x11, n);
@@ -7798,12 +7802,13 @@ pub const Linker = struct {
         return materializedPublicName(name);
     }
 
-    fn cjsNamespaceExportAccess(self: *const Linker, ref: SymbolRef) WrapperNameError!?[]const u8 {
+    /// How `exporter` hands out its export `name`, which is `ref` of a CommonJS module.
+    fn cjsNamespaceExportAccess(self: *const Linker, exporter: *const Module, name: []const u8, ref: SymbolRef) WrapperNameError!?[]const u8 {
         const target = self.graph.getModule(ref.module_index) orelse return null;
         if (target.wrap_kind != .cjs) return null;
         if (std.mem.eql(u8, ref.export_name, "default")) return null;
         if (std.mem.eql(u8, ref.export_name, CJS_NS_EXPORT_NAME))
-            return self.cjsInteropAccessExpr(self.allocator, target, ref.export_name, self.minify_whitespace) catch |err|
+            return self.cjsInteropAccessExpr(self.allocator, target, ref.export_name, self.interopBehindExport(exporter, name, target)) catch |err|
                 return if (err == error.OutOfMemory) error.OutOfMemory else error.MissingWrapperSymbol;
 
         const req_var = try target.allocRequireName(self.allocator, &self.rename_table);
@@ -7820,7 +7825,7 @@ pub const Linker = struct {
         if (self.module_to_chunk != null) return null;
         const target = self.resolveExportChain(@fromBackingInt(module_index), name, 0) orelse return null;
         if (!std.mem.eql(u8, target.export_name, CJS_NS_EXPORT_NAME)) return null;
-        return self.cjsNamespaceExportAccess(target);
+        return self.cjsNamespaceExportAccess(self.getModule(module_index) orelse return null, name, target);
     }
 
     /// (#4120) CJS interop 멤버의 materialize RHS(`var <syn> = <RHS>`). cross-chunk(provider 청크,
@@ -7829,31 +7834,29 @@ pub const Linker = struct {
     ///   - "default" + `module.exports = X` shape(can_skip): `require_X()`
     ///   - "default" 일반: `__toESM(require_X())[, 1)].default`
     ///   - named: `require_X().<member>` (비-식별자 멤버명은 `require_X()["a-b"]`, #4510)
-    /// interop 모드(node `, 1` vs babel)는 CJS 모듈의 첫 importer def_format(없으면 babel)로 결정.
+    /// `interop` is that of the file whose import asks for the member (D090).
     /// caller-owned 반환. allocator 는 caller 가 정한 수명(metadata=self.allocator, emit=청크 alloc).
     pub fn cjsInteropAccessExpr(
         self: *const Linker,
         allocator: std.mem.Allocator,
         cjs_mod: *const Module,
         member: []const u8,
-        minify: bool,
+        interop: types.Interop,
     ) ![]const u8 {
         const req_var = try cjs_mod.allocRequireName(allocator, &self.rename_table);
         defer allocator.free(req_var);
         const toesm = try self.esmInteropRuntimeHelperName(.to_esm);
-        _ = minify;
+        const suffix: []const u8 = if (interop == .node) "(), 1)" else "())";
         // (#4510) namespace: `import * as ns from './x.cjs'` 의 ns 객체 = `__toESM(require_X())`.
         // preamble writer 의 namespace 분기(writeCjsImportInner)와 **같은 식** — provider 가
         // materialize 한 값을 소비자가 그대로 쓰므로 어긋나면 same-chunk/cross-chunk 동작이 갈린다.
         if (std.mem.eql(u8, member, CJS_NS_EXPORT_NAME)) {
-            const suffix: []const u8 = if (self.cjsInteropIsNode(cjs_mod)) "(), 1)" else "())";
             return std.fmt.allocPrint(allocator, "{s}({s}{s}", .{ toesm, req_var, suffix });
         }
         if (preamble_writer.isDefaultExportName(member)) {
             if (cjs_mod.can_skip_cjs_default_interop) {
                 return std.fmt.allocPrint(allocator, "{s}()", .{req_var});
             }
-            const suffix: []const u8 = if (self.cjsInteropIsNode(cjs_mod)) "(), 1)" else "())";
             return std.fmt.allocPrint(allocator, "{s}({s}{s}.default", .{ toesm, req_var, suffix });
         }
         const access = try preamble_writer.allocMemberAccess(allocator, member);
@@ -7861,41 +7864,87 @@ pub const Linker = struct {
         return std.fmt.allocPrint(allocator, "{s}(){s}", .{ req_var, access });
     }
 
-    /// (#4120) CJS interop default 의 `__toESM` 2번째 인자(node 모드) 여부. consumer 의
-    /// cjsInteropMode 와 동형 — CJS 모듈 첫 importer 의 def_format(없으면 babel). RN 은 항상 babel.
-    /// `import()` 로만 닿는 파일은 정적 importer 가 없으므로 그 `import()` 를 쓴 파일이 정한다.
-    /// 판정은 **`isNodeEsm`** — `"module"` 필드 해석분은 Node 기준 CJS 다 (#4659).
-    pub const cjsInteropIsNodeForCallsite = cjsInteropIsNode;
-
-    fn cjsInteropIsNode(self: *const Linker, cjs_mod: *const Module) bool {
-        if (self.graph.resolve_cache.platform == .react_native) return false;
-        for ([_][]const ModuleIndex{ cjs_mod.importers.items, cjs_mod.dynamic_importers.items }) |importers| {
-            for (importers) |imp| {
-                const im = self.graph.getModule(imp) orelse continue;
-                return im.def_format.isNodeEsm();
-            }
-        }
-        return false;
+    /// How the importers of a CommonJS file read `member` of it, when they agree. Null: some take
+    /// `module.exports` for the default and others `exports.default`. That is up to the file with
+    /// the import (D090), so then no value can stand for the member in all of them.
+    pub fn sharedCjsInterop(self: *const Linker, cjs_mod: *const Module, member: []const u8) ?types.Interop {
+        const importers = self.cjsImporters(cjs_mod);
+        if (importers.static != .mixed) return if (importers.static == .node) .node else .babel;
+        const is_same = cjs_mod.can_skip_cjs_default_interop or
+            (!preamble_writer.isDefaultExportName(member) and !std.mem.eql(u8, member, CJS_NS_EXPORT_NAME));
+        return if (is_same) .babel else null;
     }
 
-    /// CJS provider 를 import 하는 모듈들의 interop 모드가 **만장일치**면 그 값, 갈리면 null.
-    ///
-    /// `cjsInteropIsNode` 는 첫 importer 만 보는데, 그건 "이 provider 의 materialize 식 하나를
-    /// 무엇으로 쓸까" 라는 질문(청크 하나에 식 하나)이라 근사로 충분하다. 반면 re-export 체인의
-    /// 소비자별 preamble 은 **누가 그 import 문을 썼는가**를 정확히 물어야 한다.
-    fn cjsInteropImportersAgree(self: *const Linker, cjs_mod: *const Module) ?bool {
-        if (self.graph.resolve_cache.platform == .react_native) return false;
-        var seen: ?bool = null;
-        for (cjs_mod.importers.items) |imp| {
-            const im = self.graph.getModule(imp) orelse continue;
-            const v = im.def_format.isNodeEsm();
-            if (seen) |s| {
-                if (s != v) return null;
-            } else {
-                seen = v;
+    /// The same for the files that open it with `import()`.
+    pub fn importCallInterop(self: *const Linker, cjs_mod: *const Module) ?types.Interop {
+        return switch (self.cjsImporters(cjs_mod).dynamic) {
+            .none, .babel => .babel,
+            .node => .node,
+            .mixed => if (cjs_mod.can_skip_cjs_default_interop) .babel else null,
+        };
+    }
+
+    /// How the CommonJS file behind the export `name` of `exporter` is read.
+    pub fn interopBehindExport(self: *const Linker, exporter: *const Module, name: []const u8, cjs_mod: *const Module) types.Interop {
+        return metadata_mod.cjsInteropMode(self, self.findCjsImportOwner(exporter.index, name, cjs_mod.index.toU32(), 0) orelse exporter);
+    }
+
+    const CjsImporters = struct {
+        /// The files that read the default or all of the exports, by `import` and by `import()`.
+        static: Kind = .none,
+        dynamic: Kind = .none,
+
+        const Kind = enum(u8) {
+            none,
+            node,
+            babel,
+            mixed,
+
+            fn add(self: *Kind, interop: types.Interop) void {
+                const one: Kind = if (interop == .node) .node else .babel;
+                self.* = if (self.* == .none or self.* == one) one else .mixed;
             }
+        };
+    };
+
+    /// Once per build, when the graph is final. A file like React has thousands of importers.
+    pub fn collectCjsImporters(self: *Linker) !void {
+        self.cjs_importers.clearRetainingCapacity();
+        var modules = self.graph.modulesIterator();
+        while (modules.next()) |module| {
+            if (module.wrap_kind == .cjs) try self.cjs_importers.put(self.allocator, module.index, self.readCjsImporters(module));
         }
-        return seen;
+    }
+
+    fn cjsImporters(self: *const Linker, cjs_mod: *const Module) CjsImporters {
+        return self.cjs_importers.get(cjs_mod.index) orelse self.readCjsImporters(cjs_mod);
+    }
+
+    fn readCjsImporters(self: *const Linker, cjs_mod: *const Module) CjsImporters {
+        var result: CjsImporters = .{};
+        for (cjs_mod.importers.items) |index| {
+            const importer = self.graph.getModule(index) orelse continue;
+            if (readsCjsDefault(importer, cjs_mod.index)) result.static.add(metadata_mod.cjsInteropMode(self, importer));
+        }
+        for (cjs_mod.dynamic_importers.items) |index| {
+            const importer = self.graph.getModule(index) orelse continue;
+            result.dynamic.add(metadata_mod.cjsInteropMode(self, importer));
+        }
+        return result;
+    }
+
+    fn readsCjsDefault(importer: *const Module, cjs_mod: ModuleIndex) bool {
+        for (importer.import_bindings) |binding| {
+            if (binding.kind != .namespace and !binding.importsDefault()) continue;
+            if (binding.import_record_index < importer.import_records.len and importer.import_records[binding.import_record_index].resolved == cjs_mod) return true;
+        }
+        for (importer.export_bindings) |binding| {
+            if (binding.kind == .local or binding.kind == .re_export_star) continue;
+            if (binding.kind == .re_export and !preamble_writer.isDefaultExportName(binding.local_name)) continue;
+            const record = binding.import_record_index orelse continue;
+            if (record < importer.import_records.len and importer.import_records[record].resolved == cjs_mod) return true;
+        }
+        return false;
     }
 
     /// re-export 간선을 따라가 `cjs_mod_idx` 를 **직접 import 한 모듈**을 찾는다 (#4659 파생).
@@ -7916,7 +7965,17 @@ pub const Linker = struct {
         const entry = self.export_map.get(.{
             .module_index = @intCast(@backingInt(module_idx)),
             .name = name,
-        }) orelse return null;
+        }) orelse {
+            for (m.export_bindings) |binding| {
+                if (binding.kind != .re_export_star) continue;
+                const source: ModuleIndex = @fromBackingInt(resolvedRecordModule(m.import_records, binding.import_record_index) orelse continue);
+                const target = self.resolveExportChain(source, name, 0) orelse continue;
+                if (target.module_index.toU32() == cjs_mod_idx) return self.findCjsImportOwner(source, name, cjs_mod_idx, depth + 1);
+            }
+            return null;
+        };
+        if (entry.binding.kind == .re_export_namespace)
+            return if (resolvedRecordModule(m.import_records, entry.binding.import_record_index) == cjs_mod_idx) m else null;
 
         // re-export (`export { x as y } from './src'`) — 소스가 CJS 면 이 모듈이 주인이다.
         if (entry.binding.kind == .re_export) {
@@ -7965,7 +8024,11 @@ pub const Linker = struct {
             return owner.def_format.isNodeEsm();
         }
         // ② 못 찾으면 importer 만장일치 — provider 를 한 형식만 소비하면 그게 답이다.
-        if (self.cjsInteropImportersAgree(cjs_mod)) |agreed| return agreed;
+        switch (self.cjsImporters(cjs_mod).static) {
+            .node => return true,
+            .babel => return false,
+            .none, .mixed => {},
+        }
         // ③ 그래도 모호하면 기존 동작(소비자 기준) 유지.
         return consumer.def_format.isNodeEsm();
     }
@@ -8097,7 +8160,7 @@ pub const Linker = struct {
                     cjs_interop = namespace;
                     owns_actual_local = true;
                     init_mod = null;
-                    break :blk (try self.cjsNamespaceExportAccess(namespace)) orelse return error.MissingWrapperSymbol;
+                    break :blk (try self.cjsNamespaceExportAccess(m, eb.exported_name, namespace)) orelse return error.MissingWrapperSymbol;
                 }
                 ns_target_mod = resolvedRecordModule(m.import_records, eb.import_record_index);
                 break :blk eb_local;
@@ -8147,7 +8210,7 @@ pub const Linker = struct {
                         if (self.graph.getModule(canonical.module_index)) |cm| {
                             if (cm.wrap_kind == .cjs) cjs_interop = canonical;
                         }
-                        if (try self.cjsNamespaceExportAccess(canonical)) |expr| {
+                        if (try self.cjsNamespaceExportAccess(m, eb.exported_name, canonical)) |expr| {
                             owns_actual_local = true;
                             init_mod = null;
                             break :blk expr;
@@ -8185,7 +8248,7 @@ pub const Linker = struct {
                     cjs_interop = namespace;
                     owns_actual_local = true;
                     init_mod = null;
-                    break :blk (try self.cjsNamespaceExportAccess(namespace)) orelse return error.MissingWrapperSymbol;
+                    break :blk (try self.cjsNamespaceExportAccess(m, eb.exported_name, namespace)) orelse return error.MissingWrapperSymbol;
                 }
                 if (ns_target_mod == null) break :blk self.getCanonicalByRef(eb.symbol) orelse eb_local;
                 break :blk eb_local;

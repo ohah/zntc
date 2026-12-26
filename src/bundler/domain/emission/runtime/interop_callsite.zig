@@ -120,7 +120,7 @@ pub fn lower(graph: *@import("../../graph/graph.zig").ModuleGraph, linker: *@imp
                 const require_call = try builder.call(try builder.use(SymbolID.make(target.index, @backingInt(require_sid)), callback_scope, .require), &.{});
                 const interop = (try @import("runtime_interop_ast.zig").resolveBindings(graph))[7].?;
                 const to_esm = try builder.use(SymbolID.make(graph.interop_ast_provider.?.module_index, @backingInt(interop.symbol_id)), callback_scope, .to_esm);
-                if (linker.cjsInteropIsNodeForCallsite(target)) {
+                if (@import("../../linking/metadata.zig").cjsInteropMode(linker, module) == .node) {
                     const one_span = try ast.addString("1");
                     const one = try ast.addNode(.{ .tag = .numeric_literal, .span = one_span, .data = .{ .string_ref = one_span } });
                     break :cjs try builder.call(to_esm, &.{ require_call, one });

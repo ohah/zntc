@@ -1592,7 +1592,9 @@ fn writeCjsInteropMaterialize(
     global: []const u8,
     minify: bool,
 ) !void {
-    const rhs = try linker.cjsInteropAccessExpr(allocator, owner, name, minify);
+    // `computeCrossChunkLinks` hands out the wrapper instead when the readers do not agree.
+    const interop = linker.sharedCjsInterop(owner, name) orelse return error.InvalidCrossChunkExport;
+    const rhs = try linker.cjsInteropAccessExpr(allocator, owner, name, interop);
     defer allocator.free(rhs);
     try out.appendSlice(allocator, "var ");
     try out.appendSlice(allocator, global);
@@ -4375,7 +4377,9 @@ fn emitChunksWithoutFacades(
             // plugin emitFile 이면 기존 계약(`default` = module.exports 값) 그대로.
             const is_ns = dynamicCjsNamespaceEntry(chunk, graph, true, options.preserve_modules) != null;
             const member = if (is_ns) linker_mod.CJS_NS_EXPORT_NAME else "default";
-            const expr = try l.cjsInteropAccessExpr(allocator, em, member, options.minify_whitespace);
+            // Whoever wants the other kind makes it of this one, see `rewriteDynamicImports`.
+            const interop = if (is_ns) l.importCallInterop(em) orelse .node else l.sharedCjsInterop(em, member) orelse .babel;
+            const expr = try l.cjsInteropAccessExpr(allocator, em, member, interop);
             defer allocator.free(expr);
             const min = options.minify_whitespace;
             if (options.format == .esm) {
@@ -5413,7 +5417,7 @@ fn rewriteDynamicImports(
                     // 있어야 한다(Node 의 CJS↔ESM 계약: default = module.exports). raw `require_x()`
                     // 를 그대로 주면 `m.default` 가 undefined. `__toESM` 은 default 를 달아 주고
                     // 멤버도 복사하므로 static import 와 같은 값 해석이 된다.
-                    break :blk try dynamicCjsNamespaceExpr(allocator, linker, target_mod, emit_options.minify_whitespace, !emit_options.unsupported.arrow);
+                    break :blk try dynamicCjsNamespaceExpr(allocator, linker, module, target_mod, !emit_options.unsupported.arrow);
                 },
                 .none => blk: {
                     // namespace 객체 합성: { <exported>: <청크-로컬 이름>, ... }
@@ -5500,10 +5504,15 @@ fn rewriteDynamicImports(
         };
         const member = if (shared_namespace) |name| try std.fmt.allocPrint(allocator, ".{s}", .{name}) else null;
         defer if (member) |text| allocator.free(text);
-        const unwrap: []const u8 = member orelse if (cjs_dyn_unwrap) ".default" else "";
+        // The chunk has the namespace that Node makes, because its readers do not agree. For the others the
+        // default of that, `module.exports`, becomes a namespace of the other kind.
+        const converts = cjs_dyn_unwrap and convertsCjsNamespace(linker.?, module, graph.getModule(rec.resolved).?);
+        const unwrap: []const u8 = member orelse if (converts) ".default.default" else if (cjs_dyn_unwrap) ".default" else "";
         const only_default = member == null and exportsOnlyDefault(allocator, graph, target_chunk, emit_options);
-        const open: []const u8 = if (only_default) "({default:" else "";
-        const close: []const u8 = if (only_default) "})" else "";
+        const conversion = if (converts) try std.fmt.allocPrint(allocator, "{s}(", .{try linker.?.esmInteropRuntimeHelperName(.to_esm)}) else null;
+        defer if (conversion) |text| allocator.free(text);
+        const open: []const u8 = conversion orelse if (only_default) "({default:" else "";
+        const close: []const u8 = if (converts) ")" else if (only_default) "})" else "";
         const run_wrapped = try runWrappedTarget(allocator, graph, target_chunk, rec.resolved, emit_options);
         defer if (run_wrapped) |text| allocator.free(text);
 
@@ -5674,8 +5683,11 @@ fn rewriteDynamicImports(
         if (run_wrapped) |text| {
             try after.appendSlice(allocator, text);
         } else if (unwrap.len > 0) {
-            try after.appendSlice(allocator, if (emit_options.unsupported.arrow) ".then(function(m){return m" else ".then((m)=>m");
+            try after.appendSlice(allocator, if (emit_options.unsupported.arrow) ".then(function(m){return " else ".then((m)=>");
+            if (converts) try after.appendSlice(allocator, open);
+            try after.append(allocator, 'm');
             try after.appendSlice(allocator, unwrap);
+            if (converts) try after.appendSlice(allocator, close);
             try after.appendSlice(allocator, if (emit_options.unsupported.arrow) "})" else ")");
         }
         if (emit_options.chunk_css_sheets) |sheets| {
@@ -5829,12 +5841,14 @@ fn dynamicEsmNamespaceExpr(
 fn dynamicCjsNamespaceExpr(
     allocator: std.mem.Allocator,
     linker: ?*const Linker,
+    /// The file with the call.
+    module: *const Module,
     target_mod: *const Module,
-    minify: bool,
     arrow: bool,
 ) ![]const u8 {
     if (linker) |l| {
-        const ns_expr = try l.cjsInteropAccessExpr(allocator, target_mod, linker_mod.CJS_NS_EXPORT_NAME, minify);
+        const interop = @import("../linking/metadata.zig").cjsInteropMode(l, module);
+        const ns_expr = try l.cjsInteropAccessExpr(allocator, target_mod, linker_mod.CJS_NS_EXPORT_NAME, interop);
         defer allocator.free(ns_expr);
         return thenOf(allocator, ns_expr, arrow);
     }
@@ -5848,14 +5862,14 @@ fn dynamicCjsNamespaceExpr(
 /// The same for a dev bundle: the target is looked up when the call runs. The code of an update
 /// sees no variable of the bundle, and an update may replace the target or bring it along.
 /// Null for a module without a wrapper.
-fn registryNamespaceExpr(allocator: std.mem.Allocator, linker: *const Linker, target: *const Module, arrow: bool) !?[]const u8 {
+fn registryNamespaceExpr(allocator: std.mem.Allocator, linker: *const Linker, module: *const Module, target: *const Module, arrow: bool) !?[]const u8 {
     const modules = (try linker.hmrRuntimeInternalNames()).modules;
     const entry = try std.fmt.allocPrint(allocator, "{s}[\"{s}\"]", .{ modules, target.dev_id });
     defer allocator.free(entry);
     switch (target.wrap_kind) {
         .none => return null,
         .cjs => {
-            const suffix = if (linker.cjsInteropIsNodeForCallsite(target)) ", 1" else "";
+            const suffix = if (@import("../linking/metadata.zig").cjsInteropMode(linker, module) == .node) ", 1" else "";
             const namespace = try std.fmt.allocPrint(allocator, "{s}({s}.fn(){s})", .{ try linker.esmInteropRuntimeHelperName(.to_esm), entry, suffix });
             defer allocator.free(namespace);
             return try thenOf(allocator, namespace, arrow);
@@ -5892,7 +5906,6 @@ pub fn rewriteDynamicImportsSingleFile(
     graph: *const ModuleGraph,
     lower_unresolved_dynamic_imports: bool,
     linker: ?*const Linker,
-    minify: bool,
     arrow: bool,
     /// The mappings of `code`. They follow each rewrite.
     moved: ?*text_moves.MovedMappings,
@@ -5942,10 +5955,10 @@ pub fn rewriteDynamicImportsSingleFile(
 
         const target_mod = graph.getModule(rec.resolved) orelse continue;
         const registry = if (linker) |l| if (l.useDevModuleRegistry()) l else null else null;
-        const replacement_expr = if (registry) |l| try registryNamespaceExpr(allocator, l, target_mod, arrow) orelse continue else switch (target_mod.wrap_kind) {
+        const replacement_expr = if (registry) |l| try registryNamespaceExpr(allocator, l, module, target_mod, arrow) orelse continue else switch (target_mod.wrap_kind) {
             .esm => try dynamicEsmNamespaceExpr(allocator, graph, target_mod, rename_tbl, arrow),
             // (#4510) CJS 동적 import 의 namespace 는 `__toESM(require_x())` — 위 chunk 경로와 동일.
-            .cjs => try dynamicCjsNamespaceExpr(allocator, linker, target_mod, minify, arrow),
+            .cjs => try dynamicCjsNamespaceExpr(allocator, linker, module, target_mod, arrow),
             .none => continue,
         };
         defer allocator.free(replacement_expr);
@@ -5958,6 +5971,11 @@ pub fn rewriteDynamicImportsSingleFile(
     }
 
     return result;
+}
+
+/// Whether `module` makes a namespace of its own from what the chunk of `target` hands out for `import()`.
+pub fn convertsCjsNamespace(linker: *const Linker, module: *const Module, target: *const Module) bool {
+    return linker.importCallInterop(target) == null and @import("../linking/metadata.zig").cjsInteropMode(linker, module) == .babel;
 }
 
 /// (#4522) 이 청크가 **동적 CJS entry** 라서 `default` 슬롯에 namespace 를 통째로 싣는가.

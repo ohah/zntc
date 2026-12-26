@@ -122,8 +122,9 @@ fn keyOf(l: *const Linker, module: *const Module, binding: ImportBinding) ?Key {
     }
     const provider = l.graph.getModule(target) orelse return null;
     if (provider.wrap_kind != .cjs or (l.tree_shaker_active and !provider.is_included)) return null;
-    // Another chunk hands the member over under one name already.
-    if (!binding.is_helper and l.isCrossChunkConsumer(module.index.toU32(), target.toU32())) return null;
+    // Another chunk hands the member over under one name already, if one value is right for all.
+    if (!binding.is_helper and l.isCrossChunkConsumer(module.index.toU32(), target.toU32()) and
+        l.sharedCjsInterop(provider, if (binding.kind == .namespace) @import("linker.zig").CJS_NS_EXPORT_NAME else name) != null) return null;
     if (!l.isInteropImportLive(module, binding)) return null;
     const how: @FieldType(Key, "how") = if (binding.kind == .namespace) .namespace else if (!is_default) .member else if (module.canUseDirectCjsDefaultImport(provider)) .exports else .default;
     return .{
