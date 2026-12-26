@@ -44,6 +44,7 @@ const worker_base = @import("runtime/browser_worker_base.zig");
 const format_wrapper = @import("format_wrapper.zig");
 const plugin_mod = @import("../../ports/plugin.zig");
 const external_imports = @import("external_imports.zig");
+const load_order = @import("import_order.zig");
 const EmitOptions = parent.EmitOptions;
 const OutputFile = parent.OutputFile;
 const emitChunkRuntimeHelpers = parent.emitChunkRuntimeHelpers;
@@ -1502,7 +1503,7 @@ fn emitHoistedFnExports(
 /// when they are loaded import it, so in Node it runs at the place of the import, too. The files
 /// that import it can call the wrapper only behind all their imports. Where `require()` or a
 /// wrapped module names the file, that decides when it runs. CommonJS output loads packages behind
-/// all files, so a file that follows a package waits for the call.
+/// all files unless `import_order.zig` handles the importing file.
 fn onlyPlainModulesImport(graph: *const ModuleGraph, module: *const Module, shaken: bool, packages_last: bool) bool {
     var imported = false;
     for (module.importers.items) |index| {
@@ -1514,7 +1515,7 @@ fn onlyPlainModulesImport(graph: *const ModuleGraph, module: *const Module, shak
             .static_import, .side_effect, .re_export => if (record.is_external) {
                 follows_package = true;
             } else if (record.resolved == module.index) {
-                if (packages_last and follows_package) return false;
+                if (packages_last and follows_package and !load_order.mixes(importer)) return false;
                 imported = true;
             },
             .dynamic_import => {},
@@ -2905,6 +2906,15 @@ fn emitChunksWithoutFacades(
             }
             break :ordered ordered_imports.items;
         } else chunk.cross_chunk_imports.items;
+
+        var order_arena = std.heap.ArenaAllocator.init(allocator);
+        defer order_arena.deinit();
+        const mixed_module: ?*const Module = if (options.preserve_modules and chunk.modules.items.len == 1 and pm_instantiation_owner == null) mixed: {
+            const module = graph.getModule(chunk.modules.items[0]) orelse break :mixed null;
+            break :mixed if (load_order.mixes(module)) module else null;
+        } else null;
+        var file_loads: std.ArrayList(load_order.Load) = .empty;
+        var file_paths: std.AutoHashMapUnmanaged(ModuleIndex, []const u8) = .empty;
         for (import_order) |dep_chunk_idx| {
             const dep_chunk = chunk_graph.getChunk(dep_chunk_idx);
             try chunkPlaceholderStem(dep_chunk, &dep_buf, allocator, options);
@@ -2933,6 +2943,13 @@ fn emitChunksWithoutFacades(
                 break :blk try computeRelativePath(allocator, importer_dir, dep_stem, ext);
             };
             defer allocator.free(resolved_path);
+
+            if (mixed_module != null and dep_chunk.modules.items.len == 1) {
+                const a = order_arena.allocator();
+                const index = dep_chunk.modules.items[0];
+                try file_loads.append(a, .{ .file = index });
+                try file_paths.put(a, index, try a.dupe(u8, resolved_path));
+            }
 
             if (pm_readiness) |helper_expr| {
                 const dep_owner = depChunkModuleIndex(dep_chunk);
@@ -3682,7 +3699,9 @@ fn emitChunksWithoutFacades(
             }
             var imports_output: std.ArrayList(u8) = .empty;
             defer imports_output.deinit(allocator);
-            try external_imports.emitChunkExternalImports(
+            var packages: std.ArrayList([]const u8) = .empty;
+            defer packages.deinit(allocator);
+            try external_imports.emitInOrder(
                 &imports_output,
                 allocator,
                 options.format == .esm,
@@ -3690,7 +3709,29 @@ fn emitChunksWithoutFacades(
                 if (chunk.kind == .entry_point) graph.getModule(chunk.kind.entry_point.module) else null,
                 linker,
                 options.minify_whitespace,
+                &packages,
             );
+            if (mixed_module) |module| {
+                const a = order_arena.allocator();
+                var printed: std.ArrayList(load_order.Load) = .empty;
+                for (packages.items) |name| try printed.append(a, .{ .package = name });
+                try printed.appendSlice(a, file_loads.items);
+                if (pm_cjs) try printed.appendSlice(a, try load_order.packages(a, module));
+                var first: std.ArrayList(u8) = .empty;
+                for (try load_order.ahead(a, module, printed.items)) |load| {
+                    const path = try quoteChunkPath(a, switch (load) {
+                        .package => |name| name,
+                        .file => |index| file_paths.get(index).?,
+                    });
+                    if (pm_cjs) try first.print(a, "require({s});", .{path}) else try first.print(a, "import{s};", .{path});
+                    if (!options.minify_whitespace) try first.append(a, '\n');
+                }
+                // Functions are exported before anything is loaded: a file in a circle may ask for them.
+                if (pm_cjs)
+                    try chunk_output.insertSlice(allocator, fn_hoist_pos orelse external_imports_pos, first.items)
+                else
+                    try imports_output.insertSlice(allocator, 0, first.items);
+            }
             if (worker_base.needed(options, chunk_mods.items)) {
                 browser_worker_base = try worker_base.emit(allocator, &imports_output, &holder_reservations, options);
             }

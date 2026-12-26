@@ -69,6 +69,20 @@ pub fn emitChunkExternalImports(
     linker: ?*const Linker,
     minify_whitespace: bool,
 ) !void {
+    return emitInOrder(output, allocator, is_esm, modules, exposed, linker, minify_whitespace, null);
+}
+
+/// `loaded` gets the packages in the order of the statements.
+pub fn emitInOrder(
+    output: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    is_esm: bool,
+    modules: []const *const Module,
+    exposed: ?*const Module,
+    linker: ?*const Linker,
+    minify_whitespace: bool,
+    loaded: ?*std.ArrayList([]const u8),
+) !void {
     if (!is_esm) return;
     // specifier → group. ArrayHashMap 으로 첫 등장 순서 유지 → 결정론적 출력.
     var per_spec: std.StringArrayHashMapUnmanaged(SpecifierGroup) = .empty;
@@ -187,6 +201,7 @@ pub fn emitChunkExternalImports(
     var spec_it = per_spec.iterator();
     while (spec_it.next()) |e| {
         try emitOneImport(output, allocator, e.key_ptr.*, e.value_ptr, minify_whitespace);
+        if (loaded) |list| try list.append(allocator, e.key_ptr.*);
     }
 }
 
