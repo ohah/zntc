@@ -44,7 +44,6 @@ fn trackKnownMethodComputedKey(self: *Transformer, key: NodeIndex, scope: ScopeI
 }
 
 fn expandBlockRenamedShorthand(self: *Transformer, node: Node) Error!?NodeIndex {
-    if (!self.options.unsupported.block_scoping) return null;
     if (!node.data.binary.right.isNone()) return null;
 
     const key_idx = node.data.binary.left;
@@ -55,7 +54,7 @@ fn expandBlockRenamedShorthand(self: *Transformer, node: Node) Error!?NodeIndex 
     const new_name = self.renamedNameOf(key_idx) orelse return null;
 
     // Object shorthand 의 key 는 property 이름이라 원본을 보존해야 하지만,
-    // 암시된 value 참조는 block-scoping lowering 이 만든 renamed binding 을 읽어야 한다.
+    // 암시된 value 참조는 이름이 바뀐 binding 을 읽어야 한다: 블록 변수, 필드와 이름이 겹친 생성자의 변수.
     const new_key = try self.copyNodeDirect(key_idx);
     try self.propagateSymbolId(key_idx, new_key);
 

@@ -799,7 +799,11 @@ fn collectBlockBindings(self: anytype, function: ast_mod.NodeIndex, names: *cons
     }
 }
 
+/// The names that `root` reads: not those of properties, but the tags of JSX, which become calls.
 fn collectReferenceNames(self: anytype, root: ast_mod.NodeIndex, names: *std.StringHashMapUnmanaged(void)) std.mem.Allocator.Error!void {
+    const references = try @import("../semantic/reference_walk.zig").collectIdentifierReferences(self.allocator, self.ast, root);
+    defer self.allocator.free(references);
+    for (references) |reference| try names.put(self.allocator, self.ast.identifierNameText(self.ast.getNode(reference)), {});
     const Ctx = struct {
         ast: *const ast_mod.Ast,
         allocator: std.mem.Allocator,
@@ -807,7 +811,7 @@ fn collectReferenceNames(self: anytype, root: ast_mod.NodeIndex, names: *std.Str
         oom: bool = false,
         fn visit(ctx: *@This(), idx: ast_mod.NodeIndex, node: ast_mod.Node) ast_walk.WalkAction {
             _ = idx;
-            if (node.tag == .identifier_reference) {
+            if (node.tag == .jsx_identifier) {
                 ctx.names.put(ctx.allocator, ctx.ast.identifierNameText(node), {}) catch {
                     ctx.oom = true;
                     return .stop;
