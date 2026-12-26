@@ -124,6 +124,29 @@ test('React Native: a namespace does not make a script a module', async () => {
   }
 });
 
+// Both files have the same text, but only one of them is an ES module for sure.
+test('the same text in .js and .mjs', async () => {
+  const code = 'globalThis.told = [...(globalThis.told ?? []), this === undefined];\n';
+  const fixture = await createFixture({
+    'a.js': code,
+    'b.mjs': code,
+    'entry.mjs': "import './a.js';\nimport './b.mjs';\nconsole.log(globalThis.told.join());\n",
+  });
+  try {
+    const [without, cold, warm] = await buildThreeTimes(fixture.dir, {
+      entryPoints: [join(fixture.dir, 'entry.mjs')],
+      platform: 'node',
+      format: 'cjs',
+    });
+    expect(cold).toBe(without);
+    expect(warm).toBe(without);
+    await Bun.write(join(fixture.dir, 'out.cjs'), warm);
+    expect((await runNode(join(fixture.dir, 'out.cjs'))).stdout.trim()).toBe('false,true');
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 // The parser did not count the lines of these comments, and the source map was wrong without the cache.
 test('comments over several lines', async () => {
   const fixture = await createFixture({

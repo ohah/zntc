@@ -7,7 +7,7 @@
 //! ## 캐시 단위 = pre-transform parse+semantic
 //! module_codec 이 직렬화하는 것은 한 모듈의 **AST + ModuleSemanticData** 다. parse+semantic
 //! 단계(`Scanner`+`Parser`+`SemanticAnalyzer`)는 입력으로 **source 바이트 + parser/analyzer
-//! 모드 플래그**(is_ts/is_jsx/is_module/is_flow/is_strict)만 읽고 **transform 옵션은 읽지
+//! 모드 플래그**(`ParseFlags`)만 읽고 **transform 옵션은 읽지
 //! 않는다**(define/jsx_transform/decorators 등은 그 다음 transform pre-pass 가 읽음). 따라서
 //! pre-transform 캐시의 키는 source + parse_flags + 버전 가드면 충분하다.
 //!
@@ -26,8 +26,8 @@
 //! - `source_hash` 는 **plugin transform/load 훅 적용 후** `module.source` 기준으로 계산한다
 //!   (raw 파일이 아니라 — plugin 이 바꾼 바이트가 parse 입력이므로).
 //! - `ParseFlags` 는 확장자/`module_type` 가 아니라 **설정 완료된 parser 의 effective 상태**
-//!   (`source_mode==.ts`/`is_jsx`/`is_module`/`is_flow`/`is_strict_mode`)에서 뽑는다 —
-//!   `--platform=react-native`(jsx_in_js)/`--flow`/loader override 가 이를 바꾸기 때문.
+//!   에서 뽑는다 — `--platform=react-native`(jsx_in_js)/`--flow`/loader override/package.json 이
+//!   이를 바꾸기 때문.
 //! - 이 캐시는 **bundler parse 설정**을 전제한다: `enable_stmt_info≡true`(false 면 serialized
 //!   `references` 가 달라짐), `source_mode` 는 `.ts`/`.js_strict`(transpile 경로의 `.js_lenient`
 //!   미사용). transpile 경로와 캐시를 공유하려면 이 둘을 키에 추가해야 한다.
@@ -62,7 +62,7 @@ pub const CODEC_FORMAT: u64 =
     @as(u64, module_codec.FORMAT_VERSION);
 
 /// parse+semantic 결과(AST 모양/심볼)를 직접 결정하는 파서/분석기 모드 플래그.
-pub const ParseFlags = packed struct(u8) {
+pub const ParseFlags = packed struct(u16) {
     is_ts: bool = false,
     is_jsx: bool = false,
     is_module: bool = false,
@@ -72,18 +72,24 @@ pub const ParseFlags = packed struct(u8) {
     // const 허용, rest-param trailing comma 등). 경로 파생이라 source_hash/다른 플래그에
     // 안 잡혀, 키에 명시 포함하지 않으면 byte-identical `.d.ts`↔`.ts` 가 키 충돌 → stale 재사용.
     is_ambient: bool = false,
-    _pad: u2 = 0,
+    // 확장자와 package.json 이 정한 파일의 종류. 내용이 같은 `.js` 와 `.mjs` 는 최상위 `this` 와
+    // strict 여부, 모듈 판정이 다르다.
+    is_unambiguous: bool = false,
+    is_commonjs: bool = false,
+    is_known_module: bool = false,
+    is_strict_persistent: bool = false,
+    _pad: u6 = 0,
 
     pub fn bits(self: ParseFlags) u32 {
-        return @as(u8, @bitCast(self));
+        return @as(u16, @bitCast(self));
     }
 };
 
 /// 설정 완료된(**pre-parse**) parser 의 effective 상태에서 ParseFlags 를 뽑는다. store 경로(parse
 /// 후 디스크 저장)와 load 경로(parse 스킵 — pre-parse 설정값으로 키 조회)가 **반드시 동일한
 /// 매핑**을 써야 키가 일치한다(불일치 시 cache 영영 miss). 한 곳에 둬 drift 를 막는다.
-/// post-parse 확정값(unambiguous 의 is_module/is_strict)은 source 의 함수라 source_hash 에 이미
-/// 반영되므로, pre-parse 설정값(확장자/loader/jsx_in_js/--flow 반영)으로 충분하다.
+/// post-parse 확정값(is_module/is_strict/`Ast.is_es_module`)은 source 와 이 설정값의 함수다. 그래서
+/// 파싱 결과에 영향을 주는 설정(확장자/package.json/loader/jsx_in_js/--flow)은 모두 여기 있어야 한다.
 pub fn parseFlagsFromParser(parser: anytype) ParseFlags {
     return .{
         .is_ts = parser.source_mode == .ts,
@@ -95,6 +101,10 @@ pub fn parseFlagsFromParser(parser: anytype) ParseFlags {
         // parse 전이라 path 파생값만 반영(parse 중 declare 블록의 transient 설정과 무관 — 그건
         // source 의 함수라 source_hash 에 잡힘). store/load 가 같은 시점이라 키 일치 보장.
         .is_ambient = parser.ctx.in_ambient,
+        .is_unambiguous = parser.is_unambiguous,
+        .is_commonjs = parser.is_commonjs,
+        .is_known_module = parser.is_known_module,
+        .is_strict_persistent = parser.strict_persistent,
     };
 }
 

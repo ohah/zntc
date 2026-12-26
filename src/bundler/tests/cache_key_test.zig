@@ -117,6 +117,18 @@ test "cache_key: parseFlagsFromParser 가 ambient 상태를 캡처 (#4438 wiring
     try testing.expect(!cache_key.parseFlagsFromParser(&parser2).is_ambient);
 }
 
+test "cache_key: every setting of the parser gives another key" {
+    const sh = wyhash.hashU64(SRC);
+    const names = @typeInfo(cache_key.ParseFlags).@"struct".field_names;
+    var keys: [names.len]u64 = undefined;
+    inline for (names, 0..) |name, i| {
+        var flags = cache_key.ParseFlags{};
+        if (@TypeOf(@field(flags, name)) == bool) @field(flags, name) = true;
+        keys[i] = cache_key.compute(sh, flags, 0x1111, BUILD_ID);
+        for (keys[0..i]) |other| try testing.expect(other != keys[i]);
+    }
+}
+
 test "cache_key: hashSelective 가 모든 필드를 반영 (reflection 완전성)" {
     const base = cache_key.SelectiveOptions{};
     const base_h = cache_key.hashSelective(&base);
