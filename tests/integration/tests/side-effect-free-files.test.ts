@@ -8,6 +8,7 @@ import { createFixture, runZntc } from './helpers';
 // and neither is what only it imports. "pure" and "effect" are packages of their own.
 const useA = "import { a } from 'barrel';\nconsole.log(a());";
 const star = "export * from 'pure';\nexport * from 'effect';";
+const call = "console.log('effect');";
 const own = "import { b } from 'effect';\nexport const own = b();";
 const useAll = "import { all } from 'barrel';\nconsole.log(Object.keys(all).join());";
 const object = "console.log('effect');\nexport default { c: 'c' };";
@@ -94,10 +95,56 @@ const cases: Record<string, Case> = {
     },
     runs: false,
   },
+  'a call marked as pure': {
+    index: "export { a } from 'pure';\n/* @__PURE__ */ console.log('effect');",
+    runs: false,
+  },
+  'a call for a declaration of its own': {
+    index: `export { a } from 'pure';\nimport { b } from 'effect';
+export class Own {}\nOwn.title = 'Own';\nOwn.prototype.b = b;\nObject.defineProperty(Own, 'b', { value: b });`,
+    runs: false,
+  },
+  'an enum of its own': {
+    index: `export { a } from 'pure';\nimport { b } from 'effect';
+export var E;\n(function (E) { E[(E.A = b)] = 'A'; })(E || (E = {}));`,
+    runs: false,
+  },
+  'a name of another file is changed': {
+    index: "import { a } from 'pure';\na.done = 'done';\nexport { a };",
+    entry: "import { a } from 'barrel';\nconsole.log(a.done);",
+    runs: false,
+  },
   'an unused file of the package has the import': {
     index: "export * from 'pure';\nexport * from './part.js';",
     more: { 'node_modules/barrel/part.js': "import 'effect';\nexport const part = 1;" },
     runs: false,
+  },
+  // A statement that declares nothing stands there for its effect, so it is run.
+  'a call of its own': { index: `export { a } from 'pure';\n${call}`, runs: true },
+  'a condition of its own': {
+    index: `export * from 'pure';\nif (globalThis.process) { ${call} }`,
+    runs: true,
+  },
+  'a call that needs a declaration': {
+    index: `export { a } from 'pure';\nconst text = 'effect';\nfunction say() { console.log(text); }\nsay();`,
+    runs: true,
+  },
+  'a call in a barrel behind a barrel': {
+    index: "export * from 'inner';",
+    more: {
+      'node_modules/inner/package.json': '{"type":"module","main":"inner.js","sideEffects":false}',
+      'node_modules/inner/inner.js': `export { a } from 'pure';\n${call}`,
+    },
+    runs: true,
+  },
+  'a call in a file whose namespace has a name': {
+    index: "import * as all from 'inner';\nexport { all };",
+    entry: "import { all } from 'barrel';\nconsole.log(all.a());",
+    more: {
+      'node_modules/inner/package.json': '{"type":"module","main":"inner.js","sideEffects":false}',
+      'node_modules/inner/inner.js': `export * from 'pure';\n${call}`,
+    },
+    runs: true,
   },
   // Here something of the file is needed, so it is run.
   'an export of its own is used': {

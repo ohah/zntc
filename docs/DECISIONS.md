@@ -1003,5 +1003,14 @@
 - **크기** (RN 예제 앱, minify): 두 문법을 그대로 두면 JavaScript 가 36,580바이트(1.7%) 작다. 바이트코드는 0.79 · 0.83 에서 8,340바이트, 0.84 · 0.89 에서 1,300바이트 작다.
 - **지키는 테스트**: `tests/integration/tests/react-native-syntax.test.ts`. **`let` · `const` 를 그대로 두려면** 새 엔진이 위의 표를 통과해야 한다.
 
+### D114: 이름이 지나가는 파일은 선언이 아닌 문장을 실행한다 (2026-12-26)
+- **결정**: `"sideEffects": false` 인 파일에서 남의 이름만 가져다 쓰면 그 파일은 필요 없다. 다만 이름이 지나온 파일마다, 선언이 아니면서 해로울 수 있는(D109) 문장은 실행한다. 그 문장이 읽는 것과 그 파일이 import 하는 것도 함께 실행한다. 판정은 `src/bundler/domain/tree_shaking/passed_files.zig` 한 곳이다.
+- **선언은 이유가 아니다**: `export const { parse } = syntax`, `const own = make()`, 클래스와 함수. 값을 쓰는 곳이 있으면 그때 남는다.
+- **자기 선언만 바꾸는 문장도 이유가 아니다**: `Foo.displayName = 'Foo'`, `Foo.prototype.m = …`, 낮춘 enum 과 namespace 의 본문, `Object.defineProperty(Foo, …)`, 데코레이터 같은 헬퍼 호출. 그 선언을 쓰지 않으면 아무도 보지 못한다. 남의 이름을 바꾸는 문장(`Table.Column = Column`)은 실행한다.
+- **상수는 지나가지 않는다**: `export const version = '1.0'` 같은 값은 읽는 곳에 옮겨 적는다. 그 파일에서 쓰는 이름이 그것뿐이면 파일을 실행하지 않는다.
+- **이유**: 2026-12-26 에 "이름만 지나가는 파일은 실행하지 않는다"(d3, css-tree)로 바꾸면서 zod 의 오류 문구가 사라졌다. zod 는 `"sideEffects": false` 이면서 배럴에 `config(en());` 를 둔다. 개발할 때는 번들하지 않으니 `Invalid input` 은 배포한 뒤에야 보인다. 부르기만 하는 문장은 그 효과 때문에 있는 것이다.
+- **비교**: Rolldown · Rspack · webpack 은 이런 문장도 건너뛴다. esbuild 는 `import { z }` 에서는 실행하고 `import * as z` 에서는 건너뛴다. 0.1.10 은 실행했다(`--minify` 를 붙이면 zod 가 다른 이유로 아예 멈췄다).
+- **지키는 테스트**: `side-effect-free-files.test.ts`(경계의 양쪽), `native-behavior-modules.test.ts` 의 "a barrel with code of its own …", `zod-messages.test.ts`.
+
 ### Phase 6 (Advanced) 미결정 사항
 - 개발 서버 고급 기능 (증분 재빌드, 프레임워크 통합)

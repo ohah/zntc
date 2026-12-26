@@ -127,6 +127,8 @@ pub const TreeShaker = struct {
     /// BFS require scan 이 require 없는 모듈의 import_records 전체를 매번 훑지 않도록
     /// analyze 시작 때 한 번 계산하는 모듈별 플래그.
     module_has_require_records: []bool = &.{},
+    /// Files whose statements `runOnTheWay` has looked at.
+    passed_files: ?std.DynamicBitSet = null,
     /// seedOpaqueModule 재진입 방지용 visited bitset. crossModuleBFS에서 초기화.
     opaque_visited: ?std.DynamicBitSet = null,
     /// Symbols whose long list of statements is in the queue already, see `firstTime`.
@@ -238,6 +240,7 @@ pub const TreeShaker = struct {
         }
         if (self.prebuilt_mask) |*mask| mask.deinit();
         if (self.re_export_star_targets) |*mask| mask.deinit();
+        if (self.passed_files) |*mask| mask.deinit();
         self.re_export_modules.deinit(self.allocator);
         if (self.re_export_namespace_sources.len > 0) {
             for (self.re_export_namespace_sources) |*maybe_map| {
@@ -429,6 +432,9 @@ pub const TreeShaker = struct {
                 if (has_re_export) try re_export_modules.append(self.allocator, @intCast(i));
             }
             self.re_export_star_targets = re_star_targets;
+            if (self.passed_files) |*mask| mask.deinit();
+            self.passed_files = null;
+            self.passed_files = try std.DynamicBitSet.initEmpty(self.allocator, mod_count);
             self.re_export_modules = re_export_modules;
             self.module_has_require_records = require_flags;
 
@@ -1642,6 +1648,7 @@ pub const TreeShaker = struct {
         const canonical = self.links.resolveExportChain(@fromBackingInt(target), ib.imported_name, 0) orelse return false;
         const source = @import("../chunk/chunk.zig").nsReExportTarget(self.graph, canonical.module_index, canonical.export_name) orelse return false;
         self.included.set(source.toU32());
+        try self.runOnTheWay(target, ib.imported_name, .{ .module = canonical.module_index.toU32(), .name = canonical.export_name }, queue, module_stmt_infos, reachable_stmts);
         for (members) |member| try self.seedExport(source.toU32(), member, queue, module_stmt_infos, reachable_stmts);
         // 이름공간을 내보내는 파일들도 쓰인다. includeReExportSources 의 tryMarkReExportNsSubset 이 이 표시를 읽는다.
         try self.markExportUsed(target, ib.imported_name);
@@ -1788,6 +1795,38 @@ pub const TreeShaker = struct {
         return null;
     }
 
+    /// The files through which a name comes run their statements that are no declarations, also when
+    /// nothing else is needed of them (passed_files.zig).
+    fn runOnTheWay(
+        self: *TreeShaker,
+        module: u32,
+        name: []const u8,
+        canonical: ExportStep,
+        queue: *std.ArrayListUnmanaged(BfsItem),
+        module_stmt_infos: []?StmtInfos,
+        reachable_stmts: []?std.DynamicBitSet,
+    ) std.mem.Allocator.Error!void {
+        var step: ExportStep = .{ .module = module, .name = name };
+        for (0..self.graph.moduleCount()) |_| {
+            const file = self.getModule(step.module) orelse return;
+            const binding = file.findExportBinding(step.name);
+            if (!self.passed_files.?.isSet(step.module) and self.canStayOut(file, step.module) and (binding == null or self.passesOn(file, binding.?.*))) {
+                self.passed_files.?.set(step.module);
+                const infos = module_stmt_infos[step.module] orelse return;
+                for (infos.stmts, 0..) |statement, i| {
+                    if (!statement.has_side_effects or !@import("passed_files.zig").runs(file, @fromBackingInt(statement.node_idx))) continue;
+                    if (reachable_stmts[step.module] == null)
+                        reachable_stmts[step.module] = try std.DynamicBitSet.initEmpty(self.allocator, infos.stmts.len);
+                    self.included.set(step.module);
+                    try self.markExportUsed(step.module, step.name);
+                    try self.enqueue(step.module, @intCast(i), reachable_stmts, queue);
+                }
+            }
+            if (step.module == canonical.module) return;
+            step = self.nextExportStep(step, canonical) orelse return;
+        }
+    }
+
     fn resolvedRecord(module: *const Module, record: ?u32) ?types.ModuleIndex {
         const index = record orelse return null;
         if (index >= module.import_records.len or module.import_records[index].resolved.isNone()) return null;
@@ -1821,6 +1860,7 @@ pub const TreeShaker = struct {
         };
         const canon_mod = canonical.module_index.toU32();
         const canon_m = self.graph.getModule(canonical.module_index) orelse return;
+        try self.runOnTheWay(@intCast(target_mod), imported_name, .{ .module = canon_mod, .name = canonical.export_name }, queue, module_stmt_infos, reachable_stmts);
 
         {
             var mark_scope = profile.begin(.shake_fixpoint_bfs_seed_export_mark);
@@ -2761,8 +2801,11 @@ pub const TreeShaker = struct {
 
     /// Whether a file is run for something of its own only.
     fn needsReason(self: *const TreeShaker, m: *const Module, module_index: u32) bool {
-        return m.isUserDeclaredPure() and !m.wrap_kind.isWrapped() and !m.is_context_dep and
-            !self.graph.preserve_modules and !self.entry_set.isSet(module_index);
+        return !m.wrap_kind.isWrapped() and self.canStayOut(m, module_index);
+    }
+
+    fn canStayOut(self: *const TreeShaker, m: *const Module, module_index: u32) bool {
+        return m.isUserDeclaredPure() and !m.is_context_dep and !self.graph.preserve_modules and !self.entry_set.isSet(module_index);
     }
 
     /// Whether the use of a name is no reason to run the file that exports it. Its statements stay

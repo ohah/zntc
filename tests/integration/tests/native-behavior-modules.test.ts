@@ -113,16 +113,19 @@ const graphs: Record<string, { modes: string[][]; files: Files[] }> = {
       'const y = f;',
       'class Y extends C {}',
       'export { f };const y = `${C.name}`;',
-    ].map((code) => ({
-      'e.cjs':
-        "globalThis.log=[];const {read}=require('./user.mjs');console.log(read(),log.join());\n",
-      'user.mjs': "import {a} from 'pkg';export const read=()=>a;\n",
-      'node_modules/pkg/package.json':
-        '{"name":"pkg","type":"module","main":"index.js","sideEffects":["index.js"]}',
-      'node_modules/pkg/index.js': `import {f, C} from './f.js';\n${code}\nexport {a} from './a.js';\n`,
-      'node_modules/pkg/f.js': "export function f(){log.push('f')}export class C{}\n",
-      'node_modules/pkg/a.js': 'export const a=1;\n',
-    })),
+    ].flatMap((code) =>
+      // The statements that are no declarations run in both (docs/DECISIONS.md, D114). A plain number would be
+      // copied into its reader, and then no name comes through the file.
+      ['["index.js"]', 'false'].map((sideEffects) => ({
+        'e.cjs':
+          "globalThis.log=[];const {read}=require('./user.mjs');console.log(read(),log.join());\n",
+        'user.mjs': "import {a} from 'pkg';export const read=()=>a;\n",
+        'node_modules/pkg/package.json': `{"name":"pkg","type":"module","main":"index.js","sideEffects":${sideEffects}}`,
+        'node_modules/pkg/index.js': `import {f, C} from './f.js';\n${code}\nexport {a} from './a.js';\n`,
+        'node_modules/pkg/f.js': "export function f(){log.push('f')}export class C{}\n",
+        'node_modules/pkg/a.js': "export const a=Number('1');\n",
+      })),
+    ),
   },
   'modules that only import() reaches': {
     modes: [
