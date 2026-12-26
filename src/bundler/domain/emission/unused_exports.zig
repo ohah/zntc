@@ -339,7 +339,7 @@ pub fn remove(
         }
     }
 
-    // The names and the getters above are parts of this code, also for the modules that follow.
+    // The names in the maps above are parts of this code. The modules that follow are compared with them.
     var replaced: std.ArrayList([]const u8) = try .initCapacity(a, results.len);
     defer for (replaced.items) |code| allocator.free(code);
     var edits: TextEdits = .{};
@@ -420,34 +420,44 @@ test "two modules that only pass on each other's name" {
     }, "a", "$x(a,{x:()=>a.x});");
 }
 
-test "a new definition takes the values from modules that have new code already" {
+test "names of modules that have new code already are still compared" {
     const allocator = std.testing.allocator;
-    const texts = [_]struct { name: []const u8, definition: []const u8, body: []const u8, expected: []const u8 }{
-        // Nobody but the getter of b reads a, and a loses its object before b is written.
-        .{ .name = "a", .definition = "$x(a,{x:()=>one,\"y-z\":()=>(init_a(),two)});\n", .body = "one=1;", .expected = "one=1;" },
-        .{ .name = "b", .definition = "$x(b,{x:()=>a.x,y:()=>a[\"y-z\"],own:()=>three});\n", .body = "three=3;", .expected = "var b={};\n$x(b,{x:()=>one,y:()=>(init_a(),two),own:()=>three});\nthree=3;" },
-        .{ .name = "c", .definition = "$x(c,{x:()=>b.x,y:()=>b.y});\n", .body = "", .expected = "var c={};\n$x(c,{x:()=>one,y:()=>(init_a(),two)});\n" },
-        .{ .name = "d", .definition = "$x(d,{x:()=>c.x});\n", .body = "call(b,c);", .expected = "call(b,c);" },
-        .{ .name = "e", .definition = "$x(e,{own:()=>c.y,x:()=>b.own});\n", .body = "call(e);", .expected = "var e={};\n$x(e,{own:()=>(init_a(),two),x:()=>three});\ncall(e);" },
-    };
-    var modules: [texts.len]Module = undefined;
-    var list: [texts.len]*const Module = undefined;
-    var results: [texts.len]CompiledModule = @splat(.{});
+    // Enough names of one length for the map to compare some of them. The allocator unmaps a block of
+    // this size when it is freed, so that reading it again is a crash.
+    const count = 400;
+    const padding: [128 * 1024]u8 = @splat(' ');
+    var modules: [count]Module = undefined;
+    var list: [count]*const Module = undefined;
+    var results: [count]CompiledModule = @splat(.{});
     defer for (results) |result| result.deinit(allocator);
-    for (texts, &modules, &list, &results, 0..) |text, *module, *item, *result, index| {
-        module.* = .init(@fromBackingInt(@intCast(index)), text.name);
+    var readers: std.ArrayList(u8) = .empty;
+    defer readers.deinit(allocator);
+    for (&modules, &list, &results, 0..) |*module, *item, *result, index| {
+        module.* = .init(@fromBackingInt(@intCast(index)), "module.js");
         item.* = module;
-        const declaration = try std.fmt.allocPrint(allocator, "var {s}={{}};\n", .{text.name});
-        defer allocator.free(declaration);
-        result.code = try std.mem.concat(allocator, u8, &.{ declaration, text.definition, text.body });
-        const start: u32 = @intCast(declaration.len);
+        // Every other module passes on the value of the one before it, whose own object nobody reads.
+        const passes_on = index % 2 == 1;
+        if (passes_on) try readers.print(allocator, "use(exports_{d:0>3});", .{index});
+        const start = "var exports_000={};".len;
+        const definition = if (passes_on)
+            try std.fmt.allocPrint(allocator, "$x(exports_{d:0>3},{{x:()=>exports_{d:0>3}.x}});", .{ index, index - 1 })
+        else
+            try std.fmt.allocPrint(allocator, "$x(exports_{d:0>3},{{x:()=>value{d}}});", .{ index, index });
+        defer allocator.free(definition);
+        result.code = try std.fmt.allocPrint(allocator, "var exports_{d:0>3}={{}};{s}{s}", .{ index, definition, padding });
         result.exports_object = .{
             .declaration = .{ .end = start },
-            .definition = .{ .start = start, .end = start + @as(u32, @intCast(text.definition.len)) },
-            .name = .{ .start = 4, .end = 5 },
+            .definition = .{ .start = start, .end = @intCast(start + definition.len) },
+            .name = .{ .start = 4, .end = 15 },
         };
-        result.mappings = try allocator.dupe(Mapping, &.{});
     }
-    try remove(allocator, std.testing.io, 4, &list, &results, "");
-    for (texts, results) |text, result| try std.testing.expectEqualStrings(text.expected, result.code.?);
+    try remove(allocator, std.testing.io, 4, &list, &results, readers.items);
+    for (results, 0..) |result, index| {
+        const expected = if (index % 2 == 0)
+            try allocator.dupe(u8, "")
+        else
+            try std.fmt.allocPrint(allocator, "var exports_{d:0>3}={{}};$x(exports_{d:0>3},{{x:()=>value{d}}});", .{ index, index, index - 1 });
+        defer allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, std.mem.trimEnd(u8, result.code.?, " "));
+    }
 }

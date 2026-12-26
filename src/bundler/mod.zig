@@ -150,6 +150,7 @@ test {
     _ = @import("domain/emission/dead_store.zig"); // exact export SID guards DSE liveness
     _ = @import("domain/emission/hot_importers.zig");
     _ = @import("domain/emission/outer_scopes.zig");
+    _ = @import("domain/emission/unused_exports.zig");
     _ = @import("domain/emission/entry_exports.zig"); // public wrapped-entry writer regressions
     _ = @import("domain/emission/chunks.zig"); // inline test (rewriteImportSpecifier 등)
     _ = @import("domain/emission/chunk_hashes.zig");
