@@ -27671,12 +27671,14 @@ pub fn resyncModuleGraphMetadataAfterAstMutation(
     const previous_import_records = module.import_records;
     const previous_import_bindings = module.import_bindings;
 
+    const reachable = try ast_walk.collectReachableNodeIndices(self.allocator, ast);
+    defer self.allocator.free(reachable);
     var scan_result: import_scanner.ScanResult = undefined;
     {
         var import_scan_scope = profile.begin(.graph_resync_import_scan);
         defer import_scan_scope.end();
 
-        scan_result = try import_scanner.extractImportsWithCjsDetectionAndDefines(arena_alloc, ast, self.transform_options_base.hotDefine(module.source) orelse self.defines);
+        scan_result = try import_scanner.extractImportsAmong(arena_alloc, ast, self.transform_options_base.hotDefine(module.source) orelse self.defines, reachable);
         module.import_records = try mergeImportRecords(arena_alloc, previous_import_records, scan_result.records);
         // specifier dupe — arena 로 owned 화 (#raw-require UAF 회피).
         for (module.import_records) |*r| {
@@ -27800,14 +27802,14 @@ pub fn resyncModuleGraphMetadataAfterAstMutation(
     }
 
     if (module.semantic) |semantic| {
-        scan_result = try import_scanner.withSemanticCjsExports(ast, scan_result, .{
+        scan_result = try import_scanner.withSemanticCjsExportsAmong(ast, scan_result, .{
             .symbol_ids = semantic.symbol_ids,
             .symbols = semantic.symbols.items,
             .commonjs_environment = module.exports_kind == .commonjs or module.def_format.isCommonjs() or (!module.def_format.isEsm() and !scan_result.has_esm_syntax),
             .host_function = !module.def_format.isNodeEsm(),
             .module_parameter = if (module.cjs_wrapper_module_parameter_symbol) |id| @backingInt(id) else null,
             .exports_parameter = if (module.cjs_wrapper_exports_parameter_symbol) |id| @backingInt(id) else null,
-        });
+        }, reachable);
     }
 
     // A compiler-owned import added after parsing does not change the source

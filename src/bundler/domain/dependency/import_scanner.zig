@@ -145,6 +145,11 @@ pub const CjsExportScope = struct {
 /// Preserve syntactic require/import records while refining only CJS export
 /// signals. A lexical object's property write must not change the module kind.
 pub fn withSemanticCjsExports(ast: *const Ast, scan: ScanResult, scope: CjsExportScope) !ScanResult {
+    return withSemanticCjsExportsAmong(ast, scan, scope, null);
+}
+
+/// `known` are the nodes of the program, if the caller has walked through it already.
+pub fn withSemanticCjsExportsAmong(ast: *const Ast, scan: ScanResult, scope: CjsExportScope, known: ?[]const u32) !ScanResult {
     if (!scan.has_module_exports and !scan.has_exports_dot and !scan.has_esmodule_marker and !scan.has_cjs_host_parameters and !scope.commonjs_environment and !scope.host_function) return scan;
     var result = scan;
     result.has_cjs_host_parameters = false;
@@ -154,18 +159,27 @@ pub fn withSemanticCjsExports(ast: *const Ast, scan: ScanResult, scope: CjsExpor
     // Transforms retain orphan source nodes. Only the emitted program can
     // establish an export signal; old nodes may no longer carry live IDs.
     // Most files have no node that could, and then the walk is not needed.
-    const could_signal = for (ast.nodes.items) |node| {
+    var signals: std.ArrayList(u32) = .empty;
+    defer signals.deinit(scratch_allocator);
+    for (ast.nodes.items, 0..) |node, raw| {
         if (switch (node.tag) {
             .identifier_reference => scope.commonjs_environment and cjsParameterRole(ast.identifierNameText(node)) != .none,
             .ts_export_assignment => true,
             .assignment_expression => isModuleExportsAssign(ast, node) or isEsModuleMarkerAssign(ast, node) or isExportsDotAssign(ast, node),
             .call_expression => classifyObjectDefinePropertyExports(ast, node) != null,
             else => false,
-        }) break true;
-    } else false;
-    const reachable: []const u32 = if (could_signal) try ast_walk.collectReachableNodeIndices(scratch_allocator, ast) else &.{};
-    defer if (could_signal) scratch_allocator.free(reachable);
-    for (reachable) |raw| {
+        }) try signals.append(scratch_allocator, @intCast(raw));
+    }
+    var in_program: std.DynamicBitSetUnmanaged = .{};
+    defer in_program.deinit(scratch_allocator);
+    if (signals.items.len > 0) {
+        in_program = try .initEmpty(scratch_allocator, ast.nodes.items.len);
+        const reachable = known orelse try ast_walk.collectReachableNodeIndices(scratch_allocator, ast);
+        defer if (known == null) scratch_allocator.free(reachable);
+        for (reachable) |raw| in_program.set(raw);
+    }
+    for (signals.items) |raw| {
+        if (!in_program.isSet(raw)) continue;
         const node = ast.nodes.items[raw];
         switch (node.tag) {
             .identifier_reference => {
@@ -224,6 +238,18 @@ pub fn extractImportsWithCjsDetectionAndDefines(
     ast: *const Ast,
     defines: []const DefineEntry,
 ) !ScanResult {
+    const reachable = try ast_walk.collectReachableNodeIndices(allocator, ast);
+    defer allocator.free(reachable);
+    return extractImportsAmong(allocator, ast, defines, reachable);
+}
+
+/// `reachable` are the nodes of the program.
+pub fn extractImportsAmong(
+    allocator: std.mem.Allocator,
+    ast: *const Ast,
+    defines: []const DefineEntry,
+    reachable: []const u32,
+) !ScanResult {
     var records: std.ArrayList(ImportRecord) = .empty;
     var has_esm_syntax = false;
     var has_cjs_require = false;
@@ -233,8 +259,6 @@ pub fn extractImportsWithCjsDetectionAndDefines(
 
     var dead_ranges: std.ArrayList(Span) = .empty;
     defer dead_ranges.deinit(allocator);
-    const reachable = try ast_walk.collectReachableNodeIndices(allocator, ast);
-    defer allocator.free(reachable);
     if (defines.len > 0) try collectDeadIfRanges(allocator, ast, reachable, defines, &dead_ranges);
     var top_level = try ast_walk.topLevelStatementMask(ast);
     defer top_level.deinit();
