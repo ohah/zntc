@@ -666,8 +666,7 @@ describe('#4819 transform semantic graph for JavaScript mangling', () => {
     expect(execution.stdout.trim()).toBe('44');
   });
 
-  // define 의 값이 읽는 전역 이름(`Math`)을 다른 모듈의 변수가 가린다. 고쳐지면 이 표시를 뺀다.
-  test.failing('compound define globals reserve same-named bindings in other modules', async () => {
+  test('compound define globals reserve same-named bindings in other modules', async () => {
     const fixture = await createFixture({
       'input.js': [
         'import "./shadow.js";',

@@ -22785,7 +22785,9 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         transformer.class_self_symbol_map = module.semantic.?.class_self_symbol_map;
         transformer.helper_scope_map = module.semantic.?.helper_scope_map;
     }
-    if (can_keep_semantic_graph and has_complex_define_replacement) {
+    // The transform writes names of globals: `WeakMap` for private fields, `Math` from the value of a
+    // define. A variable of another module with such a name has to give way.
+    if (transformer.explicit_global_reference_nodes.count() != 0) {
         if (module.semantic) |*semantic| {
             recordExplicitGeneratedGlobals(
                 arena_alloc,
