@@ -17,6 +17,14 @@ const READS_THIS: Record<string, Case> = {
   call: ['export function read() { return this.marker; }', `${direct}show(ns.read());`],
   tag: ['export function read() { return this.marker; }', `${direct}show(ns.read\`x\`);`],
   optional: ['export function read() { return this.marker; }', `${direct}show(ns?.read?.());`],
+  beside_value: [
+    'export function read() { return this.marker; }',
+    `${direct}show(ns.read(), Object.keys(ns).join());`,
+  ],
+  beside_spread: [
+    'export function read(a) { return this.marker + a; }',
+    `${direct}show(ns.read(1), ns.read(...[1]));`,
+  ],
   parentheses: ['export function read() { return this.marker; }', `${direct}show((ns.read)());`],
   spread: [
     'export function read(a) { return this.marker + a; }',

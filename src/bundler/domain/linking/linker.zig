@@ -785,11 +785,10 @@ pub const Linker = struct {
         for (0..self.graph.moduleCount()) |i| {
             const importer = self.moduleAtMut(@intCast(i)) orelse continue;
             for (importer.import_bindings) |ib| {
-                if (std.mem.indexOfScalar(bool, ib.namespace_called, true) == null) continue;
+                if (ib.namespace_called.len == 0) continue;
                 const source = self.importedModule(importer, ib.import_record_index) orelse continue;
                 const target = if (ib.kind == .namespace) source.index else self.exportedNamespace(source.index, ib.imported_name) orelse continue;
-                for (ib.namespace_used_properties orelse continue, ib.namespace_called, ib.namespace_receivers) |name, called, *receives|
-                    receives.* = called and reads.ofExport(self.graph, target, name) == .yes;
+                for (ib.namespace_called, ib.namespace_receivers) |name, *receives| receives.* = reads.ofExport(self.graph, target, name) == .yes;
             }
         }
     }
@@ -7660,6 +7659,7 @@ pub const Linker = struct {
                     ib.local_name,
                 ) catch continue;
                 defer access.deinit(self.allocator);
+                ib.addCalled(arena, access.called.keys()) catch continue;
 
                 if (access.kind == .@"opaque") {
                     // `.namespace`/CJS default/ESM wrapper default 는 opaque(동적
@@ -7721,7 +7721,7 @@ pub const Linker = struct {
                         ps[prop_i] = dst;
                     }
                 }
-                ib.setUsedNames(arena, props, &access.called) catch continue;
+                ib.namespace_used_properties = props;
                 ib.namespace_used_property_stmts = if (prop_stmts) |ps| ps else null;
             }
         }

@@ -1602,12 +1602,11 @@ pub const TreeShaker = struct {
         for (0..self.graph.moduleCount()) |i| {
             const importer = self.getModule(@intCast(i)) orelse continue;
             for (importer.import_bindings) |ib| {
-                if (ib.kind != .default or std.mem.indexOfScalar(bool, ib.namespace_called, true) == null) continue;
+                if (ib.kind != .default or ib.namespace_called.len == 0) continue;
                 const source = self.graph.getModule(resolvedRecord(importer, ib.import_record_index) orelse continue) orelse continue;
                 if (source.wrap_kind != .cjs) continue;
                 const infos = if (self.module_stmt_infos[source.index.toU32()]) |*value| value else continue;
-                for (ib.namespace_used_properties orelse continue, ib.namespace_called, ib.namespace_receivers) |name, called, *receives|
-                    receives.* = called and ofExport(self.graph, source, infos, name) == .yes;
+                for (ib.namespace_called, ib.namespace_receivers) |name, *receives| receives.* = ofExport(self.graph, source, infos, name) == .yes;
             }
         }
     }
