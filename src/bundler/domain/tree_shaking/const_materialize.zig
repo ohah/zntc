@@ -800,7 +800,7 @@ fn prepareJournalConstMinification(
         if (selected.len != 0 and !try editor.retireSelectedSourceOwnedFunctions(source, selected, receipt)) return false;
     }
     try journal.retireInlinedBindings(&editor, root, receipt);
-    try journal.retireDeadDeclarationAnchors(&editor, &output.reachable);
+    try journal.retireDeadDeclarationAnchors(&editor, &output.reachable, &sem.class_self_symbol_map);
     sem.applyEdit(try editor.finish());
     if (m.transform_cache) |*cache| {
         if (!try journal.accountsForBaselineDeltas(phase, cache.ref_deltas)) return false;

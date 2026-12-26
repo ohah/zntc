@@ -23,6 +23,7 @@ const stmt_info_mod = @import("../analysis/stmt_info.zig");
 const cjs_patterns = @import("../tree_shaking/cjs_patterns.zig");
 const purity = @import("../analysis/purity.zig");
 const profile = @import("../../../profile.zig");
+const unreachable_statements = @import("../../../transformer/minify/unreachable_statements.zig");
 const package_path = @import("../../../util/package_path.zig");
 const ast_mod = @import("../../../parser/ast.zig");
 const ast_walk = @import("../../../parser/ast_walk.zig");
@@ -212,8 +213,15 @@ pub fn shouldRun(
     {
         var options_scope = profile.begin(.graph_discover_pm_prepass_decision_options);
         defer options_scope.end();
-        return self.transform_options_base.requiresGraphPrePass(ast);
+        if (self.transform_options_base.requiresGraphPrePass(ast)) return true;
     }
+    // What stands in dead code would count as used until the output is written.
+    return !isDevelopment(self) and unreachable_statements.mayExist(ast);
+}
+
+/// A development bundle is not folded at all.
+fn isDevelopment(self: anytype) bool {
+    return if (comptime @hasField(@TypeOf(self.*), "dev_mode")) self.dev_mode else false;
 }
 
 fn nativeModuleUsingDemand(ast: *const ast_mod.Ast) bool {
@@ -22100,7 +22108,13 @@ fn minifyGenericPrepassGraph(
         // Everything happens in `work`. The module gets a copy of the result.
         var original_ast = try transformer.ast.cloneForOutput(work);
         var published = false;
-        defer if (!published) transformer.ast.restore(&original_ast);
+        var folded = false;
+        defer if (!published) {
+            transformer.ast.restore(&original_ast);
+            // It costs size, and nothing else shows it.
+            if (folded and self.runtime.flags.debug_symbol_coverage)
+                self.runtime.diagnostics.emit(.raw, "zntc: symbol-identity-minify-refused {s}\n", .{module.path});
+        };
         var editor = SemanticEditor.init(work, transformer.ast, semantic.symbols.items, semantic.scopes, semantic.scope_maps, semantic.scope_owner_map, semantic.references, transformer.symbol_ids.items, semantic.helper_scope_map) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction null,
@@ -22164,7 +22178,7 @@ fn minifyGenericPrepassGraph(
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidReferenceIdentity,
         };
-        var ctx = minify_mod.MinifyCtx.fromSemantic(semantic, editor.symbol_ids.items, true);
+        var ctx = minify_mod.MinifyCtx.fromSemantic(semantic, editor.symbol_ids.items, self.transform_options_base.minify_syntax);
         // Keep the existing unresolved-global and local-reference optimization
         // policy, while publishing mutable IDs only through the private editor.
         ctx.symbol_ids_mut = editor.symbol_ids.items;
@@ -22175,6 +22189,7 @@ fn minifyGenericPrepassGraph(
         // Nothing to shorten: the graph describes this tree already.
         if (std.mem.eql(u8, std.mem.sliceAsBytes(transformer.ast.nodes.items), std.mem.sliceAsBytes(original_ast.nodes.items)) and
             std.mem.eql(u32, transformer.ast.extra_data.items, original_ast.extra_data.items)) break :minify_transaction null;
+        folded = true;
         var output = try reference_walk.collectProgram(work, transformer.ast, root);
         output.positions = statement_owner_projection.collect(work, transformer.ast, root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -22227,7 +22242,7 @@ fn minifyGenericPrepassGraph(
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction null,
         };
-        journal.retireDeadDeclarationAnchors(&editor, live) catch |err| switch (err) {
+        journal.retireDeadDeclarationAnchors(&editor, live, &candidate_class_self) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction null,
         };
@@ -22961,7 +22976,11 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     // aggregate decrement against the same semantic counts.
     const prepass_ref_deltas: []u32 = &.{};
     var minified = false;
-    if (self.transform_options_base.minify_syntax) {
+    // Without `--minify` the output is folded as well, after the tree shaker. What a dead branch names
+    // would count as used until then.
+    const has_dead_code = !self.transform_options_base.minify_syntax and !isDevelopment(self) and
+        unreachable_statements.mayExist(transformer.ast);
+    if (self.transform_options_base.minify_syntax or has_dead_code) {
         const result = minifyGenericPrepassGraph(
             self,
             module,

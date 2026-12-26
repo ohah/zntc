@@ -468,14 +468,14 @@ fn putNumTexts(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, m: *const std.
 
 fn putRetirementNode(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, node: @import("../../../parser/ast.zig").Node) !void {
     switch (node.tag) {
-        .binding_identifier, .identifier_reference, .import_default_specifier, .import_namespace_specifier, .function_declaration, .function_expression, .arrow_function_expression, .ts_enum_declaration, .import_declaration, .import_specifier, .class_declaration, .class_expression, .variable_declaration, .variable_declarator, .labeled_statement, .expression_statement, .debugger_statement, .block_statement => {},
+        .binding_identifier, .assignment_target_identifier, .identifier_reference, .import_default_specifier, .import_namespace_specifier, .function_declaration, .function_expression, .arrow_function_expression, .ts_enum_declaration, .import_declaration, .import_specifier, .class_declaration, .class_expression, .variable_declaration, .variable_declarator, .labeled_statement, .expression_statement, .debugger_statement, .block_statement => {},
         else => return error.InvalidSourceOwnedRetirement,
     }
     try putU32(buf, alloc, @backingInt(node.tag));
     try putU32(buf, alloc, node.span.start);
     try putU32(buf, alloc, node.span.end);
     switch (node.tag) {
-        .binding_identifier, .identifier_reference, .import_default_specifier, .import_namespace_specifier => {
+        .binding_identifier, .assignment_target_identifier, .identifier_reference, .import_default_specifier, .import_namespace_specifier => {
             try putU32(buf, alloc, node.data.string_ref.start);
             try putU32(buf, alloc, node.data.string_ref.end);
         },
@@ -501,7 +501,7 @@ fn readRetirementNode(r: *Reader, declaration: bool) Error!@import("../../../par
     const Node = @import("../../../parser/ast.zig").Node;
     const tag = std.enums.fromInt(Node.Tag, try r.u32v()) orelse return error.Truncated;
     if (declaration) switch (tag) {
-        .binding_identifier, .identifier_reference, .import_default_specifier, .import_namespace_specifier => {},
+        .binding_identifier, .assignment_target_identifier, .identifier_reference, .import_default_specifier, .import_namespace_specifier => {},
         else => return error.Truncated,
     } else switch (tag) {
         .function_declaration, .function_expression, .arrow_function_expression, .ts_enum_declaration, .import_declaration, .import_specifier, .import_default_specifier, .import_namespace_specifier, .class_declaration, .class_expression, .variable_declaration, .variable_declarator, .labeled_statement, .expression_statement, .debugger_statement, .block_statement => {},
@@ -509,7 +509,7 @@ fn readRetirementNode(r: *Reader, declaration: bool) Error!@import("../../../par
     }
     var node: Node = .{ .tag = tag, .span = .{ .start = try r.u32v(), .end = try r.u32v() }, .data = std.mem.zeroes(Node.Data) };
     switch (tag) {
-        .binding_identifier, .identifier_reference, .import_default_specifier, .import_namespace_specifier => node.data.string_ref = .{ .start = try r.u32v(), .end = try r.u32v() },
+        .binding_identifier, .assignment_target_identifier, .identifier_reference, .import_default_specifier, .import_namespace_specifier => node.data.string_ref = .{ .start = try r.u32v(), .end = try r.u32v() },
         .import_specifier, .labeled_statement => {
             const left = try r.u32v();
             const right = try r.u32v();

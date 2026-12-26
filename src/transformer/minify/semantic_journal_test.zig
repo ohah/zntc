@@ -294,7 +294,7 @@ test "minifier semantic journal separates declaration retirement from reference 
         present = true;
     };
     try std.testing.expect(present);
-    try journal.retireDeadDeclarationAnchors(&f.editor, &try ast_walk.reachableSet(a, f.editor.ast, f.root));
+    try journal.retireDeadDeclarationAnchors(&f.editor, &try ast_walk.reachableSet(a, f.editor.ast, f.root), null);
     for (f.editor.references.items) |row| try std.testing.expect(!std.meta.eql(row, declaration.?));
 }
 

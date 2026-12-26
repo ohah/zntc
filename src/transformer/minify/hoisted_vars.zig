@@ -60,18 +60,7 @@ pub const HoistedVars = struct {
         // Callers without a transformed root minify the parsed program, which ends the node list.
         const root: NodeIndex = if (self.root.isNone()) @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))) else self.root;
         const semantic = ctx.hasSemantic() and (!self.root.isNone() or ast.getNode(root).tag == .program or self.uses.len != 0);
-        if (semantic and hoists and self.uses.len == 0) {
-            self.uses = try self.scratch.alloc(Uses, ctx.symbols.len);
-            @memset(self.uses, .{});
-            errdefer {
-                self.scratch.free(self.uses);
-                self.uses = &.{};
-            }
-            self.counted.deinit(self.scratch);
-            self.counted = .{};
-            self.counted = try std.DynamicBitSetUnmanaged.initEmpty(self.scratch, ast.nodes.items.len);
-            try self.count(ast, ctx, root, .add);
-        }
+        if (semantic and hoists) try self.countFrom(ast, ctx, root);
         try self.count(ast, ctx, statement, .remove);
         if (!hoists) return .unused;
         errdefer self.restore(ast, ctx, statement);
@@ -108,6 +97,36 @@ pub const HoistedVars = struct {
         const declaration = try makeDeclaration(self.scratch, ast, needed.items, ast.getNode(statement).span);
         for (needed.items) |binding| try self.count(ast, ctx, binding, .add);
         return .{ .declaration = declaration };
+    }
+
+    /// Count now, before the first of several drops. False when symbols are unknown.
+    pub fn countUses(self: *HoistedVars, ast: *const Ast, ctx: MinifyCtx) std.mem.Allocator.Error!bool {
+        if (!ctx.hasSemantic()) return false;
+        if (self.uses.len != 0) return true;
+        if (self.root.isNone()) return false;
+        try self.countFrom(ast, ctx, self.root);
+        return true;
+    }
+
+    fn countFrom(self: *HoistedVars, ast: *const Ast, ctx: MinifyCtx, root: NodeIndex) std.mem.Allocator.Error!void {
+        if (self.uses.len != 0) return;
+        self.uses = try self.scratch.alloc(Uses, ctx.symbols.len);
+        @memset(self.uses, .{});
+        errdefer {
+            self.scratch.free(self.uses);
+            self.uses = &.{};
+        }
+        self.counted.deinit(self.scratch);
+        self.counted = .{};
+        self.counted = try std.DynamicBitSetUnmanaged.initEmpty(self.scratch, ast.nodes.items.len);
+        try self.count(ast, ctx, root, .add);
+    }
+
+    /// Whether anything that was not dropped may still name `binding`.
+    pub fn isUsed(self: *const HoistedVars, ctx: MinifyCtx, binding: NodeIndex) bool {
+        const raw = @backingInt(binding);
+        const sid = (if (raw < ctx.symbol_ids.len) ctx.symbol_ids[raw] else null) orelse return true;
+        return sid >= self.uses.len or self.needsDeclaration(ctx, sid);
     }
 
     fn needsDeclaration(self: *const HoistedVars, ctx: MinifyCtx, sid: u32) bool {

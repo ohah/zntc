@@ -297,23 +297,32 @@ pub fn validateWithIndex(
         if (witness.source_owner_node.span.start > witness.source_owner_node.span.end or witness.source_owner_node.span.end > ast_ptr.source.len or
             before.declaration_span.start < witness.source_owner_node.span.start or before.declaration_span.end > witness.source_owner_node.span.end) return false;
         const named_expression = witness.source_owner_node.tag == .function_expression and !witness.source_name.isNone();
+        // Parameters with expressions have a scope of their own around that of the body. The scope of
+        // a name is a block, so only a parameter scope can stand between a body and its closure.
+        const outer_scope = outer: {
+            const parent = scopes[witness.source_scope.toIndex()].parent;
+            if (parent.toIndex() >= scopes.len) return false;
+            const around = if (named_expression) scopes[parent.toIndex()].parent else parent;
+            const has_parameter_scope = witness.closure_scope != witness.source_scope and scopes[parent.toIndex()].kind == .function and witness.closure_scope == around;
+            break :outer if (has_parameter_scope) parent else witness.source_scope;
+        };
         if (named_expression) {
-            if (witness.source_name_symbol.isNone() or witness.closure_scope != scopes[witness.source_scope.toIndex()].parent or
+            if (witness.source_name_symbol.isNone() or witness.closure_scope != scopes[outer_scope.toIndex()].parent or
                 scopes[witness.closure_scope.toIndex()].kind != .block or scopes[witness.closure_scope.toIndex()].parent.isNone() or
                 scopes[witness.closure_scope.toIndex()].parent.toIndex() >= scopes.len) return false;
             const self = state.get(@backingInt(witness.source_name_symbol)) orelse return false;
             if (self.source_owner != witness.source_owner or self.source_scope != witness.source_scope or self.closure_scope != witness.closure_scope or
                 self.declaration.declaration_node_index != witness.source_name or self.before.scope_id != witness.closure_scope or self.before.origin_scope != witness.closure_scope) return false;
-        } else if (witness.closure_scope != witness.source_scope) return false;
+        } else if (witness.closure_scope != outer_scope) return false;
         const outer_declaration = witness.source_owner_node.tag == .function_declaration and witness.source_name_symbol == witness.symbol_id and
-            witness.source_name == witness.declaration.declaration_node_index and before.scope_id == scopes[witness.source_scope.toIndex()].parent and before.origin_scope == before.scope_id;
+            witness.source_name == witness.declaration.declaration_node_index and before.scope_id == scopes[outer_scope.toIndex()].parent and before.origin_scope == before.scope_id;
         if (!outer_declaration and (!below(scopes, before.scope_id, witness.closure_scope) or !below(scopes, before.origin_scope, witness.closure_scope))) return false;
         const declaration = witness.declaration;
         if (declaration.symbol_id != witness.symbol_id or declaration.scope_id != before.scope_id or !declaration.node_index.isNone() or
             !std.meta.eql(declaration.flags, @as(symbols.ReferenceFlags, .{ .declare = true }))) return false;
         if (witness.declaration_node) |node| {
             if (declaration.declaration_node_index.isNone() or @backingInt(declaration.declaration_node_index) >= symbol_ids.len or
-                node.tag != .binding_identifier or !std.meta.eql(node.span, before.name) or reachable.isSet(@backingInt(declaration.declaration_node_index))) return false;
+                (node.tag != .binding_identifier and node.tag != .assignment_target_identifier) or !std.meta.eql(node.span, before.name) or reachable.isSet(@backingInt(declaration.declaration_node_index))) return false;
             const raw = @backingInt(declaration.declaration_node_index);
             if (declaration_anchors.isSet(raw)) return false;
             declaration_anchors.set(raw);

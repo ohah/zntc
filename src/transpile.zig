@@ -5653,7 +5653,7 @@ fn transpileConfigured(
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction,
         };
-        journal.retireDeadDeclarationAnchors(&editor, live) catch |err| switch (err) {
+        journal.retireDeadDeclarationAnchors(&editor, live, &candidate_class_self) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction,
         };

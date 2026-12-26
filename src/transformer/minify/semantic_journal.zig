@@ -620,7 +620,7 @@ pub const SemanticJournal = struct {
         defer self.freeApplicationReceipt(receipt);
         try self.retireDiscardedGeneratedBranches(editor, root, receipt);
         try self.retireInlinedBindings(editor, root, receipt);
-        try self.retireDeadDeclarationAnchors(editor, &program.reachable);
+        try self.retireDeadDeclarationAnchors(editor, &program.reachable, class_self);
     }
 
     /// Phase 1 leaves every declaration row intact. A source-owned function
@@ -774,9 +774,10 @@ pub const SemanticJournal = struct {
         _ = try editor.retireInlinedLocalBindings(receipt.inlined_bindings, root, receipt);
     }
 
-    pub fn retireDeadDeclarationAnchors(self: *const SemanticJournal, editor: *SemanticEditor, reachable: *const ast_walk.NodeMap(void)) !void {
+    /// `class_self` forgets the classes that are gone.
+    pub fn retireDeadDeclarationAnchors(self: *const SemanticJournal, editor: *SemanticEditor, reachable: *const ast_walk.NodeMap(void), class_self: ?*std.AutoHashMapUnmanaged(u32, u32)) !void {
         if (editor.ast != self.domain) return error.InvalidReferenceIdentity;
-        try editor.removeUnreachableDeclarations(reachable);
+        try editor.removeUnreachableDeclarations(reachable, class_self);
     }
 
     pub fn freeApplicationReceipt(self: *const SemanticJournal, receipt: RetirementReceipt.ApplicationReceipt) void {

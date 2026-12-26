@@ -75,6 +75,63 @@ fn sameInlineBindingEvent(a: @import("inlined_binding_retirement.zig").Event, b:
 
 /// 기존 analyzer 결과를 복사해 가변 상태로 보관한다. 원본 slice는 변경하지 않는다.
 /// allocator는 모듈 arena여야 한다. 생성한 이름은 최종 출력까지 살아 있어야 한다.
+fn isLiteral(node: ast_mod.Node) bool {
+    return switch (node.tag) {
+        .numeric_literal, .string_literal, .boolean_literal, .null_literal, .bigint_literal => true,
+        else => false,
+    };
+}
+
+/// A reference that is gone, wherever it stood.
+const RemovedRead = struct {
+    node: NodeIndex,
+    symbol: SymbolId,
+    flags: ReferenceFlags,
+
+    fn of(row: Reference) RemovedRead {
+        return .{ .node = row.node_index, .symbol = row.symbol_id, .flags = row.flags };
+    }
+};
+
+/// Arrow functions that lost their scope, and the scope that has their names since.
+const ElidedScopes = struct {
+    const Step = struct { parent: ScopeId, order: usize };
+    steps: std.AutoHashMapUnmanaged(ScopeId, Step) = .empty,
+
+    /// One step outwards. `order` keeps to the order in which the scopes went.
+    fn leave(self: *const ElidedScopes, scope: *ScopeId, order: *usize) bool {
+        const step = self.steps.get(scope.*) orelse return false;
+        if (step.order < order.*) return false;
+        scope.* = step.parent;
+        order.* = step.order + 1;
+        return true;
+    }
+};
+
+/// Whether the node itself stands for a symbol.
+fn isName(node: ast_mod.Node) bool {
+    return switch (node.tag) {
+        .identifier_reference, .binding_identifier, .assignment_target_identifier => true,
+        else => false,
+    };
+}
+
+/// Whether a function among `nodes` has these parameters and this span.
+fn functionWithParameters(ast: *const Ast, nodes: []const u32, parameters: u32, span: Span) bool {
+    for (nodes) |raw| {
+        const node = ast.nodes.items[raw];
+        if (node.tag != .function_expression and node.tag != .function_declaration) continue;
+        if (node.span.start == span.start and node.span.end == span.end and ast.hasExtra(node.data.extra, ast_mod.FunctionExtra.params) and
+            @backingInt(ast.readExtraNode(node.data.extra, ast_mod.FunctionExtra.params)) == parameters) return true;
+    }
+    return false;
+}
+
+/// The parameters of an arrow function are read as an expression first.
+fn isBindingNode(node: ast_mod.Node) bool {
+    return node.tag == .binding_identifier or node.tag == .assignment_target_identifier;
+}
+
 pub const SemanticEditor = struct {
     allocator: std.mem.Allocator,
     ast: *Ast,
@@ -1968,12 +2025,19 @@ pub const SemanticEditor = struct {
     }
 
     /// `removeDeclarationAtNode` for every declaration that the program no longer contains, with
-    /// one pass over the references instead of two for each of them.
-    pub fn removeUnreachableDeclarations(self: *SemanticEditor, reachable: *const @import("../parser/ast_walk.zig").NodeMap(void)) Error!void {
+    /// one pass over the references instead of two for each of them. The name that a class has inside
+    /// of itself has no node, it goes with the class.
+    pub fn removeUnreachableDeclarations(self: *SemanticEditor, reachable: *const @import("../parser/ast_walk.zig").NodeMap(void), class_self: ?*std.AutoHashMapUnmanaged(u32, u32)) Error!void {
         var gone: @import("../parser/ast_walk.zig").NodeMap(SymbolId) = .empty;
         defer gone.deinit(self.allocator);
+        var gone_classes: std.AutoHashMapUnmanaged(SymbolId, void) = .empty;
+        defer gone_classes.deinit(self.allocator);
         for (self.references.items) |row| {
-            if (!row.flags.declare or row.declaration_node_index.isNone()) continue;
+            if (!row.flags.declare) continue;
+            if (row.declaration_node_index.isNone()) {
+                if (self.isClassSelfName(row.symbol_id)) try gone_classes.put(self.allocator, row.symbol_id, {});
+                continue;
+            }
             const raw = @backingInt(row.declaration_node_index);
             if (reachable.contains(raw)) continue;
             if (!self.validSymbol(row.symbol_id)) return error.InvalidSymbol;
@@ -1984,10 +2048,26 @@ pub const SemanticEditor = struct {
             if (entry.found_existing) return if (entry.value_ptr.* == row.symbol_id) error.DuplicateBinding else error.InvalidSymbol;
             entry.value_ptr.* = row.symbol_id;
         }
-        if (gone.count() == 0) return;
+        if (gone_classes.count() != 0) {
+            var class_scopes = try std.DynamicBitSet.initEmpty(self.allocator, self.scopes.items.len);
+            defer class_scopes.deinit();
+            var owners = self.scope_owner_map.iterator();
+            while (owners.next()) |entry| if (reachable.contains(entry.key_ptr.*) and entry.value_ptr.* < self.scopes.items.len) class_scopes.set(entry.value_ptr.*);
+            var kept = gone_classes.count();
+            for (self.references.items) |row| {
+                if (kept == 0) break;
+                if (row.flags.declare and row.declaration_node_index.isNone() and gone_classes.contains(row.symbol_id) and
+                    class_scopes.isSet(self.symbols.items[@backingInt(row.symbol_id)].scope_id.toIndex()))
+                {
+                    _ = gone_classes.remove(row.symbol_id);
+                    kept -= 1;
+                }
+            }
+        }
+        if (gone.count() == 0 and gone_classes.count() == 0) return;
         var write: usize = 0;
         for (self.references.items) |row| {
-            if (row.flags.declare and gone.contains(@backingInt(row.declaration_node_index))) {
+            if (row.flags.declare and if (row.declaration_node_index.isNone()) gone_classes.contains(row.symbol_id) else gone.contains(@backingInt(row.declaration_node_index))) {
                 self.removeCounts(row.symbol_id, row.flags);
                 continue;
             }
@@ -1998,6 +2078,28 @@ pub const SemanticEditor = struct {
         self.reference_index.clearRetainingCapacity();
         self.reference_index_built = false;
         self.declaration_rows.clear();
+        if (class_self) |map| try self.forgetClasses(reachable, map);
+    }
+
+    /// Takes the classes out of `map` that are gone together with their name.
+    fn forgetClasses(self: *const SemanticEditor, reachable: *const @import("../parser/ast_walk.zig").NodeMap(void), map: *std.AutoHashMapUnmanaged(u32, u32)) Error!void {
+        var owners: std.AutoHashMapUnmanaged(SymbolId, u32) = .empty;
+        defer owners.deinit(self.allocator);
+        var entries = map.iterator();
+        while (entries.next()) |entry| if (!reachable.contains(entry.key_ptr.*)) try owners.put(self.allocator, @fromBackingInt(entry.value_ptr.*), entry.key_ptr.*);
+        if (owners.count() == 0) return;
+        // A lowered class is another node, and its name is still declared.
+        for (self.references.items) |row| if (row.flags.declare) {
+            _ = owners.remove(row.symbol_id);
+        };
+        var gone = owners.valueIterator();
+        while (gone.next()) |owner| _ = map.remove(owner.*);
+    }
+
+    fn isClassSelfName(self: *const SemanticEditor, id: SymbolId) bool {
+        if (!self.validSymbol(id)) return false;
+        const symbol = self.symbols.items[@backingInt(id)];
+        return symbol.kind == .class_decl and self.validScope(symbol.scope_id) and self.scopes.items[symbol.scope_id.toIndex()].kind == .class_body;
     }
 
     pub fn removeDeclarationAtNode(self: *SemanticEditor, binding: NodeIndex, expected: SymbolId) Error!usize {
@@ -2094,6 +2196,9 @@ pub const SemanticEditor = struct {
 
     pub fn retireSelectedSourceOwnedFunctions(self: *SemanticEditor, source: *const SourceOwnedFunction, selected_owners: []const NodeIndex, receipt: @import("function_retirement_receipt.zig").ApplicationReceipt) Error!bool {
         if (selected_owners.len == 0 or source.domain != self.ast or receipt.domain != source.domain) return false;
+        // Folding adds nodes of its own, which name nothing.
+        if (self.symbol_ids.items.len < self.ast.nodes.items.len)
+            try self.symbol_ids.appendNTimes(self.allocator, null, self.ast.nodes.items.len - self.symbol_ids.items.len);
         var selected: std.ArrayList(KnownUnreachableFunction) = .empty;
         var union_nodes: std.ArrayList(u32) = .empty;
         var membership = try std.DynamicBitSet.initEmpty(self.allocator, source.source.nodes.items.len);
@@ -2135,9 +2240,27 @@ pub const SemanticEditor = struct {
             if (raw >= lineage.capacity() or live.isSet(raw)) return false;
             lineage.set(raw);
         }
-        const payloads = try self.allocator.dupe(ast_mod.Node, plan.source.nodes.items);
+        const payloads = try self.allocator.alloc(ast_mod.Node, self.ast.nodes.items.len);
+        if (plan.source.nodes.items.len > payloads.len) return false;
+        @memcpy(payloads[0..plan.source.nodes.items.len], plan.source.nodes.items);
+        // Nodes that a fold has added. The first copy tells what they were.
+        var added = try std.DynamicBitSet.initEmpty(self.allocator, payloads.len);
+        added.setRangeValue(.{ .start = plan.source.nodes.items.len, .end = payloads.len }, true);
         var copied_references: std.AutoHashMapUnmanaged(u32, Reference) = .empty;
         var copied_owners = try plan.graph.scope_owner_map.clone(self.allocator);
+        // A module has tens of thousands of references, so nothing below looks through all of them for each.
+        var removals: std.AutoHashMapUnmanaged(Reference, u32) = .empty;
+        var removed_reads: std.AutoHashMapUnmanaged(RemovedRead, void) = .empty;
+        for (receipt.reference_changes) |change| if (change.after == null) if (change.before) |before| {
+            (try removals.getOrPutValue(self.allocator, before, 0)).value_ptr.* += 1;
+            try removed_reads.put(self.allocator, .of(before), {});
+        };
+        var elided: ElidedScopes = .{};
+        for (receipt.owner_changes, 0..) |change, order| if (change.effect == .empty_arrow_elide) {
+            const entry = try elided.steps.getOrPut(self.allocator, change.scope);
+            if (entry.found_existing) return false;
+            entry.value_ptr.* = .{ .parent = change.parent orelse return false, .order = order };
+        };
         for (plan.graph.references.items) |row| {
             if (row.flags.declare or row.node_index.isNone()) continue;
             const entry = try copied_references.getOrPut(self.allocator, @backingInt(row.node_index));
@@ -2159,11 +2282,7 @@ pub const SemanticEditor = struct {
                 .numeric_literal, .string_literal, .boolean_literal, .null_literal, .bigint_literal => {},
                 else => return false,
             }
-            var removal_count: usize = 0;
-            for (receipt.reference_changes) |change| {
-                if (change.after == null and std.meta.eql(change.before, @as(?Reference, materialized.before_reference))) removal_count += 1;
-            }
-            if (removal_count != 1) return false;
+            if (removals.get(materialized.before_reference) != 1) return false;
             payloads[raw] = materialized.after_node;
             _ = copied_references.remove(raw);
         }
@@ -2173,6 +2292,16 @@ pub const SemanticEditor = struct {
             const to = @backingInt(copy.target);
             if (from >= lineage.capacity() or to >= lineage.capacity() or from >= payloads.len or to >= payloads.len or
                 copy.source_reachable != live.isSet(from) or copy.target_reachable != live.isSet(to)) return false;
+            // A constant that took the place of its name, whose read is gone.
+            if (isName(payloads[from]) and isLiteral(copy.source_node)) if (copied_references.get(from)) |row| if (removed_reads.contains(.of(row))) {
+                payloads[from] = copy.source_node;
+                _ = copied_references.remove(from);
+            };
+            // A fold may have edited either before. References and owners are compared below.
+            for ([_]usize{ from, to }, [_]ast_mod.Node{ copy.source_node, copy.target_node }) |raw, node| if (added.isSet(raw) or (!isName(payloads[raw]) and !isName(node))) {
+                added.unset(raw);
+                payloads[raw] = node;
+            };
             if (!sameRetirementNodePayload(payloads[from], copy.source_node) or !sameRetirementNodePayload(payloads[to], copy.target_node) or
                 copied_owners.get(from) != (if (copy.source_owner) |scope| @as(?u32, @backingInt(scope)) else null)) return false;
             var source_reference = copied_references.get(from);
@@ -2180,10 +2309,8 @@ pub const SemanticEditor = struct {
                 // Empty-arrow scope elision is a separate exact producer. It
                 // may already have updated the journal's source row.
                 if (copy.source_reference) |actual| {
-                    for (receipt.owner_changes) |change| {
-                        if (change.effect == .empty_arrow_elide and row.scope_id == change.scope and actual.scope_id != row.scope_id)
-                            row.scope_id = change.parent orelse return false;
-                    }
+                    var order: usize = 0;
+                    while (actual.scope_id != row.scope_id and elided.leave(&row.scope_id, &order)) {}
                 }
             }
             if (!std.meta.eql(source_reference, copy.source_reference)) return false;
@@ -2208,7 +2335,10 @@ pub const SemanticEditor = struct {
         }
         for (receipt.copies) |copy| {
             const raw = @backingInt(copy.target);
-            if (!sameRetirementNodePayload(payloads[raw], self.ast.getNode(copy.target))) return false;
+            const now = self.ast.getNode(copy.target);
+            if (!isName(payloads[raw]) and !isName(now)) continue;
+            if (isLiteral(now)) if (copied_references.get(raw)) |row| if (removed_reads.contains(.of(row))) continue;
+            if (!sameRetirementNodePayload(payloads[raw], now)) return false;
         }
         // The receipt cannot authorize an arbitrary new SID, access mode, or
         // lexical use scope merely because its after row matches the editor.
@@ -2222,9 +2352,8 @@ pub const SemanticEditor = struct {
             if (row.node_index.isNone()) return false;
             const raw = @backingInt(row.node_index);
             var original = copied_references.get(raw) orelse return false;
-            for (receipt.owner_changes) |change| {
-                if (change.effect == .empty_arrow_elide and original.scope_id == change.scope) original.scope_id = change.parent orelse return false;
-            }
+            var order: usize = 0;
+            while (elided.leave(&original.scope_id, &order)) {}
             if (row.symbol_id != original.symbol_id or row.scope_id != original.scope_id or !std.meta.eql(row.flags, original.flags) or
                 raw >= positions.len or positions[raw] == null or row.stmt_idx != positions[raw].?.stmt_idx or row.scope_stmt_idx != positions[raw].?.scope_stmt_idx) return false;
         }
@@ -2236,16 +2365,23 @@ pub const SemanticEditor = struct {
         expected.node_scope_provenance = try plan.graph.node_scope_provenance.clone(self.allocator);
         try expected.symbol_ids.resize(self.allocator, self.symbol_ids.items.len);
         @memset(expected.symbol_ids.items[plan.graph.symbol_ids.items.len..], null);
+        var expected_rows: std.AutoHashMapUnmanaged(Reference, u32) = .empty;
+        try expected_rows.ensureTotalCapacity(self.allocator, @intCast(plan.graph.references.items.len));
+        for (plan.graph.references.items) |row| (try expected_rows.getOrPutValue(self.allocator, row, 0)).value_ptr.* += 1;
+        var expected_count = plan.graph.references.items.len;
+        // What the retired source reads or writes.
+        var retired_names = try std.DynamicBitSet.initEmpty(self.allocator, self.symbols.items.len);
+        for (plan.graph.references.items) |row| {
+            if (row.node_index.isNone() or @backingInt(row.node_index) >= lineage.capacity() or !lineage.isSet(@backingInt(row.node_index))) continue;
+            if (@backingInt(row.symbol_id) < retired_names.capacity()) retired_names.set(@backingInt(row.symbol_id));
+        }
         for (receipt.reference_changes) |change| {
             if (change.before == null and change.after == null) return false;
             if (change.before) |before| {
                 if (before.flags.declare) return false;
-                var found: ?usize = null;
-                for (expected.references.items, 0..) |row, i| if (std.meta.eql(row, before)) {
-                    if (found != null) return false;
-                    found = i;
-                };
-                _ = expected.references.orderedRemove(found orelse return false);
+                const row = expected_rows.fetchRemove(before) orelse return false;
+                if (row.value != 1) return false;
+                expected_count -= 1;
                 expected.removeCounts(before.symbol_id, before.flags);
                 if (before.node_index.isNone() or @backingInt(before.node_index) >= expected.symbol_ids.items.len or
                     expected.symbol_ids.items[@backingInt(before.node_index)] != @as(?u32, @backingInt(before.symbol_id))) return false;
@@ -2258,25 +2394,20 @@ pub const SemanticEditor = struct {
                     self.symbol_ids.items[@backingInt(after.node_index)] != @as(?u32, @backingInt(after.symbol_id))) return false;
                 // A copied live read from the retired source must have a
                 // recorded copy lineage, never merely the same spelling/SID.
-                for (plan.graph.references.items) |original| {
-                    if (!original.node_index.isNone() and @backingInt(original.node_index) < lineage.capacity() and
-                        lineage.isSet(@backingInt(original.node_index)) and original.symbol_id == after.symbol_id and
-                        (change.before == null or change.before.?.node_index != after.node_index)) return false;
-                }
-                try expected.references.append(self.allocator, after);
+                if (retired_names.isSet(@backingInt(after.symbol_id)) and
+                    (change.before == null or change.before.?.node_index != after.node_index)) return false;
+                (try expected_rows.getOrPutValue(self.allocator, after, 0)).value_ptr.* += 1;
+                expected_count += 1;
                 expected.addCounts(after.symbol_id, after.flags);
                 const previous = expected.symbol_ids.items[@backingInt(after.node_index)];
                 if (previous != null and previous != @as(?u32, @backingInt(after.symbol_id))) return false;
                 expected.symbol_ids.items[@backingInt(after.node_index)] = @backingInt(after.symbol_id);
             }
         }
-        if (expected.references.items.len != self.references.items.len) return false;
-        for (expected.references.items) |row| {
-            var count: usize = 0;
-            for (self.references.items) |actual| if (std.meta.eql(row, actual)) {
-                count += 1;
-            };
-            if (count != 1) return false;
+        if (expected_count != self.references.items.len) return false;
+        for (self.references.items) |actual| {
+            const row = expected_rows.fetchRemove(actual) orelse return false;
+            if (row.value != 1) return false;
         }
         for (expected.symbols.items, self.symbols.items) |before, actual| if (!std.meta.eql(before, actual)) return false;
         if (!std.mem.eql(?u32, expected.symbol_ids.items, self.symbol_ids.items)) return false;
@@ -2402,7 +2533,15 @@ pub const SemanticEditor = struct {
                 source_name_symbol = @fromBackingInt(self.symbol_ids.items[raw] orelse return false);
             }
         }
-        var closure_scope = function_scope;
+        // Parameters with expressions have a scope of their own around that of the body.
+        var outer_scope = function_scope;
+        if (self.scope_owner_map.get(@backingInt(params))) |raw| {
+            const scope: ScopeId = @fromBackingInt(raw);
+            if (!self.validScope(scope) or self.scopes.items[function_scope].parent != scope or self.scopes.items[raw].kind != .function or
+                self.scopes.items[raw].parent.isNone()) return false;
+            outer_scope = raw;
+        }
+        var closure_scope = outer_scope;
         if (node.tag == .function_expression and source_ast.hasExtra(node.data.extra, ast_mod.FunctionExtra.name)) {
             const name = source_ast.readExtraNode(node.data.extra, ast_mod.FunctionExtra.name);
             if (!name.isNone()) {
@@ -2411,8 +2550,8 @@ pub const SemanticEditor = struct {
                 const sid = self.symbol_ids.items[raw] orelse return false;
                 if (sid >= self.symbols.items.len) return false;
                 const symbol = self.symbols.items[sid];
-                const frame = self.scopes.items[function_scope].parent;
-                if (!self.validScope(frame) or frame.toIndex() == function_scope or symbol.scope_id != frame or symbol.origin_scope != frame or
+                const frame = self.scopes.items[outer_scope].parent;
+                if (!self.validScope(frame) or frame.toIndex() == outer_scope or symbol.scope_id != frame or symbol.origin_scope != frame or
                     self.scopes.items[frame.toIndex()].kind != .block or self.scopes.items[frame.toIndex()].parent.isNone() or
                     !self.validScope(self.scopes.items[frame.toIndex()].parent) or self.scopes.items[frame.toIndex()].symbol_count != 1 or
                     self.scope_maps.items[frame.toIndex()].count() != 1 or !std.meta.eql(symbol.name, source_ast.nodes.items[raw].span) or
@@ -2506,11 +2645,13 @@ pub const SemanticEditor = struct {
                             const actual = source_ast.nodes.items[entry.key_ptr.*];
                             if ((actual.tag == .function_expression or actual.tag == .function_declaration) and
                                 actual.span.start == symbol.declaration_span.start and actual.span.end == symbol.declaration_span.end) found_owner = true;
+                            // With a scope of their own, the parameters own `arguments`.
+                            if (actual.tag == .formal_parameters and functionWithParameters(source_ast, subtree, entry.key_ptr.*, symbol.declaration_span)) found_owner = true;
                         }
                         if (!found_owner) return false;
                     } else {
                         const raw = @backingInt(reference.declaration_node_index);
-                        if (raw >= removed.capacity() or !removed.isSet(raw) or source_ast.nodes.items[raw].tag != .binding_identifier or
+                        if (raw >= removed.capacity() or !removed.isSet(raw) or !isBindingNode(source_ast.nodes.items[raw]) or
                             self.symbol_ids.items[raw] != @as(?u32, @intCast(id))) return false;
                     }
                     declarations += 1;
@@ -2528,7 +2669,7 @@ pub const SemanticEditor = struct {
             if (!scopes.isSet(symbol.scope_id.toIndex())) {
                 if (node.tag != .function_declaration or !source_ast.hasExtra(node.data.extra, ast_mod.FunctionExtra.name)) return false;
                 const binding = source_ast.readExtraNode(node.data.extra, ast_mod.FunctionExtra.name);
-                if (binding.isNone() or self.symbol_ids.items[@backingInt(binding)] != @as(?u32, @intCast(id)) or symbol.scope_id != self.scopes.items[function_scope].parent) return false;
+                if (binding.isNone() or self.symbol_ids.items[@backingInt(binding)] != @as(?u32, @intCast(id)) or symbol.scope_id != self.scopes.items[outer_scope].parent) return false;
             } else if (!scopes.isSet(symbol.origin_scope.toIndex())) return false;
             const declaration = declaration_witness orelse return false;
             try next_retirements.put(self.allocator, @intCast(id), .{
@@ -5980,7 +6121,7 @@ test "removeUnreachableDeclarations does what removeDeclarationAtNode does for e
     }
     var reachable: NodeSet = .empty;
     for ([_]usize{ 0, 3 }) |i| try reachable.put(a, @backingInt(bindings[i]), {});
-    try editors[0].removeUnreachableDeclarations(&reachable);
+    try editors[0].removeUnreachableDeclarations(&reachable, null);
     for ([_]usize{ 4, 2, 1 }) |i| {
         const id: SymbolId = @fromBackingInt(editors[1].symbol_ids.items[@backingInt(bindings[i])].?);
         _ = try editors[1].removeDeclarationAtNode(bindings[i], id);
@@ -5993,6 +6134,6 @@ test "removeUnreachableDeclarations does what removeDeclarationAtNode does for e
     var twice = try SemanticEditor.init(a, &ast, editors[1].symbols.items, editors[1].scopes.items, editors[1].scope_maps.items, editors[1].scope_owner_map, editors[1].references.items, editors[1].symbol_ids.items, .empty);
     try twice.references.append(a, twice.references.items[0]);
     var nothing: NodeSet = .empty;
-    try std.testing.expectError(error.DuplicateBinding, twice.removeUnreachableDeclarations(&nothing));
+    try std.testing.expectError(error.DuplicateBinding, twice.removeUnreachableDeclarations(&nothing, null));
     try std.testing.expectEqual(@as(usize, 3), twice.references.items.len);
 }

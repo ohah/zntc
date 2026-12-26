@@ -1569,10 +1569,14 @@ test "dead store: array destructuring — 유지" {
     );
 }
 
-test "dead store: declarator 2개 — 유지 (부분 제거는 PR 범위 밖)" {
+test "dead store: declarator 여러 개 — 죽은 것만 제거" {
     try expectMinifyDead(
         "let x = 1, y = 2;",
-        "function run() {\n\tlet x = 1,y = 2;\n}\nrun();",
+        "function run() {\n\t;\n}\nrun();",
+    );
+    try expectMinifyDead(
+        "let x = 1, y = run, z; return y(y);",
+        "function run() {\n\tlet y = run;\n\treturn y(y);\n}\nrun();",
     );
 }
 

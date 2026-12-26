@@ -431,6 +431,7 @@ fn runOnce(
             .conditional_expression => foldConditional(ast, ctx, i, node, &changed),
             .if_statement => foldIf(ast, ctx, i, node, &hoisted, &changed),
             .while_statement => foldWhile(ast, ctx, i, node, &hoisted, &changed),
+            .block_statement, .function_body, .switch_case => @import("minify/unreachable_statements.zig").drop(ast, ctx, i, &hoisted, &changed),
             .sequence_expression => {
                 // bitset alloc 실패 시 보수적으로 모든 sequence 를 protected 로 — `(0,eval)()` 같은
                 // callee 자리 sequence 를 잘못 unwrap 해서 indirect→direct eval 로 의미 바꾸느니
@@ -558,7 +559,7 @@ fn markReachableNodes(ast: *const Ast, root: NodeIndex, live: *std.DynamicBitSet
 // ================================================================
 //
 // 제거 조건 (모두 만족):
-//   - `var` / `let` / `const` 의 **단일** `binding_identifier` declarator
+//   - `var` / `let` / `const` 의 `binding_identifier` declarator (여러 개면 죽은 것만 뺀다)
 //   - symbol 의 `scope_id != 0` (함수/블록 local 만) — top-level 은 tree-shaker 영역
 //   - `reference_count == 0` and `write_count == 0`
 //   - `is_exported` / `is_default_export` 둘 다 false
@@ -568,7 +569,6 @@ fn markReachableNodes(ast: *const Ast, root: NodeIndex, live: *std.DynamicBitSet
 //   - top-level (module scope) 선언     — tree-shaker 가 커버, 중복 제거는 fixture 회귀
 //   - `using` / `await using`           — `[Symbol.dispose]` 호출이 side-effect
 //   - destructuring / non-identifier    — pattern 은 간접 getter 호출 가능
-//   - declarator 2개 이상               — 부분 제거는 PR 범위 밖 (복잡도)
 //   - synthetic no-init temp 선언       — transformer 가 나중에 만든 assignment ref 는
 //                                        원본 semantic refcount 와 어긋날 수 있음
 //   - init 이 불순                      — "강등" (→ expression_statement) 은 PR1.5
@@ -618,7 +618,7 @@ fn removeDeadStores(ast: *Ast, ctx: MinifyCtx, skip_for_binding: ?*const std.Dyn
         if (node.tag != .variable_declaration) continue;
         if (i < skip.capacity() and skip.isSet(i)) continue;
         if (!isLiveMinifyNode(live_nodes, @intCast(i))) continue;
-        tryRemoveDeadDecl(ast, ctx, @intCast(i), node, changed, &shorthand_ref_syms, &catch_names);
+        removeDeadDeclarators(ast, ctx, @intCast(i), node, changed, &shorthand_ref_syms, &catch_names, scratch) catch return;
     }
 }
 
@@ -657,7 +657,7 @@ fn markForLoopBindings(ast: *const Ast, skip: *std.DynamicBitSet) void {
     }
 }
 
-fn tryRemoveDeadDecl(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, changed: *bool, shorthand_ref_syms: *const std.DynamicBitSet, catch_names: *const std.StringHashMapUnmanaged(void)) void {
+fn removeDeadDeclarators(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, changed: *bool, shorthand_ref_syms: *const std.DynamicBitSet, catch_names: *const std.StringHashMapUnmanaged(void), scratch: std.mem.Allocator) std.mem.Allocator.Error!void {
     const kind = ast.variableDeclarationKind(node);
     // `using` / `await using`: Symbol.dispose 호출 side-effect → 보존
     if (kind.isUsing()) return;
@@ -666,37 +666,63 @@ fn tryRemoveDeadDecl(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, chang
     if (extra + 2 >= ast.extra_data.items.len) return;
     const list_start = ast.extra_data.items[extra + 1];
     const list_len = ast.extra_data.items[extra + 2];
-    // 단일 declarator 만 처리 (부분 제거는 PR 범위 밖)
-    if (list_len != 1) return;
-    if (list_start >= ast.extra_data.items.len) return;
+    if (list_start > ast.extra_data.items.len or list_len > ast.extra_data.items.len - list_start) return;
 
-    const decl_raw = ast.extra_data.items[list_start];
-    if (decl_raw >= ast.nodes.items.len) return;
+    var kept: std.ArrayList(NodeIndex) = .empty;
+    defer kept.deinit(scratch);
+    // 목록을 다 만들 수 있을 때만 참조 수를 줄인다.
+    if (list_len > 1) try kept.ensureTotalCapacity(scratch, list_len);
+    try ast.extra_data.ensureUnusedCapacity(ast.allocator, list_len);
+    for (0..list_len) |at| {
+        const declarator = ast.extra_data.items[list_start + at];
+        if (removeDeadDeclarator(ast, ctx, node, kind, declarator, shorthand_ref_syms, catch_names)) continue;
+        if (list_len == 1) return;
+        kept.appendAssumeCapacity(@fromBackingInt(declarator));
+    }
+    if (kept.items.len == list_len) return;
+    if (kept.items.len != 0) {
+        const shorter = try ast.addNodeList(kept.items);
+        ast.extra_data.items[extra + 1] = shorter.start;
+        ast.extra_data.items[extra + 2] = shorter.len;
+        changed.* = true;
+        return;
+    }
+    // variable_declaration 전체를 empty_statement 로 교체
+    replaceNode(ast, node_idx, .{
+        .tag = .empty_statement,
+        .span = node.span,
+        .data = .{ .none = 0 },
+    }, changed);
+}
+
+/// 죽은 declarator 면 초기값의 참조를 세지 않게 하고 true. 목록에서 빼는 일은 호출자가 한다.
+fn removeDeadDeclarator(ast: *Ast, ctx: MinifyCtx, node: Node, kind: ast_mod.VariableDeclarationKind, decl_raw: u32, shorthand_ref_syms: *const std.DynamicBitSet, catch_names: *const std.StringHashMapUnmanaged(void)) bool {
+    if (decl_raw >= ast.nodes.items.len) return false;
     const decl = ast.nodes.items[decl_raw];
-    if (decl.tag != .variable_declarator) return;
+    if (decl.tag != .variable_declarator) return false;
 
     // variable_declarator: extra = [name, type_ann, init]
     const de = decl.data.extra;
-    if (de + 2 >= ast.extra_data.items.len) return;
+    if (de + 2 >= ast.extra_data.items.len) return false;
     const name_raw = ast.extra_data.items[de];
     const init_raw = ast.extra_data.items[de + 2];
 
-    if (name_raw >= ast.nodes.items.len) return;
+    if (name_raw >= ast.nodes.items.len) return false;
     const name_node = ast.nodes.items[name_raw];
     // 단일 binding_identifier 만 — destructuring/array/object pattern 제외
-    if (name_node.tag != .binding_identifier) return;
+    if (name_node.tag != .binding_identifier) return false;
 
     const init_idx: NodeIndex = @fromBackingInt(@intCast(init_raw));
     // Transformer-generated temp declarations (`var _a;`) use interned string-table
     // spans and are paired with assignment reads that may be introduced after the
     // original semantic pass. Dropping the declaration can turn valid downlevel
     // output into `_a = ...` ReferenceError in strict-mode wrappers.
-    if (init_idx.isNone() and (name_node.data.string_ref.start & Ast.STRING_TABLE_BIT) != 0) return;
+    if (init_idx.isNone() and (name_node.data.string_ref.start & Ast.STRING_TABLE_BIT) != 0) return false;
 
     // symbol_ids[name_node_idx] → symbol index
-    if (name_raw >= ctx.symbol_ids.len) return;
-    const sym_id = ctx.symbol_ids[name_raw] orelse return;
-    if (sym_id >= ctx.symbols.len) return;
+    if (name_raw >= ctx.symbol_ids.len) return false;
+    const sym_id = ctx.symbol_ids[name_raw] orelse return false;
+    if (sym_id >= ctx.symbols.len) return false;
     const sym = ctx.symbols[sym_id];
 
     // top-level (module scope=0) 의 dead store 는 기본 보수 보호.
@@ -713,29 +739,29 @@ fn tryRemoveDeadDecl(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, chang
         if (ctx.dead_toplevel_audit) |audit| {
             tryAuditDeadToplevel(audit, ast, ctx, sym_id, sym, node, init_idx);
         }
-        return;
+        return false;
     }
 
     // eval / with 스코프 안의 선언은 동적 lookup 대상이 될 수 있다. mangler 와 동일 보호
     // (Scope.blocksMangling — subtree_has_direct_eval / subtree_has_with).
-    if (scope_idx < ctx.scopes.len and ctx.scopes[scope_idx].blocksMangling()) return;
+    if (scope_idx < ctx.scopes.len and ctx.scopes[scope_idx].blocksMangling()) return false;
 
     // exported binding 보호 — transpile 단독 경로는 tree-shaker 가 없어 직접 지키는 외엔 없다
-    if (sym.isExported()) return;
+    if (sym.isExported()) return false;
 
     // reference 가 있거나 다른 곳에서 쓰이면 dead 아님.
     // ref_deltas 가 이번 emit 에서 감산된 양을 반영.
-    if (ctx.effectiveRefCount(sym_id) != 0 or sym.write_count != 0) return;
+    if (ctx.effectiveRefCount(sym_id) != 0 or sym.write_count != 0) return false;
 
-    if (blocksFunctionHoisting(ast, ctx, sym)) return;
+    if (blocksFunctionHoisting(ast, ctx, sym)) return false;
 
     // `function f(x) { var x = 2; return arguments[0] }`: 매개변수를 다시 선언한 초기값은
     // `arguments` 로 읽힌다.
-    if (sym.kind == .parameter and !init_idx.isNone()) return;
+    if (sym.kind == .parameter and !init_idx.isNone()) return false;
     // `catch (e) { var e = 2; f(e) }`: 선언은 함수에 속하지만 초기값은 `catch` 의 `e` 에 쓴다.
     if (kind == .@"var" and !init_idx.isNone() and catch_names.count() != 0) {
         const name = declaredName(ast, &sym);
-        if (catch_names.contains(name) or std.mem.indexOfScalar(u8, name, '\\') != null) return;
+        if (catch_names.contains(name) or std.mem.indexOfScalar(u8, name, '\\') != null) return false;
     }
 
     // shorthand object property `{ x }` 의 key(=value) 위치 identifier_reference 는
@@ -751,23 +777,18 @@ fn tryRemoveDeadDecl(ast: *Ast, ctx: MinifyCtx, node_idx: u32, node: Node, chang
     // 남아있으면 — count 가 0 으로 보여도 — 선언을 보존한다. 이 가드는 반드시
     // decrementRefsInExpr 앞에 둔다 — 뒤에서 bail 하면 보존된 init 의 ref 가 이미
     // 감산돼 동일 drift 를 한 단계 아래에서 재생산한다 (다른 보호 return 과 동일 위치).
-    if (sym_id < shorthand_ref_syms.capacity() and shorthand_ref_syms.isSet(sym_id)) return;
+    if (sym_id < shorthand_ref_syms.capacity() and shorthand_ref_syms.isSet(sym_id)) return false;
 
     // init 이 있으면 purity 검사 — 불순하면 RHS 보존을 위해 (아직) 제거 불가
     if (!init_idx.isNone()) {
         // Discarding an unused initializer must retain exceptions, including
         // reads of lexical bindings before their ordered initialization.
-        if (!purity.isRemovableAtStmtPos(ast, init_idx, ctx.stmtRemovalCtx())) return;
+        if (!purity.isRemovableAtStmtPos(ast, init_idx, ctx.stmtRemovalCtx())) return false;
         // init 내부의 pure identifier_reference 들의 reference_count 를 감산
         decrementRefsInExpr(ast, ctx, init_idx);
     }
 
-    // variable_declaration 전체를 empty_statement 로 교체
-    replaceNode(ast, node_idx, .{
-        .tag = .empty_statement,
-        .span = node.span,
-        .data = .{ .none = 0 },
-    }, changed);
+    return true;
 }
 
 /// sloppy 코드의 블록 함수는 바깥 함수의 `var` 로도 끌어올려진다. 그 사이 블록에 같은 이름의
