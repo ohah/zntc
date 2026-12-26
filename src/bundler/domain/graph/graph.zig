@@ -677,8 +677,8 @@ const IdentityRetainingVisitorMutationState = struct {
     observed_tag: ?ast_mod.Node.Tag = null,
     did_mutate: bool = false,
     observe_programs: bool = false,
-    program_events: [2]struct { source: []const u8, hash: u64, root: ast_mod.NodeIndex, tag: ast_mod.Node.Tag } = undefined,
-    mutation_source: ?[]const u8 = null,
+    program_events: [2]struct { hash: u64, root: ast_mod.NodeIndex, tag: ast_mod.Node.Tag } = undefined,
+    mutation_source: ?u64 = null,
 };
 
 fn identityRetainingVisitorMutationHook(
@@ -692,7 +692,7 @@ fn identityRetainingVisitorMutationHook(
     state.observed_tag = api.transformer.ast.getNode(node_idx).tag;
     if (state.observe_programs) {
         if (state.calls > state.program_events.len) return error.PluginFailed;
-        state.program_events[state.calls - 1] = .{ .source = api.transformer.ast.source, .hash = @import("../../../util/wyhash.zig").hashU64(api.transformer.ast.source), .root = node_idx, .tag = state.observed_tag.? };
+        state.program_events[state.calls - 1] = .{ .hash = @import("../../../util/wyhash.zig").hashU64(api.transformer.ast.source), .root = node_idx, .tag = state.observed_tag.? };
     }
     if (state.did_mutate) return null;
 
@@ -713,7 +713,7 @@ fn identityRetainingVisitorMutationHook(
     const replacement = replacement_span orelse return error.PluginFailed;
     ast.nodes.items[first].span = replacement;
     state.did_mutate = true;
-    state.mutation_source = ast.source;
+    state.mutation_source = @import("../../../util/wyhash.zig").hashU64(ast.source);
     return null;
 }
 
@@ -5651,22 +5651,23 @@ fn expectES5DefaultParameterGraphCacheIdentity(
             var provider_calls: usize = 0;
             for (plugin_state.program_events) |event| {
                 try std.testing.expectEqual(ast_mod.Node.Tag.program, event.tag);
-                const actual = if (event.source.ptr == source_module.ast.?.source.ptr and event.source.len == source_module.ast.?.source.len) blk: {
+                // The text itself has moved since: it goes to the module when its file has been read.
+                const hashU64 = @import("../../../util/wyhash.zig").hashU64;
+                const actual = if (event.hash == hashU64(source_module.ast.?.source)) blk: {
                     source_calls += 1;
                     break :blk source_module;
-                } else if (event.source.ptr == provider.ast.?.source.ptr and event.source.len == provider.ast.?.source.len) blk: {
+                } else if (event.hash == hashU64(provider.ast.?.source)) blk: {
                     provider_calls += 1;
                     break :blk provider;
                 } else return error.UnexpectedDefaultParameterPluginDomain;
-                try std.testing.expectEqualSlices(u8, actual.source, event.source);
-                try std.testing.expectEqual(@import("../../../util/wyhash.zig").hashU64(actual.source), event.hash);
+                try std.testing.expectEqual(hashU64(actual.source), event.hash);
                 try std.testing.expect(@backingInt(event.root) < actual.ast.?.nodes.items.len);
                 try std.testing.expectEqual(ast_mod.Node.Tag.program, actual.ast.?.getNode(event.root).tag);
             }
             try std.testing.expectEqual(@as(usize, 1), source_calls);
             try std.testing.expectEqual(@as(usize, 1), provider_calls);
             const mutation_source = plugin_state.mutation_source orelse return error.MissingSourcePluginMutation;
-            try std.testing.expect(mutation_source.ptr == source_module.ast.?.source.ptr and mutation_source.len == source_module.ast.?.source.len);
+            try std.testing.expectEqual(@import("../../../util/wyhash.zig").hashU64(source_module.ast.?.source), mutation_source);
             try std.testing.expectEqual(ast_mod.Node.Tag.program, plugin_state.observed_tag.?);
             try std.testing.expect(plugin_state.did_mutate);
         }

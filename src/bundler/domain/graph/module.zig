@@ -1159,6 +1159,26 @@ pub const Module = struct {
     /// an authority for graph identity, lifecycle, edges, or output ownership.
     /// Keep this list explicit so adding a Module field cannot silently make a
     /// whole-struct assignment part of a transform transaction again.
+    /// Moves what this module holds out of an arena that is about to go away.
+    pub fn relocate(self: *Module, relocation: anytype) std.mem.Allocator.Error!void {
+        @setEvalBranchQuota(100_000);
+        try relocation.text(&self.source);
+        inline for (@typeInfo(Module).@"struct".field_names) |name| {
+            if (comptime !isOwnedByGraph(name)) try relocation.value(&@field(self, name));
+        }
+    }
+
+    /// The graph owns these, and while a file is read other threads may add to them.
+    fn isOwnedByGraph(comptime name: []const u8) bool {
+        for ([_][]const u8{
+            "dependencies",                   "importers",
+            "dynamic_imports",                "dynamic_importers",
+            "implicitly_loaded_after_one_of", "implicitly_loaded_before",
+            "codegen_output_domain",          "parse_arena",
+        }) |owned| if (std.mem.eql(u8, name, owned)) return true;
+        return false;
+    }
+
     pub fn publishTransformerStateFrom(self: *Module, staged: *const Module) void {
         self.ast = staged.ast;
         self.semantic = staged.semantic;

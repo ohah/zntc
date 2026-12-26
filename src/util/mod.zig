@@ -32,6 +32,7 @@ pub fn chunkSize(total: usize, parallelism: usize) usize {
 }
 
 test {
+    _ = @import("relocation.zig");
     _ = package_path;
     _ = url_path;
 }

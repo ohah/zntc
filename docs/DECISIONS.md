@@ -376,6 +376,7 @@
 - **이유**: 번들러 후 도입 시 변경 범위 3배. `std.heap.ArenaAllocator` 사용하면 `std.mem.Allocator` 인터페이스 동일하므로 기존 코드 변경 최소.
 - **설계(원안)**: Arena = 소유권 경계. 각 모듈(Parser/Transformer/Codegen)은 할당만 수행, 해제는 호출자가 Arena 단위로. Phase별 Arena 분리 (parse arena → transform arena → codegen arena). 번들러에서는 파일별 독립 Arena로 멀티스레드 lock-free 달성.
 - **현행화 (2026-06-15)**: Phase별 Arena 분리는 **폐기**됐다. Scanner 의 comments/line_offsets 를 Codegen 이 마지막에 참조하므로 phase 별로 일찍 해제할 수 없고, RFC_TRANSFORMER_OWN_AST 이후 `parser.ast` 와 `transformer.ast` 가 동일 instance(clone 회피)라 회수할 영역 자체가 없다. 따라서 **파일당 단일 Arena**(`var arena ...; defer arena.deinit();`)로 환원됐다 (`transpile.zig`). "파일별 독립 Arena 로 멀티스레드 lock-free" 는 그대로 유효. CLAUDE.md 의 "성공 경로에서 `arena.deinit()` 명시 호출 금지, `defer arena.deinit()` 하나로 충분" 규칙과 일치.
+- **번들러 보충 (2026-12-26)**: 번들러는 파일 하나를 읽는 동안(파싱·의미 분석·변환) 임시 Arena 를 쓰고, 끝나면 모듈이 가리키는 것만 모듈 Arena 로 옮긴 뒤 임시 Arena 를 통째로 버린다(`parse_module.zig` 의 `keepResult`, `src/util/relocation.zig`). 이유: 모듈 Arena 는 모듈만큼 오래 사는데, 읽는 데 쓴 메모리가 남는 결과의 여러 배였다. 위의 "phase 별로 일찍 해제할 수 없다" 는 그대로다 — 뒤에서 쓰는 comments·line_offsets 도 결과에 들어 있어 함께 옮겨진다. 파일 하나만 다루는 `transpile.zig` 는 계속 단일 Arena 를 쓴다.
 - **단계**: 1) Parser (하루), 2) Semantic Analyzer, 3) Transformer/Codegen, 4) 번들러 파일별 Arena
 
 ### D062: WASM AST API 직렬화

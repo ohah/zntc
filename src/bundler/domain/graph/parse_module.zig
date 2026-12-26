@@ -193,6 +193,27 @@ fn initAnalyzer(self: *const ModuleGraph, parser: *Parser, arena_alloc: std.mem.
     return analyzer;
 }
 
+/// The module keeps what it holds at the end of the step. If there is no memory for a copy, it keeps
+/// everything.
+fn keepResult(module: *module_mod.Module, step: *std.heap.ArenaAllocator) void {
+    const relocation = @import("../../../util/relocation.zig");
+    var move = relocation.Relocation.init(step, module.parse_arena.?.allocator()) catch return relocation.adopt(module.parse_arena.?, step);
+    module.relocate(&move) catch relocation.adopt(module.parse_arena.?, step);
+}
+
+/// The text of such a message can lie in the memory of the step.
+fn addStepDiag(
+    self: *ModuleGraph,
+    module: *const module_mod.Module,
+    code: types.BundlerDiagnostic.ErrorCode,
+    span: Span,
+    step: types.BundlerDiagnostic.Step,
+    message: []const u8,
+) void {
+    self.addOwnedDiag(code, .@"error", module.path, span, step, message, null) catch
+        self.addDiag(code, .@"error", module.path, span, step, "Out of memory while reading this file", null);
+}
+
 pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     const mod_idx = @backingInt(idx);
     if (mod_idx >= self.modules.count()) return;
@@ -278,14 +299,23 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
             return;
         };
     }
-    const arena_alloc = module.parse_arena.?.allocator();
+    // Reading a file takes several times the memory of what the module keeps.
+    const step = module.parse_arena.?.allocator().create(std.heap.ArenaAllocator) catch {
+        module.state = .ready;
+        return;
+    };
+    step.* = .init(self.allocator);
+    defer step.deinit();
+    defer keepResult(module, step);
+    const arena_alloc = step.allocator();
 
     // 파일 시스템에서 읽기 (플러그인이 source를 이미 설정한 경우 건너뜀)
     {
         var read_scope = profile.begin(.graph_discover_pm_setup_read);
         defer read_scope.end();
         if (module.source.len == 0) {
-            module.source = self.readModuleSourceWithMtime(io, module, arena_alloc, 100 * 1024 * 1024, .resolve) orelse return;
+            // All of this stays, so it does not have to move.
+            module.source = self.readModuleSourceWithMtime(io, module, module.parse_arena.?.allocator(), 100 * 1024 * 1024, .resolve) orelse return;
         }
     }
 
@@ -354,7 +384,7 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
         module.line_offsets = parser.scanner.line_offsets.items;
         for (parser.errors.items) |err| {
             const msg = if (err.message.len > 0) err.message else "Parse error";
-            self.addDiag(.parse_error, .@"error", module.path, err.span, .parse, msg, null);
+            addStepDiag(self, module, .parse_error, err.span, .parse, msg);
             const recoverable = if (err.code) |c| c.isRecoverable() else false;
             if (!recoverable) has_fatal = true;
         }
@@ -438,15 +468,15 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
             if (sem_err.code == .export_not_defined) invalid_local_export = true;
             if (sem_err.code == .assign_to_import) {
                 const m = if (sem_err.message.len > 0) sem_err.message else "Cannot assign to or delete an imported binding";
-                self.addDiag(.assign_to_import, .@"error", module.path, sem_err.span, .link, m, null);
+                addStepDiag(self, module, .assign_to_import, sem_err.span, .link, m);
                 emitted_error_diag = true; // #4438 ON==OFF: 진단 발행 → store skip
             } else if (sem_err.code == .top_level_await_target) {
                 if (!analyzer.reject_exported_top_level_await) continue;
-                self.addDiag(.top_level_await_target, .@"error", module.path, sem_err.span, .transform, sem_err.message, null);
+                addStepDiag(self, module, .top_level_await_target, sem_err.span, .transform, sem_err.message);
                 emitted_error_diag = true;
             } else {
                 const m = if (sem_err.message.len > 0) sem_err.message else "Invalid syntax";
-                self.addDiag(.parse_error, .@"error", module.path, sem_err.span, .parse, m, null);
+                addStepDiag(self, module, .parse_error, sem_err.span, .parse, m);
                 emitted_error_diag = true; // #4438 ON==OFF: 진단 발행 → store skip
             }
         }

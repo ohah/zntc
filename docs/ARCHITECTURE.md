@@ -178,6 +178,10 @@ Per-File Arena (단일 할당자, 파일 처리 후 한 번에 해제)
   └─ Codegen: code string, sourcemap
 ```
 
+번들러에서는 모듈의 Arena 가 모듈만큼 오래 산다. 그래서 파일을 읽는 동안(파싱·의미 분석·변환)에는 임시 Arena 를
+쓰고, 끝나면 모듈이 가리키는 것만 모듈의 Arena 로 옮긴다(`src/util/relocation.zig`). 임시 Arena 는 바로 버린다.
+`Module` 에 필드를 새로 넣으면 저절로 함께 옮겨지고, 옮길 줄 모르는 종류의 포인터는 컴파일 오류가 된다.
+
 ## Architecture Decisions (요약, 전체는 [DECISIONS.md](./DECISIONS.md) 참조)
 
 ### Lexer Design (D015, D019, D025, D026, D034-D036)

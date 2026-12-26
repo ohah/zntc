@@ -51,6 +51,32 @@ test "graph: single module, no imports" {
     try std.testing.expectEqual(Module.State.ready, graph.getModule(ModuleIndex.fromUsize(0)).?.state);
 }
 
+test "graph: a module keeps the result of reading it and not the memory that this took" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(a);
+    for (0..400) |i| try source.print(a, "export const pick{d} = ({{ first, second = {d} }}: Props) => {{ const list = [first, ...second]; return () => list; }};\n", .{ i, i });
+    try writeFile(tmp.dir, "index.ts", source.items);
+    const dp = try dirPath(&tmp);
+    defer a.free(dp);
+    const entry = try std.fs.path.resolve(a, &.{ dp, "index.ts" });
+    defer a.free(entry);
+
+    var cache = resolve_cache_mod.ResolveCache.init(a, .{ .inputs = @import("test_helpers.zig").inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    graph.transform_options_base.unsupported = @import("../../transformer/compat.zig").fromESTarget(.es5);
+    graph.transform_options_base.minify_syntax = true;
+    try graph.build(std.testing.io, &.{entry});
+
+    const module = graph.getModule(ModuleIndex.fromUsize(0)).?;
+    try std.testing.expect(module.transform_cache != null and module.semantic.?.references.len > 400);
+    try std.testing.expect(module.parse_arena.?.queryCapacity() < source.items.len * 100);
+}
+
 test "graph: A imports B — correct exec order" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

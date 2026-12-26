@@ -143,6 +143,8 @@ match 로 등록된 module 에 마킹. tree-shaker 가 runtime require root 로 
   이유: 이들은 storage 자료구조와 무관하게 module 이 다른 chunk 로 이동하면
   invalid. 더 본질적으로는 Module 이 같은 chunk 에 머물러도, ArenaAllocator
   같은 struct-in-place 는 copy 시 state 포인터가 깨진다.
+- 파일을 읽는 단계의 메모리를 모듈 밖에 저장. 그 메모리는 단계가 끝나면 사라지고, 모듈이 가리키는 것만
+  모듈의 Arena 로 옮겨진다. 진단 문구처럼 그래프에 남길 것은 복사한다(`addOwnedDiag`).
 - 다른 module 의 field mutate.
 - `graph.modules` 직접 접근 (read-only iterator/getModule 만 사용).
 

@@ -1,0 +1,369 @@
+//! Moves what a value holds from one arena to another allocator.
+//!
+//! Work on a file leaves several times the memory that its result needs. If all of that goes into an
+//! arena of its own, the result can move out, and the rest goes away with the arena.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const Relocation = struct {
+    from: *std.heap.ArenaAllocator,
+    to: Allocator,
+    /// What `from` held at the start.
+    ranges: []const Range,
+    /// Two fields can hold the same list, and some code compares addresses to see that. They get
+    /// the same copy.
+    moved: std.AutoHashMapUnmanaged(Range, usize) = .empty,
+    /// Copies of texts that names point into.
+    texts: std.ArrayList(Text) = .empty,
+
+    const Range = struct { start: usize, end: usize };
+    const Text = struct { old: Range, new: usize };
+
+    pub fn init(from: *std.heap.ArenaAllocator, to: Allocator) Allocator.Error!Relocation {
+        // The list of ranges itself may put another node before these.
+        const first = from.state.used_list;
+        var count: usize = 0;
+        var node = first;
+        while (node) |used| : (node = used.next) count += 1;
+        const ranges = try from.allocator().alloc(Range, count);
+        node = first;
+        for (ranges) |*range| {
+            const used = node.?;
+            const size = @as(usize, @bitCast(used.size)) & ~@as(usize, 1);
+            range.* = .{ .start = @intFromPtr(used), .end = @intFromPtr(used) + size };
+            node = used.next;
+        }
+        return .{ .from = from, .to = to, .ranges = ranges };
+    }
+
+    /// Moves everything that `at`, a pointer to the value, reaches in the arena. What lies
+    /// elsewhere stays where it is.
+    pub fn value(self: *Relocation, at: anytype) Allocator.Error!void {
+        @setEvalBranchQuota(100_000);
+        const T = @typeInfo(@TypeOf(at)).pointer.child;
+        if (comptime !holdsPointer(T)) return;
+        if (T == Allocator) {
+            if (at.ptr == @as(*anyopaque, @ptrCast(self.from))) at.* = self.to;
+            return;
+        }
+        if (T == std.DynamicBitSetUnmanaged) {
+            if (self.holds(@intFromPtr(at.masks))) at.* = try at.clone(self.to);
+            return;
+        }
+        switch (@typeInfo(T)) {
+            .pointer => |info| switch (info.size) {
+                .slice => try self.slice(at),
+                .one => try self.pointee(at),
+                else => @compileError("a pointer without a length: " ++ @typeName(T)),
+            },
+            .optional => if (at.*) |*present| try self.value(present),
+            .array => for (at) |*element| try self.value(element),
+            .@"union" => |info| if (info.tag_type == null)
+                @compileError("a union without a tag: " ++ @typeName(T))
+            else switch (at.*) {
+                inline else => |*payload| try self.value(payload),
+            },
+            .@"struct" => |info| if (@hasDecl(T, "relocate"))
+                try at.relocate(self)
+            else if (comptime isHashMap(T))
+                try self.map(at)
+            else if (comptime isList(T))
+                try self.list(at)
+            else inline for (info.field_names, info.field_attrs) |name, attributes| {
+                if (!attributes.@"comptime") try self.value(&@field(at.*, name));
+            },
+            else => @compileError("no rule for " ++ @typeName(T)),
+        }
+    }
+
+    /// Like `value`, for a text that names point into. They follow it.
+    pub fn text(self: *Relocation, at: anytype) Allocator.Error!void {
+        const old: Range = .{ .start = @intFromPtr(at.ptr), .end = @intFromPtr(at.ptr) + at.len };
+        try self.value(at);
+        if (at.len != 0 and @intFromPtr(at.ptr) != old.start)
+            try self.texts.append(self.from.allocator(), .{ .old = old, .new = @intFromPtr(at.ptr) });
+    }
+
+    /// Whether `from` held this address at the start.
+    pub fn holds(self: *const Relocation, address: usize) bool {
+        for (self.ranges) |range| if (address >= range.start and address < range.end) return true;
+        return false;
+    }
+
+    fn slice(self: *Relocation, at: anytype) Allocator.Error!void {
+        const Slice = @typeInfo(@TypeOf(at)).pointer.child;
+        const info = @typeInfo(Slice).pointer;
+        const start = @intFromPtr(at.ptr);
+        if (self.holds(start)) {
+            if (at.len == 0) {
+                // Nobody reads the address of nothing, but some code compares it.
+                if (comptime info.sentinel()) |end| at.* = &[_:end]info.child{};
+                return;
+            }
+            const old: Range = .{ .start = start, .end = start + at.len * @sizeOf(info.child) };
+            if (self.moved.get(old)) |new| {
+                at.* = viewOf(Slice, new, at.len);
+                return;
+            }
+            if (info.child == u8 and info.sentinel_ptr == null) for (self.texts.items) |known| {
+                if (old.start < known.old.start or old.end > known.old.end) continue;
+                at.* = viewOf(Slice, known.new + old.start - known.old.start, at.len);
+                return;
+            };
+            const copy = try self.to.allocWithOptions(info.child, at.len, .of(info.child), comptime info.sentinel());
+            @memcpy(copy, at.*);
+            at.* = copy;
+            try self.moved.put(self.from.allocator(), old, @intFromPtr(copy.ptr));
+        }
+        if (comptime holdsPointer(info.child)) for (@constCast(at.*)) |*element| try self.value(element);
+    }
+
+    fn pointee(self: *Relocation, at: anytype) Allocator.Error!void {
+        const Child = @typeInfo(@typeInfo(@TypeOf(at)).pointer.child).pointer.child;
+        if (@typeInfo(Child) == .@"opaque" or Child == std.heap.ArenaAllocator) return;
+        const start = @intFromPtr(at.*);
+        const old: Range = .{ .start = start, .end = start + @sizeOf(Child) };
+        if (!self.holds(start)) {
+            // What lies elsewhere can point into `from`, too. A type that relocates itself has an
+            // owner who does that.
+            if (comptime !holdsPointer(Child) or (@typeInfo(Child) == .@"struct" and @hasDecl(Child, "relocate"))) return;
+            const known = try self.moved.getOrPut(self.from.allocator(), old);
+            if (known.found_existing) return;
+            known.value_ptr.* = start;
+            return self.value(@constCast(at.*));
+        }
+        if (self.moved.get(old)) |new| {
+            at.* = @ptrFromInt(new);
+            return;
+        }
+        const copy = try self.to.create(Child);
+        copy.* = at.*.*;
+        at.* = copy;
+        try self.moved.put(self.from.allocator(), old, @intFromPtr(copy));
+        try self.value(copy);
+    }
+
+    fn list(self: *Relocation, at: anytype) Allocator.Error!void {
+        // The memory for more items goes away.
+        if (at.items.len == 0) {
+            if (self.holds(@intFromPtr(at.items.ptr))) at.capacity = 0;
+            return;
+        }
+        const start = at.items.ptr;
+        try self.slice(&at.items);
+        if (at.items.ptr != start) at.capacity = at.items.len;
+    }
+
+    fn map(self: *Relocation, at: anytype) Allocator.Error!void {
+        const Map = @typeInfo(@TypeOf(at)).pointer.child;
+        const start = @intFromPtr(at.metadata orelse return);
+        if (self.holds(start)) {
+            const old: Range = .{ .start = start, .end = start };
+            if (self.moved.get(old)) |first| {
+                at.* = @as(*const Map, @ptrFromInt(first)).*;
+                return;
+            }
+            at.* = try at.clone(self.to);
+            try self.moved.put(self.from.allocator(), old, @intFromPtr(at));
+        }
+        if (comptime !holdsPointer(Map.KV)) return;
+        var entries = at.iterator();
+        while (entries.next()) |entry| {
+            // The content of a key stays, and so does its hash.
+            try self.value(entry.key_ptr);
+            try self.value(entry.value_ptr);
+        }
+    }
+};
+
+/// Gives all memory of `from` to `to`, without a copy and without a way to fail. Both have the same
+/// child allocator.
+pub fn adopt(to: *std.heap.ArenaAllocator, from: *std.heap.ArenaAllocator) void {
+    const first = from.state.used_list orelse return;
+    var last = first;
+    while (last.next) |next| last = next;
+    // The first node is the one that `to` allocates from.
+    if (to.state.used_list) |current| {
+        last.next = current.next;
+        current.next = first;
+    } else to.state.used_list = first;
+    from.state.used_list = null;
+}
+
+fn viewOf(comptime Slice: type, start: usize, len: usize) Slice {
+    const many: @TypeOf(@as(Slice, undefined).ptr) = @ptrFromInt(start);
+    return if (comptime @typeInfo(Slice).pointer.sentinel()) |end| many[0..len :end] else many[0..len];
+}
+
+fn isHashMap(comptime T: type) bool {
+    return @hasDecl(T, "KV") and @hasField(T, "metadata") and @hasField(T, "available");
+}
+
+fn isList(comptime T: type) bool {
+    return @hasField(T, "items") and @hasField(T, "capacity");
+}
+
+fn holdsPointer(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |info| @typeInfo(info.child) != .@"fn",
+        .optional => |info| holdsPointer(info.child),
+        .array => |info| info.len != 0 and holdsPointer(info.child),
+        inline .@"struct", .@"union" => |info| info.layout != .@"packed" and for (info.field_types) |Field| {
+            if (holdsPointer(Field)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+test "a relocated value does not need the old arena" {
+    const a = std.testing.allocator;
+    const Leaf = struct { names: []const []const u8, next: ?*const @This() = null };
+    const Kind = union(enum) { none, word: []const u8, leaf: *Leaf };
+    const Whole = struct {
+        source: []const u8,
+        name: []const u8,
+        fixed: []const u8,
+        numbers: std.ArrayList(u32),
+        same_numbers: []const u32,
+        scopes: std.AutoHashMapUnmanaged(u32, u32),
+        same_scopes: std.AutoHashMapUnmanaged(u32, u32),
+        words: std.StringHashMapUnmanaged([]const u8),
+        kinds: []Kind,
+        bits: std.DynamicBitSetUnmanaged,
+        /// This one does not lie in the arena, but its names do.
+        elsewhere: *Leaf,
+        closed: [:0]const u8,
+        allocator: Allocator,
+        empty: []const u8,
+        call: *const fn () bool,
+    };
+    var kept = std.heap.ArenaAllocator.init(a);
+    defer kept.deinit();
+    var whole: Whole = undefined;
+    {
+        var step = std.heap.ArenaAllocator.init(a);
+        defer step.deinit();
+        const s = step.allocator();
+        const source = try s.dupe(u8, "let first = second;");
+        whole = .{
+            .source = source,
+            .name = source[4..9],
+            .fixed = "static",
+            .numbers = .empty,
+            .same_numbers = &.{},
+            .scopes = .empty,
+            .same_scopes = .empty,
+            .words = .empty,
+            .kinds = try s.alloc(Kind, 3),
+            .bits = try .initEmpty(s, 100),
+            .elsewhere = try kept.allocator().create(Leaf),
+            .closed = try s.dupeSentinel(u8, "closed", 0),
+            .allocator = s,
+            .empty = source[3..3],
+            .call = struct {
+                fn call() bool {
+                    return true;
+                }
+            }.call,
+        };
+        for (0..1000) |i| try whole.numbers.append(s, @intCast(i));
+        whole.same_numbers = whole.numbers.items;
+        for (0..50) |i| try whole.scopes.put(s, @intCast(i), @intCast(i * 2));
+        whole.same_scopes = whole.scopes;
+        try whole.words.put(s, try s.dupe(u8, "key"), try s.dupe(u8, "value"));
+        whole.bits.set(77);
+        const names = try s.alloc([]const u8, 2);
+        names[0] = try s.dupe(u8, "inner");
+        names[1] = source[12..18];
+        const leaf = try s.create(Leaf);
+        leaf.* = .{ .names = names };
+        const outer = try s.create(Leaf);
+        outer.* = .{ .names = names, .next = leaf };
+        whole.kinds[0] = .none;
+        whole.kinds[1] = .{ .word = names[0] };
+        whole.kinds[2] = .{ .leaf = outer };
+        whole.elsewhere.* = .{ .names = names, .next = whole.elsewhere };
+        var relocation: Relocation = try .init(&step, kept.allocator());
+        try relocation.text(&whole.source);
+        try relocation.value(&whole);
+    }
+    const t = std.testing;
+    try t.expectEqualStrings("let first = second;", whole.source);
+    try t.expectEqualStrings("first", whole.name);
+    try t.expectEqual(whole.source.ptr + 4, whole.name.ptr);
+    try t.expectEqualStrings("static", whole.fixed);
+    try t.expectEqual(1000, whole.numbers.items.len);
+    try t.expectEqual(1000, whole.numbers.capacity);
+    for (whole.numbers.items, 0..) |number, i| try t.expectEqual(i, number);
+    try t.expectEqual(whole.numbers.items.ptr, whole.same_numbers.ptr);
+    try t.expectEqual(50, whole.scopes.count());
+    for (0..50) |i| try t.expectEqual(@as(u32, @intCast(i * 2)), whole.same_scopes.get(@intCast(i)).?);
+    try t.expectEqual(whole.scopes.metadata, whole.same_scopes.metadata);
+    try t.expectEqualStrings("value", whole.words.get("key").?);
+    try t.expectEqualStrings("inner", whole.kinds[1].word);
+    try t.expectEqual(whole.source.ptr + 12, whole.kinds[2].leaf.next.?.names[1].ptr);
+    try t.expectEqual(whole.kinds[2].leaf.names.ptr, whole.kinds[2].leaf.next.?.names.ptr);
+    try t.expect(whole.bits.isSet(77) and !whole.bits.isSet(76));
+    try t.expectEqual(whole.kinds[2].leaf.names.ptr, whole.elsewhere.names.ptr);
+    try t.expectEqual(whole.elsewhere, @constCast(whole.elsewhere.next.?));
+    try t.expectEqualStrings("closed", whole.closed);
+    try t.expectEqual(0, whole.closed[whole.closed.len]);
+    try t.expect(whole.call());
+    // Both lists and maps can grow in their new home.
+    try whole.numbers.append(whole.allocator, 1);
+    try whole.scopes.put(whole.allocator, 99, 1);
+}
+
+test "without memory for a copy the old arena is adopted and nothing is lost" {
+    const a = std.testing.allocator;
+    const Value = struct { names: std.ArrayList([]const u8), numbers: std.AutoHashMapUnmanaged(u32, []const u8) };
+    var failed: usize = 0;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var kept = std.heap.ArenaAllocator.init(a);
+        defer kept.deinit();
+        var value: Value = .{ .names = .empty, .numbers = .empty };
+        var failing = std.testing.FailingAllocator.init(kept.allocator(), .{ .fail_index = fail_index });
+        const complete = blk: {
+            var step = std.heap.ArenaAllocator.init(a);
+            defer step.deinit();
+            const s = step.allocator();
+            for (0..5) |i| {
+                const name = try std.fmt.allocPrint(s, "name {d}", .{i});
+                try value.names.append(s, name);
+                try value.numbers.put(s, @intCast(i), name);
+            }
+            var relocation: Relocation = try .init(&step, failing.allocator());
+            relocation.value(&value) catch {
+                adopt(&kept, &step);
+                break :blk false;
+            };
+            break :blk true;
+        };
+        for (value.names.items, 0..) |name, i| {
+            var buffer: [16]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&buffer, "name {d}", .{i}), name);
+            try std.testing.expectEqualStrings(name, value.numbers.get(@intCast(i)).?);
+        }
+        if (complete) break;
+        failed += 1;
+    }
+    try std.testing.expect(failed >= 7);
+}
+
+test "an arena that adopted another one frees both" {
+    const a = std.testing.allocator;
+    var to = std.heap.ArenaAllocator.init(a);
+    defer to.deinit();
+    const text = blk: {
+        var from = std.heap.ArenaAllocator.init(a);
+        defer from.deinit();
+        const text = try from.allocator().dupe(u8, "still here");
+        _ = try from.allocator().alloc(u8, 100_000);
+        _ = try to.allocator().alloc(u8, 10);
+        adopt(&to, &from);
+        break :blk text;
+    };
+    _ = try to.allocator().alloc(u8, 200_000);
+    try std.testing.expectEqualStrings("still here", text);
+}

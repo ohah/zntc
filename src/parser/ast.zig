@@ -1303,6 +1303,24 @@ pub const Ast = struct {
         return copy;
     }
 
+    /// For `Relocation`. Names point into the source and into the table of strings, and the index
+    /// of that table asks the table itself.
+    pub fn relocate(self: *Ast, relocation: anytype) std.mem.Allocator.Error!void {
+        @setEvalBranchQuota(100_000);
+        const interns = self.string_interns;
+        self.string_interns = .empty;
+        try relocation.text(&self.source);
+        const table = self.string_table.items.ptr;
+        try relocation.text(&self.string_table.items);
+        if (self.string_table.items.ptr != table) self.string_table.capacity = self.string_table.items.len;
+        inline for (@typeInfo(Ast).@"struct".field_names) |name|
+            if (comptime !std.mem.eql(u8, name, "string_interns")) try relocation.value(&@field(self, name));
+        self.string_interns = if (interns.metadata != null and relocation.holds(@intFromPtr(interns.metadata.?)))
+            try interns.cloneContext(relocation.to, SpanCtx{ .table = &self.string_table })
+        else
+            interns;
+    }
+
     /// Takes back every change since `copy` was made with `cloneForOutput`. The lists of a tree
     /// only grow, so there is room for what they held.
     pub fn restore(self: *Ast, copy: *const Ast) void {
