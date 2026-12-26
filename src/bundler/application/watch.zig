@@ -107,7 +107,9 @@ pub fn reconcile(allocator: std.mem.Allocator, set: anytype, entries: []const []
         if (!set.contains(path)) set.addMissing(path);
     }
     // A build also asks for files that need not be there, like a package.json in every folder.
-    for (result.full_reload_inputs) |path| if (!set.contains(path)) set.add(path, result.started, false);
+    for (result.full_reload_inputs) |path| {
+        if (desired.contains(path) and !set.contains(path)) set.add(path, result.started, false);
+    }
     var inputs = desired.keyIterator();
     while (inputs.next()) |path| {
         if (!set.contains(path.*)) set.add(path.*, result.started, true);
@@ -224,7 +226,7 @@ test "a watched build publishes, tracks, then notifies, and repeats complete out
 
 test "watched inputs follow the graph, folders keep their files, and edits are not forgotten" {
     const Set = struct {
-        paths: std.StringArrayHashMapUnmanaged(enum { kept, added, missing }) = .empty,
+        paths: std.StringArrayHashMapUnmanaged(enum { kept, added, optional, missing }) = .empty,
         since: ?i96 = null,
         recovery: usize = 0,
 
@@ -245,9 +247,8 @@ test "watched inputs follow the graph, folders keep their files, and edits are n
             return self.paths.contains(path);
         }
         fn add(self: *Self, path: []const u8, since: i96, existed: bool) void {
-            if (!existed) t.expectEqualStrings("/package.json", path) catch unreachable;
             self.since = since;
-            self.paths.putNoClobber(t.allocator, path, .added) catch unreachable;
+            self.paths.putNoClobber(t.allocator, path, if (existed) .added else .optional) catch unreachable;
         }
         fn addMissing(self: *Self, path: []const u8) void {
             self.paths.putNoClobber(t.allocator, path, .missing) catch unreachable;
@@ -265,24 +266,26 @@ test "watched inputs follow the graph, folders keep their files, and edits are n
     var set: Set = .{};
     defer set.paths.deinit(t.allocator);
     for ([_][]const u8{ "/entry.js", "/dropped.js", "/folder/data.json" }) |path| try set.paths.put(t.allocator, path, .kept);
-    const modules = [_][]const u8{ "/entry.js", "/new.js", "/ghost.js" };
+    // As in a real build, each list is the end of the one before it.
+    const modules = [_][]const u8{ "/entry.js", "/new.js", "/package.json", "/ghost.js" };
     const result: BundleResult = .{
         .output = "",
         .diagnostics = null,
         .module_paths = &modules,
-        .missing_inputs = modules[2..],
-        .full_reload_inputs = &.{"/package.json"},
+        .full_reload_inputs = modules[2..],
+        .missing_inputs = modules[3..],
         .started = 7,
     };
     for (0..2) |_| {
         try reconcile(t.allocator, &set, &.{ "/entry.js", "/config.json" }, &result);
-        try t.expectEqual(5, set.paths.count());
+        try t.expectEqual(6, set.paths.count());
         try t.expectEqual(.kept, set.paths.get("/entry.js").?);
         try t.expectEqual(.kept, set.paths.get("/folder/data.json").?);
         try t.expectEqual(.added, set.paths.get("/new.js").?);
         try t.expectEqual(.added, set.paths.get("/config.json").?);
+        try t.expectEqual(.optional, set.paths.get("/package.json").?);
         try t.expectEqual(.missing, set.paths.get("/ghost.js").?);
     }
-    try t.expectEqual(2, set.recovery);
+    try t.expectEqual(4, set.recovery);
     try t.expectEqual(7, set.since);
 }
