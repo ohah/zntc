@@ -179,13 +179,13 @@ bun run smoke.ts -- --keep-output               # 산출물 보존 (디버깅)
 
 ## 실제 패키지 비교
 
-실제 npm 패키지 158개를 번들하고 실행해서, 번들하지 않고 Node에서 불러온 결과와 이전 버전의 결과와 비교한다. 기본 테스트와 CI에는
+실제 npm 패키지와 그 하위 경로 229개를 번들하고 실행해서, 번들하지 않고 Node에서 불러온 결과와 이전 버전의 결과와 비교한다. 기본 테스트와 CI에는
 들어 있지 않으니 **릴리스 전에 직접 실행한다.**
 
 ```bash
 # release 빌드가 빠르다. zntc.node 와 dist 를 먼저 만든다
 zig build napi -Doptimize=ReleaseFast && cp zig-out/lib/zntc.node packages/core/ && bun run --cwd packages/core build:js
-bun install --frozen-lockfile --ignore-scripts --cwd scripts/compare-packages   # 비교할 패키지 (약 430MB)
+bun install --frozen-lockfile --ignore-scripts --cwd scripts/compare-packages   # 비교할 패키지 (약 1.5GB)
 
 node scripts/compare-packages.mjs                                        # 마지막으로 배포된 버전과 비교
 node scripts/compare-packages.mjs --only react,axios --modes browser+esm # 몇 개만
@@ -194,9 +194,9 @@ node scripts/compare-packages.mjs --max-growth 5%                        # 크�
 ```
 
 - `scripts/compare-packages.json`의 패키지를 `import`, `import()`, `require()`로 불러오는 파일을 만들고 browser/node × esm/cjs/iife로
-  번들한다. `splitting`, `minify`, es5도 포함한다. 그리고 패키지마다 export 를 하나만 import 하는 파일도 만든다(`named`: 첫째 · 가운데 · 마지막 · default 와
+  번들한다. `splitting`, `minify`, es5도 포함하고, 일부는 es2017과 es2020으로도 만든다. 그리고 패키지마다 export 를 하나만 import 하는 파일도 만든다(`named`: 첫째 · 가운데 · 마지막 · default 와
   json 의 `named`에 있는 잘 알려진 이름). 나머지를 버릴 때 필요한 것까지 버리는지, 버려야 할 것이 남아 커지는지는 여기서 드러난다. 모두
-  버전마다 약 13,000번이고, `--kinds named`처럼 골라서 할 수 있다. 컴파일러가 죽으면 그 빌드를 실패로 적고 계속한다.
+  버전마다 약 20,000번이고, `--kinds named`처럼 골라서 할 수 있다. 컴파일러가 죽으면 그 빌드를 실패로 적고 계속한다.
 - 패키지가 내보내는 이름과 값의 종류를 비교한다. 값이 맞는지, 함수가 잘 도는지는 보지 않는다. 출력은 `node_modules`가 보이지 않는
   폴더에서 실행하므로, 번들에 들어가지 않은 패키지가 있으면 실패한다.
 - 출력이 쓰는데 어디에도 선언되지 않은 이름도 찾는다(`uses …, which nothing declares`). 선언이나 import 를 잘못 버리면 생기고, 시작할 때 부르지

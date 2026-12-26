@@ -53,6 +53,11 @@ export function allModes() {
       { platform, format: 'iife', target: 'es5' },
     );
   }
+  all.push(
+    { platform: 'browser', format: 'esm', target: 'es2017' },
+    { platform: 'browser', format: 'iife', minify: true, target: 'es2017' },
+    { platform: 'node', format: 'cjs', target: 'es2020' },
+  );
   return all;
 }
 export const modeName = (mode) =>
