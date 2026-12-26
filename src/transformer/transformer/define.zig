@@ -114,6 +114,30 @@ pub fn isGraphSafePrimitiveDefineValue(value: []const u8) bool {
         std.mem.eql(u8, value, "undefined");
 }
 
+/// A define stands for a global name. When the program has a variable or an import with the first
+/// name of the chain, `process.env.NODE_ENV` reads that one.
+fn startsAtOwnName(self: *Transformer, index: NodeIndex) bool {
+    var current = index;
+    while (!current.isNone()) {
+        const node = self.ast.getNode(current);
+        current = switch (node.tag) {
+            .static_member_expression => self.ast.readExtraNode(node.data.extra, 0),
+            .chain_expression => node.data.unary.operand,
+            .identifier_reference => return self.getSymbolIdAt(current) != null,
+            else => return false,
+        };
+    }
+    return false;
+}
+
+/// The value of the define that `index` reads.
+pub fn defineValueAt(self: *Transformer, index: NodeIndex) Error!?[]const u8 {
+    if (self.options.define.len == 0 or index.isNone()) return null;
+    const value = matchedDefineValue(self.ast, self.ast.getNode(index), self.options.define) orelse return null;
+    if (startsAtOwnName(self, index) or !try readsValue(self, index)) return null;
+    return value;
+}
+
 /// `globalThis.__DEV__ = 1`, `delete process.env.X` and the `__DEV__` of `other.__DEV__` have the
 /// text of a define and do not read it. Nothing can be written to its value.
 fn readsValue(self: *Transformer, index: NodeIndex) Error!bool {
@@ -138,7 +162,8 @@ fn collectDefineNames(self: *Transformer) Error!std.DynamicBitSet {
             var items = ast.iterateExtraList(node.data.list);
             while (items.next()) |item| markName(self, &names, item);
         },
-        .assignment_target_rest => markName(self, &names, node.data.unary.operand),
+        .assignment_target_rest, .break_statement, .continue_statement => markName(self, &names, node.data.unary.operand),
+        .labeled_statement => markName(self, &names, node.data.binary.left),
         .assignment_target_property_property => {
             markName(self, &names, node.data.binary.left);
             markName(self, &names, node.data.binary.right);
@@ -1061,8 +1086,7 @@ fn containsDynamicDefineLookup(self: *Transformer, value: []const u8) Error!bool
 ///   - `globalThis.` / `window.` / `self.` 접두어는 번들 맥락에서 의미 없는
 ///     global root이므로 벗기고 define key와 비교.
 pub fn tryDefineReplace(self: *Transformer, index: NodeIndex, node: Node) ?Error!NodeIndex {
-    const value = matchedDefineValue(self.ast, node, self.options.define) orelse return null;
-    if (!(readsValue(self, index) catch |err| return err)) return null;
+    const value = (defineValueAt(self, index) catch |err| return err) orelse return null;
     if (std.mem.eql(u8, value, "true")) return es_helpers.makeBoolLiteral(self, true);
     if (std.mem.eql(u8, value, "false")) return es_helpers.makeBoolLiteral(self, false);
     if (std.mem.eql(u8, value, "null")) return es_helpers.makeNullLiteral(self);

@@ -45,3 +45,108 @@ describe('a define whose name is written to', () => {
     });
   }
 });
+
+// define 은 전역 이름의 값이다. 같은 이름의 지역 변수·매개변수·import 는 다른 것이다. TypeScript 의 `declare` 는
+// 전역 이름의 형식을 알릴 뿐이라 바뀐다.
+const locals = `
+  import { __DEV__ as passed } from './env.ts';
+  declare const __DEV__: boolean;
+  const seen: unknown[] = [__DEV__, passed];
+  { let __DEV__ = 3; seen.push(__DEV__, typeof __DEV__, { __DEV__ }); __DEV__++; seen.push(__DEV__); }
+  function parameter(__DEV__: number) { return [__DEV__, () => __DEV__ + 1].map((x) => (typeof x === 'function' ? x() : x)); }
+  for (const __DEV__ of [5]) seen.push(__DEV__);
+  try { throw 6; } catch (__DEV__) { seen.push(__DEV__); }
+  { class __DEV__ {} seen.push(typeof __DEV__); }
+  seen.push(parameter(7), (() => __DEV__)());
+  console.log(JSON.stringify(seen));`;
+
+test.each([[], ['--minify'], ['--target=es5'], ['--platform=react-native']])(
+  'a define leaves local names alone, %p',
+  async (...args) => {
+    const fixture = await createFixture({
+      'entry.ts': locals,
+      'env.ts': 'export const __DEV__ = 4;',
+    });
+    try {
+      const out = join(fixture.dir, 'out.cjs');
+      const built = await runZntc([
+        '--bundle',
+        join(fixture.dir, 'entry.ts'),
+        '--define:__DEV__=false',
+        '--format=iife',
+        '-o',
+        out,
+        ...args.flat(),
+      ]);
+      expect(built.exitCode, built.stderr).toBe(0);
+      expect(JSON.parse((await runNode(out)).stdout)).toEqual([
+        false,
+        4,
+        3,
+        'number',
+        { __DEV__: 3 },
+        4,
+        5,
+        6,
+        'function',
+        [7, 8],
+        false,
+      ]);
+    } finally {
+      await fixture.cleanup();
+    }
+  },
+);
+
+// 사슬의 첫 이름이 프로그램의 것이면 그것을 읽는다. `{ __DEV__ }` 는 이름이 남고 값만 바뀐다. 이름표는 값이 아니다.
+const chains = `
+  import * as own from './own.js';
+  const seen = [process.env.NODE_ENV, globalThis.process?.env?.NODE_ENV, { __DEV__ }, { a: 1, __DEV__, b: { __DEV__ } }];
+  { const process = { env: { NODE_ENV: 'local' } }; seen.push(process.env.NODE_ENV, process?.env?.NODE_ENV); }
+  seen.push(((process) => process.env.NODE_ENV)({ env: { NODE_ENV: 'parameter' } }), own.VERSION, { own }.own.VERSION);
+  __DEV__: for (;;) { for (;;) break __DEV__; }
+  __DEV__: for (const x of [1, 2]) { if (x) continue __DEV__; }
+  { const __DEV__ = 'local'; seen.push({ __DEV__ }); }
+  console.log(JSON.stringify(seen));`;
+
+test.each([[], ['--minify'], ['--target=es5'], ['--platform=react-native']])(
+  'a define stands for global names only, %p',
+  async (...args) => {
+    const fixture = await createFixture({
+      'entry.js': chains,
+      'own.js': "export const VERSION = 'import';",
+    });
+    try {
+      const out = join(fixture.dir, 'out.cjs');
+      const defines = [
+        '--define:__DEV__=false',
+        '--define:process.env.NODE_ENV="test"',
+        '--define:own.VERSION="define"',
+      ];
+      const built = await runZntc([
+        '--bundle',
+        join(fixture.dir, 'entry.js'),
+        ...defines,
+        '--format=iife',
+        '-o',
+        out,
+        ...args.flat(),
+      ]);
+      expect(built.exitCode, built.stderr).toBe(0);
+      expect(JSON.parse((await runNode(out)).stdout)).toEqual([
+        'test',
+        'test',
+        { __DEV__: false },
+        { a: 1, __DEV__: false, b: { __DEV__: false } },
+        'local',
+        'local',
+        'parameter',
+        'import',
+        'import',
+        { __DEV__: 'local' },
+      ]);
+    } finally {
+      await fixture.cleanup();
+    }
+  },
+);

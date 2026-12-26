@@ -558,7 +558,10 @@ pub fn visitAccessorProperty(self: *Transformer, node: Node) Error!NodeIndex {
 /// object_property: binary = { left=key, right=value, flags }
 pub fn visitObjectProperty(self: *Transformer, node: Node) Error!NodeIndex {
     // ES2015: shorthand property 확장 ({ x } → { x: x })
-    if (self.options.unsupported.object_extensions and node.data.binary.right.isNone()) {
+    // The value of a define has no name, either.
+    if (node.data.binary.right.isNone() and (self.options.unsupported.object_extensions or
+        try @import("define.zig").defineValueAt(self, node.data.binary.left) != null))
+    {
         return es2015_shorthand.ES2015Shorthand(Transformer).expandShorthand(self, node);
     }
     // A namespace export shorthand has one parser node for both its static key
