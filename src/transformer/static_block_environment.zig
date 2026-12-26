@@ -10,7 +10,10 @@ const ScopeId = @import("../semantic/scope.zig").ScopeId;
 /// environment, so temps made in its body are declared there as well.
 pub fn visit(self: anytype, source: ast.NodeIndex) @import("transformer.zig").Transformer.Error!ast.NodeIndex {
     const saved_temp_counter = self.temp_var_counter;
+    const saved_new_target = self.new_target_ctx;
+    self.new_target_ctx = .field_initializer;
     const visited = try self.visitUnaryNode(source);
+    self.new_target_ctx = saved_new_target;
     if (self.temp_var_counter == saved_temp_counter or visited.isNone() or !self.semantic_edit_enabled) return visited;
     const node = self.ast.getNode(visited);
     const body = node.data.unary.operand;

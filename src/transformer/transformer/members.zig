@@ -238,9 +238,7 @@ pub fn visitMethodDefinition(self: *Transformer, source_owner: NodeIndex, node: 
     const is_ctor = es_helpers.isClassConstructorMethod(self, source_owner, node);
     // Parameter initializers use this function's new.target context too.
     const saved_new_target_ctx = self.new_target_ctx;
-    if (self.options.unsupported.new_target) {
-        self.new_target_ctx = if (is_ctor) .constructor else .method;
-    }
+    self.new_target_ctx = if (is_ctor) .constructor else .method;
     defer self.new_target_ctx = saved_new_target_ctx;
 
     // arrow this/arguments 캡처: method도 자체 this 바인딩을 가짐 (visitFunction과 동일)
@@ -502,8 +500,8 @@ pub fn visitPropertyDefinition(self: *Transformer, source_owner: NodeIndex, node
             self.retained_field_initializer_frame = self.capture_frame;
             self.retained_field_initializer_static = flags & ast_mod.PropertyFlags.is_static != 0;
             self.retained_field_this_plan = null;
-            self.new_target_ctx = .field_initializer;
         }
+        self.new_target_ctx = .field_initializer;
         break :blk try self.visitNode(self.readNodeIdx(e, 1));
     };
     new_value = try @import("../native_constructor_timing.zig").fieldValue(self, source_owner, new_key, new_value, if (name_cell) |cell| cell.capture else null, node.span);

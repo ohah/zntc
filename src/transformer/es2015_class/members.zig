@@ -258,6 +258,9 @@ pub fn Members(comptime Transformer: type) type {
             const saved_method_is_static = self.current_method_is_static;
             self.current_super_is_static = false;
             self.current_method_is_static = false;
+            const saved_new_target = self.new_target_ctx;
+            self.new_target_ctx = .field_initializer;
+            defer self.new_target_ctx = saved_new_target;
             if (self.current_super_class != null) {
                 self.super_call_this_alias = true;
             }

@@ -226,15 +226,13 @@ pub fn visitFunction(self: *Transformer, node: Node, source_idx: NodeIndex) Erro
 
     // ES2015 new.target: 일반 함수 → function_named 컨텍스트
     const saved_new_target_ctx = self.new_target_ctx;
-    if (self.options.unsupported.new_target) {
-        const name_idx = self.readNodeIdx(e, 0);
-        if (!name_idx.isNone()) {
-            self.new_target_ctx = .{ .function_named = .{ .span = self.ast.getNode(name_idx).span, .node = name_idx } };
-        } else {
-            // 익명 함수: new.target → void 0 (이름 없으므로 instanceof 불가)
-            self.new_target_ctx = .method;
-        }
-    }
+    const function_name = self.readNodeIdx(e, 0);
+    const is_constructor = self.readU32(e, ast_mod.FunctionExtra.flags) & (ast_mod.FunctionFlags.is_async | ast_mod.FunctionFlags.is_generator) == 0;
+    self.new_target_ctx = if (is_constructor and !function_name.isNone())
+        .{ .function_named = .{ .span = self.ast.getNode(function_name).span, .node = function_name } }
+    else
+        // 익명 함수: new.target → void 0 (이름 없으므로 instanceof 불가)
+        .method;
     defer self.new_target_ctx = saved_new_target_ctx;
 
     // 임시 변수 카운터 저장 (함수 스코프 내 사용된 임시 변수 호이스팅용)
@@ -1117,12 +1115,13 @@ pub fn appendStatementsToBody(self: *Transformer, body_idx: NodeIndex, stmts: []
 }
 
 /// ES2015 new.target 변환.
-/// constructor: this.constructor
+/// constructor of a class that stays one: new.target
 /// method: void 0
 /// function_named(Fn): this instanceof Fn ? this.constructor : void 0
 pub fn lowerNewTarget(self: *Transformer, span: Span) Error!NodeIndex {
     return switch (self.new_target_ctx) {
-        .constructor => es_helpers.makeThisDotConstructor(self, span),
+        // An engine with classes has it, and `this` can be missing still.
+        .constructor => self.ast.addNode(.{ .tag = .meta_property, .span = span, .data = .{ .none = 1 } }),
         .method, .none, .field_initializer => es_helpers.makeVoidZero(self, span),
         .function_named => |named| {
             // (this instanceof Fn ? this.constructor : void 0)

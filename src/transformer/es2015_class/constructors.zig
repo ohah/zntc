@@ -145,9 +145,7 @@ pub fn Constructors(comptime Transformer: type) type {
             // Parameter initializers also observe the constructor's new.target.
             // Establish the lowered function context before visiting them.
             const saved_new_target_ctx = self.new_target_ctx;
-            if (self.options.unsupported.new_target) {
-                self.new_target_ctx = .{ .function_named = .{ .span = self.ast.getNode(name).data.string_ref, .node = name } };
-            }
+            self.new_target_ctx = .{ .function_named = .{ .span = self.ast.getNode(name).data.string_ref, .node = name } };
             defer self.new_target_ctx = saved_new_target_ctx;
 
             // TS parameter property(`constructor(public x)`)는 modifier 만 strip 되어 일반 형태로 visit 되지만,

@@ -33,7 +33,7 @@ pub const GeneratorLabelEntry = struct {
 
 pub const NewTargetCtx = union(enum) {
     none,
-    constructor, // class constructor: new.target -> this.constructor
+    constructor, // constructor of a class that stays one
     method, // class method: new.target -> void 0
     /// An instance field initializer moved into the constructor: its
     /// new.target is undefined, not the constructor's.
