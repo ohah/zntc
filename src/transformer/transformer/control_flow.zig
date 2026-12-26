@@ -139,7 +139,7 @@ pub fn separateLoopHeads(self: *Transformer, storage_id: u32, declared: []const 
     return true;
 }
 
-fn rebindLoopStorageReferences(self: *Transformer, root: NodeIndex, source_id: u32, storage_id: u32) Error!void {
+pub fn rebindLoopStorageReferences(self: *Transformer, root: NodeIndex, source_id: u32, storage_id: u32) Error!void {
     if (root.isNone()) return;
     var stack: std.ArrayList(NodeIndex) = .empty;
     defer stack.deinit(self.allocator);

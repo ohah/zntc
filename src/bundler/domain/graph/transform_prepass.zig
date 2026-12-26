@@ -176,6 +176,12 @@ pub fn shouldRun(
     if (self.transform_options_base.unsupported.arrow) {
         if (module.semantic) |semantic| if (semantic.scopes.len != 0 and semantic.scopes[0].subtree_has_direct_eval) return true;
     }
+    // So does a loop whose body writes the variable of its head, see loop_state.zig.
+    if (self.transform_options_base.unsupported.block_scoping) if (module.semantic) |semantic| {
+        var written = @import("../../../transformer/loop_state.zig").findWritten(self.allocator, ast, ast.nodes.items.len, semantic.symbol_ids, semantic.references) catch return true;
+        defer written.deinit(self.allocator);
+        if (written.loops.count() != 0) return true;
+    };
     // This native syntax now creates typed helper imports and module cleanup
     // guards even when no downlevel/minifier transform was otherwise needed.
     if (!self.transform_options_base.unsupported.using and nativeModuleUsingDemand(ast)) return true;

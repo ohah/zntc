@@ -584,7 +584,7 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
             }
         }
 
-        fn moveLoopHead(self: *Transformer, root: NodeIndex, source: @import("../semantic/scope.zig").ScopeId, target: @import("../semantic/scope.zig").ScopeId) Transformer.Error!void {
+        pub fn moveLoopHead(self: *Transformer, root: NodeIndex, source: @import("../semantic/scope.zig").ScopeId, target: @import("../semantic/scope.zig").ScopeId) Transformer.Error!void {
             var stack: std.ArrayList(NodeIndex) = .empty;
             defer stack.deinit(self.allocator);
             try stack.append(self.allocator, root);

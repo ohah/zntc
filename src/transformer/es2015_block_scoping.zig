@@ -317,7 +317,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
         }
 
         /// loop body 안에서 closure (arrow/function) 가 lexical 변수를 캡처하는지 검사.
-        /// closure 안의 identifier_reference 만 본다 — top-level (in_closure=false) reference
+        /// closure 안의 참조만 본다(`() => i++` 처럼 쓰기만 하는 것도) — top-level (in_closure=false) reference
         /// 는 그냥 같은 scope 의 var 사용이라 capture 가 아니다.
         pub fn hasCapturedClosure(
             self: *Transformer,
@@ -339,7 +339,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     // as capturing the iteration environment so extraction gives
                     // each invocation its own loop-parameter environment.
                     if (isDirectEvalCall(c.self, node)) return true;
-                    if (node.tag == .identifier_reference) {
+                    if (node.tag == .identifier_reference or node.tag == .assignment_target_identifier) {
                         const name = c.self.ast.getText(node.span);
                         for (c.names) |ln| {
                             if (Scanner.identifierNamesEqual(name, ln)) return true;
@@ -725,7 +725,15 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
             has_continue: bool = false,
             has_labeled_break: bool = false,
             has_labeled_continue: bool = false,
-            labels: std.ArrayList([]const u8) = .empty,
+            labels: std.ArrayList(Label) = .empty,
+
+            /// `continue` to the label of a block is a syntax error, so the call has to know the kinds.
+            pub const Label = struct { name: []const u8, @"break": bool = false, @"continue": bool = false };
+
+            fn hasLabel(self: *const FlowResult, name: []const u8) bool {
+                for (self.labels.items) |label| if (Scanner.identifierNamesEqual(label.name, name)) return true;
+                return false;
+            }
 
             /// 호출부에 `var _ret = _loop(x); if (...) ...` 체크 체인이 필요한지.
             /// `return` / `break` / labeled 는 호출부가 값을 검사해 outer 루프를 종료하거나
@@ -1683,10 +1691,10 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                         if (node.data.unary.operand.isNone()) {
                             if (loop_depth == 0 and switch_depth == 0) flow.has_break = true;
                         } else {
-                            const name = self.ast.getText(self.ast.getNode(node.data.unary.operand).span);
+                            const name = self.stableName(self.ast.getText(self.ast.getNode(node.data.unary.operand).span)) catch return;
                             if (!containsLabel(inner_labels.items, name)) {
                                 flow.has_labeled_break = true;
-                                appendUniqueLabel(flow, self.allocator, name);
+                                if (uniqueLabel(flow, self.allocator, name)) |label| label.@"break" = true;
                             }
                         }
                         continue;
@@ -1698,10 +1706,10 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                             // 중첩 loop(>0) 안의 continue 는 해당 inner loop 가 그대로 받는다.
                             if (loop_depth == 0) flow.has_continue = true;
                         } else {
-                            const name = self.ast.getText(self.ast.getNode(node.data.unary.operand).span);
+                            const name = self.stableName(self.ast.getText(self.ast.getNode(node.data.unary.operand).span)) catch return;
                             if (!containsLabel(inner_labels.items, name)) {
                                 flow.has_labeled_continue = true;
-                                appendUniqueLabel(flow, self.allocator, name);
+                                if (uniqueLabel(flow, self.allocator, name)) |label| label.@"continue" = true;
                             }
                         }
                         continue;
@@ -1746,11 +1754,12 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
         }
 
         /// label 중복 없이 추가
-        fn appendUniqueLabel(flow: *FlowResult, alloc: std.mem.Allocator, label_text: []const u8) void {
-            for (flow.labels.items) |l| {
-                if (Scanner.identifierNamesEqual(l, label_text)) return;
+        fn uniqueLabel(flow: *FlowResult, alloc: std.mem.Allocator, label_text: []const u8) ?*FlowResult.Label {
+            for (flow.labels.items) |*label| {
+                if (Scanner.identifierNamesEqual(label.name, label_text)) return label;
             }
-            flow.labels.append(alloc, label_text) catch {};
+            flow.labels.append(alloc, .{ .name = label_text }) catch return null;
+            return &flow.labels.items[flow.labels.items.len - 1];
         }
 
         /// body 내부의 break/continue/return을 _loop 함수에 맞게 변환한다.
@@ -1876,7 +1885,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                             });
                         }
                     } else if (flow.has_labeled_break and
-                        containsLabel(flow.labels.items, self.ast.getText(self.ast.getNode(node.data.unary.operand).span)))
+                        flow.hasLabel(self.ast.getText(self.ast.getNode(node.data.unary.operand).span)))
                     {
                         // break label → return "break|label" (본문 밖 라벨만 — #4722)
                         const label_text = self.ast.getText(self.ast.getNode(node.data.unary.operand).span);
@@ -1902,7 +1911,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                             });
                         }
                     } else if (flow.has_labeled_continue and
-                        containsLabel(flow.labels.items, self.ast.getText(self.ast.getNode(node.data.unary.operand).span)))
+                        flow.hasLabel(self.ast.getText(self.ast.getNode(node.data.unary.operand).span)))
                     {
                         // continue label → return "continue|label" (본문 밖 라벨만 — #4722)
                         const label_text = self.ast.getText(self.ast.getNode(node.data.unary.operand).span);
@@ -2210,10 +2219,12 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
             }
 
             // labeled break/continue 처리
-            for (flow.labels.items) |label| {
+            for (flow.labels.items) |target| {
+                const label = target.name;
                 // if (_ret === "break|label") break label;
                 // if (_ret === "continue|label") continue label;
-                for ([_][]const u8{ "break", "continue" }) |kw| {
+                for ([_][]const u8{ "break", "continue" }, [_]bool{ target.@"break", target.@"continue" }) |kw, used| {
+                    if (!used) continue;
                     const sentinel = try std.fmt.allocPrint(self.allocator, "\"{s}|{s}\"", .{ kw, label });
                     defer self.allocator.free(sentinel);
                     const ret_ref = try makeControlFlowRetRef(self, ret_binding, ret_name, ret_symbol, call_scope);

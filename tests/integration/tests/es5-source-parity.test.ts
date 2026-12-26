@@ -340,6 +340,51 @@ const cases: Record<string, string> = {
     const C = class Inner { *#each() { yield Inner; yield typeof Inner; } all() { return [...this.#each()].map((v) => v === C || v); } };
     R(A.all(), B.all(), new C().all());
   `,
+  'a body that changes the variable of its loop': `
+    const lists = [];
+    const run = (loop) => { const kept = []; loop((read) => kept.push(read)); lists.push(kept.map((read) => read())); };
+    run((keep) => { for (let i = 0; i < 3;) { keep(() => i); i++; } });
+    run((keep) => { for (let i = 0; i < 9; i++) { if (i % 2) { i += 2; continue; } keep(() => i); } });
+    run((keep) => { for (let i = 0, j = 5; i < j; i++, j--) { j--; keep(() => [i, j]); } });
+    run((keep) => { for (let i = 0; i < 3; i++) { keep(() => i++); keep(() => i); } });
+    run((keep) => { for (let i = 0; i < 5; i++) { const next = () => ++i; if (i === 1) next(); keep(() => i); } });
+    run((keep) => { for (let i = 0; i < 5; i++) { const copy = i; keep(() => copy); i++; } });
+    run((keep) => { for (let { i, n } = { i: 0, n: 4 }; i < n; i++) { keep(() => i + n); [i] = [i + 1]; } });
+    run((keep) => { outer: for (let i = 0; i < 9; i++) { for (let j = 0; j < 4; j++) { keep(() => i * 10 + j); j++; if (i > 5) break outer; if (j === 3) { i += 3; continue outer; } } } });
+    run((keep) => { for (let i = 0; i < 6; i++) { try { if (i === 1) { i = 2; continue; } keep(() => i); } finally { i++; } } });
+    run((keep) => { for (let i = 0; i < 9; i++) { switch (i) { case 2: i = 5; continue; case 6: i = 7; break; default: keep(() => i); } } });
+    run((keep) => { for (let i = 0, head = () => i; i < 4; i++) { keep(() => i); i++; if (i > 9) keep(head); } });
+    run((keep) => { for (let x of [1, 2, 3]) { keep(() => x); x *= 2; if (x === 4) continue; x++; } });
+    run((keep) => { let i = 0; do { let copy = i; keep(() => copy); copy++; i += 2; } while (i < 5); });
+    var _i = 'own';
+    for (let i = 0; i < 3; i++) { lists.push([_i, (() => i)()]); i++; }
+    const find = (list) => { for (let i = 0; i < list.length; i++) if (list.some((item) => item === list[i] && item === '-n')) return list[++i]; };
+    R(lists, find(['a', '-n', '7']), _i);
+  `,
+  'a body with a pause that changes the variable of its loop': `
+    const kept = [];
+    function* each() {
+      outer: for (let i = 0; i < 9; i++) {
+        for (let j = 0; j < 3; j++) { yield () => i + '/' + j; j++; if (i === 2) { i = 5; continue outer; } }
+        try { if (i > 7) break; } finally { i++; }
+      }
+    }
+    async function wait() {
+      for (let i = 0; i < 6; i++) { kept.push(() => i); await 0; if (i === 1) { i = 3; continue; } i += await 1; }
+    }
+    async function* both() { for (let i = 0; i < 6; i++) { yield () => i; i += await 1; } }
+    await wait();
+    for await (const read of both()) kept.push(read);
+    R([...each()].map((read) => read()), kept.map((read) => read()));
+  `,
+  'a jump out of a loop to the label of a block': `
+    const seen = [];
+    const first = (list) => { found: { for (const item of list) { seen.push(() => item); if (item > 1) break found; } seen.push(() => 'none'); } };
+    first([1, 2, 3]);
+    first([0]);
+    outer: for (const a of [1, 2, 3]) { inner: { for (const b of [1, 2]) { seen.push(() => a + '.' + b); if (a === 2) continue outer; if (b === 1) break inner; } } seen.push(() => a); }
+    R(seen.map((read) => read()));
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }

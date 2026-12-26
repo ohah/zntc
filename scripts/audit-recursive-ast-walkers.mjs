@@ -293,6 +293,14 @@ const ALLOWLIST = {
     class: 'one_level',
     note: 'one-level child collection appends to the caller-owned stack consumed by iterative driver loops',
   },
+  'src/transformer/loop_state.zig::separateKeys': {
+    class: 'iterative_safe',
+    note: 'explicit worklist over the declaration in the head of one loop',
+  },
+  'src/transformer/loop_state.zig::continueTarget': {
+    class: 'iterative_safe',
+    note: 'explicit worklist over the body of one loop; nested functions and classes are pruned',
+  },
   'src/transformer/minify.zig::initializerLexicalReadsInitialized': {
     class: 'iterative_safe',
     note: 'explicit stack heap worklist enqueues children without recursive descent',

@@ -1991,7 +1991,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
 
             const label_name = if (!label_idx.isNone()) blk: {
                 const label_node = self.ast.getNode(label_idx);
-                break :blk self.ast.getText(label_node.span);
+                break :blk try self.stableName(self.ast.getText(label_node.span));
             } else "";
 
             const body_node = self.ast.getNode(body_idx);
