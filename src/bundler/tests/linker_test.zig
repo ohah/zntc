@@ -802,7 +802,8 @@ test "linker runtime-helper shadow rename uses canonical export SymbolId" {
     if (semantic.scope_maps.len == 0 or semantic.symbols.items.len < 2) return error.MissingRuntimeHelperDecoy;
     const decoy_inner: usize = if (helper_inner == 0) 1 else 0;
     const scope_maps = @constCast(semantic.scope_maps);
-    try scope_maps[0].put(std.testing.allocator, export_local, decoy_inner);
+    // The map can grow, and its memory belongs to the module.
+    try scope_maps[0].put(helper_module_mut.parse_arena.?.allocator(), export_local, decoy_inner);
 
     try result.linker.computeRenames();
 
