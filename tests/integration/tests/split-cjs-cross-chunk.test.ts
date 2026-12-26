@@ -353,6 +353,16 @@ describe('code-splitting 런타임 스모크', () => {
       },
       'xx xx x',
     ],
+    '감싼 ES 모듈이 읽는 CJS 이름': [
+      {
+        'old.cjs': "exports.x = () => 'x';",
+        'wrapped.js': "import { x } from './old.cjs'; export const y = () => x() + 'y';",
+        'reads.cjs': "exports.read = () => require('./wrapped.js').y();",
+        'entry.js':
+          "import * as old from './old.cjs'; Promise.all([import('./wrapped.js'), import('./reads.cjs')]).then((all) => console.log(Object(old).x(), all[0].y(), all[1].default.read()));",
+      },
+      'x xy xy',
+    ],
   };
   for (const [title, [files, shown]] of Object.entries(wrapped)) {
     test(`cjs 청크: ${title}`, async () => {

@@ -2582,6 +2582,13 @@ pub fn computeCrossChunkLinks(
                             try addCrossChunkSymbol(allocator, chunk_graph, chunk, lnk, &seen_static, source_chunk, provider.export_bindings[export_index].exported_name, target.symbol.module.toU32(), .ordinary_export);
                         }
                         continue;
+                    } else if (target.role == .require) {
+                        // The file itself calls `require_x()` where it reads a name, so it needs that and no value.
+                        const provider = graph.getModule(target.symbol.module) orelse return error.InvalidCallsiteTarget;
+                        const source_chunk = chunk_graph.getModuleChunk(provider.index);
+                        if (!source_chunk.isNone() and source_chunk != chunk.index)
+                            try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .cjs_require, false);
+                        continue;
                     };
 
                     if (ib.source_type_only != true and ib.import_record_index < m.import_records.len) {
