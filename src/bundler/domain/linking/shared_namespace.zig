@@ -658,10 +658,6 @@ fn getOrCreateSharedNamespaceVar(
     seen_exports: *std.StringHashMapUnmanaged(void),
     reservations: ?*@import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations,
 ) WrapperNameError![]const u8 {
-    var local_reservations = @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations.init(self.allocator);
-    defer local_reservations.deinit();
-    const holder_reservations = reservations orelse &local_reservations;
-    if (reservations == null) try holder_reservations.seed(self);
     const mutable_self = @constCast(self);
 
     mutable_self.ns_cache_mutex.lock();
@@ -671,6 +667,11 @@ fn getOrCreateSharedNamespaceVar(
         return self.sharedNamespaceEmittedName(cached.output_ref.?) orelse return error.MissingWrapperSymbol;
     }
     mutable_self.ns_cache_mutex.unlock();
+
+    var local_reservations = @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations.init(self.allocator);
+    defer local_reservations.deinit();
+    const holder_reservations = reservations orelse self.ns_occupied_names orelse &local_reservations;
+    if (reservations == null and !holder_reservations.is_seeded) try holder_reservations.seedCollisions(self);
 
     // Only the name is needed here. The object is written with the preamble, when the names of its
     // members are final, and it can hold other namespaces, which can hold this one again.
@@ -843,12 +844,18 @@ pub fn appendSharedNamespacePreambleFiltered(
         if (target_filter) |filter| if (!filter.contains(outer)) continue;
         try declareNestedNamespaces(self, outer);
     }
-    const sorted_targets = copy: {
+    var targets: std.ArrayList(u32) = .empty;
+    defer targets.deinit(self.allocator);
+    {
         @constCast(self).ns_cache_mutex.lock();
         defer @constCast(self).ns_cache_mutex.unlock();
-        break :copy try self.allocator.dupe(u32, self.ns_shared_inline_order.items);
-    };
-    defer self.allocator.free(sorted_targets);
+        for (self.ns_shared_inline_order.items) |target| {
+            // Sorting all of them for each of many chunks takes longer than writing the chunk.
+            if (target_filter) |filter| if (!filter.contains(target)) continue;
+            try targets.append(self.allocator, target);
+        }
+    }
+    const sorted_targets = targets.items;
     const SortCtx = struct {
         linker: *const Linker,
         fn lessThan(ctx: @This(), a: u32, b: u32) bool {
@@ -869,9 +876,6 @@ pub fn appendSharedNamespacePreambleFiltered(
     // 재선언 + 동일 본문이라 무해.
     var helper_emitted = false;
     for (sorted_targets) |target_mod_idx| {
-        if (target_filter) |f| {
-            if (!f.contains(target_mod_idx)) continue;
-        }
         const entry = sharedNamespaceEntrySnapshot(self, target_mod_idx) orelse return error.MissingWrapperSymbol;
         const shared_var_name = self.sharedNamespaceEmittedName(entry.output_ref orelse return error.MissingWrapperSymbol) orelse return error.MissingWrapperSymbol;
         // (#4101 / #4502) splitting 에서 이 리터럴은 **정의자 청크**(target 의 청크) preamble 로 들어가고,

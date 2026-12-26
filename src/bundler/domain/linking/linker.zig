@@ -498,6 +498,9 @@ pub const Linker = struct {
     /// Everybody can see the exports of an entry and of a chunk that `import()` opens, so the
     /// object cannot be one of them.
     ns_object_copies: std.AutoHashMapUnmanaged(NamespaceReader, void) = .empty,
+    /// While the chunks are linked: the names that no new namespace object can have. Collecting
+    /// them goes through the whole program, and an app can have an object for every file.
+    ns_occupied_names: ?*@import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations = null,
     /// The chunk of every module, borrowed from the chunk graph. `module_to_chunk` is empty for
     /// preserved modules.
     ns_chunks: []const types.ChunkIndex = &.{},

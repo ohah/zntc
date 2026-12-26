@@ -1965,6 +1965,12 @@ fn shareNamespaceObjects(
     // 보존된 CommonJS 파일이 다른 파일에서 받는 것은 `exports` 이다. 이름이 정렬되어 있지 않고 default 만 있는
     // 파일에서는 그 값 자체라서, `import * as` 를 값으로 쓰는 파일은 자기 객체를 만든다.
     const own_objects = chunk_graph.preserve_modules and lnk.format == .cjs;
+    // Nothing here changes the names of the program, and the names of the objects are looked up
+    // where they are kept.
+    var occupied: @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations = .init(allocator);
+    defer occupied.deinit();
+    @constCast(lnk).ns_occupied_names = &occupied;
+    defer @constCast(lnk).ns_occupied_names = null;
     for (chunk_graph.chunks.items) |*chunk| {
         var seen_static = try staticImportsOf(allocator, chunk);
         defer seen_static.deinit(allocator);

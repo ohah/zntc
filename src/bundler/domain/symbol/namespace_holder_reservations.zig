@@ -17,6 +17,7 @@ pub const NamespaceHolderReservations = struct {
     mutex: SpinLock = .{},
     /// Set by `seedCollisions` and `seedChunk`: a name that nothing here can take is not kept.
     holders_only: bool = false,
+    is_seeded: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) NamespaceHolderReservations {
         return .{ .allocator = allocator };
@@ -158,6 +159,7 @@ pub const NamespaceHolderReservations = struct {
 
     /// The names that the linker has chosen for the output that is written now.
     fn seedSelected(self: *NamespaceHolderReservations, linker: anytype) !void {
+        self.is_seeded = true;
         self.root = linker.graph.entry_dir;
         var selected = linker.rename_table.map.valueIterator();
         while (selected.next()) |name| try self.reserveSelected(name.*);
