@@ -1434,27 +1434,27 @@ pub const Linker = struct {
         module.source = source;
         module.ast = ast;
 
-        try linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0);
+        try linker.validateScopeMapOwnerIdentity(&module, &semantic, "Self", 1, 0);
         try std.testing.expectError(
             error.InvalidTopLevelOwnerSymbolIdentity,
-            linker.validateScopeMapOwnerIdentity(module, &semantic, "Other", 1, 0),
+            linker.validateScopeMapOwnerIdentity(&module, &semantic, "Other", 1, 0),
         );
         try std.testing.expectError(
             error.InvalidTopLevelOwnerSymbolIdentity,
-            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 0, 0),
+            linker.validateScopeMapOwnerIdentity(&module, &semantic, "Self", 0, 0),
         );
 
         semantic.symbols.items[0].kind = .variable_let;
         try std.testing.expectError(
             error.InvalidTopLevelOwnerSymbolIdentity,
-            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0),
+            linker.validateScopeMapOwnerIdentity(&module, &semantic, "Self", 1, 0),
         );
         semantic.symbols.items[0].kind = .parameter;
 
         semantic.symbols.items[0].name = .{ .start = 0, .end = @intCast(source.len + 1) };
         try std.testing.expectError(
             error.InvalidTopLevelOwnerSymbolIdentity,
-            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0),
+            linker.validateScopeMapOwnerIdentity(&module, &semantic, "Self", 1, 0),
         );
         semantic.symbols.items[0].name = source_name_span;
 
@@ -1462,23 +1462,23 @@ pub const Linker = struct {
         module.ast = null;
         try std.testing.expectError(
             error.InvalidTopLevelOwnerSymbolIdentity,
-            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0),
+            linker.validateScopeMapOwnerIdentity(&module, &semantic, "Self", 1, 0),
         );
         module.ast = saved_ast;
 
         semantic.symbols.items[0].synthetic_kind = null;
         try std.testing.expectError(
             error.InvalidTopLevelOwnerSymbolIdentity,
-            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0),
+            linker.validateScopeMapOwnerIdentity(&module, &semantic, "Self", 1, 0),
         );
         semantic.symbols.items[0].synthetic_kind = .enum_iife_parameter;
 
         semantic.symbols.items[0].name = string_table_name;
-        try linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0);
+        try linker.validateScopeMapOwnerIdentity(&module, &semantic, "Self", 1, 0);
         semantic.symbols.items[0].name = other_string_table_name;
         try std.testing.expectError(
             error.InvalidTopLevelOwnerSymbolIdentity,
-            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0),
+            linker.validateScopeMapOwnerIdentity(&module, &semantic, "Self", 1, 0),
         );
 
         semantic.symbols.items[0].name = .{
@@ -1487,7 +1487,7 @@ pub const Linker = struct {
         };
         try std.testing.expectError(
             error.InvalidTopLevelOwnerSymbolIdentity,
-            linker.validateScopeMapOwnerIdentity(module, &semantic, "Self", 1, 0),
+            linker.validateScopeMapOwnerIdentity(&module, &semantic, "Self", 1, 0),
         );
     }
 
@@ -1563,7 +1563,7 @@ pub const Linker = struct {
             while (owners_it.next()) |owners| owners.deinit(std.testing.allocator);
             name_to_owners.deinit(std.testing.allocator);
         }
-        try linker.collectModuleNames(module, 0, &name_to_owners);
+        try linker.collectModuleNames(&module, 0, &name_to_owners);
 
         const no_scope_owner = (name_to_owners.get("synthetic_none") orelse return error.MissingNoScopeSyntheticOwner).items[0];
         const no_scope_id = bundler_symbol.SymbolID.make(module.index, @as(u32, 0));
@@ -1645,7 +1645,7 @@ pub const Linker = struct {
             while (owners_it.next()) |owners| owners.deinit(std.testing.allocator);
             name_to_owners.deinit(std.testing.allocator);
         }
-        try linker.collectModuleNames(module, 0, &name_to_owners);
+        try linker.collectModuleNames(&module, 0, &name_to_owners);
 
         const owners = (name_to_owners.get("foo") orelse return error.MissingDefaultExportOwner).items;
         try std.testing.expectEqual(@as(usize, 1), owners.len);
@@ -8934,7 +8934,7 @@ fn expectHoistedBlockMapMutationRejected(mutation: HoistedBlockMapMutation) !voi
     };
     try std.testing.expectError(
         error.InvalidTopLevelOwnerSymbolIdentity,
-        linker.forEachHoistedBlockOwner(module, Ctx, .{}, Ctx.add),
+        linker.forEachHoistedBlockOwner(&module, Ctx, .{}, Ctx.add),
     );
 }
 
@@ -9333,7 +9333,7 @@ test "default-export owner rejects an escaped root-map name redirected to a same
 
     try std.testing.expectError(
         error.InvalidTopLevelOwnerSymbolIdentity,
-        linker.collectModuleNames(module, 0, &name_to_owners),
+        linker.collectModuleNames(&module, 0, &name_to_owners),
     );
     try std.testing.expect(name_to_owners.get("foo") == null);
     const export_id = bundler_symbol.SymbolID.make(module.index, @as(u32, 1));
@@ -9408,7 +9408,7 @@ test "default-export owner deduplicates equivalent root-map rows only for the ex
         }
 
         if (duplicate_target == 0) {
-            try linker.collectModuleNames(module, 0, &name_to_owners);
+            try linker.collectModuleNames(&module, 0, &name_to_owners);
             var matching_owners: usize = 0;
             var exact_owner_found = false;
             var names_it = name_to_owners.iterator();
@@ -9429,7 +9429,7 @@ test "default-export owner deduplicates equivalent root-map rows only for the ex
         } else {
             try std.testing.expectError(
                 error.InvalidTopLevelOwnerSymbolIdentity,
-                linker.collectModuleNames(module, 0, &name_to_owners),
+                linker.collectModuleNames(&module, 0, &name_to_owners),
             );
         }
         try std.testing.expect(linker.rename_table.count() == 0);
