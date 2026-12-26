@@ -701,6 +701,15 @@ async function resolveServePort(opts, start) {
   }
 }
 
+/** The folder of the app that `entry` belongs to, which has the config and the `.env` files. */
+function reactNativeRoot(entry) {
+  const start = dirname(resolve(entry));
+  for (let dir = start; ; dir = dirname(dir)) {
+    if (findConfigPath(dir) || existsSync(join(dir, 'package.json'))) return dir;
+    if (dir === process.cwd() || dir === dirname(dir)) return start;
+  }
+}
+
 function getAutoConfigSearchDir(opts) {
   if (opts.appCommand === 'dev' || opts.appCommand === 'build') {
     return resolve(opts.appRoot ?? '.');
@@ -3548,15 +3557,18 @@ async function main() {
 
   // RN dev/build 의 positional arg 는 entry point (파일) — web 처럼 appRoot (디렉토리)
   // 가 아니라서 그대로 두면 envDir 가 파일을 가리켜 `.env` 로딩에서 ENOTDIR 발생.
-  // entry → entryPoints[0] 로 옮기고 그 dirname 을 appRoot 로 사용.
+  // entry → entryPoints[0] 로 옮기고, entry 가 속한 앱의 폴더를 appRoot 로 사용.
   if (
     (opts.appCommand === 'dev' || opts.appCommand === 'build') &&
     opts.platform === 'react-native' &&
     opts.appRoot
   ) {
     const entryArg = opts.appRoot;
-    if (opts.entryPoints.length === 0) opts.entryPoints.push(entryArg);
-    opts.appRoot = dirname(resolve(entryArg));
+    if (opts.entryPoints.length === 0) {
+      // The config can name another root than the current folder.
+      opts.entryPoints.push(existsSync(entryArg) ? resolve(entryArg) : entryArg);
+    }
+    opts.appRoot = opts.rnProjectRoot ?? reactNativeRoot(entryArg);
   }
 
   // workspace 자동 탐색 — `--workspace-config <path>` 명시 또는 cwd 의 zntc.workspace.*

@@ -3,7 +3,7 @@
 // helper 만 import 가능.
 
 import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve } from 'node:path';
 
 /**
  * config 의 미지원 필드는 stderr 에 한 번 경고 — silent drop 방지. zntc 의
@@ -181,6 +181,13 @@ export function buildRnBundleOverride({ config, opts = {}, override } = {}) {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+/** An absolute `entry` as the project sees it. */
+function fromProject(projectRoot, entry) {
+  if (!isAbsolute(entry)) return entry;
+  const path = relative(projectRoot, entry);
+  return path && !path.startsWith('..') && !isAbsolute(path) ? path : entry;
+}
+
 /** The entry that Gradle and Xcode assume as well. Each platform resolves its own file of it. */
 function findDefaultEntry(projectRoot) {
   const names = ['index.js', 'index.ios.js', 'index.android.js'];
@@ -202,8 +209,9 @@ function findDefaultEntry(projectRoot) {
 export function buildRnDevServerInput(opts, config) {
   const cfg = config ?? {};
   const projectRoot = resolve(opts.rnProjectRoot ?? cfg.projectRoot ?? cfg.root ?? '.');
-  const entry = opts.entryPoints?.[0] ?? cfg.entry ?? findDefaultEntry(projectRoot);
-  if (!entry) return null;
+  const given = opts.entryPoints?.[0] ?? cfg.entry ?? findDefaultEntry(projectRoot);
+  if (!given) return null;
+  const entry = fromProject(projectRoot, given);
   const rnPlatform = opts.rnPlatform === 'android' ? 'android' : 'ios';
   const server = cfg.server ?? {};
   const resolver = cfg.resolver ?? {};

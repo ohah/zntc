@@ -704,6 +704,7 @@ esbuild `--platform=node` 는 `main_fields=main,module` + `conditions=node,requi
 
 ### 어떤 config 가 실제로 적용됐는지
 
+- `zntc dev <entry> --platform=react-native`는 entry가 속한 앱의 설정과 `.env`를 읽는다. entry가 있는 폴더부터 현재 폴더까지 올라가며 `zntc.config.*`나 `package.json`이 처음 나오는 폴더다. `--rn-project-root`를 주면 그 폴더다.
 - 자동 탐색: `findConfigPath(cwd)` 가 가장 위 우선순위 매치를 반환. 우선순위는 `.ts > .mts > .cts > .mjs > .js > .cjs > .json`.
 - JS CLI는 번들을 감시하거나 서빙할 때 선택한 설정 파일, 재귀적으로 읽은 `extends` 파일, `--plugin` 파일, 이 파일들이 import하는 로컬 모듈과 해당 모드의 `.env` 후보를 추적한다. 이 파일들은 번들 결과로 덮어쓰거나 `--clean`으로 지우지 않는다. 자동 탐색 중 현재 파일보다 우선순위가 높은 파일이 생기거나, 처음에 없던 `--env-dir`에 환경 파일이 생겨도 설정을 다시 읽는다.
 - `--config`를 지정하면 기본 설정과 모드별 설정을 자동 탐색하지 않는다. `--no-config`에서도 환경 파일은 읽는다. 워크스페이스에서는 루트 설정과 선택한 패키지의 설정 및 상위 파일을 출력 덮어쓰기와 `--clean`에서 보호한다.
