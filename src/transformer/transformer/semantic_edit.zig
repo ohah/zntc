@@ -1939,6 +1939,27 @@ fn reparentGeneratedLoopScopeFrontiers(self: *Transformer, nodes: *const Generat
     return frontiers;
 }
 
+/// The parameter of `(b = 1) => …` was read as an assignment and still looks like a write.
+fn withoutDeclarations(self: *Transformer, editor: *const SemanticEditor, nodes: []NodeIndex) Transformer.Error![]const NodeIndex {
+    for (nodes) |node| {
+        if (self.ast.getNode(node).tag == .assignment_target_identifier) break;
+    } else return nodes;
+    var declared: GeneratedLoopNodeSet = .empty;
+    defer declared.deinit(self.allocator);
+    for (editor.references.items) |row| {
+        const node = row.declaration_node_index;
+        if (row.flags.declare and !node.isNone() and self.ast.getNode(node).tag == .assignment_target_identifier)
+            try declared.put(self.allocator, @backingInt(node), {});
+    }
+    var kept: usize = 0;
+    for (nodes) |node| {
+        if (declared.contains(@backingInt(node))) continue;
+        nodes[kept] = node;
+        kept += 1;
+    }
+    return nodes[0..kept];
+}
+
 /// Reconcile the source body first, then its lowered state callback. Header
 /// parameters get fresh identities; every copied reference uses its recorded
 /// source node and the final AST scope trace.
@@ -1969,8 +1990,9 @@ pub fn migrateGeneratorLoopBody(self: *Transformer, original_body: NodeIndex, fi
 
     var traces = try collectGeneratedNodeTraces(self, final_body, output_body_scope);
     defer traces.deinit(self.allocator);
-    const runtime_refs = try reference_walk.collectIdentifierReferences(self.allocator, self.ast, final_body);
-    defer self.allocator.free(runtime_refs);
+    const named_nodes = try reference_walk.collectIdentifierReferences(self.allocator, self.ast, final_body);
+    defer self.allocator.free(named_nodes);
+    const runtime_refs = try withoutDeclarations(self, editor, named_nodes);
     var live_symbol_ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer live_symbol_ids.deinit(self.allocator);
     for (runtime_refs) |node| {
