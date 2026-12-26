@@ -192,6 +192,8 @@ pub const CodegenOptions = struct {
     /// 블록 맨 위의 `let f = function(){}` 로 낮춰 소스(strict)의 블록 스코프 의미를 지킨다
     /// (esbuild 와 동일, #5454).
     lower_strict_block_functions: bool = false,
+    /// The output says "use strict" for all of its code already, so the directives of helpers go.
+    omit_strict_directives: bool = false,
     /// (#4587 target a) preserve-modules + CJS unwrapped 모듈: 재할당되는 export 바인딩이
     /// `exports.<name>` 로 rename 됐을 때(linking_metadata.renames 가 `"exports."` prefix),
     /// 그 선언(`let A = init`)을 `exports.A = init;` 할당으로 낮춘다(`let exports.A` = SyntaxError

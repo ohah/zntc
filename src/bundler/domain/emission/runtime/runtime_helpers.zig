@@ -26,6 +26,7 @@ pub const lexical_tdz_constructors = [_]LexicalTdzConstructor{ .reference_error,
 /// Final semantic local spellings for standalone inline helpers emitted from
 /// declaration templates. Null leaves the template's canonical local intact.
 pub const StandaloneRuntimeHelperLocalNames = struct {
+    strict_output: bool = false,
     extends: ?[]const u8 = null,
     generator: ?[]const u8 = null,
     rest: ?[]const u8 = null,
@@ -1002,6 +1003,8 @@ pub const SUSPENSION_INVOKE_RUNTIME_MIN = "var " ++ NAMES.SUSPENSION_INVOKE_MIN 
 pub const READINESS_ALL_RUNTIME = readinessAllRuntime("__tlaReadyAll");
 pub const READINESS_ALL_RUNTIME_MIN = readinessAllRuntime(NAMES.READINESS_ALL_MIN);
 
+/// The function that `__async` returns gets `this` from its caller. Code that is not strict would
+/// make the global object of `undefined`, so the helper is strict where the output is not.
 pub const ASYNC_RUNTIME =
     \\var __async = (fn) => function(...args) {
     \\  return new Promise((resolve, reject) => {
@@ -1022,6 +1025,7 @@ pub const ASYNC_RUNTIME_MIN = "var " ++ NAMES.ASYNC_MIN ++ "=(fn)=>function(...a
 /// __async ES5 호환: arrow function, rest params 없이 동일 동작.
 pub const ASYNC_RUNTIME_ES5 =
     \\var __async = function(fn) {
+    \\  "use strict";
     \\  return function() {
     \\    var args = Array.prototype.slice.call(arguments);
     \\    var self = this;
@@ -1039,7 +1043,36 @@ pub const ASYNC_RUNTIME_ES5 =
     \\};
     \\
 ;
-pub const ASYNC_RUNTIME_ES5_MIN = "var " ++ NAMES.ASYNC_MIN ++ "=function(fn){return function(){var args=Array.prototype.slice.call(arguments);var self=this;return new Promise(function(resolve,reject){var gen=fn.apply(self,args);function step(key,arg){try{var info=gen[key](arg);var value=info.value}catch(error){reject(error);return}if(info.done)resolve(value);else Promise.resolve(value).then(function(val){step(\"next\",val)},function(err){step(\"throw\",err)})}step(\"next\")})}};";
+pub const ASYNC_RUNTIME_ES5_MIN = "var " ++ NAMES.ASYNC_MIN ++ "=function(fn){\"use strict\";return function(){var args=Array.prototype.slice.call(arguments);var self=this;return new Promise(function(resolve,reject){var gen=fn.apply(self,args);function step(key,arg){try{var info=gen[key](arg);var value=info.value}catch(error){reject(error);return}if(info.done)resolve(value);else Promise.resolve(value).then(function(val){step(\"next\",val)},function(err){step(\"throw\",err)})}step(\"next\")})}};";
+
+/// The texts of `__async` for a file of its own, by `strict_output`, `es5` and `minify`.
+const async_runtimes: [2][2][2][]const u8 = blk: {
+    @setEvalBranchQuota(20_000);
+    break :blk .{
+        .{
+            .{
+                strictBody(ASYNC_RUNTIME, "(fn) => ", "\n};\n", "{ \"use strict\"; return ", "\n}; };\n"),
+                strictBody(ASYNC_RUNTIME_MIN, "(fn)=>", "};", "{\"use strict\";return ", "}};"),
+            },
+            .{ ASYNC_RUNTIME_ES5, ASYNC_RUNTIME_ES5_MIN },
+        },
+        .{
+            .{ ASYNC_RUNTIME, ASYNC_RUNTIME_MIN },
+            .{ without(ASYNC_RUNTIME_ES5, "  \"use strict\";\n"), without(ASYNC_RUNTIME_ES5_MIN, "\"use strict\";") },
+        },
+    };
+};
+
+fn without(comptime text: []const u8, comptime part: []const u8) []const u8 {
+    const at = std.mem.indexOf(u8, text, part).?;
+    return text[0..at] ++ text[at + part.len ..];
+}
+
+/// Puts the function behind `arrow` into a body with a directive.
+fn strictBody(comptime text: []const u8, comptime arrow: []const u8, comptime end: []const u8, comptime open: []const u8, comptime close: []const u8) []const u8 {
+    const at = std.mem.indexOf(u8, text, arrow).? + arrow.len;
+    return text[0..at] ++ open ++ text[at .. text.len - end.len] ++ close;
+}
 
 /// __asyncValues: for-await-of 다운레벨 시 주입 (tslib 호환).
 /// Async iterator (Symbol.asyncIterator) 가 있으면 그대로 사용, 아니면 sync iterator 를
@@ -2488,10 +2521,7 @@ fn appendRuntimeHelpersInternal(
         );
     }
     if (helpers.async_helper) {
-        const template = if (es5_compat)
-            (if (minify) ASYNC_RUNTIME_ES5_MIN else ASYNC_RUNTIME_ES5)
-        else
-            (if (minify) ASYNC_RUNTIME_MIN else ASYNC_RUNTIME);
+        const template = async_runtimes[@intFromBool(local_names.strict_output)][@intFromBool(es5_compat)][@intFromBool(minify)];
         const default_name = helperName("__async", minify);
         try appendRuntimeTemplateWithLocalName(
             buf,

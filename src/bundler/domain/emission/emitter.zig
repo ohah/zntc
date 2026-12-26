@@ -3765,6 +3765,8 @@ pub fn emitModuleWithHolderReservations(
         .replace_import_meta = options.format != .esm or options.platform == .react_native,
         .native_module_import_meta = options.hasImportMeta(),
         .lower_strict_block_functions = lowersStrictBlockFunctions(options, module),
+        .omit_strict_directives = (options.format == .esm or options.strict_scope) and !options.dev_mode and
+            @import("../../../runtime_helper_modules.zig").isVirtualId(module.path),
         .platform = options.platform,
         .quote_style = options.codegenQuotes(),
         // #4243: es5 타겟에서 identifier 의 `\u{...}` brace escape 다운레벨.

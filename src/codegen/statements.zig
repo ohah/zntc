@@ -88,6 +88,7 @@ pub fn isSkipped(self: anytype, idx: NodeIndex) bool {
 /// 되던 cosmetic 갭 정리. esbuild/oxc 도 동일 동작.
 inline fn isElidedStmt(self: anytype, idx: NodeIndex) bool {
     if (isSkipped(self, idx)) return true;
+    if (self.options.omit_strict_directives and !idx.isNone() and self.ast.getNode(idx).tag == .directive) return true;
     // `NodeIndex.none` 은 sentinel max — bound check 가 자연 차단.
     const ni = @backingInt(idx);
     if (ni >= self.ast.nodes.items.len) return false;

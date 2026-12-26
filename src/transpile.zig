@@ -5980,7 +5980,10 @@ fn transpileConfigured(
         if (codegen_symbol_name_overrides_storage.count() > 0) &codegen_symbol_name_overrides_storage else null;
     const helper_preamble = if (has_helpers) blk: {
         var buf: std.ArrayList(u8) = .empty;
-        var local_names: rt.StandaloneRuntimeHelperLocalNames = .{};
+        var local_names: rt.StandaloneRuntimeHelperLocalNames = .{
+            .strict_output = hasProgramUseStrictDirective(transformer.ast, root) or
+                if (options.module_format == .cjs) parser.is_strict_mode else parser.is_module,
+        };
         if (transformer.runtime_helpers.extends)
             local_names.extends = try helper_name_resolver.resolve("__extends", options.minify_whitespace);
         if (transformer.runtime_helpers.generator)
