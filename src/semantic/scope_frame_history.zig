@@ -480,6 +480,9 @@ pub const Index = struct {
     /// Ephemeral membership from the immutable initial class heritage edges.
     /// The upper word is the exact class ScopeId, the lower its source leaf.
     heritage_read_membership: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// The same with the source position of the leaf. Shortening `(0, Base)` to `Base` puts a copy
+    /// of the leaf into another node; its position stays, and no two names of a file share one.
+    heritage_read_positions: std.AutoHashMapUnmanaged(u64, void) = .empty,
     valid: bool,
 
     pub fn deinit(self: *Index, a: std.mem.Allocator) void {
@@ -487,6 +490,7 @@ pub const Index = struct {
         a.free(self.event_indices);
         a.free(self.class_key_read_membership);
         self.heritage_read_membership.deinit(a);
+        self.heritage_read_positions.deinit(a);
     }
 
     /// Epoch is the number of already-published events at the producer point.
@@ -536,6 +540,12 @@ fn matchesOwnerEdge(owners: *const @import("../parser/ast_walk.zig").NodeMap(u32
     return true;
 }
 
+/// Whether `node` is `leaf`, moved to another place of its key by a shortening.
+fn copiesLeaf(node: ast_mod.Node, leaf: Owner) bool {
+    return node.tag == leaf.tag and std.meta.eql(node.span, leaf.span) and
+        node.data.string_ref.start == leaf.words[0] and node.data.string_ref.end == leaf.words[1];
+}
+
 pub fn validateAndIndex(
     a: std.mem.Allocator,
     tree: *const ast_mod.Ast,
@@ -553,7 +563,10 @@ pub fn validateAndIndex(
     errdefer a.free(key_membership);
     @memset(key_membership, false);
     var result: Index = .{ .history = history, .offsets = offsets, .event_indices = indices, .class_key_read_membership = key_membership, .valid = false };
-    errdefer result.heritage_read_membership.deinit(a);
+    errdefer {
+        result.heritage_read_membership.deinit(a);
+        result.heritage_read_positions.deinit(a);
+    }
     if (history.source_scopes.len == 0) {
         result.valid = history.source_owners.len == 0 and history.source_initializers.len == 0 and history.source_computed_awaits.len == 0 and history.worklet_class_creators.len == 0 and history.lowered_worklet_classes.len == 0 and history.source_class_keys.len == 0 and history.source_dropped_statements.len == 0 and history.source_drop_edges.len == 0 and history.events.len == 0;
         return result;
@@ -574,7 +587,11 @@ pub fn validateAndIndex(
         if ((binding.owner.tag == .class_declaration or binding.owner.tag == .class_expression) and !binding.edges.heritage.isNone()) {
             const reads = try @import("reference_walk.zig").collectHeritageMembers(a, tree, binding.edges.heritage);
             defer a.free(reads);
-            for (reads) |leaf| try result.heritage_read_membership.put(a, (@as(u64, @backingInt(binding.scope)) << 32) | @as(u64, @backingInt(leaf)), {});
+            for (reads) |leaf| {
+                const scope = @as(u64, @backingInt(binding.scope)) << 32;
+                try result.heritage_read_membership.put(a, scope | @backingInt(leaf), {});
+                try result.heritage_read_positions.put(a, scope | tree.getNode(leaf).span.start, {});
+            }
         }
     }
     for (history.source_initializers) |entry| {
@@ -614,7 +631,7 @@ pub fn validateAndIndex(
                 gop.value_ptr.* = try @import("reference_walk.zig").collectIdentifierReferences(a, tree, @fromBackingInt(entry.key.words[0]));
             }
             var matches: usize = 0;
-            for (gop.value_ptr.*) |read| if (read == entry.leaf.node) {
+            for (gop.value_ptr.*) |read| if (read == entry.leaf.node or copiesLeaf(tree.getNode(read), entry.leaf)) {
                 matches += 1;
             };
             key_membership[key_index] = matches == 1;

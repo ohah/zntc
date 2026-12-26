@@ -747,8 +747,10 @@ fn validClassHeritage(tree: *const ast.Ast, index: *const @import("scope_frame_h
     };
     if (matches != 1 or !tree.hasExtra(transfer.owner.words[0], ast.ClassExtra.super) or tree.readExtraNode(transfer.owner.words[0], ast.ClassExtra.super) != transfer.heritage) return false;
     const member = heritage_carrier orelse move.source_node;
-    if (!index.heritage_read_membership.contains((@as(u64, @backingInt(transfer.class_scope)) << 32) | @as(u64, @backingInt(member)))) return false;
     const leaf = tree.getNode(move.source_node);
+    const scope_word = @as(u64, @backingInt(transfer.class_scope)) << 32;
+    if (!index.heritage_read_membership.contains(scope_word | @backingInt(member)) and
+        (heritage_carrier != null or !index.heritage_read_positions.contains(scope_word | leaf.span.start))) return false;
     return (leaf.tag == .identifier_reference or leaf.tag == .assignment_target_identifier) and std.meta.eql(leaf.data.string_ref, origin.name) and std.meta.eql(leaf.span, origin.span);
 }
 
@@ -983,7 +985,11 @@ test "generator and heritage source witnesses preserve immutable edges and rejec
         try std.testing.expect(!validClassHeritage(transformer.ast, &membership_index, external, external.execution_scope, null, poisoned_move, changed, parser_node_count));
     }
     const membership_key = (@as(u64, @backingInt(known.class_scope)) << 32) | @as(u64, @backingInt(direct_move.source_node));
+    const position_key = (@as(u64, @backingInt(known.class_scope)) << 32) | transformer.ast.getNode(direct_move.source_node).span.start;
     try std.testing.expect(membership_index.heritage_read_membership.remove(membership_key));
+    // A shortened base holds a copy of the read. It is found by its position.
+    try std.testing.expect(validClassHeritage(transformer.ast, &membership_index, old_direct, old_direct.execution_scope, null, direct_move, known, parser_node_count));
+    try std.testing.expect(membership_index.heritage_read_positions.remove(position_key));
     try std.testing.expect(!validClassHeritage(transformer.ast, &membership_index, old_direct, old_direct.execution_scope, null, direct_move, known, parser_node_count));
     try membership_index.heritage_read_membership.put(a, membership_key, {});
     try std.testing.expect(validClassHeritage(transformer.ast, &membership_index, old_direct, old_direct.execution_scope, null, direct_move, known, parser_node_count));
