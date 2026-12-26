@@ -494,6 +494,29 @@ pub fn ES2015ForOf(comptime Transformer: type) type {
             return wrapper.node;
         }
 
+        /// `for (const [a, get = () => a] in o) …` becomes `for (var _ref in o) { const [a, get = () => a] = _ref; … }`,
+        /// not visited yet. Every iteration has variables of its own then, like all that its body declares.
+        pub fn moveHeadIntoBody(self: *Transformer, source_idx: NodeIndex, node: Node) Transformer.Error!NodeIndex {
+            const span = node.span;
+            const loop_scope = if (self.semantic_edit_enabled)
+                self.outputOwnedScope(source_idx) orelse return giveUp(self, "a loop with a pattern has no source scope", .{})
+            else
+                self.current_scope;
+            const temp = try es_helpers.makeTempVarSpan(self);
+            const binding = try es_helpers.makeSyntheticBinding(self, temp);
+            const symbol = try self.declareSyntheticTempInScope(binding, span, loop_scope);
+            es_helpers.consumeTempVarSpan(self, temp);
+            const head = try es_helpers.makeVarDeclaration(self, &.{try es_helpers.makeDeclarator(self, binding, .none, span)}, .@"var", span);
+            const body = try createLoopBody(self, loop_scope, span);
+            const body_scope = self.outputOwnedScope(body) orelse loop_scope;
+            const owner_scope = if (symbol) |id| self.semantic_editor.?.symbols.items[@backingInt(id)].scope_id else loop_scope;
+            const value = try es_helpers.makeTempRefFromIdentity(self, .{ .span = temp, .symbol_id = symbol, .owner_scope = owner_scope, .reference_scope = body_scope }, span, .{ .read = true });
+            _ = try buildLoopBodyWithSource(self, source_idx, node.data.ternary.a, value, node.data.ternary.c, span, loop_scope, body);
+            const loop = try self.ast.addNode(.{ .tag = node.tag, .span = span, .data = .{ .ternary = .{ .a = head, .b = node.data.ternary.b, .c = body } } });
+            try self.remapCopiedScopeOwner(source_idx, loop);
+            return loop;
+        }
+
         fn uniqueForInNames(self: *Transformer) Transformer.Error!struct { keys: Span, idx: Span } {
             while (true) {
                 self.forin_counter += 1;

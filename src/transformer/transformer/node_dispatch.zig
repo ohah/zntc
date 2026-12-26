@@ -1375,7 +1375,7 @@ fn isPlainLoop(tag: ast_mod.Node.Tag) bool {
     };
 }
 
-/// `block` 이 `{ …; <loop> }` 꼴(루프 추출 결과)이면 마지막 루프에 라벨을 붙인 새 블록을 돌려준다.
+/// `block` 이 `{ …; <loop> }` 꼴(루프 추출 결과)이면 마지막 루프에 라벨을 붙인다. 블록은 스코프를 가지므로 새로 만들지 않는다.
 fn moveLabelOntoLoopInBlock(self: *Transformer, label: NodeIndex, block_idx: NodeIndex, span: @import("../../lexer/token.zig").Span) Error!?NodeIndex {
     const block = self.ast.getNode(block_idx);
     if (block.tag != .block_statement or block.data.list.len == 0) return null;
@@ -1389,15 +1389,8 @@ fn moveLabelOntoLoopInBlock(self: *Transformer, label: NodeIndex, block_idx: Nod
         .right = last_idx,
         .flags = 0,
     } } });
-    var items: std.ArrayListUnmanaged(NodeIndex) = .empty;
-    defer items.deinit(self.allocator);
-    var i: u32 = 0;
-    while (i + 1 < block.data.list.len) : (i += 1) {
-        try items.append(self.allocator, @fromBackingInt(@intCast(self.ast.extra_data.items[block.data.list.start + i])));
-    }
-    try items.append(self.allocator, labeled_loop);
-    const list = try self.ast.addNodeList(items.items);
-    return try self.ast.addNode(.{ .tag = .block_statement, .span = block.span, .data = .{ .list = list } });
+    self.ast.extra_data.items[last_pos] = @backingInt(labeled_loop);
+    return block_idx;
 }
 
 /// object_expression 의 문법 다운레벨링: spread(ES2018) / method shorthand / computed property(ES2015).

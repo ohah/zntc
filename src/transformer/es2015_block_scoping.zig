@@ -62,6 +62,15 @@ inline fn isFunctionBoundary(tag: Tag) bool {
         tag == .method_definition;
 }
 
+/// Whether `child` runs when a function is called, not together with its `parent`.
+pub fn childRunsLater(ast: *const ast_mod.Ast, parent: NodeIndex, child: NodeIndex, parent_runs_later: bool) bool {
+    if (parent_runs_later) return true;
+    if (@import("transformer/semantic_edit.zig").childSkipsOutputScope(ast, @backingInt(parent), @backingInt(child))) return false;
+    const node = ast.getNode(parent);
+    return isFunctionBoundary(node.tag) or ((node.tag == .property_definition or node.tag == .accessor_property) and
+        ast.readExtraNode(node.data.extra, ast_mod.PropertyExtra.init) == child);
+}
+
 pub fn ES2015BlockScoping(comptime Transformer: type) type {
     return struct {
         const Self = @This();
@@ -309,10 +318,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                 defer children.deinit(self.allocator);
                 collectChildIndices(self, node, &children) catch return true;
                 for (children.items) |child_idx| {
-                    const outer = @import("transformer/semantic_edit.zig").childSkipsOutputScope(self.ast, @backingInt(entry.idx), @backingInt(child_idx));
-                    const field_initializer = (node.tag == .property_definition or node.tag == .accessor_property) and
-                        self.ast.readExtraNode(node.data.extra, ast_mod.PropertyExtra.init) == child_idx;
-                    stack.append(self.allocator, .{ .idx = child_idx, .in_closure = if (outer) entry.in_closure else in_closure or field_initializer }) catch return true;
+                    stack.append(self.allocator, .{ .idx = child_idx, .in_closure = childRunsLater(self.ast, entry.idx, child_idx, entry.in_closure) }) catch return true;
                 }
             }
             return false;
@@ -436,7 +442,22 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                 };
             }
 
+            /// The variables of an inner loop live as long as its head, and a function in the head keeps them.
+            fn pushKeptHead(ctx: *LoopBodyScan, loop: Node) !void {
+                const self = ctx.self;
+                const init = self.readNodeIdx(loop.data.extra, 0);
+                var names = try collectLexicalVarNames(self, init);
+                defer names.deinit(self.allocator);
+                for (0..3) |slot| {
+                    if (!hasCapturedClosure(self, self.readNodeIdx(loop.data.extra, @intCast(slot)), names.items)) continue;
+                    return ctx.pushDeclarators(self.ast.getNode(init));
+                }
+            }
+
             fn lexicalVisit(ctx: *LoopBodyScan, _: NodeIndex, node: Node) ast_walk.WalkAction {
+                if (node.tag == .for_statement) ctx.pushKeptHead(node) catch {
+                    ctx.oom = true;
+                };
                 if (isFunctionBoundary(node.tag) or isLoop(node.tag)) return .skip_children;
                 switch (node.tag) {
                     .variable_declaration => {
@@ -865,6 +886,11 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
         }
 
         fn replaceAnnexBlockEdge(self: *Transformer, parent: NodeIndex, old: NodeIndex, next: NodeIndex) void {
+            if (replaceChild(self, parent, old, next) != 1) return lost(self, {}, "Annex B carrier has no unique actual parent edge", .{});
+        }
+
+        /// Returns how many times `old` was a child of `parent`.
+        pub fn replaceChild(self: *Transformer, parent: NodeIndex, old: NodeIndex, next: NodeIndex) usize {
             const node = self.ast.getNode(parent);
             var matches: usize = 0;
             switch (Tag.dataKind(node.tag)) {
@@ -921,7 +947,7 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
                     }
                 },
             }
-            if (matches != 1) return lost(self, {}, "Annex B carrier has no unique actual parent edge", .{});
+            return matches;
         }
 
         fn annexEmptyCompletion(self: *Transformer, value: NodeIndex, owner: ScopeId, span: Span) Transformer.Error!NodeIndex {

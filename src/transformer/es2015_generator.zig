@@ -1199,9 +1199,10 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             defer expressions.deinit(self.allocator);
             for (0..len) |i| {
                 const item = self.ast.getNode(@fromBackingInt(self.ast.extra_data.items[start + i]));
-                const initializer = self.readNodeIdx(item.data.extra, 2);
-                if (initializer.isNone()) continue;
+                const source_initializer = self.readNodeIdx(item.data.extra, 2);
+                if (source_initializer.isNone()) continue;
                 const binding = self.readNodeIdx(item.data.extra, 0);
+                const initializer = try @import("lexical_tdz.zig").headerInitializerForBinding(self, binding, source_initializer);
                 const target = try nativeAssignmentPattern(self, binding, scope, false);
                 const saved_scope = self.current_scope;
                 self.current_scope = scope;

@@ -479,6 +479,7 @@ pub fn maybeLowerForInOfDestructuring(self: *Transformer, source: NodeIndex, nod
     const left_node = self.ast.getNode(left);
     const D = es2015_destructuring.ES2015Destructuring(Transformer);
     if (left_node.tag == .variable_declaration) {
+        if (try patternIsKept(self, node)) return try self.visitNode(try @import("../es2015_for_of.zig").ES2015ForOf(Transformer).moveHeadIntoBody(self, source, node));
         if (self.options.unsupported.destructuring and D.hasDestructuring(self, left_node)) {
             return try D.lowerForInOfDestructuring(self, source, node);
         }
@@ -501,6 +502,21 @@ pub fn maybeLowerForInOfDestructuring(self: *Transformer, source: NodeIndex, nod
         return try D.lowerForInOfDestructuring(self, source, node);
     }
     return null;
+}
+
+/// Whether a function keeps the variables of an iteration that the code for a pattern in the head
+/// of the loop would share between all of them.
+fn patternIsKept(self: *Transformer, node: Node) Error!bool {
+    const left = node.data.ternary.a;
+    const D = es2015_destructuring.ES2015Destructuring(Transformer);
+    if (!self.options.unsupported.block_scoping or !D.hasDestructuring(self, self.ast.getNode(left))) return false;
+    const BlockScoping = es2015_block_scoping.ES2015BlockScoping(Transformer);
+    var names = try BlockScoping.collectLexicalVarNames(self, left);
+    defer names.deinit(self.allocator);
+    if (BlockScoping.hasCapturedClosure(self, left, names.items)) return true;
+    if (!self.options.unsupported.destructuring and !(self.options.unsupported.object_spread and D.hasObjectRest(self, self.ast.getNode(left)))) return false;
+    try BlockScoping.collectLoopBodyLexicalNames(self, node.data.ternary.c, false, &names);
+    return BlockScoping.hasCapturedClosure(self, node.data.ternary.c, names.items);
 }
 
 pub fn tryLowerForInOfWriteTarget(self: *Transformer, node: Node) Error!?NodeIndex {

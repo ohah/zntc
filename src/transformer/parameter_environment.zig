@@ -946,8 +946,34 @@ pub fn collectRenames(self: anytype) @import("failure.zig").Error!Table {
 /// Record the exact RHS roots before visiting; this also covers destructuring
 /// defaults and logical assignments whose visitors lower the parent directly.
 pub fn collectInferredNames(self: anytype, renames: *const Table) @import("failure.zig").Error!void {
+    return collectInferredNamesOf(self, self.ast.nodes.items, renames);
+}
+
+/// The same for the nodes of `root` only.
+pub fn collectInferredNamesIn(self: anytype, root: ast_mod.NodeIndex, renames: *const Table) @import("failure.zig").Error!void {
+    const Found = struct {
+        allocator: std.mem.Allocator,
+        nodes: std.ArrayList(ast_mod.Node) = .empty,
+        out_of_memory: bool = false,
+
+        fn visit(found: *@This(), _: ast_mod.NodeIndex, node: ast_mod.Node) ast_walk.WalkAction {
+            found.nodes.append(found.allocator, node) catch {
+                found.out_of_memory = true;
+                return .stop;
+            };
+            return .descend;
+        }
+    };
+    var found: Found = .{ .allocator = self.allocator };
+    defer found.nodes.deinit(self.allocator);
+    try ast_walk.walkPreorderIterative(self.allocator, self.ast, root, &found, Found.visit);
+    if (found.out_of_memory) return error.OutOfMemory;
+    return collectInferredNamesOf(self, found.nodes.items, renames);
+}
+
+fn collectInferredNamesOf(self: anytype, nodes: []const ast_mod.Node, renames: *const Table) @import("failure.zig").Error!void {
     const symbols = symbolsOf(self);
-    for (self.ast.nodes.items) |node| {
+    for (nodes) |node| {
         const pair: [2]ast_mod.NodeIndex = switch (node.tag) {
             .variable_declarator, .formal_parameter => .{
                 @fromBackingInt(@intCast(self.ast.extra_data.items[node.data.extra])),

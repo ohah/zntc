@@ -4,23 +4,60 @@
 //!
 //!   for (let i = 0; i < n; i++) { later(() => i); i++; }
 //!   for (var _i = 0; _i < n; _i++) { let i = _i; { later(() => i); i++; } _i = i; }
+//!
+//! A function in the condition or behind it keeps the variables of an iteration, too. That part of
+//! the head runs in the body then, where every iteration starts with it:
+//!
+//!   for (let i = 0; i < n; later(() => i), i++) work(i);
+//!   for (var _i = 0, _first = true; ; ) {
+//!     let i = _i;
+//!     if (_first) _first = false; else later(() => i), i++;
+//!     if (!(i < n)) break;
+//!     work(i);
+//!     _i = i;
+//!   }
+//!
+//! A function in the first part keeps variables that no iteration changes:
+//!
+//!   for (let i = 0, read = () => i; i < n; i++) work(read, i);
+//!   { let i = 0, read = () => i; for (let _i = i; _i < n; _i++) work(read, _i); }
 const std = @import("std");
 const ast_mod = @import("../parser/ast.zig");
 const ast_walk = @import("../parser/ast_walk.zig");
 const helpers = @import("es_helpers.zig");
 const control_flow = @import("transformer/control_flow.zig");
+const block_scoping = @import("es2015_block_scoping.zig");
+const lexical_tdz = @import("lexical_tdz.zig");
 const scopes = @import("loop_scope_producer.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const Reference = @import("../semantic/symbol.zig").Reference;
 
-/// The loops with a `let` that their body writes, and these variables.
+/// Parts of `for (initial; condition; update) body`.
+pub const Parts = packed struct(u4) {
+    initial: bool = false,
+    condition: bool = false,
+    update: bool = false,
+    body: bool = false,
+
+    fn any(self: Parts) bool {
+        return self != Parts{};
+    }
+};
+
+/// The loops with a `let` that is written, where a function in the head may read it or the body
+/// writes it.
 pub const Written = struct {
-    variables: std.AutoHashMapUnmanaged(u32, void) = .empty,
-    loops: std.AutoArrayHashMapUnmanaged(NodeIndex, void) = .empty,
+    /// The parts that write a variable.
+    variables: std.AutoHashMapUnmanaged(u32, Parts) = .empty,
+    /// The parts of the head with a function that uses such a variable.
+    loops: std.AutoArrayHashMapUnmanaged(NodeIndex, Parts) = .empty,
+    /// The variables that loops got for those of their first part.
+    copies: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     pub fn deinit(self: *Written, allocator: std.mem.Allocator) void {
         self.variables.deinit(allocator);
         self.loops.deinit(allocator);
+        self.copies.deinit(allocator);
     }
 };
 
@@ -47,16 +84,73 @@ pub fn findWritten(allocator: std.mem.Allocator, ast: *const ast_mod.Ast, node_c
         }
     }
     if (owners.count() == 0) return result;
+    var changing: std.AutoArrayHashMapUnmanaged(NodeIndex, void) = .empty;
+    defer changing.deinit(allocator);
     for (references) |reference| {
         if (!reference.flags.write or reference.flags.declare or reference.symbol_id.isNone() or reference.node_index.isNone()) continue;
         const loop = owners.get(@backingInt(reference.symbol_id)) orelse continue;
-        const body = ast.getNode(ast.readExtraNode(ast.getNode(loop).data.extra, 3)).span;
-        const place = ast.getNode(reference.node_index).span.start;
-        if (place < body.start or place >= body.end) continue;
-        try result.variables.put(allocator, @backingInt(reference.symbol_id), {});
-        try result.loops.put(allocator, loop, {});
+        const part = partOf(ast, loop, ast.getNode(reference.node_index).span.start);
+        const parts = try result.variables.getOrPutValue(allocator, @backingInt(reference.symbol_id), .{});
+        parts.value_ptr.* = @bitCast(@as(u4, @bitCast(parts.value_ptr.*)) | @as(u4, @bitCast(part)));
+        try changing.put(allocator, loop, {});
+        if (part.body) _ = try result.loops.getOrPutValue(allocator, loop, .{});
+    }
+    var stack: std.ArrayList(HeadNode) = .empty;
+    defer stack.deinit(allocator);
+    for (changing.keys()) |loop| {
+        const extra = ast.getNode(loop).data.extra;
+        const functions: Parts = .{
+            .initial = try hasFunctionWith(allocator, ast, ast.readExtraNode(extra, 0), symbol_ids, loop, &owners, &result, &stack),
+            .condition = try hasFunctionWith(allocator, ast, ast.readExtraNode(extra, 1), symbol_ids, loop, &owners, &result, &stack),
+            .update = try hasFunctionWith(allocator, ast, ast.readExtraNode(extra, 2), symbol_ids, loop, &owners, &result, &stack),
+        };
+        if (functions.any()) try result.loops.put(allocator, loop, functions);
     }
     return result;
+}
+
+fn partOf(ast: *const ast_mod.Ast, loop: NodeIndex, place: u32) Parts {
+    const extra = ast.getNode(loop).data.extra;
+    if (place >= ast.getNode(ast.readExtraNode(extra, 3)).span.start) return .{ .body = true };
+    if (place < ast.getNode(ast.readExtraNode(extra, 0)).span.end) return .{ .initial = true };
+    const update = ast.readExtraNode(extra, 2);
+    if (!update.isNone() and place >= ast.getNode(update).span.start) return .{ .update = true };
+    return .{ .condition = true };
+}
+
+const HeadNode = struct { node: NodeIndex, in_function: bool };
+
+/// Whether a function inside of `root` uses one of the written variables of `loop`. It reads them
+/// by name if it calls `eval`.
+fn hasFunctionWith(
+    allocator: std.mem.Allocator,
+    ast: *const ast_mod.Ast,
+    root: NodeIndex,
+    symbol_ids: []const ?u32,
+    loop: NodeIndex,
+    owners: *const std.AutoHashMapUnmanaged(u32, NodeIndex),
+    written: *const Written,
+    stack: *std.ArrayList(HeadNode),
+) !bool {
+    stack.clearRetainingCapacity();
+    try stack.append(allocator, .{ .node = root, .in_function = false });
+    while (stack.pop()) |item| {
+        if (item.node.isNone()) continue;
+        const node = ast.getNode(item.node);
+        if (item.in_function) {
+            if (@import("static_class_capture.zig").isDirectEvalCall(.{ .ast = ast }, node)) return true;
+            if ((node.tag == .identifier_reference or node.tag == .assignment_target_identifier) and @backingInt(item.node) < symbol_ids.len)
+                if (symbol_ids[@backingInt(item.node)]) |id| {
+                    if (owners.get(id) == loop and written.variables.contains(id)) return true;
+                };
+        }
+        var children = ast_walk.children(ast, node);
+        while (children.next()) |child| {
+            if (@backingInt(child) >= ast.nodes.items.len) continue;
+            try stack.append(allocator, .{ .node = child, .in_function = block_scoping.childRunsLater(ast, item.node, child, item.in_function) });
+        }
+    }
+    return false;
 }
 
 pub fn normalize(self: anytype) !void {
@@ -64,69 +158,162 @@ pub fn normalize(self: anytype) !void {
     if (!self.semantic_edit_enabled or !(lower_all or self.options.unsupported.generator)) return;
     var written = try findWritten(self.allocator, self.ast, self.parser_node_count, self.symbol_ids.items, self.references);
     defer written.deinit(self.allocator);
-    for (written.loops.keys()) |loop| try separate(self, loop, &written.variables, lower_all);
+    for (written.loops.keys(), written.loops.values()) |loop, functions| {
+        if (functions.any() and !lower_all and !try suspends(self, loop)) continue;
+        if (functions.initial) try separateInitial(self, loop, &written);
+        try separate(self, loop, functions, &written, lower_all);
+    }
 }
 
-fn separate(self: anytype, loop: NodeIndex, written: *const std.AutoHashMapUnmanaged(u32, void), lower_all: bool) !void {
-    const Transformer = @TypeOf(self.*);
-    const BlockScoping = @import("es2015_block_scoping.zig").ES2015BlockScoping(Transformer);
+fn suspends(self: anytype, root: NodeIndex) !bool {
     const suspension = @import("loop_await_driver.zig");
+    return try suspension.hasSuspension(self, root, .await_expression) or try suspension.hasSuspension(self, root, .yield_expression);
+}
+
+fn separateInitial(self: anytype, loop: NodeIndex, written: *Written) !void {
+    const Transformer = @TypeOf(self.*);
+    const BlockScoping = block_scoping.ES2015BlockScoping(Transformer);
     const extra = self.ast.getNode(loop).data.extra;
     const init = self.readNodeIdx(extra, 0);
-    const body = self.readNodeIdx(extra, 3);
     const loop_scope = self.outputOwnedScope(loop) orelse return;
+    const outer_scope = self.outputScopeParent(loop_scope);
 
     var bindings: std.ArrayList(NodeIndex) = .empty;
     defer bindings.deinit(self.allocator);
     try BlockScoping.collectLexicalVarBindings(self, init, &bindings);
     for (bindings.items) |binding| if (self.getSymbolIdAt(binding) == null) return;
-    var names = try BlockScoping.collectLexicalVarNames(self, init);
-    defer names.deinit(self.allocator);
-    try BlockScoping.collectLoopBodyLexicalNames(self, body, true, &names);
-    if (!BlockScoping.hasCapturedClosure(self, body, names.items)) return;
-    if (!lower_all and !try suspension.hasSuspension(self, body, .await_expression) and !try suspension.hasSuspension(self, body, .yield_expression)) return;
 
-    // The copies are initialized first in the body, and the head has a `var`: no early reads.
-    if (self.lexical_tdz_plan) |plan| {
-        for (bindings.items) |binding| if (plan.cells.getPtr(self.getSymbolIdAt(binding).?)) |cell| {
-            cell.written = true;
-        };
-        _ = plan.bodies.remove(@backingInt(init));
+    // A label stays directly in front of its loop. Outer labels have the higher index.
+    var statement = loop;
+    for (self.ast.nodes.items[0..self.parser_node_count], 0..) |node, raw| {
+        if (node.tag == .labeled_statement and node.data.binary.right == statement) statement = @fromBackingInt(@as(u32, @intCast(raw)));
+    }
+    const span = self.ast.getNode(init).span;
+    // The head stays the declaration that the source has at this place.
+    const first = try self.ast.addNode(self.ast.getNode(init));
+    const block = try scopes.createBlock(self, outer_scope, span);
+    for (0..self.ast.nodes.items.len) |raw| _ = BlockScoping.replaceChild(self, @fromBackingInt(@as(u32, @intCast(raw))), statement, block.node);
+    // Functions of the first part leave the scope of the loop before that moves into the block, too.
+    try self.reparentGeneratedBodyScopes(loop_scope, block.scope, first);
+    try self.reparentGeneratedBodyScopes(outer_scope, block.scope, statement);
+    for (bindings.items) |binding| try self.relocateOutputSymbolAs(self.getSymbolIdAt(binding).?, block.scope, binding);
+    try scopes.moveExpression(self, first, loop_scope, block.scope);
+    try lexical_tdz.moveBody(self, init, block.node);
+
+    for (1..4) |slot| try keepFunctionNames(self, self.readNodeIdx(extra, @intCast(slot)), bindings.items, written);
+
+    var copies: std.ArrayList(NodeIndex) = .empty;
+    defer copies.deinit(self.allocator);
+    for (bindings.items) |binding| {
+        const id = self.getSymbolIdAt(binding).?;
+        var parts = written.variables.get(id) orelse continue;
+        const source = self.ast.getNode(binding);
+        const name = try self.decodedName(self.ast.getText(source.data.string_ref));
+        const copy_name = try stateName(self, name);
+        const copy = try helpers.makeExactSyntheticBinding(self, copy_name);
+        // Uses are found by the name they have in the source.
+        self.ast.nodes.items[@backingInt(copy)].span = source.span;
+        const copy_id = @backingInt((try self.declareSyntheticInScope(copy, span, .variable_let, loop_scope)).?);
+        if (self.block_rename_map == null) self.block_rename_map = .empty;
+        try self.block_rename_map.?.put(self.allocator, copy_id, copy_name);
+        for (1..4) |slot| try control_flow.rebindLoopStorageReferences(self, self.readNodeIdx(extra, @intCast(slot)), id, copy_id);
+        try lexical_tdz.forgetReads(self, id, copy_id);
+        parts.initial = false;
+        try written.variables.put(self.allocator, copy_id, parts);
+        try written.copies.put(self.allocator, copy_id, {});
+        const value = try self.makeUserRefNamedAtScope(name, binding, loop_scope);
+        try copies.append(self.allocator, try helpers.makeDeclarator(self, copy, value, span));
+    }
+    self.ast.nodes.items[@backingInt(init)] = self.ast.getNode(try helpers.makeVarDeclaration(self, copies.items, .let, span));
+    try scopes.fillBlock(self, block.node, &.{ first, statement });
+}
+
+/// Functions and classes without a name take the one of their variable, which is about to change.
+fn keepFunctionNames(self: anytype, root: NodeIndex, bindings: []const NodeIndex, written: *const Written) !void {
+    var renamed: @import("block_rename_table.zig").Table = .empty;
+    defer renamed.deinit(self.allocator);
+    for (bindings) |binding| {
+        const id = self.getSymbolIdAt(binding).?;
+        if (!written.copies.contains(id)) try renamed.put(self.allocator, id, {});
+    }
+    try @import("parameter_environment.zig").collectInferredNamesIn(self, root, &renamed);
+}
+
+fn stateName(self: anytype, name: []const u8) ![]const u8 {
+    const prefix = try std.fmt.allocPrint(self.allocator, "_{s}", .{name});
+    defer self.allocator.free(prefix);
+    var counter: u32 = 0;
+    return helpers.uniqueSyntheticName(self, prefix, &counter);
+}
+
+fn separate(self: anytype, loop: NodeIndex, functions: Parts, written: *const Written, lower_all: bool) !void {
+    const Transformer = @TypeOf(self.*);
+    const BlockScoping = block_scoping.ES2015BlockScoping(Transformer);
+    const extra = self.ast.getNode(loop).data.extra;
+    const init = self.readNodeIdx(extra, 0);
+    const body = self.readNodeIdx(extra, 3);
+    const loop_scope = self.outputOwnedScope(loop) orelse return;
+    // The condition comes behind the update.
+    const inside: Parts = .{ .condition = functions.condition or functions.update, .update = functions.update, .body = true };
+
+    var bindings: std.ArrayList(NodeIndex) = .empty;
+    defer bindings.deinit(self.allocator);
+    try BlockScoping.collectLexicalVarBindings(self, init, &bindings);
+    var changes = false;
+    for (bindings.items) |binding| {
+        const id = self.getSymbolIdAt(binding) orelse return;
+        changes = changes or changedIn(written, id, inside);
+    }
+    if (!inside.condition) {
+        if (!changes) return;
+        var names = try BlockScoping.collectLexicalVarNames(self, init);
+        defer names.deinit(self.allocator);
+        try BlockScoping.collectLoopBodyLexicalNames(self, body, true, &names);
+        if (!BlockScoping.hasCapturedClosure(self, body, names.items)) return;
+        if (!lower_all and !try suspends(self, body)) return;
     }
 
     try separateKeys(self, init);
+    for (0..3) |slot| if (inHead(inside, slot)) try keepFunctionNames(self, self.readNodeIdx(extra, @intCast(slot)), bindings.items, written);
     const span = self.ast.getNode(body).span;
     const iteration = try scopes.createBlock(self, loop_scope, span);
     const storage_scope = self.nearestVarScope(self.outputScopeParent(loop_scope));
-    const target = try continueTarget(self, loop, body);
     var copies: std.ArrayList(NodeIndex) = .empty;
     defer copies.deinit(self.allocator);
+    var states: std.ArrayList(NodeIndex) = .empty;
+    defer states.deinit(self.allocator);
     var statements: std.ArrayList(NodeIndex) = .empty;
     defer statements.deinit(self.allocator);
-    try statements.appendSlice(self.allocator, &.{ .none, target });
+    try statements.append(self.allocator, .none);
+    if (inside.update) try statements.append(self.allocator, try updateStatement(self, init, self.readNodeIdx(extra, 2), storage_scope, iteration.scope));
+    if (inside.condition and !self.readNodeIdx(extra, 1).isNone()) try statements.append(self.allocator, try conditionStatement(self, self.readNodeIdx(extra, 1)));
+    try statements.append(self.allocator, if (changes) try continueTarget(self, loop, body) else body);
+    const moved = statements.items.len;
     for (bindings.items) |binding| {
         const id = self.getSymbolIdAt(binding).?;
-        const name = try self.decodedName(self.ast.getText(self.ast.getNode(binding).data.string_ref));
+        const name = try self.decodedName(self.ast.getText(self.ast.getNode(binding).span));
         const copy = try self.makeUserBinding(try self.ast.addString(name), binding);
 
-        const prefix = try std.fmt.allocPrint(self.allocator, "_{s}", .{name});
-        defer self.allocator.free(prefix);
-        var counter: u32 = 0;
-        const state_name = try helpers.uniqueSyntheticName(self, prefix, &counter);
+        const source_name = self.ast.getNode(binding).span;
+        const state_name = try stateName(self, name);
         const state_span = try self.ast.addString(state_name);
         self.ast.nodes.items[@backingInt(binding)].span = state_span;
         self.ast.nodes.items[@backingInt(binding)].data.string_ref = state_span;
         const state = try self.splitOutputBindingAsVar(binding, id, storage_scope, span);
         if (self.block_rename_map == null) self.block_rename_map = .empty;
+        // The copy of the body can have the name of the source again.
+        if (written.copies.contains(id)) _ = self.block_rename_map.?.remove(id);
         try self.block_rename_map.?.put(self.allocator, state, state_name);
-        for (0..3) |slot| try control_flow.rebindLoopStorageReferences(self, self.readNodeIdx(extra, @intCast(slot)), id, state);
+        for (0..3) |slot| if (inHead(inside, slot))
+            try control_flow.rebindLoopStorageReferences(self, self.readNodeIdx(extra, @intCast(slot)), id, state);
+        try lexical_tdz.splitHeader(self, init, id, state, source_name);
         try self.relocateOutputSymbolAs(id, iteration.scope, copy);
 
         const symbol: @import("../semantic/symbol.zig").SymbolId = @fromBackingInt(state);
         const read = try helpers.makeExactSyntheticRef(self, state_name);
         try self.addSyntheticRefInScope(read, symbol, iteration.scope, .{ .read = true });
         try copies.append(self.allocator, try helpers.makeDeclarator(self, copy, read, span));
-        if (!written.contains(id)) continue;
+        if (!changedIn(written, id, inside)) continue;
         const left = try helpers.makeExactSyntheticRef(self, state_name);
         try self.addSyntheticRefInScope(left, symbol, iteration.scope, .{ .write = true });
         const value = try self.makeUserRefNamedAtScope(name, copy, iteration.scope);
@@ -134,10 +321,71 @@ fn separate(self: anytype, loop: NodeIndex, written: *const std.AutoHashMapUnman
     }
     statements.items[0] = try helpers.makeVarDeclaration(self, copies.items, .let, span);
     try scopes.fillBlock(self, iteration.node, statements.items);
-    try self.reparentGeneratedBodyScopes(loop_scope, iteration.scope, target);
-    try @import("es2015_for_of.zig").ES2015ForOf(Transformer).moveLoopHead(self, target, loop_scope, iteration.scope);
+    for (statements.items[1..moved]) |statement| {
+        try self.reparentGeneratedBodyScopes(loop_scope, iteration.scope, statement);
+        try @import("es2015_for_of.zig").ES2015ForOf(Transformer).moveLoopHead(self, statement, loop_scope, iteration.scope);
+    }
     self.ast.extra_data.items[self.ast.getNode(init).data.extra] = @backingInt(ast_mod.VariableDeclarationKind.@"var");
+    if (inside.condition) self.ast.extra_data.items[extra + 1] = @backingInt(NodeIndex.none);
+    if (inside.update) self.ast.extra_data.items[extra + 2] = @backingInt(NodeIndex.none);
     self.ast.extra_data.items[extra + 3] = @backingInt(iteration.node);
+}
+
+/// Whether the part `slot` of the loop stays there, next to the state.
+fn inHead(inside: Parts, slot: usize) bool {
+    return !(slot == 1 and inside.condition) and !(slot == 2 and inside.update);
+}
+
+fn changedIn(written: *const Written, id: u32, parts: Parts) bool {
+    const changed = written.variables.get(id) orelse return false;
+    return @as(u4, @bitCast(changed)) & @as(u4, @bitCast(parts)) != 0;
+}
+
+/// `if (_first) _first = false; else update;`, and `_first = true` in the declaration `init`.
+fn updateStatement(self: anytype, init: NodeIndex, update: NodeIndex, storage_scope: @import("../semantic/scope.zig").ScopeId, scope: @import("../semantic/scope.zig").ScopeId) !NodeIndex {
+    const span = self.ast.getNode(update).span;
+    var counter: u32 = 0;
+    const name = try helpers.uniqueSyntheticName(self, "_first", &counter);
+    const binding = try helpers.makeExactSyntheticBinding(self, name);
+    const id = (try self.declareSyntheticInScope(binding, span, .variable_var, storage_scope)).?;
+
+    var declarators: std.ArrayList(NodeIndex) = .empty;
+    defer declarators.deinit(self.allocator);
+    const extra = self.ast.getNode(init).data.extra;
+    const start = self.readU32(extra, 1);
+    for (0..self.readU32(extra, 2)) |offset| try declarators.append(self.allocator, self.ast.readExtraNode(start, @intCast(offset)));
+    try declarators.append(self.allocator, try helpers.makeDeclarator(self, binding, try helpers.makeBoolLiteral(self, true), span));
+    const list = try self.ast.addNodeList(declarators.items);
+    self.ast.extra_data.items[extra + 1] = list.start;
+    self.ast.extra_data.items[extra + 2] = list.len;
+
+    const read = try helpers.makeExactSyntheticRef(self, name);
+    try self.addSyntheticRefInScope(read, id, scope, .{ .read = true });
+    const target = try helpers.makeExactSyntheticRef(self, name);
+    try self.addSyntheticRefInScope(target, id, scope, .{ .write = true });
+    return self.ast.addNode(.{
+        .tag = .if_statement,
+        .span = span,
+        .data = .{ .ternary = .{
+            .a = read,
+            .b = try helpers.makeExprStmt(self, try helpers.makeAssignExpr(self, target, try helpers.makeBoolLiteral(self, false), span, 0), span),
+            .c = try helpers.makeExprStmt(self, update, span),
+        } },
+    });
+}
+
+/// `if (!condition) break;`
+fn conditionStatement(self: anytype, condition: NodeIndex) !NodeIndex {
+    const span = self.ast.getNode(condition).span;
+    return self.ast.addNode(.{
+        .tag = .if_statement,
+        .span = span,
+        .data = .{ .ternary = .{
+            .a = try helpers.makeUnaryNot(self, condition, span),
+            .b = try self.ast.addNode(.{ .tag = .break_statement, .span = span, .data = .{ .unary = .{ .operand = .none, .flags = 0 } } }),
+            .c = .none,
+        } },
+    });
 }
 
 /// `{ i }` is one node for the key and the variable, and only the variable gets another name.

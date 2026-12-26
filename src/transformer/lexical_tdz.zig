@@ -13,6 +13,7 @@ const helpers = @import("es_helpers.zig");
 const NodeIndex = ast.NodeIndex;
 const ScopeId = scope_mod.ScopeId;
 const Kind = @import("../lexer/token.zig").Kind;
+const Span = @import("../lexer/token.zig").Span;
 
 fn compoundOperator(flags: u16) ?Kind {
     return switch (flags) {
@@ -49,6 +50,12 @@ const Cell = struct {
     readonly: bool,
     demand: bool = false,
     written: bool = false,
+    /// The name in the source, if the binding got another one.
+    name: ?Span = null,
+
+    fn nameLiteral(cell: Cell, self: anytype) !NodeIndex {
+        return helpers.buildQuotedKeyLiteral(self, cell.name orelse self.ast.getNode(cell.binding).data.string_ref);
+    }
 };
 
 const IterableReference = struct { symbol: u32, binding: NodeIndex };
@@ -466,7 +473,7 @@ pub fn read(self: anytype, source: NodeIndex, value: NodeIndex) !NodeIndex {
     if (!cell.demand or cell.written) return value;
     // The original value reference is retained as an argument. The helper owns
     // its own SID; it must never replace the user's value-reference identity.
-    const name = try helpers.buildQuotedKeyLiteral(self, self.ast.getNode(cell.binding).data.string_ref);
+    const name = try cell.nameLiteral(self);
     self.runtime_helpers.tdz = true;
     return helpers.makeCallExpr(self, try helpers.makeRuntimeHelperRef(self, "__tdz"), &.{ name, value }, self.ast.getNode(source).span);
 }
@@ -497,7 +504,7 @@ pub fn assignment(self: anytype, source: NodeIndex) !?NodeIndex {
         helpers.retagAssignmentTargetAsReference(self, prepared.read);
         try self.splitLogicalAssignmentIdentifierReferences(prepared.read, null, prepared.write);
         try helpers.trackAssignmentTargetRefs(self, prepared, false, true);
-        const name = try helpers.buildQuotedKeyLiteral(self, self.ast.getNode(cell.binding).data.string_ref);
+        const name = try cell.nameLiteral(self);
         self.runtime_helpers.tdz = true;
         const checked_read = try helpers.makeCallExpr(self, try helpers.makeRuntimeHelperRef(self, "__tdz"), &.{ name, prepared.read }, node.span);
         const value = try self.visitNode(node.data.binary.right);
@@ -521,7 +528,7 @@ pub fn assignment(self: anytype, source: NodeIndex) !?NodeIndex {
         helpers.retagAssignmentTargetAsReference(self, prepared.value);
         try self.splitCompoundAssignmentIdentifierReference(prepared.read, prepared.value);
         emitted_target = prepared.read;
-        const display = try helpers.buildQuotedKeyLiteral(self, self.ast.getNode(cell.binding).data.string_ref);
+        const display = try cell.nameLiteral(self);
         self.runtime_helpers.tdz = true;
         const checked_left = try helpers.makeCallExpr(self, try helpers.makeRuntimeHelperRef(self, "__tdz"), &.{ display, prepared.value }, node.span);
         const right = try self.visitNode(node.data.binary.right);
@@ -589,7 +596,7 @@ pub fn suspendedRead(self: anytype, source_target: NodeIndex, read_copy: NodeInd
     const sid = self.getSymbolIdAt(source_target) orelse return read_copy;
     const cell = plan.cells.get(sid) orelse return read_copy;
     if (!cell.demand or cell.written) return read_copy;
-    const name = try helpers.buildQuotedKeyLiteral(self, self.ast.getNode(cell.binding).data.string_ref);
+    const name = try cell.nameLiteral(self);
     self.runtime_helpers.tdz = true;
     return helpers.makeCallExpr(self, try helpers.makeRuntimeHelperRef(self, "__tdz"), &.{ name, read_copy }, self.ast.getNode(source_target).span);
 }
@@ -614,7 +621,7 @@ fn writeCheck(self: anytype, cell: Cell, reference_scope: ScopeId, value: NodeIn
     const selected_name = if (self.tableRenameOf(cell.binding)) |selected| try self.ast.addString(selected) else self.ast.getNode(cell.binding).data.string_ref;
     const current = try self.makeIdentifierRefWithSymbolAt(selected_name, span, cell.binding);
     try self.trackUserReadFromBinding(current, cell.binding, reference_scope);
-    const name = try helpers.buildQuotedKeyLiteral(self, self.ast.getNode(cell.binding).data.string_ref);
+    const name = try cell.nameLiteral(self);
     const readonly = try helpers.makeBoolLiteral(self, cell.readonly);
     self.runtime_helpers.tdz = true;
     // Argument evaluation is left-to-right: RHS first, then the current cell.
@@ -640,7 +647,7 @@ pub fn update(self: anytype, source: NodeIndex) !?NodeIndex {
     try helpers.trackAssignmentTargetRefs(self, prepared, true, false);
     helpers.retagAssignmentTargetAsReference(self, prepared.value);
     try self.splitCompoundAssignmentIdentifierReference(prepared.read, prepared.value);
-    const display = try helpers.buildQuotedKeyLiteral(self, self.ast.getNode(cell.binding).data.string_ref);
+    const display = try cell.nameLiteral(self);
     self.runtime_helpers.tdz = true;
     const checked = try helpers.makeCallExpr(self, try helpers.makeRuntimeHelperRef(self, "__tdz"), &.{ display, prepared.value }, node.span);
     const current = try helpers.captureToTrackedTemp(self, checked, node.span);
@@ -1003,6 +1010,54 @@ pub fn moveBody(self: anytype, source: NodeIndex, target: NodeIndex) !void {
     const plan = self.lexical_tdz_plan orelse return;
     const moved = plan.bodies.fetchRemove(@backingInt(plan.sourceOf(source))) orelse return;
     try plan.bodies.put(plan.arena.allocator(), @backingInt(target), moved.value);
+}
+
+/// The variable `from` of the loop head `header` is the copy of an iteration now, which is
+/// initialized before all of its uses. `to` keeps the value between them and takes over the checks
+/// if the head itself may use the variable too early.
+pub fn splitHeader(self: anytype, header: NodeIndex, from: u32, to: u32, name: Span) !void {
+    const plan = self.lexical_tdz_plan orelse return;
+    const cell = plan.cells.getPtr(from) orelse return;
+    var state = cell.*;
+    state.name = name;
+    cell.written = true;
+    const cells = plan.bodies.getPtr(@backingInt(header)) orelse return;
+    const position = std.mem.indexOfScalar(u32, cells.items, from) orelse return;
+    const allocator = plan.arena.allocator();
+    const span = self.ast.getNode(header).span;
+    var early = false;
+    var reads = plan.reads.iterator();
+    while (reads.next()) |entry| {
+        if (entry.value_ptr.* != from or !inside(self, span, entry.key_ptr.*)) continue;
+        entry.value_ptr.* = to;
+        early = true;
+    }
+    var writes = plan.writes.keyIterator();
+    while (writes.next()) |node| early = early or (self.getSymbolIdAt(@fromBackingInt(node.*)) == to and inside(self, span, node.*));
+    if (early) {
+        cells.items[position] = to;
+        return plan.cells.put(allocator, to, state);
+    }
+    _ = cells.orderedRemove(position);
+    if (cells.items.len == 0) _ = plan.bodies.remove(@backingInt(header));
+}
+
+fn inside(self: anytype, span: Span, node: u32) bool {
+    const place = self.ast.getNode(@fromBackingInt(node)).span.start;
+    return place >= span.start and place < span.end;
+}
+
+/// The uses of the variable `from` that belong to its copy `to` now need no check: the copy is
+/// initialized before all of them.
+pub fn forgetReads(self: anytype, from: u32, to: u32) !void {
+    const plan = self.lexical_tdz_plan orelse return;
+    var moved: std.ArrayList(u32) = .empty;
+    defer moved.deinit(self.allocator);
+    var reads = plan.reads.iterator();
+    while (reads.next()) |entry| {
+        if (entry.value_ptr.* == from and self.getSymbolIdAt(@fromBackingInt(entry.key_ptr.*)) == to) try moved.append(self.allocator, entry.key_ptr.*);
+    }
+    for (moved.items) |node| _ = plan.reads.remove(node);
 }
 
 /// Taking `var`, `break` or `return` out of a loop body that becomes a function copies the
