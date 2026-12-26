@@ -6,6 +6,7 @@ const ast_mod = @import("../parser/ast.zig");
 const Node = ast_mod.Node;
 const NodeIndex = ast_mod.NodeIndex;
 const Kind = @import("../lexer/token.zig").Kind;
+const Comment = @import("../lexer/scanner.zig").Comment;
 const string_escape = @import("../string_escape.zig");
 const writer = @import("writer.zig");
 const call_emit = @import("calls.zig");
@@ -24,6 +25,20 @@ fn isLineComment(src: []const u8) bool {
     return src.len >= 2 and src[0] == '/' and src[1] == '/';
 }
 
+/// `/* @__PURE__ */` 만 적힌 주석인지. 표시는 호출 노드가 갖고 있다가 직접 쓴다. 원문도 쓰면
+/// 호출이 사라진 자리(`side()` 만 남은 `/* @__PURE__ */ g(side())`)에서 다른 호출의 표시가 된다.
+fn isPureAnnotation(src: []const u8) bool {
+    const text = if (isLineComment(src)) src[2..] else if (src.len >= 4) src[2 .. src.len - 2] else return false;
+    const mark = std.mem.trim(u8, text, " \t\r\n*");
+    return std.mem.eql(u8, mark, "@__PURE__") or std.mem.eql(u8, mark, "#__PURE__");
+}
+
+/// 출력에 남는 주석인지. minify 모드에서는 legal comment (@license, @preserve, /*!)만 남는다 (D022).
+fn isKeptComment(self: anytype, comment: Comment) bool {
+    if (self.options.minify_whitespace and !comment.is_legal) return false;
+    return !isPureAnnotation(self.ast.source[comment.start..comment.end]);
+}
+
 /// 주석 하나를 방출하고 뒤처리. **줄 주석 뒤에는 minify 여부와 무관하게 실제 개행을
 /// 쓴다** — `writeNewline` 은 minify 에서 no-op 이라, 그대로 두면 `//` 뒤의 코드가
 /// 전부 주석에 먹혀 번들이 깨진다 (`// @license` 같은 legal 주석은 minify 에서도
@@ -39,15 +54,13 @@ fn writeCommentAndTerminator(self: anytype, src: []const u8) !void {
 }
 
 /// 주석 출력. pos가 null이면 남은 모든 주석 출력 (trailing).
-/// minify 모드에서는 legal comment (@license, @preserve, /*!)만 보존 (D022).
 pub fn emitComments(self: anytype, pos: ?u32) !void {
     while (self.next_comment_idx < self.comments.len) {
         const comment = self.comments[self.next_comment_idx];
         if (pos) |p| {
             if (comment.start > p) break;
         }
-        // minify 모드: legal comment만 출력
-        if (self.options.minify_whitespace and !comment.is_legal) {
+        if (!isKeptComment(self, comment)) {
             self.next_comment_idx += 1;
             continue;
         }
@@ -389,7 +402,7 @@ fn blockHasPendingCommentBefore(self: anytype, end: u32) bool {
     while (i < self.comments.len) : (i += 1) {
         const c = self.comments[i];
         if (c.start >= end) return false;
-        if (!self.options.minify_whitespace or c.is_legal) return true;
+        if (isKeptComment(self, c)) return true;
     }
     return false;
 }
@@ -747,7 +760,7 @@ fn hasPendingLineBreak(self: anytype, pos: u32) bool {
     while (i < self.comments.len) : (i += 1) {
         const c = self.comments[i];
         if (c.start > pos) break;
-        if (self.options.minify_whitespace and !c.is_legal) continue;
+        if (!isKeptComment(self, c)) continue;
         const src = self.ast.source[c.start..c.end];
         if (isLineComment(src) or std.mem.indexOfAny(u8, src, "\r\n") != null) return true;
     }
@@ -760,7 +773,7 @@ fn emitLeadingCommentsInline(self: anytype, pos: u32) !void {
     while (self.next_comment_idx < self.comments.len) {
         const comment = self.comments[self.next_comment_idx];
         if (comment.start > pos) break;
-        if (self.options.minify_whitespace and !comment.is_legal) {
+        if (!isKeptComment(self, comment)) {
             self.next_comment_idx += 1;
             continue;
         }

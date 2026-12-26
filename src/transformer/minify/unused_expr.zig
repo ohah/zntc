@@ -434,12 +434,16 @@ fn reduceToSequenceExpr(
         minify_mod.replaceNodeFromChild(ast, ctx, ni, single_ni, ast.nodes.items[single_ni], changed);
         return false;
     }
-    // kept >= 2: sequence_expression 생성
+    return reduceToList(ast, ni, .sequence_expression, span, kept, changed);
+}
+
+/// `ni` slot 을 `kept` 를 원소로 갖는 `tag` 노드로 바꾼다. 항상 false (지울 수 없다).
+fn reduceToList(ast: *Ast, ni: u32, tag: Node.Tag, span: Span, kept: []const NodeIndex, changed: *bool) !bool {
     const new_start: u32 = @intCast(ast.extra_data.items.len);
     try ast.extra_data.ensureUnusedCapacity(ast.allocator, kept.len);
     for (kept) |idx| ast.extra_data.appendAssumeCapacity(@backingInt(idx));
     ast.nodes.items[ni] = .{
-        .tag = .sequence_expression,
+        .tag = tag,
         .span = span,
         .data = .{ .list = .{ .start = new_start, .len = @intCast(kept.len) } },
     };
@@ -481,7 +485,8 @@ fn rewriteArrayUnused(ast: *Ast, ctx: MinifyCtx, ni: u32, node: Node, changed: *
 
 /// `new F(a, b, c);` / `F(a, b, c);` 를 `@__PURE__` 등으로 purity 확정된 경우
 /// args 중 pure 를 drop 하고 impure 만 sequence 로 남김. callee 는 pure 가정이므로 drop.
-/// purity 미확정이면 유지.
+/// purity 미확정이면 유지. `...x` 는 혼자 설 수 없고 x 를 순회하는 것도 관측되므로, 하나라도 남으면
+/// 호출 자리를 배열 `[...x, y]` 로 바꾼다.
 ///
 /// **super() 가드**: `super(...)` 는 derived constructor 에서 binding 역할 (this 접근 전
 /// 반드시 호출). `@__PURE__` annotation 이 붙어도 drop 금지 — side-effect 와 별개로 semantic
@@ -510,13 +515,16 @@ fn rewriteCallOrNewUnused(ast: *Ast, ctx: MinifyCtx, ni: u32, node: Node, change
 
     // realloc-safe 순회 — simplifyUnusedInPlace 재귀가 extra_data grow 가능 (#2426).
     var iter = ast.iterateExtraList(.{ .start = args_start, .len = args_len });
+    var keeps_spread = false;
     while (iter.next()) |idx| {
         if (idx.isNone()) continue;
         const child_rem = simplifyUnusedInPlace(ast, ctx, idx, changed, depth + 1);
         if (child_rem) continue;
+        keeps_spread = keeps_spread or ast.getNode(idx).tag == .spread_element;
         kept.append(ast.allocator, idx) catch return false;
     }
 
+    if (keeps_spread) return reduceToList(ast, ni, .array_expression, node.span, kept.items, changed) catch false;
     return reduceToSequenceExpr(ast, ctx, ni, node.span, kept.items, changed) catch false;
 }
 

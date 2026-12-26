@@ -265,3 +265,53 @@ test('an unused class goes together with what it extends', async () => {
     await cleanup();
   }
 });
+
+describe('the arguments of a marked call that nobody uses', () => {
+  const source = `let runs = 0;
+const effect = () => (runs++, 1);
+const make = (value) => value;
+/* @__PURE__ */ make(effect());
+/*#__PURE__*/ make(1, effect());
+// @__PURE__
+make(effect());
+/* @__PURE__ */ make(...[effect()], effect());
+/* @__PURE__ */ new Set(...[[effect()]]);
+const kept = /* @__PURE__ */ make(effect());
+console.log(runs, kept);`;
+
+  for (const flags of [['--minify-syntax'], ['--minify'], ['--bundle'], ['--bundle', '--minify']]) {
+    test(flags.join(' '), async () => {
+      const { dir, cleanup } = await createFixture({ 'entry.mjs': source });
+      try {
+        const once = join(dir, 'once.mjs');
+        const twice = join(dir, 'twice.mjs');
+        const first = await runZntc([join(dir, 'entry.mjs'), ...flags, '-o', once]);
+        expect(first.exitCode, first.stderr).toBe(0);
+        // A mark that is left behind would now stand in front of effect().
+        const second = await runZntc(['--bundle', '--minify', once, '-o', twice]);
+        expect(second.exitCode, second.stderr).toBe(0);
+        // Only the call whose value is used is left.
+        const text = await Bun.file(once).text();
+        if (!flags.includes('--minify')) expect(text.match(/make\(/g)?.length).toBe(1);
+        for (const file of [once, twice]) {
+          const run = spawnSync(['node', file]);
+          expect(run.stderr.toString()).toBe('');
+          expect(run.stdout.toString().trim()).toBe('7 1');
+        }
+      } finally {
+        await cleanup();
+      }
+    });
+  }
+
+  test('a call that stays is marked once', async () => {
+    const { dir, cleanup } = await createFixture({ 'entry.mjs': source });
+    try {
+      const built = await runZntc([join(dir, 'entry.mjs')]);
+      expect(built.stdout).toContain('const kept = /* @__PURE__ */ make(effect());');
+      expect(built.stdout.match(/__PURE__/g)?.length).toBe(6);
+    } finally {
+      await cleanup();
+    }
+  });
+});
