@@ -443,3 +443,31 @@ test "worklet retained class names and errors of a class that runs remain observ
         };
     }
 }
+
+test "a long list of writes to one variable is kept as a whole, and only when it is read" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // More writes than a list that is walked again for every statement.
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+    try source.appendSlice(std.testing.allocator, "let read = 0; let unread = 0;\n");
+    for (0..40) |i| try source.print(std.testing.allocator, "read += {d};\nunread += {d};\n", .{ 1000 + i, 2000 + i });
+    try source.appendSlice(std.testing.allocator, "export { read, unread };\n");
+    try writeFile(tmp.dir, "package.json", "{\"sideEffects\":false}");
+    try writeFile(tmp.dir, "sums.js", source.items);
+    try writeFile(tmp.dir, "entry.js", "import { read } from './sums.js'; console.log(read);");
+
+    const entry = try absPath(&tmp, "entry.js");
+    defer std.testing.allocator.free(entry);
+    var b = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry} });
+    defer b.deinit();
+    const result = try b.bundle(std.testing.io);
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expect(!result.hasErrors());
+    var buffer: [16]u8 = undefined;
+    for (0..40) |i| {
+        try std.testing.expect(std.mem.indexOf(u8, result.output, try std.fmt.bufPrint(&buffer, "read += {d};", .{1000 + i})) != null);
+        try std.testing.expect(std.mem.indexOf(u8, result.output, try std.fmt.bufPrint(&buffer, "{d}", .{2000 + i})) == null);
+    }
+}

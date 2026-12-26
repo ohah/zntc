@@ -129,6 +129,8 @@ pub const TreeShaker = struct {
     module_has_require_records: []bool = &.{},
     /// seedOpaqueModule 재진입 방지용 visited bitset. crossModuleBFS에서 초기화.
     opaque_visited: ?std.DynamicBitSet = null,
+    /// Symbols whose long list of statements is in the queue already, see `firstTime`.
+    queued_lists: std.AutoHashMapUnmanaged(QueuedList, void) = .empty,
     /// 모듈별 used export 존재 여부 (hasAnyUsedExportDirect 최적화: O(1) 조회).
     has_direct_used_export: []bool = &.{},
     /// 모듈별 sentinel 이 아닌 specific named export 가 markExportUsed 된 적이 있는지.
@@ -1072,6 +1074,8 @@ pub const TreeShaker = struct {
         var ov = try std.DynamicBitSet.initEmpty(self.allocator, mod_count);
         defer ov.deinit();
         self.opaque_visited = ov;
+        self.queued_lists.clearRetainingCapacity();
+        defer self.queued_lists.clearAndFree(self.allocator);
 
         // 시드 1: entry module의 export 선언 statement + side-effect statement
         {
@@ -1229,9 +1233,10 @@ pub const TreeShaker = struct {
                     // (1b) 같은 심볼에 대한 비선언 writer (예: TS 가 emit 하는 `var _a; ... _a = AST;`).
                     // declare 경로로는 var-only 선언만 살아남고 실제 값을 채우는 후속 할당이 누락되어
                     // `_a is not a constructor` 류 회귀가 발생한다.
-                    for (infos.writerStmts(ref_sym)) |writer_stmt| {
+                    const writers = infos.writerStmts(ref_sym);
+                    if (try self.firstTime(.{ .kind = .writers, .mod = item.mod, .symbol = ref_sym }, writers)) for (writers) |writer_stmt| {
                         try self.enqueue(item.mod, writer_stmt, reachable_stmts, &queue);
-                    }
+                    };
 
                     // (2) import binding: 타겟 모듈로 점프
                     if (skip_import_followup) continue;
@@ -1305,6 +1310,15 @@ pub const TreeShaker = struct {
         }
     }
 
+    const QueuedList = struct { kind: enum { writers, side_effects }, mod: u32, symbol: u32 };
+
+    /// Whether this list still has to be put in the queue. In `n += f(1); n += f(2); …` every
+    /// statement leads to all the others. Short lists are not worth remembering.
+    fn firstTime(self: *TreeShaker, key: QueuedList, list: []const u32) std.mem.Allocator.Error!bool {
+        if (list.len <= 8) return true;
+        return !(try self.queued_lists.getOrPut(self.allocator, key)).found_existing;
+    }
+
     fn enqueue(self: *TreeShaker, mod: u32, stmt: u32, reachable: []?std.DynamicBitSet, queue: *std.ArrayListUnmanaged(BfsItem)) std.mem.Allocator.Error!void {
         if (mod >= reachable.len) return;
         if (reachable[mod] == null) return;
@@ -1329,7 +1343,9 @@ pub const TreeShaker = struct {
             if (self.module_stmt_infos[mod]) |infos| {
                 if (stmt < infos.stmts.len) {
                     for (infos.stmts[stmt].declared_symbols) |declared_sym| {
-                        for (infos.sideEffectStmts(declared_sym)) |si| {
+                        const list = infos.sideEffectStmts(declared_sym);
+                        if (!try self.firstTime(.{ .kind = .side_effects, .mod = mod, .symbol = declared_sym }, list)) continue;
+                        for (list) |si| {
                             if (!reachable[mod].?.isSet(si)) {
                                 reachable[mod].?.set(si);
                                 try queue.append(self.allocator, .{ .mod = @intCast(mod), .stmt = @intCast(si) });
