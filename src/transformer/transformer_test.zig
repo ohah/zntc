@@ -196,7 +196,7 @@ test "unsupported compound define values are marked opaque" {
     try std.testing.expect(transformer.has_opaque_define_replacement);
 }
 
-test "define replacement removes the exact source reference from semantic graph" {
+test "define leaves a declared name and its references alone" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -226,7 +226,7 @@ test "define replacement removes the exact source reference from semantic graph"
         source_reference = reference.node_index;
         source_symbol_id = @backingInt(reference.symbol_id);
     }
-    const replaced_reference = source_reference orelse return error.MissingDefineSourceReference;
+    const own_reference = source_reference orelse return error.MissingDefineSourceReference;
     const symbol_id = source_symbol_id orelse return error.MissingDefineSourceSymbol;
 
     const defines = [_]transformer_mod.DefineEntry{
@@ -249,22 +249,23 @@ test "define replacement removes the exact source reference from semantic graph"
     transformer.semantic_edit_enabled = true;
 
     _ = try transformer.transform();
-    const editor = if (transformer.semantic_editor) |*value| value else return error.MissingSemanticEditor;
-    for (editor.references.items) |reference| {
-        try std.testing.expect(reference.node_index != replaced_reference);
+    for (transformer.ast.nodes.items) |node| {
+        if (node.tag == .string_literal) try std.testing.expect(!std.mem.eql(u8, transformer.ast.getText(node.span), "\"production\""));
     }
     const edited = (try transformer.finishSemanticEdit()) orelse return error.MissingSemanticEdit;
+    var kept: usize = 0;
     for (edited.references) |reference| {
-        try std.testing.expect(reference.node_index != replaced_reference);
+        if (reference.node_index == own_reference) kept += 1;
     }
-    try std.testing.expectEqual(@as(u32, 0), edited.symbols.items[symbol_id].reference_count);
+    try std.testing.expectEqual(@as(usize, 1), kept);
+    try std.testing.expectEqual(@as(u32, 1), edited.symbols.items[symbol_id].reference_count);
 }
 
-test "define undefined replacement emits void zero and removes the local edge" {
+test "define undefined replacement emits void zero instead of a local undefined" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
-    const source = "const undefined = 'shadowed'; const __BUILD__ = 'source'; console.log(__BUILD__);";
+    const source = "const undefined = 'shadowed'; console.log(__BUILD__);";
 
     var scanner = try Scanner.init(allocator, source);
     defer scanner.deinit();
@@ -279,18 +280,11 @@ test "define undefined replacement emits void zero and removes the local edge" {
     analyzer.is_module = parser.is_module;
     try analyzer.analyze();
 
-    var source_reference: ?NodeIndex = null;
-    var source_symbol_id: ?u32 = null;
-    for (analyzer.references.items) |reference| {
-        if (reference.node_index.isNone()) continue;
-        const node = parser.ast.getNode(reference.node_index);
-        if (node.tag != .identifier_reference or
-            !std.mem.eql(u8, parser.ast.getText(node.data.string_ref), "__BUILD__")) continue;
-        source_reference = reference.node_index;
-        source_symbol_id = @backingInt(reference.symbol_id);
+    var local: ?usize = null;
+    for (analyzer.symbols.items, 0..) |symbol, id| {
+        if (std.mem.eql(u8, parser.ast.getText(symbol.name), "undefined")) local = id;
     }
-    const replaced_reference = source_reference orelse return error.MissingDefineSourceReference;
-    const symbol_id = source_symbol_id orelse return error.MissingDefineSourceSymbol;
+    const local_undefined = local orelse return error.MissingLocalUndefined;
 
     const defines = [_]transformer_mod.DefineEntry{.{ .key = "__BUILD__", .value = "undefined" }};
     var transformer = try Transformer.init(allocator, &parser.ast, .{ .define = &defines });
@@ -311,11 +305,6 @@ test "define undefined replacement emits void zero and removes the local edge" {
     transformer.record_explicit_global_references = true;
 
     _ = try transformer.transform();
-    const editor = if (transformer.semantic_editor) |*value| value else return error.MissingSemanticEditor;
-    for (editor.references.items) |reference| {
-        try std.testing.expect(reference.node_index != replaced_reference);
-    }
-
     var generated_void_zero: ?u32 = null;
     for (transformer.ast.nodes.items, 0..) |node, raw| {
         if (node.tag != .unary_expression or node.data.extra > transformer.ast.extra_data.items.len or
@@ -337,10 +326,7 @@ test "define undefined replacement emits void zero and removes the local edge" {
     try std.testing.expectEqual(@as(usize, 0), transformer.explicit_global_reference_nodes.count());
 
     const edited = (try transformer.finishSemanticEdit()) orelse return error.MissingSemanticEdit;
-    for (edited.references) |reference| {
-        try std.testing.expect(reference.node_index != replaced_reference);
-    }
-    try std.testing.expectEqual(@as(u32, 0), edited.symbols.items[symbol_id].reference_count);
+    try std.testing.expectEqual(@as(u32, 0), edited.symbols.items[local_undefined].reference_count);
 }
 
 test "define identifier paths attach their root to the use-site SymbolId" {
