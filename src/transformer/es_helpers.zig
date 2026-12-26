@@ -2858,6 +2858,28 @@ pub fn cloneNode(self: anytype, idx: NodeIndex) !NodeIndex {
     return cloned;
 }
 
+/// `import * as ns` is an object that never changes.
+pub fn isNamespaceImport(self: anytype, index: NodeIndex) bool {
+    const flags = importFlags(self, index) orelse return false;
+    return flags.is_namespace_import;
+}
+
+/// Gives a read of an imported name as a value a node of its own. In `ns.f(await x)` and `ns?.f`
+/// the member expression of the source still holds the first one, and a namespace that is read
+/// only as the object of members gets no object in a bundle.
+pub fn detachImport(self: anytype, value: NodeIndex) !NodeIndex {
+    if (@backingInt(value) >= self.parser_node_count or importFlags(self, value) == null) return value;
+    const copy = try cloneNode(self, value);
+    return if (try self.replaceUserReferenceWithCopy(value, copy)) copy else value;
+}
+
+fn importFlags(self: anytype, index: NodeIndex) ?symbol_mod.DeclFlags {
+    if (index.isNone() or !isSimpleIdentifier(self, index)) return null;
+    const id = self.getSymbolIdAt(index) orelse return null;
+    if (id >= self.symbols.len or !self.symbols[id].decl_flags.is_import) return null;
+    return self.symbols[id].decl_flags;
+}
+
 /// 임시 변수에 값을 묶어두고, 그 후 같은 값을 참조 가능한 ref 를 만들 수 있게 한다.
 /// `span` 은 `makeTempVarRef(self, span, ...)` 로 추가 ref 생성 시 그대로 넘긴다.
 /// `paren_assign` 은 첫 사용 자리에 그대로 두면 된다 — `(temp = value)` 형태.

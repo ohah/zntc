@@ -386,6 +386,11 @@ pub fn ES2020(comptime Transformer: type) type {
             base_idx: NodeIndex,
             ctx: LowerCtx,
         ) Transformer.Error!NodeIndex {
+            // `import * as ns` is always there: `ns?.f` is `ns.f`.
+            if (ctx == .normal) if (innermostOptionalLink(self, node)) |link| {
+                const base = getChainObject(self, link);
+                if (helpers.isNamespaceImport(self, base)) return self.visitNode(try stripOptionalAtBase(self, node, base));
+            };
             if (callsThroughOptionalReceiver(self, node)) {
                 if (try lowerInnermostOptionalFirst(self, node, ctx)) |result| return result;
             }
@@ -426,7 +431,7 @@ pub fn ES2020(comptime Transformer: type) type {
             const simple = optional_member_call == null and
                 helpers.isSimpleIdentifier(self, effective_base_idx) and
                 !isUnresolvedSourceIdentifierReference(self, effective_base_idx);
-            const visited_base = if (optional_member_call) |mc| mc.null_check_base else try self.visitNode(effective_base_idx);
+            const visited_base = if (optional_member_call) |mc| mc.null_check_base else try helpers.detachImport(self, try self.visitNode(effective_base_idx));
 
             var null_check_base: NodeIndex = undefined;
             var chain_base: NodeIndex = undefined;
@@ -800,7 +805,7 @@ pub fn ES2020(comptime Transformer: type) type {
 
             const obj_simple = helpers.isSimpleIdentifier(self, old_obj) and
                 !isUnresolvedSourceIdentifierReference(self, old_obj);
-            const visited_obj = try self.visitNode(old_obj);
+            const visited_obj = try helpers.detachImport(self, try self.visitNode(old_obj));
 
             var receiver_check: NodeIndex = undefined;
             var member_obj: NodeIndex = undefined;

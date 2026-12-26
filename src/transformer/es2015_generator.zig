@@ -3049,7 +3049,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             const stored = if (self.ast.isAnonymousFunctionDefinition(value)) blk: {
                 const zero = try es_helpers.makeNumericLiteral(self, 0);
                 break :blk try self.ast.addNode(.{ .tag = .sequence_expression, .span = source_span, .data = .{ .list = try self.ast.addNodeList(&.{ zero, value }) } });
-            } else value;
+            } else try es_helpers.detachImport(self, value);
             try appendAssignTempStmt(self, ops, producer, stored, source_span);
             return producer;
         }
@@ -3347,6 +3347,7 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 (flags & ast_mod.CallFlags.optional_chain) != 0 or
                 (member and (self.readU32(source.data.extra, 2) & ast_mod.MemberFlags.optional_chain) != 0);
             var receiver: ?HoistedStateTemp = null;
+            var namespace: ?NodeIndex = null;
             var callee: NodeIndex = undefined;
             if (node.tag == .call_expression and super_member) {
                 const key_source = self.readNodeIdx(source.data.extra, 1);
@@ -3367,12 +3368,16 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 const key_source = self.readNodeIdx(member_e, 1);
                 const member_flags = self.readU32(member_e, 2);
                 const object = try visitExprWithYieldExtraction(self, object_source, ops, next_label);
-                receiver = try freezeSuspensionPrefix(self, object, source.span, ops);
+                if (es_helpers.isNamespaceImport(self, object)) {
+                    // It never changes, so it can be read behind the pause.
+                    namespace = try es_helpers.cloneNode(self, object);
+                    try self.duplicateUserReference(object, namespace.?);
+                } else receiver = try freezeSuspensionPrefix(self, object, source.span, ops);
                 const key = if (source.tag == .computed_member_expression)
                     try visitExprWithYieldExtraction(self, key_source, ops, next_label)
                 else
                     key_source;
-                const object_read = try makeGeneratorTempRefForProducer(self, receiver.?, source.span, .{ .read = true });
+                const object_read = if (receiver) |stored| try makeGeneratorTempRefForProducer(self, stored, source.span, .{ .read = true }) else object;
                 const member_extra = try self.ast.addExtras(&.{ @backingInt(object_read), @backingInt(key), member_flags });
                 const get_member = try self.ast.addNode(.{ .tag = source.tag, .span = source.span, .data = .{ .extra = member_extra } });
                 const get_value = if (private_member) try self.visitNode(get_member) else get_member;
@@ -3411,10 +3416,10 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                 try self.scratch.append(self.allocator, value);
             }
             const args = try self.ast.addNodeList(self.scratch.items[scratch_top..]);
-            if (receiver) |actual| {
+            if (receiver != null or namespace != null) {
                 self.suspension_invoke_used = true;
                 const invoke = try es_helpers.makeRuntimeHelperRef(self, "__suspensionInvoke");
-                const receiver_read = try makeGeneratorTempRefForProducer(self, actual, source.span, .{ .read = true });
+                const receiver_read = namespace orelse try makeGeneratorTempRefForProducer(self, receiver.?, source.span, .{ .read = true });
                 const array = try evaluatedArgumentArray(self, args, node.span);
                 return es_helpers.makeCallExpr(self, invoke, &.{ callee, receiver_read, array }, node.span);
             }
