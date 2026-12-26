@@ -472,7 +472,8 @@ pub fn ES2015BlockScoping(comptime Transformer: type) type {
             }
 
             fn varVisit(ctx: *LoopBodyScan, _: NodeIndex, node: Node) ast_walk.WalkAction {
-                if (isFunctionBoundary(node.tag)) return .skip_children;
+                // A static block has variables of its own, like a function.
+                if (isFunctionBoundary(node.tag) or node.tag == .static_block) return .skip_children;
                 if (node.tag == .variable_declaration and ctx.self.ast.hasExtra(node.data.extra, 3) and
                     ctx.self.ast.variableDeclarationKind(node) == .@"var") ctx.pushDeclarators(node);
                 return .descend;
