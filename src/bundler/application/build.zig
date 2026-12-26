@@ -1967,6 +1967,7 @@ pub fn Build(comptime Host: type) type {
                 else
                     null;
                 const lowered_tla_publication_blocked = try @import("../domain/emission/runtime/lowered_tla_publication.zig").diagnose(graph, &tla_publication_options, output_reachability);
+                const async_require_blocked = try @import("../domain/analysis/async_require.zig").diagnose(graph, output_reachability);
                 var native_disposal_publication_blocked = try @import("../domain/emission/runtime/native_async_disposal_publication.zig").diagnose(graph, &tla_publication_options, output_reachability, null);
                 if (!native_disposal_publication_blocked and self.options.output.len > 1) {
                     for (self.options.output) |config| {
@@ -2182,7 +2183,7 @@ pub fn Build(comptime Host: type) type {
                 const host: ?emitter.HostTransform = if (host_transform) |*transform| transform.asTransform() else null;
                 var output_hooks: OutputHooks = .{ .graph = graph };
                 defer output_hooks.ctx.deinit();
-                if (lowered_tla_publication_blocked or native_disposal_publication_blocked) {
+                if (lowered_tla_publication_blocked or native_disposal_publication_blocked or async_require_blocked) {
                     output = try self.allocator.dupe(u8, "");
                     outputs = try self.allocator.alloc(OutputFile, 0);
                 } else if (self.options.dev_mode and !dev_split) {

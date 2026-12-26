@@ -338,6 +338,11 @@ esbuild 스타일: `onResolve`, `onLoad`, `onTransform`, `onRenderChunk`, `onGen
 읽으면 오류가 나고 스크립트로 읽으면 맞는 파일(`var await = ...` 등)만 스크립트로 남는다. 파일
 하나만 변환할 때는 모듈로 보지 않고, `await`가 없는 타겟이면 전체를 async 함수로 감싼다.
 
+번들 안에서 top-level `await`를 쓰는 모듈이나 그런 모듈을 import하는 모듈을 `require()`로
+부르면 빌드 오류 `ZNTC0107`이다. `require()`는 기다릴 수 없어 값이 아직 없는 객체를 받기
+때문이다. `import`나 `await import()`로 부른다. 같은 파일이 그 모듈을 `import`도 하면 먼저
+끝나 있으므로 `require()`도 쓸 수 있다.
+
 ```js
 async function main() {
   const library = await require('./library.cjs');
