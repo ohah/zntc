@@ -19,6 +19,7 @@ pub fn configureGraph(graph: *ModuleGraph, options: anytype, base: @import("../.
     graph.project_root = options.project_root;
     graph.project_root_auto = false;
     graph.asset_names = options.asset_names;
+    graph.outbase = options.outbase;
     graph.asset_inline_limit = options.asset_inline_limit;
     graph.asset_registry = options.asset_registry;
     graph.inject_files = options.inject;

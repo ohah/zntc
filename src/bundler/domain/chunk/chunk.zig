@@ -1072,7 +1072,7 @@ pub fn generateChunks(
         // 가드 + Windows 백슬래시 separator 정규화. `entryRelativeDir` 가
         // 모든 invariant 캡슐화 — 회귀 가드 단위 테스트 동반.
         const abs_dir = std.fs.path.dirname(entry_mod.path) orelse "";
-        const raw_dir = entryRelativeDir(graph.entry_dir, abs_dir);
+        const raw_dir = entryRelativeDir(graph.nameRoot(), abs_dir);
         chunk.name_dir = sanitizeNameDir(allocator, raw_dir) catch null;
         // addChunk 가 OOM 으로 실패하면 chunk 가 graph 로 옮겨가지 않아 local
         // chunk 의 name_dir alloc 이 leak. errdefer 로 보호.
@@ -1491,7 +1491,7 @@ pub fn generatePreserveModulesChunks(
         // 거쳐 저장. PR B-4b sub-1b: entry_dir 기준 relative + boundary 가드 +
         // 백슬래시 정규화 (entry 분기와 동일 helper).
         const abs_dir_pm = std.fs.path.dirname(m.path) orelse "";
-        const raw_dir_pm = entryRelativeDir(graph.entry_dir, abs_dir_pm);
+        const raw_dir_pm = entryRelativeDir(graph.nameRoot(), abs_dir_pm);
         chunk.name_dir = sanitizeNameDir(allocator, raw_dir_pm) catch null;
         // addChunk OOM 시 leak 방지(entry chunk 분기와 대칭). ownership transfer
         // 후 local pointer 를 null 로 비워 후속 try 실패 시 double-free 차단.

@@ -61,7 +61,7 @@ pub fn emitCssBundle(
     // PR B-4b sub-2: [dir] 토큰은 entry_dir-relative dir 로 치환. graph.entry_dir
     // 가 없으면(non-bundling 단일 emit) 빈 dir 폴백 — 토큰 + 인접 '/' skip.
     const entry_abs_dir = std.fs.path.dirname(entry_path) orelse "";
-    const raw_dir = chunk_mod.entryRelativeDir(graph.entry_dir, entry_abs_dir);
+    const raw_dir = chunk_mod.entryRelativeDir(graph.nameRoot(), entry_abs_dir);
     const css_path = applyCssNamingPattern(allocator, css_names, entry_path, raw_dir) catch return null;
     defer allocator.free(css_path);
     const css_dir = std.fs.path.dirnamePosix(css_path) orelse "";

@@ -14,6 +14,7 @@
 const std = @import("std");
 const Inputs = @import("inputs.zig").Inputs;
 const worker_build = @import("worker.zig");
+const package_path = @import("../../util/package_path.zig");
 const application = @import("phases.zig");
 const linkAndLowerLegacyOwned = application.linkAndLowerLegacyOwned;
 const plugin_mod = @import("../ports/plugin.zig");
@@ -363,6 +364,13 @@ pub const BundleResult = struct {
 /// RN 의 setUpReactRefresh 가 `require('react-refresh/runtime')` 로 로드하는 바로 그 모듈이라,
 /// 이 모듈의 dev_id 를 __zntc_resolveRefresh 에 넘겨야 동일 인스턴스를 공유할 수 있다.
 /// (pnpm `.pnpm/react-refresh@.../node_modules/react-refresh/runtime.js` 도 endsWith 로 매칭.)
+/// An app without React has nothing that could be refreshed.
+fn usesReact(graph: *const ModuleGraph) bool {
+    var modules = graph.modulesIterator();
+    while (modules.next()) |module| if (package_path.isBelow(module.path, "react")) return true;
+    return false;
+}
+
 fn isReactRefreshRuntimePath(path: []const u8) bool {
     if (std.mem.indexOf(u8, path, "react-refresh") == null) return false;
     return std.mem.endsWith(u8, path, "/react-refresh/runtime.js") or
@@ -1064,7 +1072,7 @@ pub fn Build(comptime Host: type) type {
             /// 활성화할 디버그 로그 카테고리 (ZNTC_DEBUG env 와 합집합).
             /// 예: `&.{"compiled_cache", "hmr"}`. 카테고리 enum 은 `src/debug_category.zig` 참조.
             debug: []const []const u8 = &.{},
-            /// --outbase: 엔트리 포인트 공통 기준 경로
+            /// --outbase: 엔트리 포인트 공통 기준 경로 (`[dir]` 의 시작). 진입점처럼 실제 절대 경로여야 한다.
             outbase: ?[]const u8 = null,
             /// --packages=external: 모든 bare import를 external 처리
             packages_external: bool = false,
@@ -2015,7 +2023,7 @@ pub fn Build(comptime Host: type) type {
                     else
                         ".";
                     const raw = try auxiliary.readRefresh(filesystem, io, entry_dir) orelse {
-                        graph.runtime.diagnostics.emit(.warn, "zntc: react-refresh not found — install react-refresh for HMR", .{});
+                        if (usesReact(graph)) graph.runtime.diagnostics.emit(.warn, "zntc: react-refresh not found — install react-refresh for HMR", .{});
                         break :blk;
                     };
                     const preamble =

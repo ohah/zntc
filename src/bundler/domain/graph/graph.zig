@@ -97,6 +97,11 @@ pub const ModuleGraph = struct {
     pub const findModuleByPath = graph_accessors.findModuleByPath;
     pub const moduleAtMut = graph_accessors.moduleAtMut;
     pub const modulesIterator = graph_accessors.modulesIterator;
+
+    /// The folder that `[dir]` in the names of files is relative to.
+    pub fn nameRoot(self: *const ModuleGraph) []const u8 {
+        return self.outbase orelse self.entry_dir;
+    }
     pub const shouldRunTransformerPrePass = graph_transform_prepass.shouldRun;
     pub const runTransformerPrePass = graph_transform_prepass.run;
     pub const resyncModuleMetadataAfterConstMaterializationRetainingGraph = graph_transform_prepass.resyncAfterConstMaterializationRetainingGraph;
@@ -269,6 +274,8 @@ pub const ModuleGraph = struct {
     /// 일찍 free 하면 dangling → use-after-free 였다(Linux 에서 발현). graph-owned 로
     /// 모든 caller lifetime 에서 안전.
     entry_dir: []const u8 = "",
+    /// Where the folders in names (`[dir]`) begin, if it is not the common folder of the entries.
+    outbase: ?[]const u8 = null,
     /// Metro `projectRoot` 호환 — asset httpServerLocation 계산의 기준점.
     /// 미설정 시 build() 호출 중 entry_dir에서 위로 올라가며 첫 package.json
     /// 위치를 자동 감지. RN CLI의 기본 동작과 동일.

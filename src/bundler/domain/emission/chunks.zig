@@ -23,6 +23,7 @@ const RuntimeHelpers = @import("../../../transformer/runtime_helper_bits.zig").R
 const Codegen = @import("../../../codegen/codegen.zig").Codegen;
 const CodegenOptions = @import("../../../codegen/codegen.zig").CodegenOptions;
 const SourceMap = @import("../../../codegen/sourcemap.zig");
+const line_wrap = @import("line_wrap.zig");
 const text_moves = @import("../../../codegen/text_moves.zig");
 const TextPosition = text_moves.TextPosition;
 const legal_comments = @import("legal_comments.zig");
@@ -4995,6 +4996,7 @@ fn emitChunksWithoutFacades(
 
     // sourcemap finalize: hash 치환 후 final filename 으로 builder generate.
     // mode 별 분기 (lazy / eager / inline_) 는 finalize 안에서 처리.
+    if (options.line_limit > 0) try limitLines(allocator, outputs.items, options.line_limit);
     if (options.sourcemap.enable) {
         try finalizeChunkSourceMaps(allocator, outputs.items, options.sourcemap);
     }
@@ -6281,6 +6283,23 @@ fn rewriteImportSpecifier(
     return try out.toOwnedSlice(allocator);
 }
 
+/// `--line-limit`, once the names in the chunks are final.
+fn limitLines(allocator: std.mem.Allocator, outputs: []OutputFile, limit: u32) !void {
+    for (outputs) |*out| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(allocator);
+        try text.appendSlice(allocator, out.contents);
+        var breaks: std.ArrayList(line_wrap.WrapBreak) = .empty;
+        defer breaks.deinit(allocator);
+        try line_wrap.wrapLineLimit(&text, allocator, limit, &breaks);
+        if (breaks.items.len == 0) continue;
+        if (out.sourcemap_builder) |builder| line_wrap.adjustMappingsForLineWraps(builder, breaks.items);
+        const contents = try text.toOwnedSlice(allocator);
+        allocator.free(out.contents);
+        out.contents = contents;
+    }
+}
+
 /// hash 치환 후 chunk 별 sourcemap 마무리. chunk loop 는 모든 chunk 의
 /// builder 를 그대로 보관만 하고 mode 결정 (eager / lazy / inline_) 은 본
 /// 함수에 단일화:
@@ -6301,10 +6320,20 @@ fn finalizeChunkSourceMaps(
     for (outputs) |*out| {
         const builder = out.sourcemap_builder orelse continue;
 
+        // A chunk and its map get the same id, made from the code, as in a single bundle.
+        var debug_id: [36]u8 = undefined;
+        if (sm_options.debug_ids) {
+            SourceMap.generateUuidV4(&debug_id, out.contents);
+            builder.setDebugId(&debug_id);
+        }
+
         // inline_ 는 항상 eager 강제 (base64 가 contents 안에 들어가야 하므로
         // emit 단계 JSON 필요).
         const effective_lazy = sm_options.lazy and sm_options.mode != .inline_;
-        if (effective_lazy) continue;
+        if (effective_lazy) {
+            if (sm_options.debug_ids) try appendDebugId(allocator, out, &debug_id);
+            continue;
+        }
 
         const json = try builder.generateJSONOwned(out.path);
         // builder 는 이제 사용 끝 — destroy.
@@ -6335,7 +6364,15 @@ fn finalizeChunkSourceMaps(
                 out.sourcemap = null;
             },
         }
+        if (sm_options.debug_ids) try appendDebugId(allocator, out, &debug_id);
     }
+}
+
+/// The comment comes after the one that names the map.
+fn appendDebugId(allocator: std.mem.Allocator, out: *OutputFile, id: []const u8) !void {
+    const contents = try std.mem.concat(allocator, u8, &.{ out.contents, "//# debugId=", id, "\n" });
+    allocator.free(out.contents);
+    out.contents = contents;
 }
 
 const PlaceholderInfo = struct {

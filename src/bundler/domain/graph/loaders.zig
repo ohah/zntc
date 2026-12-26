@@ -257,7 +257,7 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
             const primary_scale = if (scale_info) |info| info.scale else 1;
 
             // [dir]: entry_dir 기준 상대 디렉토리 경로
-            const dir = computeAssetDir(module.diskPath(), self.entry_dir);
+            const dir = computeAssetDir(module.diskPath(), self.nameRoot());
 
             const output_name = applyAssetNamingPattern(arena_alloc, self.asset_names, name_without_ext, &hash, ext, dir) catch {
                 module.state = .ready;

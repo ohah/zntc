@@ -50,9 +50,15 @@ const Message = struct {
 pub fn write(w: *Writer, result: *const BundleResult, level: Level, options: struct {
     /// The place gets a line of its own.
     place_below: bool = false,
+    /// The most errors and the most warnings to write. 0 is no limit.
+    limit: u32 = 0,
 }) !void {
+    var written = std.EnumArray(@FieldType(Diagnostic, "severity"), u32).initFill(0);
     for (result.getDiagnostics()) |*d| {
         if (!level.shows(d.severity)) continue;
+        const count = written.getPtr(d.severity);
+        count.* += 1;
+        if (options.limit > 0 and count.* > options.limit) continue;
         const code = codeOf(d.code);
         const severity = @tagName(d.severity);
         if (options.place_below) {

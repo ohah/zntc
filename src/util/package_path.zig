@@ -13,11 +13,14 @@ pub fn isUnderNodeModules(path: []const u8) bool {
 
 /// Whether the file belongs to `react-native` or an `@react-native` package.
 pub fn isReactNativeCore(path: []const u8) bool {
+    return isBelow(path, "react-native") or isBelow(path, "@react-native");
+}
+
+/// Whether the file belongs to the installed package `name`, or to one with that scope.
+pub fn isBelow(path: []const u8, name: []const u8) bool {
     var segments: Segments = .{ .path = path };
     while (segments.next()) |rest| {
-        for ([_][]const u8{ "react-native", "@react-native" }) |name| {
-            if (std.mem.startsWith(u8, rest, name) and rest.len > name.len and isSeparator(rest[name.len])) return true;
-        }
+        if (std.mem.startsWith(u8, rest, name) and rest.len > name.len and isSeparator(rest[name.len])) return true;
     }
     return false;
 }
