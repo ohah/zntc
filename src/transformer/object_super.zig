@@ -59,11 +59,10 @@ pub fn spreadChangesHome(self: *const Transformer, node: Node) bool {
     return false;
 }
 
-/// ES2015 async-arrow lowering moves the arrow body into an ordinary generator.
-/// A lexical `super` in that body must use the object method's home object too,
-/// even when the containing method itself remains native.
-fn hasDownleveledAsyncArrowSuper(self: *Transformer, method: Node) bool {
-    if (!self.options.unsupported.async_await) return false;
+/// Whether a `super` moves into an ordinary function, while the method itself stays one: from an
+/// async arrow function, or from the body of a loop whose closures keep its variables.
+fn movesSuper(self: *Transformer, method: Node) bool {
+    if (!self.options.unsupported.async_await and !self.options.unsupported.block_scoping) return false;
     return scanMethodSuper(self, method, true);
 }
 
@@ -74,30 +73,30 @@ fn methodUsesSuper(self: *Transformer, method: Node) bool {
     return scanMethodSuper(self, method, false);
 }
 
-/// `only_in_async_arrow` 면 async arrow 안의 `super` 만 센다. OOM 이면 보수적으로 "쓴다" —
+/// `only_moved` 면 다른 함수로 옮겨질 수 있는 `super` 만 센다. OOM 이면 보수적으로 "쓴다" —
 /// home 을 배정해도 결과는 맞다.
-fn scanMethodSuper(self: *Transformer, method: Node, only_in_async_arrow: bool) bool {
+fn scanMethodSuper(self: *Transformer, method: Node, only_moved: bool) bool {
     const Work = struct {
         node: NodeIndex,
-        inside_async_arrow: bool,
+        is_moved: bool,
     };
     var stack: std.ArrayList(Work) = .empty;
     defer stack.deinit(self.allocator);
     const e = method.data.extra;
     for ([_]NodeIndex{ self.readNodeIdx(e, ast_mod.MethodExtra.params), self.readNodeIdx(e, ast_mod.MethodExtra.body) }) |root|
-        stack.append(self.allocator, .{ .node = root, .inside_async_arrow = false }) catch return true;
+        stack.append(self.allocator, .{ .node = root, .is_moved = false }) catch return true;
 
     while (stack.pop()) |work| {
         if (work.node.isNone() or @backingInt(work.node) >= self.ast.nodes.items.len) continue;
         const node = self.ast.getNode(work.node);
-        if (node.tag == .super_expression and (work.inside_async_arrow or !only_in_async_arrow)) return true;
+        if (node.tag == .super_expression and (work.is_moved or !only_moved)) return true;
         switch (node.tag) {
             .function_declaration, .function_expression, .function => continue,
             // 경계지만 클래스 extends 식과 멤버·메서드의 계산된 키는 바깥에서 평가된다 —
             // 그 안의 `super` 는 이 메서드의 home 이다 (#4735).
             .class_declaration, .class_expression => {
                 const ce = node.data.extra;
-                stack.append(self.allocator, .{ .node = self.readNodeIdx(ce, ast_mod.ClassExtra.super), .inside_async_arrow = work.inside_async_arrow }) catch return true;
+                stack.append(self.allocator, .{ .node = self.readNodeIdx(ce, ast_mod.ClassExtra.super), .is_moved = work.is_moved }) catch return true;
                 const body = self.readNodeIdx(ce, ast_mod.ClassExtra.body);
                 if (body.isNone() or self.ast.getNode(body).tag != .class_body) continue;
                 var class_members = self.ast.iterateExtraList(self.ast.getNode(body).data.list);
@@ -109,26 +108,29 @@ fn scanMethodSuper(self: *Transformer, method: Node, only_in_async_arrow: bool) 
                     }
                     const key = self.readNodeIdx(member_node.data.extra, 0);
                     if (key.isNone() or self.ast.getNode(key).tag != .computed_property_key) continue;
-                    stack.append(self.allocator, .{ .node = key, .inside_async_arrow = work.inside_async_arrow }) catch return true;
+                    stack.append(self.allocator, .{ .node = key, .is_moved = work.is_moved }) catch return true;
                 }
                 continue;
             },
             .method_definition => {
                 const key = self.readNodeIdx(node.data.extra, ast_mod.MethodExtra.key);
                 if (!key.isNone() and self.ast.getNode(key).tag == .computed_property_key)
-                    stack.append(self.allocator, .{ .node = key, .inside_async_arrow = work.inside_async_arrow }) catch return true;
+                    stack.append(self.allocator, .{ .node = key, .is_moved = work.is_moved }) catch return true;
                 continue;
             },
             else => {},
         }
-        const inside_async_arrow = work.inside_async_arrow or
-            (node.tag == .arrow_function_expression and
-                (self.readU32(node.data.extra, ast_mod.ArrowExtra.flags) & ast_mod.ArrowFlags.is_async) != 0);
+        const is_moved = work.is_moved or switch (node.tag) {
+            .arrow_function_expression => self.options.unsupported.async_await and
+                (self.readU32(node.data.extra, ast_mod.ArrowExtra.flags) & ast_mod.ArrowFlags.is_async) != 0,
+            .for_statement, .for_in_statement, .for_of_statement, .for_await_of_statement, .while_statement, .do_while_statement => self.options.unsupported.block_scoping,
+            else => false,
+        };
         var children = ast_walk.children(self.ast, node);
         while (children.next()) |child| {
             stack.append(self.allocator, .{
                 .node = child,
-                .inside_async_arrow = inside_async_arrow,
+                .is_moved = is_moved,
             }) catch return true;
         }
     }
@@ -374,7 +376,7 @@ pub fn needsHomePerRound(self: *Transformer, body: NodeIndex) bool {
 fn needsHome(self: *Transformer, spread_changes_home: bool, member: Node) bool {
     if (member.tag != .method_definition) return false;
     const flags = self.readU32(member.data.extra, ast_mod.MethodExtra.flags);
-    if (!spread_changes_home and !superMustBeLowered(self, flags) and !hasDownleveledAsyncArrowSuper(self, member)) return false;
+    if (!spread_changes_home and !superMustBeLowered(self, flags) and !movesSuper(self, member)) return false;
     return methodUsesSuper(self, member);
 }
 

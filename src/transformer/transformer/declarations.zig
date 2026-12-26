@@ -305,9 +305,7 @@ pub fn visitFunction(self: *Transformer, node: Node, source_idx: NodeIndex) Erro
     // function's `arguments` in there does not set `needs_arguments_var` here.
     const owns_live_arguments = @import("../live_arguments.zig").owesDeclaration(self);
     const needs_arguments_capture = self.needs_arguments_var or owns_live_arguments;
-    if ((self.options.unsupported.arrow or owns_live_arguments) and !new_body.isNone() and
-        (self.needs_this_var or needs_arguments_capture or needs_new_target_capture))
-    {
+    if (!new_body.isNone() and (self.needs_this_var or needs_arguments_capture or needs_new_target_capture)) {
         var capture_stmts: [3]NodeIndex = undefined;
         var capture_count: usize = 0;
 

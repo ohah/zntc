@@ -23,6 +23,7 @@ pub const Plugin = @import("../bundler/ports/plugin.zig").Plugin;
 const ArrowCaptureScanItem = struct {
     node: ast_mod.NodeIndex,
     inside_arrow: bool,
+    inside_loop: bool = false,
 };
 
 /// `import { x } from 'mod'` 의 cherry-pick 매핑 — `babel-plugin-lodash` 동등.
@@ -364,8 +365,10 @@ pub const TransformOptions = struct {
         var saw_lexical = false;
         var saw_named_assignment = false;
         var saw_arrow = false;
+        var saw_loop = false;
         for (ast.nodes.items) |node| {
             switch (node.tag) {
+                .for_statement, .for_in_statement, .while_statement, .do_while_statement => saw_loop = true,
                 .arrow_function_expression => {
                     saw_arrow = true;
                     if (u.async_await and hasArrowFlag(ast, node, ast_mod.ArrowFlags.is_async)) return true;
@@ -410,10 +413,16 @@ pub const TransformOptions = struct {
                 // fields remain native. The bundler must edit their identities
                 // before linking the transformed output.
                 .accessor_property => if (u.decorator_auto_accessor) return true,
-                .for_of_statement => if (u.for_of) return true,
+                .for_of_statement => {
+                    if (u.for_of) return true;
+                    saw_loop = true;
+                },
                 // 최상위 `for await` 도 top-level await 다 — 아래 await_expression 과 같이 TLA 를
                 // 낮춰야 하면 pre-pass 가 래퍼 promise 를 기록해야 importer 가 기다린다 (#4598).
-                .for_await_of_statement => if (u.needsForAwaitOfDownlevel() or u.top_level_await) return true,
+                .for_await_of_statement => {
+                    if (u.needsForAwaitOfDownlevel() or u.top_level_await) return true;
+                    saw_loop = true;
+                },
                 .spread_element => if (u.spread) return true,
                 .object_expression => {
                     if (u.object_extensions) {
@@ -549,7 +558,7 @@ pub const TransformOptions = struct {
                 else => {},
             }
         }
-        if (u.arrow and saw_arrow and hasLoweredArrowCapture(ast)) return true;
+        if (((u.arrow and saw_arrow) or (u.block_scoping and saw_loop)) and hasMovedCapture(ast, u)) return true;
         // ES5 output renames a colliding block function or lexical binding and
         // restores the source `.name` with `__name`, so the helper must be
         // discovered before linking (#5454).
@@ -581,11 +590,11 @@ pub const TransformOptions = struct {
         return false;
     }
 
-    /// A lowered arrow needs graph pre-pass when it must materialize a lexical
-    /// capture binding. The emitter's legacy transform path deliberately has
+    /// A lowered arrow, or a loop whose body becomes a function, needs graph pre-pass when it must
+    /// materialize a lexical capture binding. The emitter's legacy transform path deliberately has
     /// semantic editing disabled, so those generated bindings would otherwise
     /// reach codegen without exact SymbolIds.
-    fn hasLoweredArrowCapture(ast: *const Ast) bool {
+    fn hasMovedCapture(ast: *const Ast, u: @import("compat.zig").UnsupportedFeatures) bool {
         if (ast.nodes.items.len == 0) return true;
         const root: ast_mod.NodeIndex = ast.transformed_root orelse @fromBackingInt(@intCast(
             @as(u32, @intCast(ast.nodes.items.len - 1)),
@@ -603,16 +612,20 @@ pub const TransformOptions = struct {
             const idx = item.node;
             if (idx.isNone() or @backingInt(idx) >= ast.nodes.items.len) continue;
             const raw = @backingInt(idx);
-            const visit_key = (@as(u64, raw) << 1) | @intFromBool(item.inside_arrow);
+            const visit_key = (@as(u64, raw) << 2) | (@as(u64, @intFromBool(item.inside_loop)) << 1) | @intFromBool(item.inside_arrow);
             if (seen.contains(visit_key)) continue;
             seen.put(ast.allocator, visit_key, {}) catch return true;
             const node = ast.nodes.items[raw];
-            const inside_arrow = item.inside_arrow or node.tag == .arrow_function_expression;
+            const inside_arrow = item.inside_arrow or (u.arrow and node.tag == .arrow_function_expression);
+            // Only a loop with a closure becomes a function, and one without has none in it.
+            const inside_loop = item.inside_loop or (u.block_scoping and isLoop(node.tag) and hasClosure(ast, idx));
 
             switch (node.tag) {
-                .this_expression, .super_expression => if (inside_arrow) return true,
-                .meta_property => if (inside_arrow and node.data.none == 1) return true,
-                .identifier_reference => if (inside_arrow) {
+                // The call of a loop function passes `this`.
+                .this_expression => if (inside_arrow) return true,
+                .super_expression => if (inside_arrow or inside_loop) return true,
+                .meta_property => if ((inside_arrow or inside_loop) and node.data.none == 1) return true,
+                .identifier_reference => if (inside_arrow or inside_loop) {
                     const raw_name = ast.identifierNameText(node);
                     var decode_buffer: [64]u8 = undefined;
                     const name = Scanner.decodeIdentifierEscapesInto(raw_name, &decode_buffer) orelse raw_name;
@@ -636,11 +649,12 @@ pub const TransformOptions = struct {
                         node.data.extra,
                         ast_mod.MethodExtra.deco_start,
                         ast_mod.MethodExtra.deco_len,
-                        item.inside_arrow,
+                        item,
                     )) return true;
                     stack.append(ast.allocator, .{
                         .node = ast.readExtraNode(node.data.extra, ast_mod.MethodExtra.key),
                         .inside_arrow = item.inside_arrow,
+                        .inside_loop = item.inside_loop,
                     }) catch return true;
                     stack.append(ast.allocator, .{
                         .node = ast.readExtraNode(node.data.extra, ast_mod.MethodExtra.params),
@@ -661,11 +675,12 @@ pub const TransformOptions = struct {
                         node.data.extra,
                         ast_mod.PropertyExtra.deco_start,
                         ast_mod.PropertyExtra.deco_len,
-                        item.inside_arrow,
+                        item,
                     )) return true;
                     stack.append(ast.allocator, .{
                         .node = ast.readExtraNode(node.data.extra, ast_mod.PropertyExtra.key),
                         .inside_arrow = item.inside_arrow,
+                        .inside_loop = item.inside_loop,
                     }) catch return true;
                     stack.append(ast.allocator, .{
                         .node = ast.readExtraNode(node.data.extra, ast_mod.PropertyExtra.init),
@@ -687,7 +702,7 @@ pub const TransformOptions = struct {
 
             var children = ast_walk.children(ast, node);
             while (children.next()) |child| {
-                stack.append(ast.allocator, .{ .node = child, .inside_arrow = inside_arrow }) catch return true;
+                stack.append(ast.allocator, .{ .node = child, .inside_arrow = inside_arrow, .inside_loop = inside_loop }) catch return true;
             }
         }
         return false;
@@ -699,7 +714,7 @@ pub const TransformOptions = struct {
         extra: u32,
         start_offset: u32,
         len_offset: u32,
-        inside_arrow: bool,
+        around: ArrowCaptureScanItem,
     ) bool {
         if (!ast.hasExtra(extra, @max(start_offset, len_offset))) return false;
         const list = ast_mod.NodeList{
@@ -709,9 +724,32 @@ pub const TransformOptions = struct {
         if (list.start > ast.extra_data.items.len or list.len > ast.extra_data.items.len - list.start) return false;
         var iter = ast.iterateExtraList(list);
         while (iter.next()) |decorator| {
-            stack.append(ast.allocator, .{ .node = decorator, .inside_arrow = inside_arrow }) catch return false;
+            stack.append(ast.allocator, .{ .node = decorator, .inside_arrow = around.inside_arrow, .inside_loop = around.inside_loop }) catch return false;
         }
         return true;
+    }
+
+    fn isLoop(tag: ast_mod.Node.Tag) bool {
+        return switch (tag) {
+            .for_statement, .for_in_statement, .for_of_statement, .for_await_of_statement, .while_statement, .do_while_statement => true,
+            else => false,
+        };
+    }
+
+    fn hasClosure(ast: *const Ast, root: ast_mod.NodeIndex) bool {
+        var stack: std.ArrayList(ast_mod.NodeIndex) = .empty;
+        defer stack.deinit(ast.allocator);
+        stack.append(ast.allocator, root) catch return true;
+        while (stack.pop()) |index| {
+            if (index.isNone() or @backingInt(index) >= ast.nodes.items.len) continue;
+            const node = ast.nodes.items[@backingInt(index)];
+            switch (node.tag) {
+                .arrow_function_expression, .function_expression, .function_declaration, .function, .method_definition, .class_expression, .class_declaration => return true,
+                else => {},
+            }
+            ast_walk.pushChildren(ast.allocator, ast, node, &stack) catch return true;
+        }
+        return false;
     }
 
     fn hasBlockLevelNamedDefinition(ast: *const Ast) bool {
@@ -1203,6 +1241,28 @@ test "arrow capture bindings require graph pre-pass but ordinary arrows do not" 
             fixture.needs_prepass,
             options.requiresGraphPrePass(&parser.ast),
         );
+    }
+}
+
+test "loops with closures that move captures require graph pre-pass" {
+    const Parser = @import("../parser/parser.zig").Parser;
+    const fixtures = [_]struct { source: []const u8, needs_prepass: bool }{
+        .{ .source = "function f() { for (let i = 0; i < 2; i++) g(arguments[i]); }", .needs_prepass = false },
+        .{ .source = "function f() { for (let i = 0; i < 2; i++) g(() => i); }", .needs_prepass = false },
+        .{ .source = "function f() { for (let i = 0; i < 2; i++) g(() => i, this); }", .needs_prepass = false },
+        .{ .source = "function f() { for (let i = 0; i < 2; i++) g(() => i, function () { return arguments; }); }", .needs_prepass = false },
+        .{ .source = "function f() { for (let i = 0; i < 2; i++) g(() => i, arguments[0]); }", .needs_prepass = true },
+        .{ .source = "function f() { for (const i of list) { while (i.next()) g(() => i); g(new.target); } }", .needs_prepass = true },
+        .{ .source = "const o = { m() { do { const i = 1; g(() => i, super.m); } while (h()); } };", .needs_prepass = true },
+    };
+    const options: TransformOptions = .{ .unsupported = .{ .block_scoping = true } };
+    for (fixtures) |fixture| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var scanner = try Scanner.init(arena.allocator(), fixture.source);
+        var parser = Parser.init(arena.allocator(), &scanner);
+        _ = try parser.parse();
+        try std.testing.expectEqual(fixture.needs_prepass, options.requiresGraphPrePass(&parser.ast));
     }
 }
 

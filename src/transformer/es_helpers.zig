@@ -4519,9 +4519,7 @@ pub fn buildStandaloneFunc(
 
     var new_body = try self.visitNode(body_idx);
     const needs_new_target_capture = self.hasLexicalCapture(arrow_env.capture.active_frame, .new_target_value);
-    if (!new_body.isNone() and
-        ((self.options.unsupported.arrow and (self.needs_this_var or self.needs_arguments_var)) or needs_new_target_capture))
-    {
+    if (!new_body.isNone() and (self.needs_this_var or self.needs_arguments_var or needs_new_target_capture)) {
         var capture_stmts: [3]NodeIndex = undefined;
         const capture_count = try fillThisArgumentsCaptures(self, &capture_stmts, span);
         try recordParameterCaptures(self, capture_stmts[0..capture_count], param_needs_this, param_needs_arguments, param_needs_new_target);

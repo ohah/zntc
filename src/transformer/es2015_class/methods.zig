@@ -353,11 +353,9 @@ pub fn Methods(comptime Transformer: type) type {
             const scratch_top = self.scratch.items.len;
             defer self.scratch.shrinkRetainingCapacity(scratch_top);
 
-            if (self.options.unsupported.arrow) {
-                var capture_stmts: [3]NodeIndex = undefined;
-                const count = try es_helpers.fillThisArgumentsCaptures(self, &capture_stmts, span);
-                try self.scratch.appendSlice(self.allocator, capture_stmts[0..count]);
-            }
+            var capture_stmts: [3]NodeIndex = undefined;
+            const count = try es_helpers.fillThisArgumentsCaptures(self, &capture_stmts, span);
+            try self.scratch.appendSlice(self.allocator, capture_stmts[0..count]);
             if (!var_decl.isNone()) try self.scratch.append(self.allocator, var_decl);
             try self.scratch.append(self.allocator, return_stmt);
 

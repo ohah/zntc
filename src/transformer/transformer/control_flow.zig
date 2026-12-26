@@ -35,10 +35,13 @@ fn bodyHasYield(self: *Transformer, root: NodeIndex) bool {
     return @import("../loop_await_driver.zig").hasSuspension(self, root, .yield_expression) catch true;
 }
 
-fn visitSuspendingLoopBody(self: *Transformer, body: NodeIndex, capture_source_values: bool) Error!NodeIndex {
-    const saved = self.in_extracted_fn_body;
-    self.in_extracted_fn_body = saved or capture_source_values;
-    defer self.in_extracted_fn_body = saved;
+/// `arguments`, `new.target` and `super` in the body are those of the function around the loop.
+fn visitExtractedLoopBody(self: *Transformer, body: NodeIndex) Error!NodeIndex {
+    const saved = .{ self.in_extracted_fn_body, self.current_super_in_extracted_fn, self.current_super_is_static };
+    self.in_extracted_fn_body = true;
+    self.current_super_in_extracted_fn = true;
+    if (self.current_method_is_static) self.current_super_is_static = true;
+    defer self.in_extracted_fn_body, self.current_super_in_extracted_fn, self.current_super_is_static = saved;
     return self.visitNode(body);
 }
 
@@ -74,13 +77,11 @@ const BodySuspension = struct {
         if (s.yields) {
             // A generator that is lowered later visits the body once, then.
             if (self.options.unsupported.generator) return body;
-            // Visit in the actual source frame before the implementation
-            // generator creates its own arguments environment.
-            return visitSuspendingLoopBody(self, body, true);
+            return visitExtractedLoopBody(self, body);
         }
         self.pending_loop_extraction_depth += 1;
         defer self.pending_loop_extraction_depth -= 1;
-        return visitSuspendingLoopBody(self, body, s.awaits);
+        return visitExtractedLoopBody(self, body);
     }
 };
 

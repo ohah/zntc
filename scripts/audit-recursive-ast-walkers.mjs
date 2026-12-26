@@ -614,7 +614,7 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'explicit NodeIndex stack scans initializer descendants; static member access descends only into its receiver',
   },
-  'src/transformer/options.zig::hasLoweredArrowCapture': {
+  'src/transformer/options.zig::hasMovedCapture': {
     class: 'iterative_safe',
     note: 'explicit stack + (node, arrow-context) seen set; function/method/field boundaries are queued explicitly',
   },

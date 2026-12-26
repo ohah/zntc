@@ -364,9 +364,7 @@ pub fn visitMethodDefinition(self: *Transformer, source_owner: NodeIndex, node: 
 
     // arrow가 this/arguments를 사용했으면 var _this = this; 등 삽입
     const needs_new_target_capture = self.hasLexicalCapture(capture_frame.active_frame, .new_target_value);
-    if (self.options.unsupported.arrow and !new_body.isNone() and
-        (self.needs_this_var or self.needs_arguments_var or needs_new_target_capture))
-    {
+    if (!new_body.isNone() and (self.needs_this_var or self.needs_arguments_var or needs_new_target_capture)) {
         var capture_stmts: [3]NodeIndex = undefined;
         var capture_count: usize = 0;
 

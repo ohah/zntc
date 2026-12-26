@@ -3835,7 +3835,8 @@ pub fn trackLexicalCaptureRefWithFlags(self: *Transformer, node: NodeIndex, sour
         if (kind == .new_target_value) {
             try self.lexical_capture_uses.append(self.allocator, .{ .frame = frame, .kind = kind, .span = source_span });
         }
-        return;
+        // The variable has no symbol here, and is not what `source` stands for.
+        return self.capture_ref_by_origin.put(self.allocator, @backingInt(node), 0);
     }
     if ((self.capture_frame != 0 and self.capture_scope.isNone()) or self.current_scope.isNone())
         return giveUp(self, "lexical capture has no source function scope", .{});
