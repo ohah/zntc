@@ -147,8 +147,23 @@ describe('the runtime of React Fast Refresh', () => {
     const args = ['--bundle', '--dev', '--platform=browser', 'src/main.js', '-o', 'out.js'];
     const result = await runZntcInDir(dir, args);
     expect(result.exitCode, result.stderr).toBe(0);
-    expect(result.stderr).toContain('react-refresh not found');
+    // A program without React does not need it.
+    expect(result.stderr).not.toContain('react-refresh');
     expect(readFileSync(join(dir, 'out.js'), 'utf8')).not.toContain('__r.injectIntoGlobalHook');
+    expect((await runNode(join(dir, 'out.js'))).stdout).toBe('ran');
+  });
+
+  test('is missed when the program uses React', async () => {
+    fixture = await createFixture({
+      'src/main.js': 'import React from "react"; console.log(React.name);',
+      'node_modules/react/package.json': '{ "main": "index.js" }',
+      'node_modules/react/index.js': 'exports.name = "ran";',
+    });
+    const { dir } = fixture;
+    const args = ['--bundle', '--dev', '--platform=browser', 'src/main.js', '-o', 'out.js'];
+    const result = await runZntcInDir(dir, args);
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stderr).toContain('react-refresh not found');
     expect((await runNode(join(dir, 'out.js'))).stdout).toBe('ran');
   });
 });
