@@ -75,3 +75,4 @@ CSS Modules + Sass 도입 (PR #2225) 후 식별된 후속 작업.
 | 항목 | 이유 |
 |------|------|
 | ES5·React Native 출력에서 최상위 블록에 직접 `eval()` 이 있으면, 그 블록의 `let`/`const`/`class` 가 다른 모듈의 같은 이름 변수와 합쳐질 수 있다 | 블록 변수는 `var` 로 바뀌어 번들 전체의 변수가 되므로 링커가 새 이름을 준다. `eval('x')` 는 이름을 문자열로 찾기 때문에 이름을 바꾸면 변수를 못 찾는다. 이름을 지키면서 떼어 놓으려면 블록을 함수로 감싸야 하고, 그러면 블록 안의 `break`·`return`·`await` 를 따로 옮겨야 한다 |
+| React Native 에서 `firebase/auth` 가 "Component auth has not been registered yet" 로 멈춘다 | `@firebase/app` 이 두 벌 들어간다. `import` 는 `dist/esm/index.esm2017.js` 를, `@firebase/auth` 의 `react-native` 파일은 CommonJS 라서 `require` 조건의 `dist/index.cjs.js` 를 찾는다. 등록은 한쪽에 하고 조회는 다른 쪽에서 한다. Metro 0.84.4 도 React Native 0.85.1 의 기본 설정에서 같은 두 벌을 넣고 같은 오류를 낸다(firebase 11.3.1, 2026-12-26 확인). `unstable_enablePackageExports: false` 로 끄면 한 벌이 되어 동작한다. 패키지의 `exports` 가 정한 결과이므로 해석 규칙은 바꾸지 않는다 |
