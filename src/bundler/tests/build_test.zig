@@ -1135,9 +1135,8 @@ test "worker absolute failure diagnostics follow the actual injected resolver ho
 test "build ports tolerate cache failures and detach borrowed state across rebuilds" {
     const helpers = @import("test_helpers.zig");
     const a = std.testing.allocator;
-    // #4438 deliberately bypasses cache reads for import.meta. Give both
-    // worker launchers a separate, cacheable dependency and check by source
-    // and key so helper modules cannot accidentally satisfy the assertion.
+    // Check by source and key so helper modules cannot accidentally satisfy
+    // the assertion.
     const sources = [_][]const u8{
         "import './main-dep.js'; new Worker(new URL('./worker.js', import.meta.url));",
         "import './worker-dep.js'; new Worker(new URL('./leaf.js', import.meta.url));",
@@ -1194,9 +1193,9 @@ test "build ports tolerate cache failures and detach borrowed state across rebui
         try std.testing.expectEqual(@as(u64, 123), graph.disk_options_hash);
         try std.testing.expectEqual(@as(u64, 456), graph.disk_compiler_build_id);
         if (use_cache) {
-            for (state.written, 0..) |key, i| {
+            for (state.written) |key| {
                 const stored = key orelse return error.MissingModuleCacheWrite;
-                try std.testing.expectEqual(i >= 2, state.reads.contains(stored));
+                try std.testing.expect(state.reads.contains(stored));
             }
             first_calls = state.calls;
         } else {

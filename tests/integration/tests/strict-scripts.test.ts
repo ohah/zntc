@@ -145,7 +145,7 @@ describe('ES modules in scripts and CommonJS files are strict', () => {
         const code = await Bun.file(join(fixture.dir, 'out/main.js')).text();
         // Its functions stand inside of the wrapper, which says it once.
         expect(code).toMatch(
-          /__esm\(\(\) => \{\s*"use strict";[\s\S]*\bmapped = function\(first\) \{\s*first = /,
+          /__esm\((?:\(\) =>|function\(\)) \{\s*"use strict";[\s\S]*\bmapped = function\(first\) \{\s*first = /,
         );
       }
     } finally {
