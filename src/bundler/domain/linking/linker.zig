@@ -5582,6 +5582,8 @@ pub const Linker = struct {
                         }
                     }
                 }.f;
+                var members: @import("namespace_names.zig").Collector = .{ .linker = self };
+                defer members.deinit();
                 for (m.import_bindings) |ib| {
                     if (ib.local_symbol.semanticIndex()) |local| {
                         const id = bundler_symbol.SymbolID.make(m.index, local);
@@ -5622,22 +5624,12 @@ pub const Linker = struct {
                         // source top-level 의 mangled 이름이 importer per_mod_reserved
                         // 에 없으면 nested 가 재사용 → silent-broken (`.alias` 와
                         // 평행, RFC #3288). namespace_used_properties 로 정밀 좁히고
-                        // null(동적 접근/탈출) 은 보수적 전체 export.
+                        // null(동적 접근/탈출) 은 보수적 전체 export — `export *` 뒤의 것까지.
                         if (ib.import_record_index >= m.import_records.len) continue;
                         const tgt = m.import_records[ib.import_record_index].resolved;
-                        if (tgt.isNone()) continue;
-                        const tm = self.getModule(@backingInt(tgt)) orelse continue;
                         if (ib.namespace_used_properties) |props| {
-                            for (props) |p| {
-                                if (self.resolveSemanticExportSource(tgt, p)) |sr|
-                                    try appendSem(self.allocator, &ir_buf, self.graph, sr);
-                            }
-                        } else {
-                            for (tm.export_bindings) |eb| {
-                                if (self.resolveSemanticExportSource(tgt, eb.exported_name)) |sr|
-                                    try appendSem(self.allocator, &ir_buf, self.graph, sr);
-                            }
-                        }
+                            for (props) |p| try members.export_(tgt, p);
+                        } else try members.all(tgt);
                         continue;
                     }
                     // 일반 named import 도 codegen/metadata 는 resolveExportChain 결과
@@ -5648,12 +5640,10 @@ pub const Linker = struct {
                     // 기준으로 먼저 궁극 `.semantic` source 를 예약한다.
                     if (ib.import_record_index < m.import_records.len) {
                         const tgt = m.import_records[ib.import_record_index].resolved;
-                        if (!tgt.isNone()) {
-                            if (self.resolveSemanticExportSource(tgt, ib.imported_name)) |sr| {
-                                try appendSem(self.allocator, &ir_buf, self.graph, sr);
-                                continue;
-                            }
-                        }
+                        // The name can also stand for a namespace: `inner.x` of `export * as inner`.
+                        const known = members.found.items.len;
+                        try members.export_(tgt, ib.imported_name);
+                        if (members.found.items.len != known) continue;
                     }
                     // fallback: 미해결/순환/non-semantic 은 외부·shim 이라 mangle 대상이
                     // 아니지만, populateImportSymbols 가 이미 source-side symbol 을 넣은
@@ -5667,6 +5657,7 @@ pub const Linker = struct {
                     };
                     try appendSem(self.allocator, &ir_buf, self.graph, sr);
                 }
+                for (members.found.items) |sr| try appendSem(self.allocator, &ir_buf, self.graph, sr);
                 for (m.import_records) |record| {
                     if (record.resolved.isNone()) continue;
                     const owner = self.getModule(@backingInt(record.resolved)) orelse continue;
