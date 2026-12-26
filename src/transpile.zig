@@ -11861,9 +11861,8 @@ test "#4819 standalone mangling names namespace IIFE parameters from their Symbo
     var source: std.ArrayList(u8) = .empty;
     defer source.deinit(allocator);
 
-    // This drives `hot` to the `_N` Base54 slot. The namespace parameter starts
-    // with a collision-free source spelling, then receives a distinct final
-    // name from its own SymbolId so it cannot capture `hot`.
+    // So many names that `hot` gets a longer one. The namespace parameter has a
+    // name of its own from its SymbolId, so it cannot capture `hot`.
     for (0..1841) |i| {
         const declaration = try std.fmt.allocPrint(allocator, "const v{d} = {d}; void v{d};\n", .{ i, i, i });
         try source.appendSlice(allocator, declaration);
@@ -11877,9 +11876,13 @@ test "#4819 standalone mangling names namespace IIFE parameters from their Symbo
 
     var result = try transpile(allocator, source.items, "input.ts", .{ .minify_identifiers = true });
     defer result.deinit(allocator);
-    try std.testing.expect(std.mem.indexOf(u8, result.code, "((_N) =>") == null);
-    try std.testing.expect(std.mem.indexOf(u8, result.code, "const _N = 42;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.code, "return _N;") != null);
+    const end = std.mem.lastIndexOf(u8, result.code, " = 42;").?;
+    const hot = result.code[std.mem.lastIndexOfScalar(u8, result.code[0..end], ' ').? + 1 .. end];
+    try std.testing.expect(!std.mem.eql(u8, hot, "hot"));
+    const read = try std.fmt.allocPrint(allocator, "return {s};", .{hot});
+    const parameter = try std.fmt.allocPrint(allocator, "({s}) ", .{hot});
+    try std.testing.expect(std.mem.indexOf(u8, result.code[end..], read) != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.code[end..], parameter) == null);
 }
 
 test "#4819 TypeScript JSX lowering reuses the transform graph" {

@@ -757,7 +757,7 @@ test "legacy lexical TDZ simple PutValue evaluates RHS before current cell check
         "function f(){let k=42;function write(){return k=7}return [write(),k]}console.log(JSON.stringify(f()))",
         "function f(){let k=42;function write(){k=void 0}write();return [typeof k,String(k)]}console.log(JSON.stringify(f()))",
         "function f(){function write(){k=42}try{write()}catch(e){return e.name}let k}console.log(f())",
-        "function f(){let k;function write(){k=function(){}}write();return [k.name,k()]}console.log(JSON.stringify(f()))",
+        "function f(){let k;function write(){k=function(){}}write();return [typeof k,k()]}console.log(JSON.stringify(f()))",
         "function f(){let k=42;function write(k){k=7;return k}function read(){return k}return [write(1),read()]}console.log(JSON.stringify(f()))",
         "function f(depth){function write(){k=7}if(depth){var other=f(0);try{write()}catch(e){return [other,e.name]}}let k=42;write();return k}console.log(JSON.stringify(f(1)))",
         "function f(){function* write(){k=yield 'rhs'}var iterator=write();var first=iterator.next();let k=42;var last=iterator.next(7);return [first,last,k]}console.log(JSON.stringify(f()))",

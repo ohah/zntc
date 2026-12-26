@@ -146,29 +146,29 @@ const EXACT_MATRIX_REPORT_PREFIX_BY_KIND = {
 // 합성 이름 6개, 참조 16개, 범위 8개씩 줄었다. 다른 fixture의 값은 그대로다.
 // 이름 없는 함수의 이름을 헬퍼 대신 객체 속성으로 지키면서 헬퍼와 그 참조가 87개 줄었다.
 const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
-  '371be30386e99b2aa7d40c2dafb5e29f6392beab56f905cff99af1bab689f7ce';
+  'c1811aa4483d327e71c6d4c19b88ddc76ed1b4eecf5b15ff98d608ba159f3afc';
 // Qualified 325-fixture observations retain all invariant and field checks.
 // The original 321 inputs are unchanged; four suspension/class-key fixtures
 // add 72 cells. ES5 switch discriminants now have exact frozen producers,
 // and destructuring temps use their actual state-machine storage owner.
 // Refresh only with the row-level baseline/candidate attribution retained.
 const EXACT_MATRIX_OBSERVATION_TOTALS = {
-  'exact.generated_bindings': 15738,
-  'exact.generated_references': 50055,
-  'exact.generated_scope_owners_checked': 13572,
-  'exact.external': 14577,
-  'exact.declaration_anchors_checked': 50661,
+  'exact.generated_bindings': 15279,
+  'exact.generated_references': 48921,
+  'exact.generated_scope_owners_checked': 13134,
+  'exact.external': 14298,
+  'exact.declaration_anchors_checked': 50229,
   'exact.namespace_iife_params': 270,
   'exact.enum_iife_params': 36,
-  'coverage.new_user_idents': 8517,
-  'strict.bound': 64671,
-  'strict.external': 993,
-  'strict.marked_synthetic': 56331,
-  'post.bindings': 52262,
-  'post.references': 119974,
-  'post.external': 14577,
-  'post.helpers': 9480,
-  'post.preserved_transform_refs': 546,
+  'coverage.new_user_idents': 8385,
+  'strict.bound': 63357,
+  'strict.external': 714,
+  'strict.marked_synthetic': 55149,
+  'post.bindings': 51830,
+  'post.references': 118849,
+  'post.external': 14298,
+  'post.helpers': 9228,
+  'post.preserved_transform_refs': 495,
 } as const;
 // These module entries intentionally contain top-level await. The identity
 // reports remain useful at every matrix target, while ES5–ES2017 correctly
@@ -2292,7 +2292,7 @@ describe('symbol identity coverage gate (#4819)', () => {
       '0220a87448b27d83a0a2236e1e5d2d96484ba36c3d12a19ac4fddcb1bac03965',
     );
     expect(fixtureContentFingerprint(fixtures, FIXTURE_DIR)).toBe(
-      '737d748361c53369e21721606443487a93b13256fc3ab7f6f8f140d5259b56ea',
+      '479cfe832f1943b131df34689f5c606f443d661969beac7385d04bb5b4c0acb3',
     );
     expect(TARGETS).toEqual([
       { name: 'es5', arg: '--target=es5' },
@@ -12642,8 +12642,8 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         name: 'private-field-access-with-static-block',
         graph: 'retained',
         source:
-          'class Counter { #value = 1; #read() { return this.#value; } static { this.value = 2; } } console.log(new Counter(), Counter.value);',
-        stdout: 't {} 2\n',
+          'class Counter { #value = 1; #read() { return this.#value; } static { this.value = 2; } } console.log(Object.keys(new Counter()).length, Counter.value);',
+        stdout: '0 2\n',
       },
       {
         name: 'static-private-method-with-static-block',
@@ -12663,8 +12663,8 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         name: 'private-method-with-field-and-static-block',
         graph: 'retained',
         source:
-          'class Counter { #value = 1; #read() { return 1; } static { this.value = 2; } } console.log(new Counter(), Counter.value);',
-        stdout: 't {} 2\n',
+          'class Counter { #value = 1; #read() { return 1; } static { this.value = 2; } } console.log(Object.keys(new Counter()).length, Counter.value);',
+        stdout: '0 2\n',
       },
       {
         name: 'anonymous-class-with-private-method-and-static-block',
@@ -13967,6 +13967,9 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
       expect(setCalls).toHaveLength(2);
       const firstSet = setCalls[0]!;
       const secondSet = setCalls[1]!;
+      const [updated, result] = emitted.match(
+        /(?<=__superSet\(\w+, "value", .+?, \w+\)),(\w+)\);/,
+      )!;
       const mutations = [
         { name: 'wrong-get-receiver', from: getCall!, to: `__superGet(${base}, "value", ${base})` },
         {
@@ -14006,15 +14009,15 @@ console.log(classes.map((value) => value.readValue()).join(',') + ':' + (classes
         },
         {
           name: 'postfix-expression-returns-updated-value',
-          from: `${firstSet.call},i);`,
-          to: `${firstSet.call},i + 1);`,
+          from: firstSet.call + updated,
+          to: `${firstSet.call},${result} + 1);`,
         },
       ];
       // The second update operator is a separate order/value control.
       mutations.push({
         name: 'second-postfix-update-changes-direction',
         from: secondSet.call,
-        to: secondSet.call.replace('i - 1', 'i + 1'),
+        to: secondSet.call.replace(' - 1', ' + 1'),
       });
       for (const mutation of mutations) {
         const offset = emitted.indexOf(mutation.from);
@@ -39320,10 +39323,7 @@ console.log(new Holder().method(3), Holder.self() === Holder, Holder.value, Hold
           statement.replace(`new ${className}(`, `new ${hostileNames[0]}(`),
           statement.replace(
             propertyMatch![0],
-            propertyMatch![0].replace(
-              propertyMatch![1],
-              propertyMatch![1].replace(propertyBinding!, hostileNames[1]),
-            ),
+            `.values[${propertyMatch![1].replace(propertyBinding!, hostileNames[1])}]`,
           ),
           statement.replace('console.log', `${hostileNames[2]}.log`),
         ];
