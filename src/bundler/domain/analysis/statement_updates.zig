@@ -30,15 +30,14 @@ pub const Updates = struct {
         try s.validate(module);
         const index = module.index.toU32();
         if (index >= s.module_stmt_infos.len) return error.InvalidGuardedStatementState;
-        const old = s.module_stmt_infos[index] orelse return null; // Preserve opaque wrapped-module policy.
-        var alive = try std.DynamicBitSetUnmanaged.initEmpty(s.allocator, module.ast.?.nodes.items.len);
-        defer alive.deinit(s.allocator);
-        if (s.reachable_stmts[index]) |reachable| {
-            for (old.stmts, 0..) |statement, i| if (i < reachable.capacity() and reachable.isSet(i)) alive.set(statement.node_idx);
-        }
-        for (newly_live) |statement| alive.set(@backingInt(statement));
+        const old = s.module_stmt_infos[index] orelse return null;
+        // A statement that the analysis did not see was made after it, because something needs it.
+        var dropped = try std.DynamicBitSetUnmanaged.initEmpty(s.allocator, module.ast.?.nodes.items.len);
+        defer dropped.deinit(s.allocator);
+        for (old.stmts, 0..) |statement, i| if (!s.view.isStmtReachable(index, @intCast(i))) dropped.set(statement.node_idx);
+        for (newly_live) |statement| dropped.unset(@backingInt(statement));
         var result = try std.DynamicBitSet.initEmpty(s.allocator, rebuilt.stmts.len);
-        for (rebuilt.stmts, 0..) |statement, i| if (alive.isSet(statement.node_idx)) result.set(i);
+        for (rebuilt.stmts, 0..) |statement, i| if (!dropped.isSet(statement.node_idx)) result.set(i);
         return result;
     }
 

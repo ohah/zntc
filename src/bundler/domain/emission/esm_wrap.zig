@@ -376,6 +376,8 @@ pub fn emitEsmWrappedModule(
             continue;
         }
         in_prologue = false;
+        // An import statement can be left out while its names are still assigned.
+        if (stmt_node.tag != .import_declaration) if (metadata) |md| if (md.skip_nodes.isSet(raw_idx)) continue;
 
         // export_named_declaration의 inner decl 추출 (있으면)
         const export_inner: ?NodeIndex = switch (stmt_node.tag) {

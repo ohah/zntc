@@ -82,10 +82,7 @@ test "TreeShaking: RN .esm wrap named barrel use skips unused default re-export 
     try std.testing.expect(std.mem.indexOf(u8, result.output, "lodash_default") == null);
 }
 
-test "TreeShaking #2398: RN .esm wrap + sideEffects 미명시는 conservative 보존 (회귀 가드)" {
-    // RN core 처럼 `package.json sideEffects` 필드 없는 모듈은 본 fix 가
-    // 종전 보수 동작 유지. user-declared pure 가 아니면 .esm wrap StmtInfo 빌드도
-    // 안 하고 evaluation effect 로 간주해 init ordering 깨지지 않도록 안전판.
+test "a wrapped module of a package without sideEffects still runs, without its unused functions" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "entry.ts",
@@ -97,8 +94,7 @@ test "TreeShaking #2398: RN .esm wrap + sideEffects 미명시는 conservative �
         \\export { default as helper } from './helper.js';
     );
     try writeFile(tmp.dir, "node_modules/pkg/used.js", "export default function used() { return 'USED_FN'; }");
-    try writeFile(tmp.dir, "node_modules/pkg/helper.js", "export default function helper() { return 'HELPER_FN'; }");
-    // package.json sideEffects 미명시 (필드 없는 형태) → conservative
+    try writeFile(tmp.dir, "node_modules/pkg/helper.js", "globalThis.ran = 'HELPER_RAN'; export default function helper() { return 'HELPER_FN'; }");
     try writeFile(tmp.dir, "node_modules/pkg/package.json", "{\"name\": \"pkg\", \"main\": \"index.js\"}");
 
     const entry = try absPath(&tmp, "entry.ts");
@@ -115,8 +111,8 @@ test "TreeShaking #2398: RN .esm wrap + sideEffects 미명시는 conservative �
 
     try std.testing.expect(!result.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, result.output, "USED_FN") != null);
-    // sideEffects 미명시 → 종전 동작 그대로 helper 도 보존 (보수)
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "HELPER_FN") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "HELPER_RAN") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "HELPER_FN") == null);
 }
 
 test "TreeShaking #2398: RN .esm wrap + sideEffects:false barrel 50개 re-export 스케일" {

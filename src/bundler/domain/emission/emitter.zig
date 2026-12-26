@@ -3195,10 +3195,10 @@ pub fn emitModuleWithHolderReservations(
             }
             // Which statements are needed is decided once, by the shaker: it drops the imports that only
             // the others use. A helper is written as a whole, its readers are not all known there.
-            const decided = if (shaker) |s| module.wrap_kind == .none and s.getModuleStmtInfos(module.index.toU32()) != null and
+            const decided = if (shaker) |s| module.wrap_kind != .cjs and s.getModuleStmtInfos(module.index.toU32()) != null and
                 !@import("../../../runtime_helper_modules.zig").isVirtualId(module.path) else false;
             if (used_export_names orelse if (decided) @as([]const []const u8, &.{}) else null) |names| {
-                if (module.wrap_kind != .esm and (!is_entry or shaker != null)) {
+                if (!is_entry or shaker != null) {
                     stmt_shake: {
                         const sem = module.semantic orelse {
                             statement_shaker.markUnusedStatements(
@@ -3228,6 +3228,9 @@ pub fn emitModuleWithHolderReservations(
                                         const new_stmt_indices = transformer.ast.extra_data.items[new_list.start .. new_list.start + new_list.len];
                                         for (ts_infos.stmts, 0..) |ts_stmt, si| {
                                             if (s.isStmtReachable(mod_idx, @intCast(si))) continue;
+                                            // The linker decides about the imports of a wrapped module.
+                                            if (module.wrap_kind == .esm and ts_stmt.node_idx < transformer.ast.nodes.items.len and
+                                                transformer.ast.nodes.items[ts_stmt.node_idx].tag == .import_declaration) continue;
                                             // 변환 후 AST와 StmtInfo가 같은 snapshot이면 node_idx가 가장
                                             // 정확하다. 플러그인이 생성한 top-level 문장은 span이 0인
                                             // 경우가 많아 span fallback만 쓰면 첫 zero-span stmt를

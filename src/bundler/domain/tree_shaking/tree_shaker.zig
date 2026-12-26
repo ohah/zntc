@@ -619,17 +619,8 @@ pub const TreeShaker = struct {
             defer builds.deinit(self.allocator);
             for (0..mod_count) |i| {
                 const m = self.getModule(@intCast(i)) orelse continue;
-                // .esm wrap 은 emit shape (lazy init) 일 뿐이라 reachability 분석에 의미 영향
-                // 없지만, 기존 opaque 가정에 의존하는 코드 경로 (barrel re-export indirection 의
-                // emit-vs-shake 좌표 등) 가 있어 _명시적으로 pure 표시된_ 모듈에만 StmtInfo
-                // 빌드 (#2398). `sideEffects: false` 가 user 의 "drop 가능" 신호이므로 그 신호가
-                // 있을 때만 정밀 DCE — RN core 처럼 sideEffects 미명시 모듈은 기존 보수 동작 유지.
-                // rolldown 의 `try_extract_lazy_barrel_info` (DeterminedSideEffects::UserDefined(false))
-                // 와 동일 게이트.
-                if (m.wrap_kind == .esm and !m.isUserDeclaredPure()) continue;
                 const pure_calls = if (has_annotations) try self.markPureCalls(@intCast(i)) else &.{};
                 defer self.unmarkPureCalls(@intCast(i), pure_calls);
-
                 // package sideEffects 는 transform_prepass(=prebuilt_stmt_info
                 // 생성 시점) **이후**에 applySideEffectsFromPackageJson 으로
                 // 적용되므로, prebuilt 은 항상 gate=false 로 만들어진다. 게이트가
@@ -660,7 +651,7 @@ pub const TreeShaker = struct {
                 if (infos.* != null) continue;
                 const m = self.getModule(@intCast(i)) orelse continue;
                 // 재빌드 실패 → prebuilt fallback (게이트 미적용, 안전).
-                if (m.wrap_kind == .cjs or (m.wrap_kind == .esm and !m.isUserDeclaredPure())) continue;
+                if (m.wrap_kind == .cjs) continue;
                 infos.* = m.prebuilt_stmt_info orelse continue;
                 prebuilt_mask.set(i);
             }
@@ -693,8 +684,7 @@ pub const TreeShaker = struct {
             for (0..mod_count) |i| {
                 if (!self.included.isSet(i)) continue;
                 const m = self.getModule(@intCast(i)) orelse continue;
-                const live_idx: ?u32 = if (m.wrap_kind == .esm) null else @intCast(i);
-                if (try self.processModuleImportsInner(m.*, live_idx)) changed = true;
+                if (try self.processModuleImportsInner(m.*, @intCast(i))) changed = true;
             }
 
             if (self.used_exports.count() != used_count_before) changed = true;
@@ -709,7 +699,6 @@ pub const TreeShaker = struct {
                 for (0..mod_count) |i| {
                     if (!self.included.isSet(i)) continue;
                     const m = self.getModule(@intCast(i)) orelse continue;
-                    const live_idx: ?u32 = if (m.wrap_kind == .esm) null else @intCast(i);
                     const runs = self.moduleRuns(@intCast(i));
                     for (m.import_records, 0..) |rec, rec_i| {
                         if (rec.resolved.isNone()) continue;
@@ -726,7 +715,7 @@ pub const TreeShaker = struct {
                             if (!self.lazyRequireMatchedExportUsed(@intCast(i), rec.span)) continue;
                         }
 
-                        const preserve = try import_records.shouldPreserveImportRecordForEvaluation(self, m, @intCast(i), @intCast(rec_i), live_idx);
+                        const preserve = try import_records.shouldPreserveImportRecordForEvaluation(self, m, @intCast(i), @intCast(rec_i), @intCast(i));
                         const must_include = rec.kind == .require or
                             ((rec.kind == .side_effect or rec.kind == .re_export) and preserve) or
                             (module_effects.hasEvaluationEffect(tmod) and preserve);
@@ -1179,15 +1168,6 @@ pub const TreeShaker = struct {
                     }
                 }
 
-                // 래핑된 ES 모듈은 본문을 문장 단위로 줄이지 않고 모두 출력한다. 로드할 때 실행되는
-                // 문장이 읽는 import 가 빠지면 `ReferenceError` 가 된다.
-                if (m.wrap_kind == .esm) if (m.ast) |*tree| {
-                    for (infos.stmts, 0..) |stmt, si| {
-                        if (module_effects.readsOnLoad(tree, tree.nodes.items[stmt.node_idx]))
-                            try self.enqueue(@intCast(i), @intCast(si), reachable_stmts, &queue);
-                    }
-                };
-
                 // used export 선언 statement 시드. 시드 대상:
                 //   (1) entry: 번들 외부 사용자가 접근 가능 — 모든 export live.
                 //   (2) ALL_EXPORTS_SENTINEL 마킹된 모듈: dynamic import target(#1260) 또는 export * 전파 대상.
@@ -1217,39 +1197,8 @@ pub const TreeShaker = struct {
                     if (m.export_bindings.len != 0 or m.dynamic_importers.items.len != 0 or m.is_context_dep)
                         try self.seedSideEffectStmts(@intCast(i), infos, &queue, reachable_stmts);
 
-                    const sem = m.semantic orelse {
-                        try self.markAndSeedAllStmts(@intCast(i), &queue, module_stmt_infos, reachable_stmts);
-                        continue;
-                    };
-                    if (sem.scope_maps.len == 0) {
-                        try self.markAndSeedAllStmts(@intCast(i), &queue, module_stmt_infos, reachable_stmts);
-                        continue;
-                    }
-                    var has_invalid_export_identity = false;
-                    for (m.export_bindings) |eb| {
-                        if (eb.kind.isReExportAll()) continue;
-                        const needs_local_identity = eb.kind == .local or eb.symbol.semanticIndex() != null;
-                        if (!needs_local_identity) continue;
-                        const sym_idx = m.exportBindingLocalNodeSemanticIndex(eb) orelse {
-                            has_invalid_export_identity = true;
-                            break;
-                        };
-                        try self.enqueueExportStatements(@intCast(i), infos, eb.exported_name, sym_idx, reachable_stmts, &queue);
-                        // `import * as ns; export { ns }`: 밖에서 ns 의 어떤 이름을 읽을지 알 수 없다.
-                        if (sym_idx < sem.symbols.items.len and sem.symbols.items[sym_idx].decl_flags.is_namespace_import)
-                            try self.seedExport(@intCast(i), eb.exported_name, &queue, module_stmt_infos, reachable_stmts);
-                    }
-                    if (has_invalid_export_identity) {
-                        // An all-exports root cannot discard a declaration based
-                        // on a missing, foreign, or stale export SID. Preserve the
-                        // complete source module and its re-export dependencies.
-                        try self.markAndSeedAllStmts(@intCast(i), &queue, module_stmt_infos, reachable_stmts);
-                        continue;
-                    }
-                    // dynamic import target도 re-export 체인 따라 transitive 모듈까지
-                    // 전파해야 함(#1260). seedOpaqueModule은 opaque_visited로 중복 방지.
-                    try self.seedOpaqueModule(@intCast(i), &queue, module_stmt_infos, reachable_stmts);
-                } else if (self.graph.preserve_modules and m.wrap_kind == .none) {
+                    try self.seedAllExports(@intCast(i), infos, &queue, module_stmt_infos, reachable_stmts);
+                } else if (self.graph.preserve_modules and m.wrap_kind != .cjs) {
                     // 보존된 파일은 번들 안에서 안 쓰는 이름까지 자기 export 를 모두 내보낸다.
                     // 그 선언과 그것이 읽는 import 도 출력에 있어야 한다.
                     for (m.export_bindings) |eb| {
@@ -2425,6 +2374,51 @@ pub const TreeShaker = struct {
         }
     }
 
+    /// The declarations behind every export of an ES module, not its other statements.
+    fn seedAllExports(
+        self: *TreeShaker,
+        mod_idx: u32,
+        infos: StmtInfos,
+        queue: *std.ArrayListUnmanaged(BfsItem),
+        module_stmt_infos: []?StmtInfos,
+        reachable_stmts: []?std.DynamicBitSet,
+    ) std.mem.Allocator.Error!void {
+        const m = self.getModule(mod_idx) orelse return;
+        const sem = m.semantic orelse {
+            try self.markAndSeedAllStmts(mod_idx, queue, module_stmt_infos, reachable_stmts);
+            return;
+        };
+        if (sem.scope_maps.len == 0) {
+            try self.markAndSeedAllStmts(mod_idx, queue, module_stmt_infos, reachable_stmts);
+            return;
+        }
+        var has_invalid_export_identity = false;
+        for (m.export_bindings) |eb| {
+            if (eb.kind.isReExportAll()) continue;
+            const needs_local_identity = eb.kind == .local or eb.symbol.semanticIndex() != null;
+            if (!needs_local_identity) continue;
+            // `export default 1` has no name in the file.
+            const sym_idx = (if (eb.has_default_export_facade) m.exportBindingSemanticIndex(eb) else m.exportBindingLocalNodeSemanticIndex(eb)) orelse {
+                has_invalid_export_identity = true;
+                break;
+            };
+            try self.enqueueExportStatements(mod_idx, infos, eb.exported_name, sym_idx, reachable_stmts, queue);
+            // `import * as ns; export { ns }`: 밖에서 ns 의 어떤 이름을 읽을지 알 수 없다.
+            if (sym_idx < sem.symbols.items.len and sem.symbols.items[sym_idx].decl_flags.is_namespace_import)
+                try self.seedExport(mod_idx, eb.exported_name, queue, module_stmt_infos, reachable_stmts);
+        }
+        if (has_invalid_export_identity) {
+            // An all-exports root cannot discard a declaration based
+            // on a missing, foreign, or stale export SID. Preserve the
+            // complete source module and its re-export dependencies.
+            try self.markAndSeedAllStmts(mod_idx, queue, module_stmt_infos, reachable_stmts);
+            return;
+        }
+        // dynamic import target도 re-export 체인 따라 transitive 모듈까지
+        // 전파해야 함(#1260). seedOpaqueModule은 opaque_visited로 중복 방지.
+        try self.seedOpaqueModule(mod_idx, queue, module_stmt_infos, reachable_stmts);
+    }
+
     /// `require()` hands out the whole module.
     fn seedRequiredModule(
         self: *TreeShaker,
@@ -2435,7 +2429,14 @@ pub const TreeShaker = struct {
     ) std.mem.Allocator.Error!void {
         if (!target.wrap_kind.isWrapped()) return;
         const mod_idx = target.index.toU32();
-        try self.markAndSeedAllStmts(mod_idx, queue, module_stmt_infos, reachable_stmts);
+        const infos = if (mod_idx < module_stmt_infos.len) module_stmt_infos[mod_idx] else null;
+        if (target.wrap_kind == .esm and infos != null) {
+            try self.markAllExportsUsed(mod_idx);
+            self.included.set(mod_idx);
+            if (reachable_stmts[mod_idx] == null)
+                reachable_stmts[mod_idx] = try std.DynamicBitSet.initEmpty(self.allocator, infos.?.stmts.len);
+            try self.seedAllExports(mod_idx, infos.?, queue, module_stmt_infos, reachable_stmts);
+        } else try self.markAndSeedAllStmts(mod_idx, queue, module_stmt_infos, reachable_stmts);
         // For an ESM facade, the facade body alone is not enough: its re-export
         // sources contain the actual CJS export facts used by generated RN asset
         // modules such as `require(AssetRegistry).registerAsset(...)`.
