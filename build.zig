@@ -492,13 +492,20 @@ pub fn build(b: *std.Build) void {
 
     // JSON Schema 생성기 — tools/emit_schema.zig가 TranspileOptionsDto를 comptime
     // reflection으로 읽어 schemas/transpile-options.schema.json 을 생성.
-    // 실행: `zig build schema`. src/transpile/options.zig DTO 수정 후 반드시 재실행할 것.
+    // 실행: `zig build schema`. src/transpile/options.zig DTO 나 src/cli/config_flags.zig 수정 후 반드시 재실행할 것.
     const schema_mod = b.createModule(.{
         .root_source_file = b.path("tools/emit_schema.zig"),
         .target = b.graph.host,
         .optimize = .debug,
     });
     schema_mod.addImport("zntc_lib", lib_mod);
+    const config_flags_mod = b.createModule(.{
+        .root_source_file = b.path("src/cli/config_flags.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+    });
+    config_flags_mod.addImport("zntc_lib", lib_mod);
+    schema_mod.addImport("config_flags", config_flags_mod);
     const schema_exe = b.addExecutable(.{
         .name = "emit_schema",
         .root_module = schema_mod,

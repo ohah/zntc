@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const TranspileOptionsDto = @import("zntc_lib").transpile.TranspileOptionsDto;
+const config_flags = @import("config_flags");
 
 /// 필드별 사용자용 설명. Zig comptime에 남길 수 없는 자연어 텍스트라 별도 정의.
 /// 키는 DTO 필드명과 정확히 일치. CI에서 누락 검증 권장.
@@ -36,20 +37,52 @@ const field_docs = std.StaticStringMap([]const u8).initComptime(.{
     .{ "sourcemapDebugIds", "Embed Sentry-compatible Debug IDs." },
     .{ "sourcesContent", "Include original source in sourcemap (default: true)." },
     .{ "sourceRoot", "SourceMap `sourceRoot` field." },
-    .{ "define", "Define list: `{ key, value }` pairs. `value` is raw JSON (strings must include quotes)." },
+    .{ "define", "Replaces the names with the values, which are raw JSON (strings must include quotes)." },
     .{ "assetInlineLimit", "Inline assets at or below this size (bytes) as data URLs instead of emitting files. 0 disables inlining (default: 4096)." },
 });
 
 /// DTO의 모든 필드를 순회하며 `"properties": {...}` 내부를 생성.
 /// 각 필드는 optional이므로 `null`을 허용하는 타입 unwrap 후 실제 타입으로 schema emit.
+/// What the command line reads as a flag has the values that the flag takes.
 fn writeProperties(writer: anytype) !void {
     const info = @typeInfo(TranspileOptionsDto).@"struct";
-    inline for (info.field_names, info.field_types, 0..) |name, field_type, i| {
-        if (i > 0) try writer.writeAll(",");
-        try writer.print("\n    \"{s}\": ", .{name});
+    try writer.writeAll("\n    \"$schema\": {\"type\": \"string\"}");
+    inline for (info.field_names, info.field_types) |name, field_type| {
+        try writer.print(",\n    \"{s}\": ", .{name});
         const inner_type = @typeInfo(field_type).optional.child;
-        try writeTypeSchema(writer, inner_type, name);
+        const form = config_flags.flags.get(name);
+        if (@typeInfo(inner_type) != .@"enum" and form != null) {
+            try writeFormSchema(writer, form.?, name);
+        } else {
+            try writeTypeSchema(writer, inner_type, name);
+        }
     }
+    try writer.writeAll(",\n    \"entryPoints\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}},\n    \"server\": {\"type\": \"object\", \"properties\": {");
+    for (config_flags.server_flags.keys(), config_flags.server_flags.values(), 0..) |name, form, i| {
+        if (i > 0) try writer.writeAll(", ");
+        try writer.print("\"{s}\": ", .{name});
+        try writeFormSchema(writer, form, name);
+    }
+    try writer.writeAll("}}");
+    for (config_flags.flags.keys(), config_flags.flags.values()) |name, form| {
+        const is_field = inline for (info.field_names) |field| {
+            if (std.mem.eql(u8, field, name)) break true;
+        } else false;
+        if (is_field) continue;
+        try writer.print(",\n    \"{s}\": ", .{name});
+        try writeFormSchema(writer, form, name);
+    }
+}
+
+fn writeFormSchema(writer: anytype, form: config_flags.Form, name: []const u8) !void {
+    try writer.writeAll(switch (form) {
+        .toggle => "{\"type\": \"boolean\"",
+        .each, .joined => "{\"type\": [\"string\", \"integer\", \"array\"], \"items\": {\"type\": \"string\"}",
+        .pairs => "{\"type\": \"object\", \"additionalProperties\": {\"type\": [\"string\", \"boolean\"]}",
+        .apart => "{\"type\": [\"string\", \"integer\", \"boolean\"]",
+    });
+    if (field_docs.get(name)) |doc| try writer.print(", \"description\": \"{s}\"", .{doc});
+    try writer.writeAll("}");
 }
 
 /// 주어진 Zig 타입에 해당하는 JSON schema 객체를 emit.
@@ -67,12 +100,16 @@ fn writeTypeSchema(writer: anytype, comptime T: type, comptime field_name: []con
             _ = info;
         },
         .@"enum" => |info| {
-            try writer.writeAll("\"type\": \"string\", \"enum\": [");
+            // A flag takes more than the names, as `--target=chrome80` does.
+            const is_open = config_flags.flags.has(field_name);
+            try writer.writeAll(if (is_open) "\"anyOf\": [{\"enum\": [" else "\"type\": \"string\", \"enum\": [");
             inline for (info.field_names, 0..) |name, i| {
                 if (i > 0) try writer.writeAll(", ");
-                try writer.print("\"{s}\"", .{name});
+                try writer.writeByte('"');
+                for (name) |c| try writer.writeByte(if (c == '_') '-' else c);
+                try writer.writeByte('"');
             }
-            try writer.writeAll("]");
+            try writer.writeAll(if (is_open) "]}, {\"type\": \"string\"}]" else "]");
         },
         .pointer => |info| {
             // `[]const u8` = string
@@ -81,10 +118,7 @@ fn writeTypeSchema(writer: anytype, comptime T: type, comptime field_name: []con
             } else if (info.size == .slice) {
                 // Slice values (e.g. `[]const DefineEntry`, `[]const []const u8`) → array.
                 try writer.writeAll("\"type\": \"array\", \"items\": ");
-                switch (@typeInfo(info.child)) {
-                    .@"struct" => try writeStructSchema(writer, info.child),
-                    else => try writeTypeSchema(writer, info.child, ""),
-                }
+                try writeTypeSchema(writer, info.child, "");
             } else {
                 try writer.writeAll("\"type\": \"null\"");
             }
@@ -101,8 +135,14 @@ fn writeTypeSchema(writer: anytype, comptime T: type, comptime field_name: []con
     try writer.writeAll("}");
 }
 
+/// Between the braces of the schema of a value.
 fn writeStructSchema(writer: anytype, comptime T: type) !void {
-    try writer.writeAll("{\"type\": \"object\", \"properties\": {");
+    // A map from names to values, as std.json reads an object.
+    if (@hasField(T, "map")) {
+        try writer.writeAll("\"type\": \"object\", \"additionalProperties\": ");
+        return writeTypeSchema(writer, @FieldType(@FieldType(T, "map").KV, "value"), "");
+    }
+    try writer.writeAll("\"type\": \"object\", \"properties\": {");
     const info = @typeInfo(T).@"struct";
     inline for (info.field_names, info.field_types, 0..) |name, field_type, i| {
         if (i > 0) try writer.writeAll(", ");
@@ -110,7 +150,7 @@ fn writeStructSchema(writer: anytype, comptime T: type) !void {
         const inner = if (@typeInfo(field_type) == .optional) @typeInfo(field_type).optional.child else field_type;
         try writeTypeSchema(writer, inner, "");
     }
-    try writer.writeAll("}, \"additionalProperties\": false}");
+    try writer.writeAll("}, \"additionalProperties\": false");
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -142,15 +182,16 @@ pub fn main(init: std.process.Init) !void {
         \\  "$schema": "http://json-schema.org/draft-07/schema#",
         \\  "$id": "https://ohah.github.io/zntc/schemas/transpile-options.schema.json",
         \\  "title": "ZNTC Transpile Options",
-        \\  "description": "Options for the ZNTC transpiler. Generated from Zig `TranspileOptionsDto` — edit src/transpile/options.zig and run `zig build schema` to regenerate.",
+        \\  "description": "Options of zntc.config.json that the native command line reads. The npm package reads more. Generated from src/transpile/options.zig and src/cli/config_flags.zig by `zig build schema`.",
         \\  "type": "object",
-        \\  "additionalProperties": false,
         \\  "properties": {
     );
     try writeProperties(writer);
     try writer.writeAll("\n  }\n}\n");
 
     const schema_bytes = aw.writer.buffered();
+    // Editors ignore a schema that is no JSON, and nobody would notice.
+    (try std.json.parseFromSlice(std.json.Value, alloc, schema_bytes, .{})).deinit();
     // 출력 경로의 부모 디렉토리 생성 (schemas/가 아직 없을 수 있음).
     // 0.16: std.fs.cwd 제거 → Io.Dir.cwd + io; makePath→createDirPath.
     if (std.fs.path.dirname(out_path)) |dir| {
