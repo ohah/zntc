@@ -66,6 +66,7 @@ pub const Code = enum(u16) {
     require_context_no_handler = 204,
     plugin_error = 205,
     import_meta_glob_invalid = 206,
+    output_path_collision = 207,
 
     // ═══════════════════════════════════════════════════════
     // 0300-0399: 파서 — import/export
@@ -391,6 +392,7 @@ pub const Code = enum(u16) {
             .require_context_no_handler => "require.context() requires a configured handler",
             .plugin_error => "Bundler plugin error",
             .import_meta_glob_invalid => "Invalid import.meta.glob() call",
+            .output_path_collision => "More than one output file has the same name",
             // 파서: import/export
             .import_in_script => "'import' declaration is only allowed in module code",
             .import_not_top_level => "'import' declaration must be at the top level",

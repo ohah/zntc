@@ -40,7 +40,7 @@ pub fn validateOutputPaths(env: c.napi_env, info: c.napi_callback_info) callconv
     disk.validate() catch |err| return common.throwError(env, switch (err) {
         error.WouldOverwriteInput => "output would overwrite input file (set allowOverwrite: true or use --allow-overwrite to permit)",
         error.InvalidOutputPath => "output path is invalid or escapes the output directory",
-        error.OutputPathCollision => "multiple output files share the same destination (OutputPathCollision)",
+        error.OutputPathCollision => std.fmt.allocPrintSentinel(a, DiskOutput.collision_message, .{disk.conflict}, 0) catch "OutOfMemory",
         error.UnsafeCleanDirectory => "--clean would remove input files or the working directory",
         else => @errorName(err),
     });

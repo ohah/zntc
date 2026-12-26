@@ -218,7 +218,15 @@ fn walkAndTranspile(
         try jobs.append(a, .{ .input = input_path, .output = output_path });
     }
     disk.validate() catch |err| {
-        try stderr.print("zntc: invalid directory output: {}\n", .{err});
+        if (err == error.OutputPathCollision) {
+            try stderr.print("zntc: " ++ lib.app.DiskOutput.collision_message, .{disk.conflict});
+            var separator: []const u8 = ": ";
+            for (jobs.items) |job| if (std.ascii.eqlIgnoreCase(job.output, disk.conflict)) {
+                try stderr.print("{s}{s}", .{ separator, job.input });
+                separator = ", ";
+            };
+            try stderr.writeByte('\n');
+        } else try stderr.print("zntc: invalid directory output: {}\n", .{err});
         return error.WalkFailed;
     };
     for (jobs.items) |job| {

@@ -978,7 +978,7 @@
 - **이전**: root 가 없거나 root 밖이면 파일 이름만 썼다. `button/index.js` 와 `input/index.js` 가 둘 다 `index.js` 가 되어 빌드가 `OutputPathCollision` 으로 멈췄다. 문서는 처음부터 `src/` 의 구조를 지킨다고 약속했다.
 - **비교**: Rollup 과 Rolldown 도 같은 이름을 쓴다. 다른 점 하나: root 가 `src` 일 때 `src2/a.js` 는 두 도구에서 `2/a.js` 가 되지만, 여기서는 폴더 이름을 자르지 않고 `src2/a.js` 다.
 - **대가**: 여러 폴더의 파일을 root 없이 빌드하던 사람은 출력 위치가 바뀐다 (`dist/x.js` → `dist/lib/x.js`). 모든 파일이 한 폴더에 있거나, root 아래에만 있는 빌드는 그대로다.
-- **남은 충돌**: `a.js` 와 `a.ts` 처럼 확장자만 다르거나, root 아래의 파일과 밖의 파일이 같은 이름이 될 때다. 빌드가 `OutputPathCollision` 오류로 멈춘다.
+- **남은 충돌**: `a.js` 와 `a.ts` 처럼 확장자만 다르거나, root 아래의 파일과 밖의 파일이 같은 이름이 될 때다. 빌드가 오류 `ZNTC0207` 로 멈춘다.
 
 ### D112: 한 파일로 묶을 때 선언만 하는 모듈은 감싸지 않는다 (2026-12-26)
 - **결정**: `import()` 로만 닿는 모듈도 함수 · 화살표 함수 · 상수만 선언하면 `__esm` 으로 감싸지 않고 번들의 최상위에 놓는다. 판정은 `src/bundler/domain/graph/plain_modules.zig` 한 곳에서 하고, 그런 모듈에는 `Module.plain` 표시가 붙는다.

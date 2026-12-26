@@ -41,6 +41,7 @@ ZNTC assigns a unique code to every diagnostic. Click a code for details and a r
 | [`ZNTC0204`](/zntc/en/reference/errors/zntc0204) | require.context() requires a configured handler |
 | [`ZNTC0205`](/zntc/en/reference/errors/zntc0205) | Bundler plugin error |
 | [`ZNTC0206`](/zntc/en/reference/errors/zntc0206) | Invalid import.meta.glob() call |
+| [`ZNTC0207`](/zntc/en/reference/errors/zntc0207) | More than one output file has the same name |
 
 ## Parser: Import/Export
 

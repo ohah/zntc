@@ -20,8 +20,12 @@ files: std.ArrayList(File) = .empty,
 written_count: usize = 0,
 /// What earlier transactions of the same session left on disk.
 kept: ?*Kept = null,
+/// Set when `validate` fails with `error.OutputPathCollision`.
+conflict: []const u8 = "",
 
 const File = struct { name: []const u8, contents: []const u8, root: ?[]const u8 };
+
+pub const collision_message = "more than one file would be written as '{s}' (OutputPathCollision)";
 
 pub fn init(allocator: std.mem.Allocator, io: std.Io, outdir: []const u8) DiskOutput {
     return .{ .arena = .init(allocator), .io = io, .outdir = outdir };
@@ -150,7 +154,10 @@ pub fn validate(self: *DiskOutput) !void {
             if (s.kind != .file and !is_device) return error.InvalidOutputPath;
             if (s.permissions.readOnly()) return error.AccessDenied;
         }
-        try paths.insert(a, target, stat);
+        paths.insert(a, target, stat) catch |err| {
+            if (err == error.OutputPathCollision) self.conflict = file.name;
+            return err;
+        };
         if (file.root) |root| {
             const boundary = try self.canonical(root);
             if (!within(boundary, target)) escaped = true;

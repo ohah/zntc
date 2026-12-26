@@ -41,6 +41,7 @@ ZNTC는 모든 에러에 고유 코드를 부여합니다. 에러 코드를 클�
 | [`ZNTC0204`](/zntc/reference/errors/zntc0204) | require.context() requires a configured handler |
 | [`ZNTC0205`](/zntc/reference/errors/zntc0205) | Bundler plugin error |
 | [`ZNTC0206`](/zntc/reference/errors/zntc0206) | Invalid import.meta.glob() call |
+| [`ZNTC0207`](/zntc/reference/errors/zntc0207) | More than one output file has the same name |
 
 ## 파서: import/export
 

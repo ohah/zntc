@@ -28,6 +28,7 @@ const HotImporters = @import("../domain/emission/hot_importers.zig").HotImporter
 const ResolveCache = @import("../domain/dependency/resolve_cache.zig").ResolveCache;
 const Platform = @import("../domain/dependency/resolve_cache.zig").Platform;
 const emitter = @import("../domain/emission/emitter.zig");
+const output_collision = @import("../domain/emission/output_collision.zig");
 const EmitOptions = emitter.EmitOptions;
 const output_format = @import("../../output_format.zig");
 const OutputFile = emitter.OutputFile;
@@ -2421,6 +2422,7 @@ pub fn Build(comptime Host: type) type {
                         for (outs) |o| o.deinit(self.allocator);
                         self.allocator.free(outs);
                     };
+                    _ = try output_collision.diagnoseChunks(graph, outputs.?);
 
                     // dev+split per-module HMR code 평탄화 (RFC_LAZY_DEV_MODULE_HMR PR-1):
                     // emitChunks 가 청크별로 수집한 module_dev_codes 를 단일 slice 로 모아
@@ -2618,10 +2620,6 @@ pub fn Build(comptime Host: type) type {
                     output_hooks.ctx.emit_store = @ptrCast(&emit_store);
                     runner.runGenerateBundle(gen_outputs, &output_hooks.ctx) catch |err| try output_hooks.report(err);
                 }
-
-                // 4–5. Snapshot diagnostics and watch inputs before releasing the graph.
-                var inputs = try snapshotInputs(self.allocator, graph, if (linker) |*l| l else null, &auxiliary);
-                errdefer inputs.deinit(self.allocator);
 
                 // PR-3b-iii: lazy seed 경로 스냅샷 — dev server on-demand 역참조용. lazy_compilation
                 // 빌드에서만 채운다(graph 가 deinit 되기 전 dupe). seed 가 없으면 null.
@@ -2827,7 +2825,7 @@ pub fn Build(comptime Host: type) type {
                         try executable_paths.put(self.allocator, std.fs.path.basename(self.options.output_filename), {});
                     }
                     for (merged) |file| {
-                        if (executable_paths.contains(file.path)) return error.OutputPathCollision;
+                        if (executable_paths.contains(file.path)) try output_collision.report(graph, outputs orelse &.{}, file.path);
                     }
                     // The index borrows paths until all validation and allocation succeeds.
                     var first_by_path: std.StringHashMapUnmanaged(usize) = .empty;
@@ -2836,7 +2834,7 @@ pub fn Build(comptime Host: type) type {
                         const slot = try first_by_path.getOrPut(self.allocator, file.path);
                         if (slot.found_existing) {
                             if (!std.mem.eql(u8, merged[slot.value_ptr.*].contents, file.contents))
-                                return error.OutputPathCollision;
+                                try output_collision.report(graph, &.{}, file.path);
                         } else slot.value_ptr.* = i;
                     }
                     const compact = try self.allocator.alloc(OutputFile, first_by_path.count());
@@ -2860,6 +2858,11 @@ pub fn Build(comptime Host: type) type {
                     std.debug.assert(unique == compact.len);
                     break :blk compact;
                 } else asset_outputs;
+
+                // Snapshot diagnostics and watch inputs before releasing the graph. Names of output files
+                // that collide are known only here.
+                var inputs = try snapshotInputs(self.allocator, graph, if (linker) |*l| l else null, &auxiliary);
+                errdefer inputs.deinit(self.allocator);
 
                 // The collector borrows module paths. Snapshot them before the graph
                 // transfers its modules to the incremental store. A report is optional

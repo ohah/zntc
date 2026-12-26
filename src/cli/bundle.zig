@@ -61,6 +61,8 @@ pub fn publishBundle(
             if (!opts.watch) try stderr.print("zntc: {s}\n", .{message});
             return .{ .failure = message };
         }
+        // `flush` has printed the path.
+        if (err == error.OutputPathCollision) return .{ .failure = "more than one output file has the same path" };
         if (!opts.watch or err == error.OutOfMemory) return err;
         return .{ .failure = @errorName(err) };
     };
@@ -107,14 +109,14 @@ fn writeBundle(
     try result.protectInputs(&disk);
     if (opts.metafile_path) |file| if (result.metafile_json) |json| try disk.add(file, json, null);
     if (!split and opts.output_file == null) {
-        try disk.flush();
+        try flush(&disk, opts, stderr);
         if (phase == .initial and !opts.watch_json) try stdout.writeAll(result.output);
         return result.output.len;
     }
     const stats = try publication.publish(allocator, result, .{
         .single_path = disk.explicit_bundle_path orelse if (opts.output_file) |file| std.fs.path.basename(file) else null,
     }, &disk);
-    try disk.flush();
+    try flush(&disk, opts, stderr);
     if (!opts.watch_json) {
         if (result.outputs) |chunks| {
             if (phase == .initial) {
@@ -130,6 +132,16 @@ fn writeBundle(
         } else try stderr.print("[watch] Rebuilt → {s} ({d} bytes)\n", .{ opts.output_file.?, stats.code_bytes });
     }
     return stats.code_bytes;
+}
+
+fn flush(disk: *lib.app.DiskOutput, opts: *const CliOptions, stderr: *std.Io.Writer) !void {
+    disk.flush() catch |err| {
+        if (err == error.OutputPathCollision and !opts.watch) {
+            try stderr.print("zntc: " ++ lib.app.DiskOutput.collision_message ++ "\n", .{disk.conflict});
+            try stderr.flush();
+        }
+        return err;
+    };
 }
 
 /// Polls the modification times of the inputs. An edit of the CLI configuration ends the

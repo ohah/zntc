@@ -2227,7 +2227,6 @@ fn emitChunksImpl(
             try chunkPlaceholderStem(&naming_view, &stem, allocator, &naming_options);
             const implementation_path = try std.fmt.allocPrint(allocator, "{s}{s}", .{ stem.items, options.out_extension_js orelse ".js" });
             errdefer allocator.free(implementation_path);
-            if (std.mem.eql(u8, implementation_path, public_path)) return error.PublicEntryFacadePathCollision;
             const raw_keys = if (raw_cjs) try collectRawFacadeKeys(allocator, graph, source) else null;
             errdefer if (raw_keys) |keys| keys.deinit(allocator);
             try facades.append(allocator, .{
@@ -2282,12 +2281,6 @@ fn emitChunksImpl(
     allocator.free(body_outputs);
     const sorted = try sortedChunkIndices(allocator, &view);
     defer allocator.free(sorted);
-    var physical_paths: std.StringHashMapUnmanaged(void) = .empty;
-    defer physical_paths.deinit(allocator);
-    for (outputs.items) |output| {
-        const reserved = try physical_paths.getOrPut(allocator, output.path);
-        if (reserved.found_existing) return error.PublicEntryFacadePathCollision;
-    }
     for (facades.items) |facade| {
         const owner = try facade.checkedOwner(graph, chunk_graph);
         // Match the actual chunk emission order, not filenames or source names.
@@ -2303,8 +2296,6 @@ fn emitChunksImpl(
             ordinal += 1;
         }
         const implementation = body orelse continue;
-        const reserved = try physical_paths.getOrPut(allocator, facade.public_path);
-        if (reserved.found_existing) return error.PublicEntryFacadePathCollision;
         var guard_path: ?[]const u8 = null;
         if (facade.entryGuard()) |guard| {
             var guard_ordinal: usize = 0;
@@ -9346,7 +9337,14 @@ test "public entry facade rejects implementation and public filename collisions"
             .chunk_names = if (public_collision) "[name]" else "collision",
         });
         defer bundler.deinit();
-        try std.testing.expectError(error.PublicEntryFacadePathCollision, bundler.bundle(std.testing.io));
+        const result = try bundler.bundle(std.testing.io);
+        defer result.deinit(a);
+        try std.testing.expect(result.hasErrors());
+        for (result.getDiagnostics()) |diagnostic| {
+            if (diagnostic.code != .output_path_collision) continue;
+            try std.testing.expectEqualStrings("Add [hash] to --chunk-names.", diagnostic.suggestion.?);
+            break;
+        } else return error.MissingCollisionDiagnostic;
     }
 }
 

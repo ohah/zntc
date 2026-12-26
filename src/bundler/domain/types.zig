@@ -1031,6 +1031,8 @@ pub const BundlerDiagnostic = struct {
         require_context_no_handler,
         /// import.meta.glob 의 패턴이나 옵션을 빌드할 때 알 수 없거나 지원하지 않음.
         import_meta_glob_invalid,
+        /// 출력 파일 둘 이상이 같은 이름을 가짐.
+        output_path_collision,
         /// JS/native plugin hook throw/reject 실패. #1902
         plugin_error,
         /// `output.exports = "default"` 모드 + named export 섞임. Rollup 도 동일 케이스 throw. #2159

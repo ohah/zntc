@@ -737,6 +737,13 @@ zntc --bundle src/index.js --preserve-modules --preserve-modules-root=src --outd
 패키지의 `exports`가 출력 파일을 가리킨다면 `--preserve-modules-root`를 적어 두는 편이 좋다. 의존성이 하나 늘어도 엔트리의
 자리가 바뀌지 않는다.
 
+### 이름이 겹치는 출력 파일
+
+두 파일이 같은 이름으로 나오게 되면 빌드 오류 `ZNTC0207`이고 아무것도 쓰지 않는다. 오류에는 출력 이름과 원본 파일들, 고치는
+방법이 나온다. `--preserve-modules`에서는 `a.js`와 `a.ts`처럼 확장자만 다를 때, 그리고 `--preserve-modules-root` 아래의
+파일과 밖의 파일이 같은 이름이 될 때 겹친다. `--entry-names`, `--chunk-names`, `--asset-names`에서 `[hash]`를 뺐다면 다시
+넣는다.
+
 ### Resolver Conditions
 
 `package.json` `exports` 조건에 사용자 조건을 추가한다. 플랫폼 기본 조건은 유지되고,
