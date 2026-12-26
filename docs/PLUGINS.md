@@ -197,7 +197,7 @@ pub const Plugin = struct {
     load: ?*const fn (path: []const u8, allocator: Allocator) !?[]const u8 = null,
     transform: ?*const fn (code: []const u8, id: []const u8, allocator: Allocator) !?[]const u8 = null,
     renderChunk: ?*const fn (code: []const u8, chunk_name: []const u8, allocator: Allocator) !?[]const u8 = null,
-    generateBundle: ?*const fn (output_files: []const OutputFile) void = null,
+    generateBundle: ?*const fn (output_files: []const OutputFile) PluginError!void = null,
     buildStart: ?*const fn (ctx: ?*anyopaque) PluginError!void = null,
     buildEnd: ?*const fn (ctx: ?*anyopaque, build_error: ?*const BundlerDiagnostic) PluginError!void = null,
     closeBundle: ?*const fn (ctx: ?*anyopaque) PluginError!void = null,
@@ -208,8 +208,26 @@ pub const Plugin = struct {
 - resolveId/load: 첫 번째 non-null 반환 플러그인이 승리 (Rollup first 모드)
 - transform/renderChunk: 순차 체이닝 — 이전 플러그인 출력이 다음 플러그인 입력
 - generateBundle: 모두 실행 (Rollup parallel 모드)
-- lifecycle: `buildStart → buildEnd → closeBundle` 순서로 모두 실행. `buildEnd` / `closeBundle` 에러는 본 build 결과를 가리지 않도록 swallow
+- lifecycle: `buildStart → buildEnd → closeBundle` 순서로 모두 실행. `buildEnd` / `closeBundle`이 실패해도 나머지 플러그인의 같은 훅은 실행한다
 - watch lifecycle: `buildStart → buildEnd → onReady/onRebuild → closeBundle` 순서로 초기 build와 매 rebuild마다 실행
+
+## 훅이 실패하면
+
+훅이 예외를 던지거나 거부된 Promise를 돌려주면 빌드가 실패한다. 훅의 종류와는 관계없다. 출력은 쓰지 않는다.
+`closeBundle`은 출력을 쓴 뒤에 실행되므로 예외이고, 이때도 오류는 결과에 남는다.
+
+```typescript
+const { errors } = await build(options);
+errors[0].text;  // Plugin "banner" failed in renderChunk: Cannot read properties of undefined
+errors[0].stack; // 훅이 예외를 던진 위치
+```
+
+- `build()`와 `buildSync()`는 예외를 던지지 않고 `errors`에 담아 돌려준다. `buildAppSync()`는 다른 빌드 오류와 마찬가지로 예외를
+  던지며, 같은 내용이 메시지에 들어 있다. `zntc` 명령은 오류와 위치를 출력하고 종료 코드 1로 끝난다.
+- `watch()`는 `onReady` / `onRebuild` 이벤트의 `errors`로 알리고 계속 감시한다. 이벤트보다 늦게 실행되는 `closeBundle`의 오류는
+  콘솔에 출력한다.
+- `buildStart`가 실패하면 파일을 읽기 전에 빌드를 끝낸다. `buildEnd`는 그 오류를 인자로 받는다.
+- 옵션의 `manualChunks` 함수가 예외를 던져도 빌드가 실패한다.
 
 ## Builtin 처리 (Zig 구현)
 

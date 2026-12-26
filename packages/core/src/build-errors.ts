@@ -16,6 +16,8 @@ export interface BuildErrorLike extends ErrorPlace {
   location?: ErrorPlace;
   /** The name a module was imported by, when it could not be resolved. */
   specifier?: string;
+  /** Where a plugin hook threw. */
+  stack?: string;
 }
 
 /** The part of a watch event that says what went wrong. */
@@ -43,6 +45,12 @@ export function describeError(error: unknown): { place: string; message: string 
 export function formatError(error: unknown): string {
   const { place, message } = describeError(error);
   return place ? `${place}: ${message}` : message;
+}
+
+/** The places of a stack, one per line. Above them engines repeat the message. */
+export function stackPlaces(error: unknown): string {
+  const lines = String((error as BuildErrorLike | null)?.stack ?? '').split('\n');
+  return lines.filter((line) => /^\s*at /.test(line)).join('\n');
 }
 
 /** One error per line. */

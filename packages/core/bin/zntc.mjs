@@ -72,6 +72,7 @@ const {
   eventErrors,
   formatError,
   formatErrors,
+  stackPlaces,
   buildInputs,
   buildSync,
   watch,
@@ -618,6 +619,8 @@ function printResultDiagnostics(result, logLevel, logLimit) {
   if (result.errors.length > 0 && logLevel !== 'silent') {
     for (const err of visible(result.errors)) {
       console.error(`error: ${formatError(err)}`);
+      const places = stackPlaces(err);
+      if (places) console.error(places);
     }
   }
   if (result.warnings.length > 0 && logLevel !== 'silent' && logLevel !== 'error') {

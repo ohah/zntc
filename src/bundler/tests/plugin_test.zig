@@ -80,7 +80,7 @@ test "PluginRunner: empty plugins is no-op" {
     const render_result = try runner.runRenderChunk("code", "chunk", std.testing.allocator, &hook_ctx);
     try std.testing.expect(render_result == null);
 
-    runner.runGenerateBundle(&.{}, &hook_ctx);
+    try runner.runGenerateBundle(&.{}, &hook_ctx);
 }
 
 // --- resolveId 훅 테스트 ---
@@ -195,7 +195,7 @@ test "PluginRunner: renderChunk chaining" {
 
 var generate_bundle_called: bool = false;
 
-fn testGenerateBundleHook(_: ?*anyopaque, _: []const OutputFile, _: *plugin_mod.HookContext) void {
+fn testGenerateBundleHook(_: ?*anyopaque, _: []const OutputFile, _: *plugin_mod.HookContext) plugin_mod.PluginError!void {
     generate_bundle_called = true;
 }
 
@@ -207,7 +207,7 @@ test "PluginRunner: generateBundle all executed" {
     const runner = PluginRunner.init(&plugins);
 
     var hook_ctx: plugin_mod.HookContext = .{};
-    runner.runGenerateBundle(&.{.{ .path = "out.js", .contents = "code" }}, &hook_ctx);
+    try runner.runGenerateBundle(&.{.{ .path = "out.js", .contents = "code" }}, &hook_ctx);
     try std.testing.expect(generate_bundle_called);
 }
 
@@ -471,7 +471,7 @@ test "Plugin integration: load output invalidates compiled cache (#2038)" {
 var integration_generate_called: bool = false;
 var integration_generate_output_len: usize = 0;
 
-fn integrationGenerateBundleHook(_: ?*anyopaque, outputs: []const OutputFile, _: *plugin_mod.HookContext) void {
+fn integrationGenerateBundleHook(_: ?*anyopaque, outputs: []const OutputFile, _: *plugin_mod.HookContext) plugin_mod.PluginError!void {
     integration_generate_called = true;
     integration_generate_output_len = outputs.len;
 }
@@ -822,29 +822,39 @@ test "PluginRunner: buildEnd error 인자 전달" {
         .{ .name = "p1", .buildEnd = lifecycleBuildEnd },
     };
     const runner = PluginRunner.init(&plugins);
-    runner.runBuildEnd(&diag);
+    var failed: plugin_mod.HookContext = .{};
+    runner.runBuildEnd(&diag, &failed);
+    try std.testing.expect(failed.failure == null);
     try std.testing.expectEqual(@as(u32, 1), LifecycleLog.build_end_count);
     try std.testing.expect(!LifecycleLog.build_end_error_was_null);
     try std.testing.expectEqual(types.BundlerDiagnostic.ErrorCode.unresolved_import, LifecycleLog.build_end_error_code.?);
 }
 
-fn lifecycleAlwaysFails(_: ?*anyopaque, _: ?*const types.BundlerDiagnostic, _: *plugin_mod.HookContext) plugin_mod.PluginError!void {
+fn hookFailure(hook_ctx: *plugin_mod.HookContext, hook: []const u8) plugin_mod.PluginError {
+    hook_ctx.failure = try plugin_mod.PluginFailure.init(std.testing.allocator, "fail", hook, "no", "", 0, 0, "at fail.js:1:1");
     return error.PluginFailed;
 }
 
-fn lifecycleCloseBundleAlwaysFails(_: ?*anyopaque, _: *plugin_mod.HookContext) plugin_mod.PluginError!void {
-    return error.PluginFailed;
+fn lifecycleAlwaysFails(_: ?*anyopaque, _: ?*const types.BundlerDiagnostic, hook_ctx: *plugin_mod.HookContext) plugin_mod.PluginError!void {
+    return hookFailure(hook_ctx, "buildEnd");
 }
 
-test "PluginRunner: buildEnd / closeBundle 의 plugin 에러는 swallow" {
+fn lifecycleCloseBundleAlwaysFails(_: ?*anyopaque, hook_ctx: *plugin_mod.HookContext) plugin_mod.PluginError!void {
+    return hookFailure(hook_ctx, "closeBundle");
+}
+
+test "PluginRunner: a hook that fails at the end does not keep the others from running" {
     LifecycleLog.reset();
     const plugins = [_]Plugin{
         .{ .name = "fail", .buildEnd = lifecycleAlwaysFails, .closeBundle = lifecycleCloseBundleAlwaysFails },
         .{ .name = "p2", .buildEnd = lifecycleBuildEnd, .closeBundle = lifecycleCloseBundle },
     };
     const runner = PluginRunner.init(&plugins);
-    runner.runBuildEnd(null);
-    runner.runCloseBundle();
+    var failed: plugin_mod.HookContext = .{};
+    defer failed.deinit();
+    runner.runBuildEnd(null, &failed);
+    runner.runCloseBundle(&failed);
+    try std.testing.expectEqualStrings("buildEnd", failed.failure.?.hook_name);
     // 첫 plugin 이 실패해도 두 번째 plugin 까지 호출됨
     try std.testing.expectEqual(@as(u32, 1), LifecycleLog.build_end_count);
     try std.testing.expectEqual(@as(u32, 1), LifecycleLog.close_bundle_count);
@@ -883,7 +893,7 @@ test "Plugin integration: lifecycle hook 호출 순서 + 정상 build → buildE
     try std.testing.expect(LifecycleLog.build_end_error_was_null);
 }
 
-test "Plugin integration: buildStart 실패 시 build 실패 + errdefer 경로로 buildEnd + closeBundle 호출" {
+test "Plugin integration: a buildStart that fails is an error of the build, and buildEnd learns of it" {
     LifecycleLog.reset();
     LifecycleLog.build_start_should_fail = true;
 
@@ -909,11 +919,76 @@ test "Plugin integration: buildStart 실패 시 build 실패 + errdefer 경로�
     });
     defer b.deinit();
 
-    try std.testing.expectError(error.PluginFailed, b.bundle(std.testing.io));
+    const result = try b.bundle(std.testing.io);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(result.hasErrors() and result.inputs_unknown);
+    try std.testing.expectEqualStrings("buildStart failed: Plugin hook failed", result.getDiagnostics()[0].message);
     try std.testing.expectEqual(@as(u32, 1), LifecycleLog.build_start_count);
     try std.testing.expectEqual(@as(u32, 1), LifecycleLog.build_end_count);
     try std.testing.expectEqual(@as(u32, 1), LifecycleLog.close_bundle_count);
-    try std.testing.expect(LifecycleLog.build_end_error_was_null); // catastrophic path: build_error=null
+    try std.testing.expectEqual(types.BundlerDiagnostic.ErrorCode.plugin_error, LifecycleLog.build_end_error_code.?);
+}
+
+const FailingOutput = struct {
+    var generated: usize = 0;
+
+    fn renderChunk(_: ?*anyopaque, _: []const u8, _: []const u8, _: std.mem.Allocator, hook_ctx: *plugin_mod.HookContext) plugin_mod.PluginError!?[]const u8 {
+        return hookFailure(hook_ctx, "renderChunk");
+    }
+    fn mark(_: ?*anyopaque, code: []const u8, _: []const u8, allocator: std.mem.Allocator, _: *plugin_mod.HookContext) plugin_mod.PluginError!?[]const u8 {
+        return try std.mem.concat(allocator, u8, &.{ code, "// marked" });
+    }
+    fn generateBundle(_: ?*anyopaque, _: []const OutputFile, hook_ctx: *plugin_mod.HookContext) plugin_mod.PluginError!void {
+        generated += 1;
+        return hookFailure(hook_ctx, "generateBundle");
+    }
+    fn chunkOf(_: ?*anyopaque, _: []const u8, _: ?*const anyopaque, hook_ctx: *plugin_mod.HookContext) plugin_mod.PluginError!?[]const u8 {
+        return hookFailure(hook_ctx, "manualChunks");
+    }
+};
+
+test "Plugin integration: a hook that fails while the output is made ends the build without an output" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "index.ts", "import('./a').then(console.log);");
+    try writeFile(tmp.dir, "a.ts", "export const a = 1;");
+    const entry = try absPath(&tmp, "index.ts");
+    defer std.testing.allocator.free(entry);
+
+    const formats = [_]types.OutputConfig{ .{ .format = .esm }, .{ .format = .cjs } };
+    const builds = [_]@import("../composition.zig").BundleOptions{
+        .{ .entry_points = &.{entry} },
+        .{ .entry_points = &.{entry}, .code_splitting = true },
+        .{ .entry_points = &.{entry}, .preserve_modules = true },
+        .{ .entry_points = &.{entry}, .dev_mode = true, .collect_module_codes = true },
+        .{ .entry_points = &.{entry}, .output = &formats },
+    };
+    for (builds) |build| for ([_][]const u8{ "renderChunk", "generateBundle", "manualChunks" }) |hook| {
+        const own_chunks = std.mem.eql(u8, hook, "manualChunks");
+        if (own_chunks and !build.code_splitting) continue;
+        var options = build;
+        FailingOutput.generated = 0;
+        options.plugins = if (std.mem.eql(u8, hook, "renderChunk")) &.{
+            .{ .name = "mark", .renderChunk = FailingOutput.mark },
+            .{ .name = "fail", .renderChunk = FailingOutput.renderChunk, .generateBundle = FailingOutput.generateBundle },
+        } else if (own_chunks) &.{} else &.{.{ .name = "fail", .generateBundle = FailingOutput.generateBundle }};
+        if (own_chunks) options.manual_chunks_resolver = FailingOutput.chunkOf;
+        var b = Bundler.init(std.testing.allocator, options);
+        defer b.deinit();
+        const result = try b.bundle(std.testing.io);
+        defer result.deinit(std.testing.allocator);
+
+        const diagnostics = result.getDiagnostics();
+        try std.testing.expectEqual(@as(usize, 1), diagnostics.len);
+        try std.testing.expect(std.mem.startsWith(u8, diagnostics[0].message, "Plugin \"fail\" failed in "));
+        try std.testing.expect(std.mem.indexOf(u8, diagnostics[0].message, hook) != null);
+        try std.testing.expectEqualStrings("at fail.js:1:1", diagnostics[0].stack.?);
+        const has_output = result.output.len > 0 or if (result.outputs) |files| files.len > 0 else false;
+        try std.testing.expectEqual(FailingOutput.generated == 1, has_output);
+        try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, hook, "generateBundle")) 1 else 0), FailingOutput.generated);
+        // Whoever watches can go on.
+        try std.testing.expect(result.module_paths.?.len >= 2);
+    };
 }
 
 // --- mergeMetaJson deep merge (#1880 #3664 P1) ---

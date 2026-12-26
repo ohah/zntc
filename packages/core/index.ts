@@ -104,6 +104,8 @@ function wrapOutputFiles<T extends { outputFiles: Array<{ path: string; contents
 interface Diagnostic {
   text: string;
   code?: string;
+  /** Where a plugin hook threw, as the JavaScript engine writes it. */
+  stack?: string;
   location?: {
     file: string;
     /** One-based line, when native source coordinates are available. */
@@ -442,7 +444,13 @@ export function envToDefine(
   return ensureNative().envToDefine(mode, baseUrl, Object.entries(env));
 }
 
-export { describeError, eventErrors, formatError, formatErrors } from './src/build-errors.ts';
+export {
+  describeError,
+  eventErrors,
+  formatError,
+  formatErrors,
+  stackPlaces,
+} from './src/build-errors.ts';
 export type { BuildErrorLike, BuildOutcomeLike, ErrorPlace } from './src/build-errors.ts';
 export { isPrivatePath } from './src/private-path.ts';
 export { configForPage, DEVELOPMENT_OPTIONS } from './src/page-options.ts';
@@ -467,6 +475,7 @@ export type {
   WorkspaceInput,
 } from './src/workspace.ts';
 
+import { stackPlaces } from './src/build-errors.ts';
 import type { UserConfigInput } from './src/config-loader.ts';
 
 /**
@@ -1519,6 +1528,8 @@ export interface WatchErrorEntry {
   line?: number;
   /** Zero-based UTF-8 byte column. */
   column?: number;
+  /** Where a plugin hook threw, as the JavaScript engine writes it. */
+  stack?: string;
 }
 
 export interface WatchReadyEvent {
@@ -1756,6 +1767,7 @@ type PluginFailureResult = {
   file?: string;
   line?: number;
   column?: number;
+  stack?: string;
 };
 
 export interface PluginBuild {
@@ -2024,6 +2036,7 @@ function normalizePluginFailure(
   let file = fallbackFile ?? undefined;
   let line: number | undefined;
   let column: number | undefined;
+  let stack: string | undefined;
 
   if (typeof thrown === 'string') {
     message = thrown;
@@ -2038,6 +2051,8 @@ function normalizePluginFailure(
       lineNumber?: unknown;
       column?: unknown;
       columnNumber?: unknown;
+      stack?: unknown;
+      sourceURL?: unknown;
       loc?: { file?: unknown; line?: unknown; column?: unknown };
     };
     if (typeof err.message === 'string') message = err.message;
@@ -2048,8 +2063,12 @@ function normalizePluginFailure(
     const fileCandidate = loc?.file ?? err.id ?? err.file ?? err.fileName;
     if (typeof fileCandidate === 'string' && fileCandidate.length > 0) file = fileCandidate;
 
-    const lineCandidate = loc?.line ?? err.line ?? err.lineNumber;
-    const columnCandidate = loc?.column ?? err.column ?? err.columnNumber;
+    if (typeof err.stack === 'string') stack = err.stack;
+    // Bun gives every error the place where it was thrown. That is in the plugin, not in `file`.
+    const thrownAt = [err.sourceURL, err.line, err.column].join(':');
+    const own = stack?.includes(thrownAt) ? {} : err;
+    const lineCandidate = loc?.line ?? own.line ?? own.lineNumber;
+    const columnCandidate = loc?.column ?? own.column ?? own.columnNumber;
     if (typeof lineCandidate === 'number' && Number.isFinite(lineCandidate)) line = lineCandidate;
     if (typeof columnCandidate === 'number' && Number.isFinite(columnCandidate)) {
       column = columnCandidate;
@@ -2066,6 +2085,7 @@ function normalizePluginFailure(
     ...(file ? { file } : {}),
     ...(line !== undefined ? { line } : {}),
     ...(column !== undefined ? { column } : {}),
+    ...(stack ? { stack } : {}),
   };
 }
 
@@ -2086,6 +2106,7 @@ function pluginFailureToDiagnostic(failure: PluginFailureResult): Diagnostic {
     ...(failure.file
       ? { location: { file: failure.file, line: failure.line, column: failure.column } }
       : {}),
+    ...(failure.stack ? { stack: failure.stack } : {}),
   };
 }
 
@@ -2446,7 +2467,7 @@ function lifecycleHookSpec(
       return {
         callbacks: reg.buildEndCallbacks,
         arg: msg && msg.length > 0 ? new Error(msg) : undefined,
-        surfaceFailures: true,
+        surfaceFailures: false,
       };
     }
     case 'closeBundle':
@@ -2587,8 +2608,8 @@ function* dispatchHook(
 
   // generateBundle / buildStart / buildEnd / closeBundle: filter 없이 sequential 실행.
   // 한 plugin 실패가 다른 plugin 차단 안 되도록 첫 실패만 capture 후 나머지 계속 (#1902).
-  // buildEnd / closeBundle 실패는 lifecycleFailures 로만 surfacing — return value 는 항상 null
-  // (native bundler 가 lifecycle hook 의 PluginFailed 를 swallow 하므로 dual channel 의미 없음).
+  // 실패는 native 로 돌려보내 빌드 오류가 된다. closeBundle 만 결과가 나온 뒤 JS 가 부르므로
+  // lifecycleFailures 에 모은다.
   {
     const spec = lifecycleHookSpec(reg, hookName, arg1);
     if (spec) {
@@ -2633,7 +2654,8 @@ function* dispatchHook(
         callback: () => h.callback.call(getPluginContext(reg, h.pluginName), cbArgs),
         pluginName: h.pluginName,
         hookName,
-        fallbackFile: arg2,
+        // The name of a chunk is no file.
+        fallbackFile: hookName === 'transform' ? arg2 : undefined,
       };
       if (isPluginFailureResult(result)) return result;
       if (result != null) {
@@ -4181,6 +4203,10 @@ export function watch(options: BuildOptions): WatchHandle {
       .catch(() => {})
       .finally(() => {
         for (const w of dispatcher.takePluginWarnings()) console.warn(w.text);
+        // The callback has been called already.
+        for (const f of dispatcher.takeLifecycleFailures()) {
+          console.error([pluginFailureText(f), stackPlaces(f)].filter(Boolean).join('\n'));
+        }
       });
   }
   if (dispatcher) nativeOpts._pluginDispatcher = dispatcher;

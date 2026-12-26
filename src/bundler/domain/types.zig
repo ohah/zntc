@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const Span = @import("../../lexer/token.zig").Span;
+const plugin = @import("../ports/plugin.zig");
 const SourceMapBuilder = @import("../../codegen/sourcemap.zig").SourceMapBuilder;
 
 /// dev mode에서 모듈별 HMR 업데이트 코드 (per-module code).
@@ -251,7 +252,8 @@ pub const ManualChunksResolveFn = *const fn (
     ctx: ?*anyopaque,
     id: []const u8,
     graph: ?*const anyopaque,
-) ?[]const u8;
+    hook_ctx: *plugin.HookContext,
+) plugin.PluginError!?[]const u8;
 
 /// Rollup `manualChunks(id, meta)` 의 `meta.getModuleInfo(id)` 반환 타입.
 /// 모든 slice 는 graph 수명 동안 borrowed — 추가 alloc/free 없음.
@@ -1018,6 +1020,8 @@ pub const BundlerDiagnostic = struct {
     step: Step,
     /// 해결 제안 (예: "Did you mean './foo.js'?")
     suggestion: ?[]const u8 = null,
+    /// Where a plugin hook threw.
+    stack: ?[]const u8 = null,
 
     pub const ErrorCode = enum {
         /// import 경로를 resolve할 수 없음

@@ -39,7 +39,7 @@ describe('renderChunk/generateBundle async/error 훅', () => {
     expect(called).toBe(true);
   });
 
-  test('generateBundle: 에러가 throw되어도 빌드 성공', async () => {
+  test('generateBundle: a hook that throws fails the build', async () => {
     const result = await build({
       entryPoints: [fixture.entryPoint()],
       plugins: [
@@ -51,7 +51,9 @@ describe('renderChunk/generateBundle async/error 훅', () => {
         }),
       ],
     });
-    expect(result.errors.length).toBe(0);
-    expect(result.outputFiles.length).toBeGreaterThan(0);
+    expect(result.errors.map((error) => error.text)).toEqual([
+      'Plugin "error-generate" failed in generateBundle: intentional error',
+    ]);
+    expect(result.hasBlockingErrors).toBe(true);
   });
 });

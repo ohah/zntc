@@ -30,6 +30,33 @@ const graph_plugins_mod = bundler_mod.graph_plugins;
 const Plugin = plugin_mod.Plugin;
 const PluginError = plugin_mod.PluginError;
 
+/// What a JS function threw. Owned.
+const Exception = struct {
+    message: ?[]const u8 = null,
+    stack: ?[]const u8 = null,
+
+    fn deinit(self: Exception) void {
+        if (self.message) |text| native_alloc.free(text);
+        if (self.stack) |text| native_alloc.free(text);
+    }
+};
+
+/// Clears the pending exception, so that it does not end the process.
+fn takeException(env: c.napi_env) Exception {
+    var pending: bool = false;
+    if (c.napi_is_exception_pending(env, &pending) != c.napi_ok or !pending) return .{};
+    var exception: c.napi_value = undefined;
+    if (c.napi_get_and_clear_last_exception(env, &exception) != c.napi_ok) return .{};
+    var kind: c.napi_valuetype = undefined;
+    if (c.napi_typeof(env, exception, &kind) == c.napi_ok and kind == c.napi_object) return .{
+        .message = getObjectString(env, exception, "message", native_alloc),
+        .stack = getObjectString(env, exception, "stack", native_alloc),
+    };
+    var text: c.napi_value = undefined;
+    if (c.napi_coerce_to_string(env, exception, &text) != c.napi_ok) return .{};
+    return .{ .message = getStringArg(env, text, native_alloc) };
+}
+
 /// 워커가 JS 스레드에 맡긴 호출 하나의 진행 상태.
 ///
 /// `stop()` 은 JS 스레드에서 워커가 끝나기를 기다린다. 그동안 JS 스레드는 아직 시작하지 않은
@@ -138,6 +165,7 @@ pub const NapiPlugin = struct {
         failure_hook_name: ?[]const u8 = null,
         failure_message: ?[]const u8 = null,
         failure_file: ?[]const u8 = null,
+        failure_stack: ?[]const u8 = null,
         failure_line: u32 = 0,
         failure_column: u32 = 0,
     };
@@ -162,6 +190,17 @@ pub const NapiPlugin = struct {
         handoff: Handoff = .{},
     };
 
+    /// The dispatcher itself threw, for example because no stack was left for the call.
+    fn thrown(env: c.napi_env, hook_name: []const u8) PluginResponse {
+        const exception = takeException(env);
+        return .{
+            .is_failure = true,
+            .failure_hook_name = native_alloc.dupe(u8, hook_name) catch null,
+            .failure_message = exception.message,
+            .failure_stack = exception.stack,
+        };
+    }
+
     /// JS 결과 객체에서 PluginResponse 필드를 추출한다.
     fn parseJsResult(env: c.napi_env, js_result: c.napi_value) PluginResponse {
         var result_type: c.napi_valuetype = undefined;
@@ -177,6 +216,7 @@ pub const NapiPlugin = struct {
             resp.failure_hook_name = getObjectString(env, js_result, "hookName", native_alloc);
             resp.failure_message = getObjectString(env, js_result, "message", native_alloc);
             resp.failure_file = getObjectString(env, js_result, "file", native_alloc);
+            resp.failure_stack = getObjectString(env, js_result, "stack", native_alloc);
             resp.failure_line = getObjectUint32(env, js_result, "line", 0);
             resp.failure_column = getObjectUint32(env, js_result, "column", 0);
             return resp;
@@ -277,6 +317,7 @@ pub const NapiPlugin = struct {
         if (resp.failure_hook_name) |s| native_alloc.free(s);
         if (resp.failure_message) |s| native_alloc.free(s);
         if (resp.failure_file) |s| native_alloc.free(s);
+        if (resp.failure_stack) |s| native_alloc.free(s);
     }
 
     fn setResponseSourceMaps(resp: PluginResponse, alloc: std.mem.Allocator, hook_ctx: *plugin_mod.HookContext) PluginError!void {
@@ -601,7 +642,7 @@ pub const NapiPlugin = struct {
         var js_result: c.napi_value = undefined;
         const args = [_]c.napi_value{ hook_str, js_arg1, js_arg2, js_get_mod_info, js_resolve, js_emit_file, js_get_file_name };
         if (c.napi_call_function(env, js_undefined, js_callback, argc, &args, &js_result) != c.napi_ok) {
-            signalResponse(ctx, .{});
+            signalResponse(ctx, thrown(env, hook_name));
             return;
         }
 
@@ -711,6 +752,7 @@ fn NapiPluginAdapter(comptime Self: type) type {
                 resp.failure_file orelse "",
                 resp.failure_line,
                 resp.failure_column,
+                resp.failure_stack orelse "",
             ) catch return error.OutOfMemory;
             hook_ctx.failure = failure;
             return error.PluginFailed;
@@ -866,13 +908,13 @@ fn NapiPluginAdapter(comptime Self: type) type {
             return callCodeHook(self, .renderChunk, code, chunk_name, alloc, hook_ctx);
         }
 
-        fn pluginGenerateBundle(ctx: ?*anyopaque, output_files: []const bundler_mod.emitter.OutputFile, hook_ctx: *plugin_mod.HookContext) void {
+        fn pluginGenerateBundle(ctx: ?*anyopaque, output_files: []const bundler_mod.emitter.OutputFile, hook_ctx: *plugin_mod.HookContext) PluginError!void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
             // PR7-2c: emit_store 를 전달해 generateBundle hook 의 this.getFileName(chunkRef) 활성화
             // (back-fill 된 chunk 파일명 조회). discovery hook 과 달리 generateBundle 은 청킹 후라 확정.
-            if (self.callHookFull(.generateBundle, "", null, output_files, null, null, hook_ctx.emit_store)) |resp| {
-                NapiPlugin.freeResponseFields(resp);
-            }
+            const resp = self.callHookFull(.generateBundle, "", null, output_files, null, null, hook_ctx.emit_store) orelse return;
+            defer NapiPlugin.freeResponseFields(resp);
+            if (resp.is_failure) return failWithResponse(self, resp, native_alloc, hook_ctx);
         }
 
         fn pluginBuildStart(ctx: ?*anyopaque, hook_ctx: *plugin_mod.HookContext) PluginError!void {
@@ -961,8 +1003,12 @@ fn NapiPluginAdapter(comptime Self: type) type {
 
             const resp = self.callHook(.astFunction, json, null) orelse return;
             defer NapiPlugin.freeResponseFields(resp);
-            // onFunction 은 transformer 가 PluginFailed 를 swallow 하므로 metadata 는 미전달.
-            if (resp.is_failure) return error.PluginFailed;
+            if (resp.is_failure) {
+                var hook_ctx: plugin_mod.HookContext = .{};
+                const err = failWithResponse(self, resp, native_alloc, &hook_ctx);
+                api.transformer.plugin_failure = hook_ctx.failure;
+                return err;
+            }
 
             if (resp.strip_directive != null) {
                 _ = try api.stripDirective(func.body_idx);
@@ -1035,14 +1081,6 @@ pub const NapiSyncPlugin = struct {
         };
     }
 
-    fn clearPendingException(env: c.napi_env) void {
-        var pending: bool = false;
-        if (c.napi_is_exception_pending(env, &pending) == c.napi_ok and pending) {
-            var exception: c.napi_value = undefined;
-            _ = c.napi_get_and_clear_last_exception(env, &exception);
-        }
-    }
-
     fn callHookFull(
         self: *NapiSyncPlugin,
         hook: NapiPlugin.HookType,
@@ -1106,8 +1144,7 @@ pub const NapiSyncPlugin = struct {
         var js_result: c.napi_value = undefined;
         const args = [_]c.napi_value{ hook_str, js_arg1, js_arg2, js_undefined, js_resolve };
         if (c.napi_call_function(self.env, js_undefined, js_callback, argc, &args, &js_result) != c.napi_ok) {
-            clearPendingException(self.env);
-            return makeFailure(self.name, hook_name, "Plugin hook failed", arg2);
+            return NapiPlugin.thrown(self.env, hook_name);
         }
 
         var is_promise: bool = false;
@@ -1180,6 +1217,8 @@ pub const NapiManualChunksResolver = struct {
         id: []const u8,
         graph: ?*const anyopaque,
         result: ?[]const u8 = null,
+        /// The function threw.
+        exception: ?Exception = null,
         handoff: Handoff = .{},
     };
 
@@ -1356,14 +1395,7 @@ pub const NapiManualChunksResolver = struct {
         const status = c.napi_call_function(env, js_undefined, js_callback, 2, &args, &js_result);
         if (borrowed) |handle| handle.lookup = null;
         if (status != c.napi_ok) {
-            // JS exception 은 uncaught 로 전파되기 전에 clear — 번들 중단 방지.
-            // manualChunks 가 throw 하면 해당 모듈은 null (auto 분배) 로 취급.
-            var is_pending: bool = false;
-            _ = c.napi_is_exception_pending(env, &is_pending);
-            if (is_pending) {
-                var exception: c.napi_value = undefined;
-                _ = c.napi_get_and_clear_last_exception(env, &exception);
-            }
+            ctx.exception = takeException(env);
             signalResult(ctx, null);
             return;
         }
@@ -1423,7 +1455,7 @@ pub const NapiManualChunksResolver = struct {
 
     /// Zig resolver 인터페이스 — `ManualChunksResolveFn` 과 동일 시그니처.
     /// worker thread 에서 호출됨. JS 호출 후 동기 대기.
-    fn resolve(ctx_ptr: ?*anyopaque, id: []const u8, graph: ?*const anyopaque) ?[]const u8 {
+    fn resolve(ctx_ptr: ?*anyopaque, id: []const u8, graph: ?*const anyopaque, hook_ctx: *plugin_mod.HookContext) PluginError!?[]const u8 {
         const self: *NapiManualChunksResolver = @ptrCast(@alignCast(ctx_ptr.?));
         if (self.interrupt.refuses()) return null;
         const tsfn = switch (self.call) {
@@ -1434,6 +1466,7 @@ pub const NapiManualChunksResolver = struct {
                 defer _ = c.napi_close_handle_scope(js.env, scope);
                 var own: CallContext = .{ .id = id, .graph = graph };
                 callJsCallback(js.env, js.callback, self, &own);
+                if (own.exception) |exception| return refused(exception, id, hook_ctx);
                 return own.result;
             },
         };
@@ -1447,7 +1480,15 @@ pub const NapiManualChunksResolver = struct {
 
         if (ctx.handoff.wait(&self.interrupt, null) != .answered) return null;
         defer native_alloc.destroy(ctx);
+        if (ctx.exception) |exception| return refused(exception, id, hook_ctx);
         return ctx.result;
+    }
+
+    fn refused(exception: Exception, id: []const u8, hook_ctx: *plugin_mod.HookContext) PluginError {
+        defer exception.deinit();
+        const message = exception.message orelse "Plugin hook failed";
+        hook_ctx.failure = plugin_mod.PluginFailure.init(native_alloc, "", "manualChunks", message, id, 0, 0, exception.stack orelse "") catch return error.OutOfMemory;
+        return error.PluginFailed;
     }
 
     fn install(self: *NapiManualChunksResolver, opts: *BundleOptions) void {

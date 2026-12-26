@@ -12,6 +12,7 @@
 const std = @import("std");
 const Bundler = @import("../../composition.zig").Bundler;
 const types = @import("../../domain/types.zig");
+const plugin_mod = @import("../../ports/plugin.zig");
 const test_helpers = @import("../test_helpers.zig");
 const writeFile = test_helpers.writeFile;
 const absPath = test_helpers.absPath;
@@ -315,7 +316,7 @@ test "manualChunks resolver: dynamic entry 반환 이름 무시" {
         .entry_points = &.{entry},
         .code_splitting = true,
         .manual_chunks_resolver = struct {
-            fn r(_: ?*anyopaque, _: []const u8, _: ?*const anyopaque) ?[]const u8 {
+            fn r(_: ?*anyopaque, _: []const u8, _: ?*const anyopaque, _: *plugin_mod.HookContext) plugin_mod.PluginError!?[]const u8 {
                 return "bucket";
             }
         }.r,
@@ -340,23 +341,23 @@ test "manualChunks resolver: dynamic entry 반환 이름 무시" {
 // ============================================================
 // resolver 반환 이름은 동적으로 manual 청크를 생성. record 와 공존 시 resolver 우선.
 
-fn resolverVendorSubstring(_: ?*anyopaque, id: []const u8, _: ?*const anyopaque) ?[]const u8 {
+fn resolverVendorSubstring(_: ?*anyopaque, id: []const u8, _: ?*const anyopaque, _: *plugin_mod.HookContext) plugin_mod.PluginError!?[]const u8 {
     if (std.mem.indexOf(u8, id, "vendor-lib") != null) return "vendor";
     return null;
 }
 
-fn resolverAlwaysNull(_: ?*anyopaque, _: []const u8, _: ?*const anyopaque) ?[]const u8 {
+fn resolverAlwaysNull(_: ?*anyopaque, _: []const u8, _: ?*const anyopaque, _: *plugin_mod.HookContext) plugin_mod.PluginError!?[]const u8 {
     return null;
 }
 
-fn resolverTwoGroups(_: ?*anyopaque, id: []const u8, _: ?*const anyopaque) ?[]const u8 {
+fn resolverTwoGroups(_: ?*anyopaque, id: []const u8, _: ?*const anyopaque, _: *plugin_mod.HookContext) plugin_mod.PluginError!?[]const u8 {
     if (std.mem.indexOf(u8, id, "ui-") != null) return "ui";
     if (std.mem.indexOf(u8, id, "data-") != null) return "data";
     return null;
 }
 
 /// ctx 로 호출 카운터 전달 — 호출 검증용.
-fn resolverCountingSink(ctx: ?*anyopaque, id: []const u8, _: ?*const anyopaque) ?[]const u8 {
+fn resolverCountingSink(ctx: ?*anyopaque, id: []const u8, _: ?*const anyopaque, _: *plugin_mod.HookContext) plugin_mod.PluginError!?[]const u8 {
     const counter: *usize = @ptrCast(@alignCast(ctx.?));
     counter.* += 1;
     if (std.mem.indexOf(u8, id, "match") != null) return "sink";
@@ -592,7 +593,7 @@ const MetaSeen = struct {
     }
 };
 
-fn resolverMeta(ctx: ?*anyopaque, id: []const u8, graph: ?*const anyopaque) ?[]const u8 {
+fn resolverMeta(ctx: ?*anyopaque, id: []const u8, graph: ?*const anyopaque, _: *plugin_mod.HookContext) plugin_mod.PluginError!?[]const u8 {
     const seen: *MetaSeen = @ptrCast(@alignCast(ctx.?));
     const info = types.getModuleInfo(graph, id) orelse return null;
     seen.record(info) catch return null;
@@ -657,7 +658,7 @@ const NullChecks = struct {
     invalid_idx_null: bool = false,
 };
 
-fn resolverNullChecks(ctx: ?*anyopaque, _: []const u8, graph: ?*const anyopaque) ?[]const u8 {
+fn resolverNullChecks(ctx: ?*anyopaque, _: []const u8, graph: ?*const anyopaque, _: *plugin_mod.HookContext) plugin_mod.PluginError!?[]const u8 {
     const checks: *NullChecks = @ptrCast(@alignCast(ctx.?));
     if (types.getModuleInfo(graph, "/totally/does-not-exist.ts") == null) {
         checks.missing_id_null = true;
@@ -760,7 +761,7 @@ const DynamicMetaProbe = struct {
     dyn_dep_static_importer_count: ?usize = null,
 };
 
-fn resolverDynamicProbe(ctx: ?*anyopaque, id: []const u8, graph: ?*const anyopaque) ?[]const u8 {
+fn resolverDynamicProbe(ctx: ?*anyopaque, id: []const u8, graph: ?*const anyopaque, _: *plugin_mod.HookContext) plugin_mod.PluginError!?[]const u8 {
     const probe: *DynamicMetaProbe = @ptrCast(@alignCast(ctx.?));
     if (std.mem.endsWith(u8, id, "entry.ts")) {
         if (types.getModuleInfo(graph, probe.dyn_dep_path)) |info| {

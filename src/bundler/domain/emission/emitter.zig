@@ -396,6 +396,8 @@ pub const EmitOptions = struct {
     jsx_import_source: []const u8 = "react",
     /// 플러그인 배열. bundler에서 전파.
     plugins: []const plugin_mod.Plugin = &.{},
+    /// Takes what a plugin said when its `renderChunk` failed.
+    hook_ctx: ?*plugin_mod.HookContext = null,
     /// 번들 시작 시 즉시 실행 폴리필. 각 항목은 { .name, .content }.
     /// IIFE로 감싸서 런타임 헬퍼 앞에 인라인. 파일 I/O는 bundler에서 완료.
     polyfills: []const PolyfillEntry = &.{},
@@ -1726,13 +1728,9 @@ pub fn emitWithTreeShaking(
     // Plugin: renderChunk 훅 — 단일 파일 모드에서도 적용
     if (options.plugins.len > 0) {
         const runner = plugin_mod.PluginRunner.init(options.plugins);
-        var hook_ctx: plugin_mod.HookContext = .{};
-        defer hook_ctx.deinit();
-        const rc_result = runner.runRenderChunk(output.items, "bundle", allocator, &hook_ctx) catch |err| switch (err) {
-            error.PluginFailed => null,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        if (rc_result) |result| {
+        var own_ctx: plugin_mod.HookContext = .{};
+        defer own_ctx.deinit();
+        if (try runner.runRenderChunk(output.items, "bundle", allocator, options.hook_ctx orelse &own_ctx)) |result| {
             output.clearRetainingCapacity();
             try output.appendSlice(allocator, result);
             allocator.free(result);

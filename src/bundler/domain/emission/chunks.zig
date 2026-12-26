@@ -4823,13 +4823,9 @@ fn emitChunksWithoutFacades(
                 try chunkPlaceholderStem(chunk, &rc_stem_buf, allocator, options);
                 break :blk rc_stem_buf.items;
             };
-            var hook_ctx: plugin_mod.HookContext = .{};
-            defer hook_ctx.deinit();
-            const chunk_rc_result = runner.runRenderChunk(chunk_output.items, rc_chunk_name, allocator, &hook_ctx) catch |err| switch (err) {
-                error.PluginFailed => null,
-                error.OutOfMemory => return error.OutOfMemory,
-            };
-            if (chunk_rc_result) |result| {
+            var own_ctx: plugin_mod.HookContext = .{};
+            defer own_ctx.deinit();
+            if (try runner.runRenderChunk(chunk_output.items, rc_chunk_name, allocator, options.hook_ctx orelse &own_ctx)) |result| {
                 chunk_output.clearRetainingCapacity();
                 try chunk_output.appendSlice(allocator, result);
                 allocator.free(result);

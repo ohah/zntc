@@ -69,9 +69,19 @@ pub fn write(w: *Writer, result: *const BundleResult, level: Level, options: str
             if (code) |c| try w.print("[{s}] {s}: ", .{ c.format(), severity }) else try w.print("[{s}] ", .{severity});
             try w.print("{f}: {s}\n", .{ d.place(), d.message });
         }
+        if (d.stack) |stack| try writePlaces(w, stack);
         // The detail is an import specifier or a piece of advice, never a corrected spelling.
         if (d.suggestion) |detail| try w.print("  hint: {s}\n", .{detail});
         if (code) |c| try w.print("  docs: {s}\n", .{c.docsUrl()});
+    }
+}
+
+/// The places of a stack. Above them engines repeat the message.
+fn writePlaces(w: *Writer, stack: []const u8) Writer.Error!void {
+    var lines = std.mem.splitScalar(u8, stack, '\n');
+    while (lines.next()) |line| {
+        const place = std.mem.trimStart(u8, line, " ");
+        if (std.mem.startsWith(u8, place, "at ")) try w.print("    {s}\n", .{place});
     }
 }
 
@@ -175,6 +185,8 @@ pub const Errors = struct {
         /// One-based line and zero-based byte column, as in a build result.
         line: ?u32,
         column: ?u32,
+        /// Where a plugin hook threw.
+        stack: ?[]const u8,
     };
 
     pub fn copy(allocator: std.mem.Allocator, result: *const BundleResult) !Errors {
@@ -188,8 +200,10 @@ pub const Errors = struct {
             try items.ensureUnusedCapacity(allocator, 1);
             const file = try allocator.dupe(u8, d.file_path);
             errdefer allocator.free(file);
+            const stack = if (d.stack) |frames| try allocator.dupe(u8, frames) else null;
+            errdefer if (stack) |frames| allocator.free(frames);
             const message = try std.fmt.allocPrint(allocator, "{f}", .{Message{ .d = d }});
-            items.appendAssumeCapacity(.{ .code = d.code, .file = file, .message = message, .line = d.line, .column = d.column });
+            items.appendAssumeCapacity(.{ .code = d.code, .file = file, .message = message, .line = d.line, .column = d.column, .stack = stack });
         }
         return .{ .items = try items.toOwnedSlice(allocator) };
     }
@@ -202,6 +216,7 @@ pub const Errors = struct {
     fn free(allocator: std.mem.Allocator, entry: Entry) void {
         allocator.free(entry.file);
         allocator.free(entry.message);
+        if (entry.stack) |frames| allocator.free(frames);
     }
 };
 
@@ -215,7 +230,7 @@ test "every form of a report names the place and the reason" {
     var diagnostics = [_]Diagnostic{
         .{ .code = .circular_dependency, .severity = .warning, .message = "loop", .file_path = "/w.js", .step = .link, .suggestion = null },
         .{ .code = .unresolved_import, .severity = .@"error", .message = "Cannot resolve \"x\"", .file_path = "/a b.js", .line = 3, .column = 4, .step = .resolve, .suggestion = "./x\x01" },
-        .{ .code = .parse_error, .severity = .@"error", .message = "bad", .file_path = "/c.js", .step = .parse, .suggestion = null },
+        .{ .code = .plugin_error, .severity = .@"error", .message = "bad", .file_path = "/c.js", .step = .parse, .suggestion = null, .stack = "Error: bad\n    at load (/p.js:1:2)" },
     };
     const result = sample(&diagnostics);
 
@@ -246,6 +261,8 @@ test "every form of a report names the place and the reason" {
             if (case[1] == 0) continue;
             const place = if (below) "error: Cannot resolve \"x\"\n  at /a b.js:3:5\n  hint: ./x" else "error: /a b.js:3:5: Cannot resolve \"x\"\n  hint: ./x";
             try t.expect(std.mem.indexOf(u8, aw.writer.buffered(), place) != null);
+            const thrown = if (below) "  at /c.js\n    at load (/p.js:1:2)\n" else ": bad\n    at load (/p.js:1:2)\n";
+            try t.expect(std.mem.indexOf(u8, aw.writer.buffered(), thrown) != null);
         }
     }
     try t.expectEqualStrings("OutOfMemory", failure(error.OutOfMemory));
@@ -255,7 +272,7 @@ test "every form of a report names the place and the reason" {
 test "copied errors survive any failed allocation" {
     var diagnostics = [_]Diagnostic{
         .{ .code = .unresolved_import, .severity = .@"error", .message = "one", .file_path = "/a.js", .line = 1, .column = 0, .step = .resolve, .suggestion = "./x" },
-        .{ .code = .parse_error, .severity = .@"error", .message = "two", .file_path = "/b.js", .step = .parse, .suggestion = null },
+        .{ .code = .parse_error, .severity = .@"error", .message = "two", .file_path = "/b.js", .step = .parse, .suggestion = null, .stack = "at load (/p.js:1:2)" },
     };
     const result = sample(&diagnostics);
     try t.checkAllAllocationFailures(t.allocator, struct {
@@ -265,6 +282,7 @@ test "copied errors survive any failed allocation" {
             try t.expectEqual(2, errors.items.len);
             try t.expectEqualStrings("one (./x)", errors.items[0].message);
             try t.expectEqual(null, errors.items[1].line);
+            try t.expectEqualStrings("at load (/p.js:1:2)", errors.items[1].stack.?);
         }
     }.run, .{&result});
 }

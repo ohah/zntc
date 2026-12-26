@@ -243,6 +243,9 @@ pub const BundleResult = struct {
     /// 보존본이 살아남아 다음 reuse-hit 에 잘못 주입될 수 있다(silent wrong-binding).
     rename_snapshot_invalidated: bool = false,
 
+    /// The build ended before it looked at a file. Who watches keeps the files he follows.
+    inputs_unknown: bool = false,
+
     /// 단계별 빌드 시간 (나노초).
     pub const BundleTimings = struct {
         /// resolve + parse + finalize (graph build)
@@ -283,11 +286,7 @@ pub const BundleResult = struct {
             allocator.free(by);
         }
         if (self.diagnostics) |diags| {
-            for (diags) |d| {
-                allocator.free(d.message);
-                allocator.free(d.file_path);
-                if (d.suggestion) |s| allocator.free(s);
-            }
+            for (diags) |*d| d.deinit(allocator);
             allocator.free(diags);
         }
         for ([_][]const []const u8{ self.css_module_paths, self.followed_folders }) |paths| {
@@ -472,6 +471,8 @@ pub fn copyDiagnostics(
         errdefer allocator.free(file_path);
         const suggestion = if (d.suggestion) |text| try allocator.dupe(u8, text) else null;
         errdefer if (suggestion) |text| allocator.free(text);
+        const stack = if (d.stack) |text| try allocator.dupe(u8, text) else null;
+        errdefer if (stack) |text| allocator.free(text);
         dest[filled.*] = .{
             .blocks_output = d.blocks_output,
             .span = validated_span,
@@ -483,6 +484,7 @@ pub fn copyDiagnostics(
             .file_path = file_path,
             .step = d.step,
             .suggestion = suggestion,
+            .stack = stack,
         };
         filled.* += 1;
     }
@@ -504,17 +506,75 @@ fn snapshotInputs(
         const diags = try allocator.alloc(BundleResult.OwnedDiagnostic, total);
         errdefer allocator.free(diags);
         var filled: usize = 0;
-        errdefer for (diags[0..filled]) |d| {
-            allocator.free(d.message);
-            allocator.free(d.file_path);
-            if (d.suggestion) |s| allocator.free(s);
-        };
+        errdefer for (diags[0..filled]) |*d| d.deinit(allocator);
         try copyDiagnostics(allocator, diags, graph.diagnostics.items, &filled, graph);
         try copyDiagnostics(allocator, diags, link_diags, &filled, graph);
         snapshot.diagnostics = diags;
     }
     try inputs.snapshot(graph, &snapshot);
     return snapshot;
+}
+
+/// The result of a build whose `buildStart` failed.
+fn notStarted(allocator: std.mem.Allocator, lifecycle: *application.Lifecycle, hook_ctx: *const plugin_mod.HookContext) !BundleResult {
+    var result: BundleResult = .{ .output = "", .outputs = &.{}, .diagnostics = null, .inputs_unknown = true };
+    errdefer result.deinit(allocator);
+    try addHookFailure(allocator, &result, hook_ctx.failure orelse .{
+        .allocator = allocator,
+        .plugin_name = "",
+        .hook_name = "buildStart",
+        .message = "Plugin hook failed",
+        .file_path = "",
+    });
+    const failed = &result.diagnostics.?[0];
+    lifecycle.finish(&.{
+        .code = failed.code,
+        .severity = failed.severity,
+        .message = failed.message,
+        .file_path = failed.file_path,
+        .span = @import("../../lexer/token.zig").Span.EMPTY,
+        .step = failed.step,
+    });
+    if (lifecycle.failed.failure) |failure| try addHookFailure(allocator, &result, failure);
+    return result;
+}
+
+/// The hooks that run while the output is made. When one fails, the build has no output.
+const OutputHooks = struct {
+    graph: *ModuleGraph,
+    ctx: plugin_mod.HookContext = .{},
+    failed: bool = false,
+
+    fn report(self: *OutputHooks, err: anytype) @TypeOf(err)!void {
+        if (err != error.PluginFailed) return err;
+        self.graph.addPluginFailureDiag(self.ctx.failure, "", @import("../../lexer/token.zig").Span.EMPTY, .emit);
+        self.ctx.failure = null;
+        self.failed = true;
+    }
+};
+
+/// Adds what a plugin said when a hook failed before there was a graph or after its end.
+fn addHookFailure(allocator: std.mem.Allocator, result: *BundleResult, failure: plugin_mod.PluginFailure) !void {
+    const message = try failure.formatMessage(allocator);
+    errdefer allocator.free(message);
+    const file_path = try allocator.dupe(u8, failure.file_path);
+    errdefer allocator.free(file_path);
+    const stack = if (failure.stack.len > 0) try allocator.dupe(u8, failure.stack) else null;
+    errdefer if (stack) |text| allocator.free(text);
+    const before = result.getDiagnostics();
+    const all = try allocator.alloc(BundleResult.OwnedDiagnostic, before.len + 1);
+    @memcpy(all[0..before.len], before);
+    all[before.len] = .{
+        .code = .plugin_error,
+        .severity = .@"error",
+        .message = message,
+        .file_path = file_path,
+        .step = .emit,
+        .suggestion = null,
+        .stack = stack,
+    };
+    if (result.diagnostics) |old| allocator.free(old);
+    result.diagnostics = all;
 }
 
 /// `ZNTC_DEBUG=module_stats` 진단: 모듈 분류 히스토그램 (docs/DEBUG.md §1).
@@ -1517,10 +1577,14 @@ pub fn Build(comptime Host: type) type {
                 var t_emit: u64 = 0;
 
                 var lifecycle = application.Lifecycle.init(self.options.plugins);
+                defer lifecycle.deinit();
                 defer lifecycle.finish(null);
-                var build_start_ctx: plugin_mod.HookContext = .{};
-                defer build_start_ctx.deinit();
-                try lifecycle.start(&build_start_ctx);
+                var start_ctx: plugin_mod.HookContext = .{};
+                defer start_ctx.deinit();
+                lifecycle.start(&start_ctx) catch |err| {
+                    if (err != error.PluginFailed) return err;
+                    return notStarted(self.allocator, &lifecycle, &start_ctx);
+                };
 
                 // 타이머는 항상 동작 (watch 관측성용 — HMR phaseDurations 에 노출).
                 // 추가로 `profile` 모듈 activation 시 같은 구간에 .graph/.link/.shake/.emit scope 가 기록된다.
@@ -1748,12 +1812,14 @@ pub fn Build(comptime Host: type) type {
                 try auxiliary.collectGraph(graph, .parent);
                 if (@import("../domain/diagnostic_policy.zig").firstSourceError(graph.diagnostics.items)) |index| {
                     var failure = try snapshotInputs(self.allocator, graph, null, &auxiliary);
+                    errdefer failure.deinit(self.allocator);
+                    graph_scope.end();
+                    lifecycle.finish(&graph.diagnostics.items[index]);
+                    if (lifecycle.failed.failure) |said| try addHookFailure(self.allocator, &failure, said);
                     failure.outputs = &.{};
                     failure.reparsed_modules = reparsed_count;
                     failure.reparsed_paths = reparsed_paths_out;
                     failure.rename_snapshot_invalidated = true;
-                    graph_scope.end();
-                    lifecycle.finish(&graph.diagnostics.items[index]);
                     return failure;
                 }
                 var worker_output_files: std.ArrayList(OutputFile) = .empty;
@@ -2114,6 +2180,8 @@ pub fn Build(comptime Host: type) type {
                     .static_remotes = &mf_static_remotes,
                 } else null else null;
                 const host: ?emitter.HostTransform = if (host_transform) |*transform| transform.asTransform() else null;
+                var output_hooks: OutputHooks = .{ .graph = graph };
+                defer output_hooks.ctx.deinit();
                 if (lowered_tla_publication_blocked or native_disposal_publication_blocked) {
                     output = try self.allocator.dupe(u8, "");
                     outputs = try self.allocator.alloc(OutputFile, 0);
@@ -2137,6 +2205,7 @@ pub fn Build(comptime Host: type) type {
                     dev_emit_opts.run_before_main = self.options.run_before_main;
                     dev_emit_opts.worker_map_per_module = &worker_map_per_module;
                     dev_emit_opts.host = host;
+                    dev_emit_opts.hook_ctx = &output_hooks.ctx;
 
                     // RN Fast Refresh: react-refresh/runtime 모듈의 dev_id 를 찾아 둔다.
                     // __zntc_resolveRefresh 가 전역 require 대신 __zntc_modules[id] 로 이 runtime 을
@@ -2155,21 +2224,24 @@ pub fn Build(comptime Host: type) type {
                     }
                     dev_emit_opts.react_refresh_runtime_dev_id = refresh_runtime_id;
 
-                    const emit_result = try emitter.emitWithTreeShaking(
+                    const emit_result = emitter.emitWithTreeShaking(
                         io,
                         self.allocator,
                         graph,
                         &dev_emit_opts,
                         if (linker) |*l| l else null,
                         null, // dev mode: tree-shaking 비활성
-                    );
+                    ) catch |err| failed: {
+                        try output_hooks.report(err);
+                        break :failed emitter.EmitResult{ .output = try self.allocator.dupe(u8, "") };
+                    };
                     output = emit_result.output;
                     module_delta = emit_result.module_delta;
                     module_dev_codes_from_emit = emit_result.module_codes;
                     legal_text = emit_result.legal_text;
                     dev_sourcemap = emit_result.sourcemap;
                     dev_sourcemap_builder = emit_result.sourcemap_builder;
-                } else if (self.options.code_splitting or self.options.preserve_modules) {
+                } else if (self.options.code_splitting or self.options.preserve_modules) chunks: {
                     // Code splitting / preserve-modules 경로: 청크 그래프 생성 → 다중 파일 출력
                     var chunk_graph = if (self.options.preserve_modules)
                         try chunk_mod.generatePreserveModulesChunks(
@@ -2180,16 +2252,22 @@ pub fn Build(comptime Host: type) type {
                             self.options.preserve_modules_root,
                         )
                     else
-                        try chunk_mod.generateChunks(self.allocator, graph, self.options.entry_points, .{
+                        chunk_mod.generateChunks(self.allocator, graph, self.options.entry_points, .{
                             .reachability = output_reachability,
                             .manual_chunks = self.options.manual_chunks,
                             .manual_resolver = self.options.manual_chunks_resolver,
                             .manual_resolver_ctx = self.options.manual_chunks_ctx,
+                            .hook_ctx = &output_hooks.ctx,
                             .inline_dynamic_imports = self.options.inline_dynamic_imports,
                             .run_before_main = self.options.run_before_main,
                             .reg_split = self.options.format.isWrappedFormat() and !self.options.preserve_modules,
                             .shares_namespaces = !self.options.dev_mode,
-                        });
+                        }) catch |err| {
+                            try output_hooks.report(err);
+                            output = try self.allocator.dupe(u8, "");
+                            outputs = try self.allocator.alloc(OutputFile, 0);
+                            break :chunks;
+                        };
                     defer chunk_graph.deinit();
                     try @import("../domain/emission/runtime/runtime_entry_guard_calls.zig").place(graph, &chunk_graph);
 
@@ -2251,6 +2329,7 @@ pub fn Build(comptime Host: type) type {
                     var emit_opts = self.makeEmitOptions(self.options.format, graph);
                     emit_opts.preserve_modules = self.options.preserve_modules;
                     emit_opts.preserve_modules_root = self.options.preserve_modules_root;
+                    emit_opts.hook_ctx = &output_hooks.ctx;
                     emit_opts.polyfills = polyfill_entries.items;
                     emit_opts.worker_map_per_module = &worker_map_per_module;
                     // Lazy dev-splitting: emitModule 이 dev wrapping(minify skip 등)을 적용하도록
@@ -2324,7 +2403,7 @@ pub fn Build(comptime Host: type) type {
                     if (try @import("../domain/emission/runtime/native_async_disposal_publication.zig").diagnose(graph, &emit_opts, output_reachability, &chunk_graph)) {
                         output = try self.allocator.dupe(u8, "");
                         outputs = try self.allocator.alloc(OutputFile, 0);
-                    } else outputs = try emitter.emitChunksWithHost(
+                    } else outputs = emitter.emitChunksWithHost(
                         io,
                         self.allocator,
                         graph,
@@ -2332,7 +2411,11 @@ pub fn Build(comptime Host: type) type {
                         &emit_opts,
                         if (linker) |*l| l else null,
                         host,
-                    );
+                    ) catch |err| failed: {
+                        try output_hooks.report(err);
+                        output = try self.allocator.dupe(u8, "");
+                        break :failed try self.allocator.alloc(OutputFile, 0);
+                    };
                     errdefer if (outputs) |outs| {
                         for (outs) |o| o.deinit(self.allocator);
                         self.allocator.free(outs);
@@ -2425,17 +2508,22 @@ pub fn Build(comptime Host: type) type {
                         // 변환을 따라가야 하므로 인자는 그래프 기준값, 방출 format 만 덮어쓴다.
                         var emit_opts = self.makeEmitOptions(self.options.format, graph);
                         emit_opts.format = cfg.format;
+                        emit_opts.hook_ctx = &output_hooks.ctx;
                         emit_opts.polyfills = polyfill_entries.items;
                         emit_opts.worker_map_per_module = &worker_map_per_module;
                         if (self.options.sourcemap.enable) emit_opts.sourcemap.enable = true;
-                        const emit_result = try emitter.emitWithTreeShaking(
+                        const nothing: emitter.EmitResult = .{ .output = "" };
+                        const emit_result = if (output_hooks.failed) nothing else emitter.emitWithTreeShaking(
                             io,
                             self.allocator,
                             graph,
                             &emit_opts,
                             if (linker) |*l| l else null,
                             output_reachability,
-                        );
+                        ) catch |err| failed: {
+                            try output_hooks.report(err);
+                            break :failed nothing;
+                        };
                         by[i] = .{
                             .format = cfg.format,
                             .output = emit_result.output,
@@ -2459,6 +2547,7 @@ pub fn Build(comptime Host: type) type {
                 } else {
                     // 단일 파일 경로 (tree shaking + 소스맵 지원)
                     var emit_opts = self.makeEmitOptions(self.options.format, graph);
+                    emit_opts.hook_ctx = &output_hooks.ctx;
                     emit_opts.polyfills = polyfill_entries.items;
                     emit_opts.worker_map_per_module = &worker_map_per_module;
                     emit_opts.host = host;
@@ -2471,6 +2560,7 @@ pub fn Build(comptime Host: type) type {
                         if (linker) |*l| l else null,
                         output_reachability,
                     ) catch |err| failed: {
+                        if (err == error.PluginFailed) try output_hooks.report(err);
                         // Emission can stumble over a module that already failed to
                         // transform. That module's own error says more than this one.
                         if (err == error.OutOfMemory or
@@ -2494,8 +2584,42 @@ pub fn Build(comptime Host: type) type {
                 // 이 `t_graph/t_link/t_shake/t_emit` 은 `BundleResult.timings` 를 채워
                 // NAPI `WatchRebuildEvent.phaseDurations` 로 노출 (HMR 관측성).
 
+                // PR7-2c: emit chunk(this.emitFile type:'chunk')의 최종 출력 파일명을 emit_store 에
+                // back-fill → generateBundle hook 의 this.getFileName(chunkRef) 가 확정된 [name]-[hash]
+                // 파일명을 반환(명시 fileName 없는 auto chunk). emit chunk 모듈은 자기 chunk 의 entry 라
+                // 그 chunk OutputFile.module_ids 에 chk.id 가 포함된다. 명시 fileName chunk 는 skip.
+                if (emit_store.chunks.items.len > 0) {
+                    if (outputs) |outs| {
+                        for (emit_store.chunks.items) |chk| {
+                            for (outs) |out| {
+                                if (out.kind != .chunk) continue;
+                                const matched = for (out.module_ids) |mid| {
+                                    if (std.mem.eql(u8, mid, chk.id)) break true;
+                                } else false;
+                                if (matched) {
+                                    emit_store.setChunkFileName(chk.id, out.path) catch {};
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Plugin: generateBundle 훅 — 번들 완료 후 모든 플러그인에 알림
+                if (self.options.plugins.len > 0 and !output_hooks.failed) {
+                    const runner = plugin_mod.PluginRunner.init(self.options.plugins);
+                    const gen_outputs: []const emitter.OutputFile = if (outputs) |outs|
+                        outs
+                    else
+                        &.{.{ .path = "bundle.js", .contents = output }};
+                    // PR7-2c: emit_store 를 hook_ctx 로 전달 → generateBundle 의 this.getFileName(chunkRef)
+                    // 가 back-fill 된 chunk 파일명을 반환(청킹 후라 확정).
+                    output_hooks.ctx.emit_store = @ptrCast(&emit_store);
+                    runner.runGenerateBundle(gen_outputs, &output_hooks.ctx) catch |err| try output_hooks.report(err);
+                }
+
                 // 4–5. Snapshot diagnostics and watch inputs before releasing the graph.
-                const inputs = try snapshotInputs(self.allocator, graph, if (linker) |*l| l else null, &auxiliary);
+                var inputs = try snapshotInputs(self.allocator, graph, if (linker) |*l| l else null, &auxiliary);
                 errdefer inputs.deinit(self.allocator);
 
                 // PR-3b-iii: lazy seed 경로 스냅샷 — dev server on-demand 역참조용. lazy_compilation
@@ -2546,41 +2670,6 @@ pub fn Build(comptime Host: type) type {
                 else
                     null;
                 metafile_scope.end();
-
-                // PR7-2c: emit chunk(this.emitFile type:'chunk')의 최종 출력 파일명을 emit_store 에
-                // back-fill → generateBundle hook 의 this.getFileName(chunkRef) 가 확정된 [name]-[hash]
-                // 파일명을 반환(명시 fileName 없는 auto chunk). emit chunk 모듈은 자기 chunk 의 entry 라
-                // 그 chunk OutputFile.module_ids 에 chk.id 가 포함된다. 명시 fileName chunk 는 skip.
-                if (emit_store.chunks.items.len > 0) {
-                    if (outputs) |outs| {
-                        for (emit_store.chunks.items) |chk| {
-                            for (outs) |out| {
-                                if (out.kind != .chunk) continue;
-                                const matched = for (out.module_ids) |mid| {
-                                    if (std.mem.eql(u8, mid, chk.id)) break true;
-                                } else false;
-                                if (matched) {
-                                    emit_store.setChunkFileName(chk.id, out.path) catch {};
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 8. Plugin: generateBundle 훅 — 번들 완료 후 모든 플러그인에 알림
-                if (self.options.plugins.len > 0) {
-                    const runner = plugin_mod.PluginRunner.init(self.options.plugins);
-                    const gen_outputs: []const emitter.OutputFile = if (outputs) |outs|
-                        outs
-                    else
-                        &.{.{ .path = "bundle.js", .contents = output }};
-                    // PR7-2c: emit_store 를 hook_ctx 로 전달 → generateBundle 의 this.getFileName(chunkRef)
-                    // 가 back-fill 된 chunk 파일명을 반환(청킹 후라 확정).
-                    var gen_hook_ctx: plugin_mod.HookContext = .{ .emit_store = @ptrCast(&emit_store) };
-                    defer gen_hook_ctx.deinit();
-                    runner.runGenerateBundle(gen_outputs, &gen_hook_ctx);
-                }
 
                 // 5.6. CSS 번들 수집 (엔트리별 CSS 모듈 연결)
                 var css_scope = profile.begin(.emit_css);
@@ -2809,6 +2898,7 @@ pub fn Build(comptime Host: type) type {
                     graph.diagnostics.items,
                 );
                 lifecycle.finish(first_err);
+                if (lifecycle.failed.failure) |said| try addHookFailure(self.allocator, &inputs, said);
 
                 // RN asset metadata 를 graph → BundleResult 로 deep-copy. 항목 strings 는 이제
                 // module.parse_arena 소유(graph list 는 borrow)라 graph.deinit(arena destroy) 후

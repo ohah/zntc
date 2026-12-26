@@ -39,71 +39,7 @@ pub const LoadResult = struct {
 /// 호출부에서 switch로 명시적 처리 가능.
 pub const PluginError = ast_plugin_mod.PluginError;
 
-pub const PluginFailure = struct {
-    allocator: std.mem.Allocator,
-    plugin_name: []const u8,
-    hook_name: []const u8,
-    message: []const u8,
-    file_path: []const u8,
-    line: u32 = 0,
-    column: u32 = 0,
-
-    pub fn init(
-        allocator: std.mem.Allocator,
-        plugin_name: []const u8,
-        hook_name: []const u8,
-        message: []const u8,
-        file_path: []const u8,
-        line: u32,
-        column: u32,
-    ) !PluginFailure {
-        const plugin_name_copy = try allocator.dupe(u8, plugin_name);
-        errdefer allocator.free(plugin_name_copy);
-        const hook_name_copy = try allocator.dupe(u8, hook_name);
-        errdefer allocator.free(hook_name_copy);
-        const message_copy = try allocator.dupe(u8, message);
-        errdefer allocator.free(message_copy);
-        const file_path_copy = try allocator.dupe(u8, file_path);
-        return .{
-            .allocator = allocator,
-            .plugin_name = plugin_name_copy,
-            .hook_name = hook_name_copy,
-            .message = message_copy,
-            .file_path = file_path_copy,
-            .line = line,
-            .column = column,
-        };
-    }
-
-    pub fn deinit(self: PluginFailure) void {
-        self.allocator.free(self.plugin_name);
-        self.allocator.free(self.hook_name);
-        self.allocator.free(self.message);
-        self.allocator.free(self.file_path);
-    }
-
-    pub fn formatMessage(self: PluginFailure, allocator: std.mem.Allocator) ![]const u8 {
-        if (self.file_path.len > 0 and self.line > 0) {
-            return std.fmt.allocPrint(
-                allocator,
-                "Plugin \"{s}\" failed in {s}: {s} ({s}:{d}:{d})",
-                .{ self.plugin_name, self.hook_name, self.message, self.file_path, self.line, self.column },
-            );
-        }
-        if (self.file_path.len > 0) {
-            return std.fmt.allocPrint(
-                allocator,
-                "Plugin \"{s}\" failed in {s}: {s} ({s})",
-                .{ self.plugin_name, self.hook_name, self.message, self.file_path },
-            );
-        }
-        return std.fmt.allocPrint(
-            allocator,
-            "Plugin \"{s}\" failed in {s}: {s}",
-            .{ self.plugin_name, self.hook_name, self.message },
-        );
-    }
-};
+pub const PluginFailure = ast_plugin_mod.PluginFailure;
 
 /// AST callbacks default to an untracked graph contract. Function hooks may
 /// opt into semantic-editor tracking. Visitors may opt in only when they
@@ -156,6 +92,13 @@ pub const HookContext = struct {
             f.deinit();
             self.failure = null;
         }
+    }
+
+    /// Takes over what `other` says, unless an earlier hook has failed already.
+    fn keepFirst(self: *HookContext, other: *HookContext) void {
+        if (self.failure != null) return;
+        self.failure = other.failure;
+        other.failure = null;
     }
 };
 
@@ -316,7 +259,7 @@ pub const Plugin = struct {
     renderChunk: ?*const fn (ctx: ?*anyopaque, code: []const u8, chunk_name: []const u8, allocator: std.mem.Allocator, hook_ctx: *HookContext) PluginError!?[]const u8 = null,
 
     /// 번들 생성 완료 알림. 모든 플러그인에 호출됨.
-    generateBundle: ?*const fn (ctx: ?*anyopaque, output_files: []const OutputFile, hook_ctx: *HookContext) void = null,
+    generateBundle: ?*const fn (ctx: ?*anyopaque, output_files: []const OutputFile, hook_ctx: *HookContext) PluginError!void = null,
 
     /// bundle 시작 시 1회 호출. esbuild `onStart`, Rollup/Vite/rolldown `buildStart` 동일.
     /// 옵션 인자는 Zig 측에서 안 넘김 — JS 어댑터가 자체 context 로 forward.
@@ -639,6 +582,7 @@ pub const PluginRunner = struct {
         hook_ctx: *HookContext,
     ) PluginError!?[]const u8 {
         var current: ?[]const u8 = null;
+        errdefer if (current) |prev| allocator.free(prev);
         for (self.plugins) |p| {
             if (p.renderChunk) |hook| {
                 const input = current orelse code;
@@ -656,10 +600,10 @@ pub const PluginRunner = struct {
         self: *const PluginRunner,
         output_files: []const OutputFile,
         hook_ctx: *HookContext,
-    ) void {
+    ) PluginError!void {
         for (self.plugins) |p| {
             if (p.generateBundle) |hook| {
-                hook(p.context, output_files, hook_ctx);
+                try hook(p.context, output_files, hook_ctx);
             }
         }
     }
@@ -672,29 +616,29 @@ pub const PluginRunner = struct {
         }
     }
 
-    /// buildEnd: 모든 플러그인 실행. plugin 에러는 swallow — 본 build 의 결과를 가리지 않음.
+    /// buildEnd: 모든 플러그인 실행. 하나가 실패해도 나머지를 부르고, 첫 실패를 `failed` 에 남긴다.
     /// build_error 가 non-null 이면 build failure (fatal diagnostic 의 첫 항목).
     pub fn runBuildEnd(
         self: *const PluginRunner,
         build_error: ?*const types.BundlerDiagnostic,
+        failed: *HookContext,
     ) void {
         for (self.plugins) |p| {
             if (p.buildEnd) |hook| {
                 var hook_ctx: HookContext = .{};
                 defer hook_ctx.deinit();
-                hook(p.context, build_error, &hook_ctx) catch {};
+                hook(p.context, build_error, &hook_ctx) catch failed.keepFirst(&hook_ctx);
             }
         }
     }
 
-    /// closeBundle: 모든 플러그인 실행. plugin 에러는 swallow — write 후 cleanup 단계라 caller 영향 없음.
-    /// watch 모드는 매 rebuild 마다 호출.
-    pub fn runCloseBundle(self: *const PluginRunner) void {
+    /// closeBundle: 모든 플러그인 실행. 실패는 `runBuildEnd` 와 같다. watch 모드는 매 rebuild 마다 호출.
+    pub fn runCloseBundle(self: *const PluginRunner, failed: *HookContext) void {
         for (self.plugins) |p| {
             if (p.closeBundle) |hook| {
                 var hook_ctx: HookContext = .{};
                 defer hook_ctx.deinit();
-                hook(p.context, &hook_ctx) catch {};
+                hook(p.context, &hook_ctx) catch failed.keepFirst(&hook_ctx);
             }
         }
     }

@@ -94,6 +94,8 @@ pub fn setReports(env: c.napi_env, js_result: c.napi_value, result: *const bundl
             _ = c.napi_set_named_property(env, js_diag, "location", js_loc);
         }
 
+        if (d.stack) |stack| common.setStringProp(env, js_diag, "stack", stack);
+
         if (d.suggestion) |suggestion| {
             var js_suggestion: c.napi_value = undefined;
             _ = c.napi_create_string_utf8(env, suggestion.ptr, suggestion.len, &js_suggestion);

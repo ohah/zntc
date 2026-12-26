@@ -19585,6 +19585,10 @@ test "#6193 automatic JSX spread child prepass keeps exact source graph without 
             self.diag_count += 1;
         }
 
+        fn addPluginFailureDiag(self: *@This(), _: plugin_mod.PluginFailure, _: []const u8, _: anytype, _: anytype) void {
+            self.diag_count += 1;
+        }
+
         fn registerWrapperSymbols(_: *@This()) error{}!void {}
     };
 
@@ -20939,6 +20943,10 @@ test "generic prepass run publishes transformed output and preserves parser AST"
             _: []const u8,
             _: ?[]const u8,
         ) void {
+            self.diag_count += 1;
+        }
+
+        fn addPluginFailureDiag(self: *@This(), _: plugin_mod.PluginFailure, _: []const u8, _: anytype, _: anytype) void {
             self.diag_count += 1;
         }
 
@@ -22614,6 +22622,11 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     }
 
     const root = transformer.transform() catch return;
+    if (transformer.plugin_failure) |failure| {
+        self.addPluginFailureDiag(failure, module.path, Span.EMPTY, .parse);
+        candidate_diagnosed.* = true;
+        return;
+    }
     if (transformer.plugin_injection_failed) {
         self.addDiag(
             .plugin_error,

@@ -100,7 +100,7 @@ pub const InputHasher = struct {
 ///   emit_module_pass 의 per-module 결과 (dev_codes / compiled_cache entry) 는 동일하므로
 ///   module-level cache key 에 영향 없음. dev_mode incremental rebuild 가 first=false 만
 ///   set 해도 first build 의 entry 와 동일 input_hash → cache hit.
-const expected_emit_options_field_count: usize = 78;
+const expected_emit_options_field_count: usize = 79;
 const intentionally_unhashed_fields = [_][]const u8{
     "skip_bundle_output",
     // Per-build counters affect diagnostics only.
@@ -117,6 +117,8 @@ const intentionally_unhashed_fields = [_][]const u8{
     "entry_name_salt",
     // Works on the finished bundle.
     "host",
+    // Takes an error, decides nothing.
+    "hook_ctx",
 };
 
 comptime {

@@ -520,6 +520,8 @@ pub const Transformer = struct {
     /// exact syntax and lexical identity. The graph prepass turns this into a
     /// diagnostic so generated code is never silently omitted.
     plugin_injection_failed: bool = false,
+    /// What the first `onFunction` hook that threw said. The graph reports it.
+    plugin_failure: ?@import("ast_plugin.zig").PluginFailure = null,
     semantic_editor: ?SemanticEditor = null,
     /// 선언보다 먼저 만들어진 nullish temp 참조. 생성 Span으로 hoist와 연결한다.
     pending_temp_refs: std.ArrayListUnmanaged(struct {

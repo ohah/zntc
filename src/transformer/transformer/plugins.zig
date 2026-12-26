@@ -28,7 +28,7 @@ pub fn dispatchVisitor(self: *Transformer, comptime kind: VisitorHookKind, node_
 }
 
 pub fn dispatchFunctionPlugins(self: *Transformer, result: NodeIndex, func_info: FunctionInfo, insertion_scope: ScopeId) Error!?NodeIndex {
-    if (self.options.plugins.len == 0) return null;
+    if (self.options.plugins.len == 0 or self.plugin_failure != null) return null;
     var api = AstTransformCtx{
         .transformer = self,
         .insertion_scope = insertion_scope,

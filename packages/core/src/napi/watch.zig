@@ -555,7 +555,7 @@ fn watchReadyTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data: 
     _ = c.napi_call_function(env, js_undefined, js_func, 1, &call_args, &js_result);
 }
 
-/// `errors: Array<{file, message, line?, column?}>` of a ready or rebuild event.
+/// `errors: Array<{file, message, line?, column?, stack?}>` of a ready or rebuild event.
 fn setErrorsProp(env: c.napi_env, js_event: c.napi_value, errors: Errors) void {
     const errs = errors.items;
     if (errs.len == 0) return;
@@ -569,6 +569,7 @@ fn setErrorsProp(env: c.napi_env, js_event: c.napi_value, errors: Errors) void {
         common.setStringProp(env, js_entry, "message", e.message);
         if (e.line) |line| common.setUint32Prop(env, js_entry, "line", line);
         if (e.column) |column| common.setUint32Prop(env, js_entry, "column", column);
+        if (e.stack) |stack| common.setStringProp(env, js_entry, "stack", stack);
         _ = c.napi_set_element(env, js_errors, @intCast(idx), js_entry);
     }
     _ = c.napi_set_named_property(env, js_event, "errors", js_errors);

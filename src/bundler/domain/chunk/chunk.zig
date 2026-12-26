@@ -18,6 +18,7 @@
 const std = @import("std");
 const wyhash = @import("../../../util/wyhash.zig");
 const types = @import("../types.zig");
+const plugin_mod = @import("../../ports/plugin.zig");
 const ModuleIndex = types.ModuleIndex;
 pub const ChunkIndex = types.ChunkIndex;
 const Module = @import("../graph/module.zig").Module;
@@ -657,6 +658,8 @@ pub const GenerateOptions = struct {
     manual_resolver: ?types.ManualChunksResolveFn = null,
     /// resolver 에 전달할 user context (TSFN 핸들 등).
     manual_resolver_ctx: ?*anyopaque = null,
+    /// Takes what the resolver said when it failed.
+    hook_ctx: ?*plugin_mod.HookContext = null,
     /// Rollup `output.inlineDynamicImports` — dynamic import target 을 importer 의 chunk 로 흡수.
     inline_dynamic_imports: bool = false,
     /// (#4552) run_before_main(Metro runBeforeMainModule) 모듈 경로. entry 앞에서 실행돼야 하므로
@@ -968,6 +971,8 @@ pub fn generateChunks(
     var resolver_assignments: ?[]?usize = null;
     defer if (resolver_assignments) |ra| allocator.free(ra);
     if (manual_resolver) |fn_ptr| {
+        var own_ctx: plugin_mod.HookContext = .{};
+        defer own_ctx.deinit();
         const lookup = @import("../graph/module_lookup.zig").init(graph);
         const ra = try allocator.alloc(?usize, module_count);
         resolver_assignments = ra;
@@ -977,7 +982,7 @@ pub fn generateChunks(
         while (it.next()) |m| : (mi += 1) {
             if (m.is_external) continue;
             if (dynamic_entry_modules.contains(@intCast(mi))) continue;
-            if (fn_ptr(manual_resolver_ctx, m.path, &lookup)) |chunk_name| {
+            if (try fn_ptr(manual_resolver_ctx, m.path, &lookup, options.hook_ctx orelse &own_ctx)) |chunk_name| {
                 // (#4553) user entry 는 manual 로 안 옮긴다 — resolver 는 **호출하되**(getModuleInfo
                 // 등 hook 부작용 보존) 배정 결과만 무시하고 warn. resolver 를 아예 안 부르면 inspection
                 // hook 을 쓰는 소비자가 깨진다.

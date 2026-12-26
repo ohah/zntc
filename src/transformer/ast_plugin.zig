@@ -36,6 +36,87 @@ pub const PluginError = error{
     OutOfMemory,
 };
 
+/// What a hook said when it failed. It owns its strings.
+pub const PluginFailure = struct {
+    allocator: std.mem.Allocator,
+    plugin_name: []const u8,
+    hook_name: []const u8,
+    message: []const u8,
+    file_path: []const u8,
+    line: u32 = 0,
+    column: u32 = 0,
+    /// Where the hook threw, as the JavaScript engine writes it. Empty when there is none.
+    stack: []const u8 = "",
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        plugin_name: []const u8,
+        hook_name: []const u8,
+        message: []const u8,
+        file_path: []const u8,
+        line: u32,
+        column: u32,
+        stack: []const u8,
+    ) !PluginFailure {
+        const plugin_name_copy = try allocator.dupe(u8, plugin_name);
+        errdefer allocator.free(plugin_name_copy);
+        const hook_name_copy = try allocator.dupe(u8, hook_name);
+        errdefer allocator.free(hook_name_copy);
+        const message_copy = try allocator.dupe(u8, message);
+        errdefer allocator.free(message_copy);
+        const file_path_copy = try allocator.dupe(u8, file_path);
+        errdefer allocator.free(file_path_copy);
+        const stack_copy = try allocator.dupe(u8, stack);
+        return .{
+            .allocator = allocator,
+            .plugin_name = plugin_name_copy,
+            .hook_name = hook_name_copy,
+            .message = message_copy,
+            .file_path = file_path_copy,
+            .line = line,
+            .column = column,
+            .stack = stack_copy,
+        };
+    }
+
+    pub fn deinit(self: PluginFailure) void {
+        self.allocator.free(self.plugin_name);
+        self.allocator.free(self.hook_name);
+        self.allocator.free(self.message);
+        self.allocator.free(self.file_path);
+        self.allocator.free(self.stack);
+    }
+
+    pub fn formatMessage(self: PluginFailure, allocator: std.mem.Allocator) ![]const u8 {
+        // A function of the options, like `manualChunks`, belongs to no plugin.
+        if (self.plugin_name.len == 0) {
+            const place: []const u8 = if (self.file_path.len > 0) " (" else "";
+            return std.fmt.allocPrint(allocator, "{s} failed: {s}{s}{s}{s}", .{
+                self.hook_name, self.message, place, self.file_path, if (place.len > 0) ")" else "",
+            });
+        }
+        if (self.file_path.len > 0 and self.line > 0) {
+            return std.fmt.allocPrint(
+                allocator,
+                "Plugin \"{s}\" failed in {s}: {s} ({s}:{d}:{d})",
+                .{ self.plugin_name, self.hook_name, self.message, self.file_path, self.line, self.column },
+            );
+        }
+        if (self.file_path.len > 0) {
+            return std.fmt.allocPrint(
+                allocator,
+                "Plugin \"{s}\" failed in {s}: {s} ({s})",
+                .{ self.plugin_name, self.hook_name, self.message, self.file_path },
+            );
+        }
+        return std.fmt.allocPrint(
+            allocator,
+            "Plugin \"{s}\" failed in {s}: {s}",
+            .{ self.plugin_name, self.hook_name, self.message },
+        );
+    }
+};
+
 // worklet 유틸리티 (기존 코드 재사용)
 pub const worklet_mod = @import("transformer/worklet.zig");
 

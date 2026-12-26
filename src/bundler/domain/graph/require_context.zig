@@ -13,6 +13,7 @@ const ModuleGraph = graph_mod.ModuleGraph;
 /// 처리 순서:
 ///   1. invalid record (`context_invalid_reason != null`) → require_context_invalid error.
 ///   2. plugin runner 호출 (first non-null wins) → 결과를 record.context_matches 에 저장.
+///      plugin 이 실패하면 plugin_error.
 ///   3. plugin 미구현 → require_context_no_handler warning (record.context_matches 는 null 유지).
 ///
 /// `self`: ModuleGraph (addDiag, plugins 접근용)
@@ -68,7 +69,12 @@ pub fn expandRecords(self: *ModuleGraph, io: std.Io, mod_idx: usize) void {
                 module_path,
                 self.allocator,
                 &hook_ctx,
-            ) catch null;
+            ) catch {
+                self.addPluginFailureDiag(hook_ctx.failure, module_path, record.span, .resolve);
+                hook_ctx.failure = null;
+                record.context_matches = &.{};
+                continue;
+            };
             if (matches) |m| {
                 record.context_matches = m;
                 // 매치별 abs path resolve 결과를 record.context_resolved_paths 에 1:1 저장.

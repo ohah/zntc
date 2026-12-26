@@ -15,6 +15,15 @@ pub const OwnedDiagnostic = struct {
     file_path: []const u8,
     step: BundlerDiagnostic.Step,
     suggestion: ?[]const u8,
+    /// Where a plugin hook threw, as the JavaScript engine writes it.
+    stack: ?[]const u8 = null,
+
+    pub fn deinit(self: *const OwnedDiagnostic, allocator: std.mem.Allocator) void {
+        allocator.free(self.message);
+        allocator.free(self.file_path);
+        if (self.suggestion) |text| allocator.free(text);
+        if (self.stack) |text| allocator.free(text);
+    }
 
     /// Printed with `{f}` as `file:line:column`, or only `file` when the line is unknown.
     pub const Place = struct {

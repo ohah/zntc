@@ -98,6 +98,7 @@ pub fn reconcile(allocator: std.mem.Allocator, set: anytype, entries: []const []
     defer stale.deinit(allocator);
     var watched = set.keyIterator();
     while (watched.next()) |path| {
+        if (result.inputs_unknown) break;
         if (!desired.contains(path.*) and !set.ownedByFolder(path.*)) try stale.append(allocator, path.*);
     }
     for (stale.items) |path| set.remove(path);

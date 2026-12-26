@@ -70,17 +70,20 @@ pub fn addOwnedDiagnostic(self: *ModuleGraph, source: BundlerDiagnostic) !void {
     errdefer self.allocator.free(file_path);
     const suggestion = if (source.suggestion) |text| try self.allocator.dupe(u8, text) else null;
     errdefer if (suggestion) |text| self.allocator.free(text);
+    const stack = if (source.stack) |text| try self.allocator.dupe(u8, text) else null;
+    errdefer if (stack) |text| self.allocator.free(text);
     self.diag_mutex.lock();
     defer self.diag_mutex.unlock();
-    try self.owned_diagnostic_strings.ensureUnusedCapacity(self.allocator, if (suggestion != null) 3 else 2);
+    try self.owned_diagnostic_strings.ensureUnusedCapacity(self.allocator, 4);
     try self.diagnostics.ensureUnusedCapacity(self.allocator, 1);
     var owned = source;
     owned.message = message;
     owned.file_path = file_path;
     owned.suggestion = suggestion;
+    owned.stack = stack;
     self.owned_diagnostic_strings.appendAssumeCapacity(message);
     self.owned_diagnostic_strings.appendAssumeCapacity(file_path);
-    if (suggestion) |text| self.owned_diagnostic_strings.appendAssumeCapacity(text);
+    for ([_]?[]const u8{ suggestion, stack }) |copy| if (copy) |text| self.owned_diagnostic_strings.appendAssumeCapacity(text);
     self.diagnostics.appendAssumeCapacity(owned);
     if (source.severity == .@"error") self.preserved_graph_invalidated = true;
 }
@@ -162,6 +165,7 @@ pub fn validatePluginSourceMaps(
                 fallback_file,
                 0,
                 0,
+                "",
             ) catch null;
             addPluginFailureDiag(self, failure, fallback_file, span, step);
             return false;
@@ -179,28 +183,17 @@ fn tryAddPluginFailureDiag(
     step: BundlerDiagnostic.Step,
 ) !void {
     const message = try f.formatMessage(self.allocator);
-    errdefer self.allocator.free(message);
-
-    const file_src = if (f.file_path.len > 0) f.file_path else fallback_file;
-    const file_path = try self.allocator.dupe(u8, file_src);
-    errdefer self.allocator.free(file_path);
-
-    // (#3977) owned_diagnostic_strings 는 ModuleGraph 공유 ArrayList. discovery 가
-    // 멀티스레드(기본 std.Thread.Pool)로 돌 때 여러 worker 가 plugin hook 실패로
-    // (scanWorker→parseModule→runLoad/Transform, discovery_scan→resolveId 등) 동시에
-    // 이 경로에 진입하면 무락 ensureUnusedCapacity/appendAssumeCapacity 가 realloc
-    // race → use-after-free/double-free/힙 손상. 같은 파일 addDiag 가 self.diagnostics
-    // 를 diag_mutex 로 보호하듯 이 공유 리스트도 동일 mutex 로 보호한다. addDiag(아래)
-    // 가 같은 mutex 를 다시 잡으므로(비재귀) 별도 블록으로 분리해 재진입 데드락을 피한다.
-    {
-        self.diag_mutex.lock();
-        defer self.diag_mutex.unlock();
-        try self.owned_diagnostic_strings.ensureUnusedCapacity(self.allocator, 2);
-        self.owned_diagnostic_strings.appendAssumeCapacity(message);
-        self.owned_diagnostic_strings.appendAssumeCapacity(file_path);
-    }
-
-    addDiag(self, .plugin_error, .@"error", file_path, span, step, message, null);
+    defer self.allocator.free(message);
+    // Workers come here, too. The other function locks.
+    try addOwnedDiagnostic(self, .{
+        .code = .plugin_error,
+        .severity = .@"error",
+        .message = message,
+        .file_path = if (f.file_path.len > 0) f.file_path else fallback_file,
+        .span = span,
+        .step = step,
+        .stack = if (f.stack.len > 0) f.stack else null,
+    });
 }
 
 fn checkAtomicWorkerDiagnostic(allocator: @import("std").mem.Allocator) !void {

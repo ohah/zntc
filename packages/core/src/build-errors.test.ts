@@ -2,7 +2,13 @@ import { describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { describeError, eventErrors, formatError, formatErrors } from './build-errors.ts';
+import {
+  describeError,
+  eventErrors,
+  formatError,
+  formatErrors,
+  stackPlaces,
+} from './build-errors.ts';
 
 // Every host once had wording of its own, and some of them left out the place or the reason.
 test('no other file writes the place of an error', () => {
@@ -50,6 +56,15 @@ describe('build errors as text', () => {
     const text = '/a.ts:3:5: Cannot resolve (./x)';
     expect(formatError({ text: 'Cannot resolve', specifier: './x', location: place })).toBe(text);
     expect(formatError({ message: 'Cannot resolve (./x)', ...place })).toBe(text);
+  });
+
+  test('of a stack, only the places are printed', () => {
+    const stack = 'Error: at first sight\n    at load (/p.js:1:2)\n    at async run (/q.js:3:4)';
+    expect(stackPlaces({ text: 'x', stack })).toBe(
+      '    at load (/p.js:1:2)\n    at async run (/q.js:3:4)',
+    );
+    expect(stackPlaces({ text: 'x' })).toBe('');
+    expect(stackPlaces(null)).toBe('');
   });
 
   test('a place may be incomplete or missing', () => {
