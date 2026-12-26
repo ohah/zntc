@@ -12,13 +12,22 @@ const Linker = @import("linker.zig").Linker;
 pub const Collector = struct {
     linker: *const Linker,
     found: std.ArrayListUnmanaged(Variable) = .empty,
+    /// The files behind the imports whose wrapper is called, or whose exports are used as an object.
+    objects: std.ArrayListUnmanaged(ModuleIndex) = .empty,
     seen: std.AutoHashMapUnmanaged(ModuleIndex, void) = .empty,
 
     pub const Variable = struct { symbol: SymbolRef, owner: ModuleIndex, exported: []const u8 };
 
     pub fn deinit(self: *Collector) void {
         self.found.deinit(self.linker.allocator);
+        self.objects.deinit(self.linker.allocator);
         self.seen.deinit(self.linker.allocator);
+    }
+
+    pub fn clear(self: *Collector) void {
+        self.found.clearRetainingCapacity();
+        self.objects.clearRetainingCapacity();
+        self.seen.clearRetainingCapacity();
     }
 
     /// What `import { name } from module` can stand for: one variable, or the members of a
@@ -26,18 +35,24 @@ pub const Collector = struct {
     pub fn export_(self: *Collector, module: ModuleIndex, name: []const u8) std.mem.Allocator.Error!void {
         const chain = self.linker.resolveExportChain(module, name, 0) orelse return;
         const owner = self.linker.graph.getModule(chain.module_index) orelse return;
+        if (owner.wrap_kind == .cjs) try self.objects.append(self.linker.allocator, owner.index);
         const binding = owner.findExportBinding(chain.export_name) orelse return;
         if (binding.symbol == .semantic)
             try self.found.append(self.linker.allocator, .{ .symbol = binding.symbol, .owner = owner.index, .exported = binding.exported_name });
         const record = if (binding.kind == .re_export_namespace) binding.import_record_index else namespaceImport(owner, binding.symbol);
-        if (record) |index| if (index < owner.import_records.len) try self.all(owner.import_records[index].resolved);
+        if (record) |index| if (index < owner.import_records.len) try self.object(owner.import_records[index].resolved);
+    }
+
+    fn object(self: *Collector, module: ModuleIndex) std.mem.Allocator.Error!void {
+        try self.objects.append(self.linker.allocator, module);
+        try self.all(module);
     }
 
     /// The members that the file can read of the namespace that `binding` imports.
     pub fn members(self: *Collector, importer: *const Module, binding: ImportBinding) std.mem.Allocator.Error!void {
         if (binding.import_record_index >= importer.import_records.len) return;
         const module = importer.import_records[binding.import_record_index].resolved;
-        const names = binding.usedNames() orelse return self.all(module);
+        const names = binding.usedNames() orelse return self.object(module);
         for (names) |name| try self.export_(module, name);
     }
 
@@ -46,6 +61,7 @@ pub const Collector = struct {
     pub fn all(self: *Collector, module: ModuleIndex) std.mem.Allocator.Error!void {
         const file = self.linker.graph.getModule(module) orelse return;
         if ((try self.seen.getOrPut(self.linker.allocator, module)).found_existing) return;
+        if (file.wrap_kind == .cjs) try self.objects.append(self.linker.allocator, module);
         for (file.export_bindings) |binding| {
             if (binding.kind.isReExportAll() and std.mem.eql(u8, binding.exported_name, "*")) {
                 const index = binding.import_record_index orelse continue;

@@ -2416,7 +2416,7 @@ pub fn buildMetadataForAstWithHolderReservations(
     else
         &.{};
 
-    return .{
+    const metadata: LinkingMetadata = .{
         .skip_nodes = skip_nodes,
         .renames = renames,
         .final_exports = null,
@@ -2442,6 +2442,8 @@ pub fn buildMetadataForAstWithHolderReservations(
         .pending_diagnostics = pending_diags_slice,
         .allocator = self.allocator,
     };
+    if (std.debug.runtime_safety) try @import("written_names.zig").check(self, m, &metadata);
+    return metadata;
 }
 
 /// 모듈의 import_records에서 require() → CJS 모듈 대상의 specifier → require_xxx() 맵 구축.

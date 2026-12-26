@@ -5589,125 +5589,9 @@ pub const Linker = struct {
                     }
                 }
 
-                // cross_module_imports: 이 모듈이 import 한 cross-module symbol 의
-                // source 위치 (= per_mod_reserved 에 broadcast → Phase B nested 가
-                // 그 mangled 이름 회피). RFC #3288 (b): `.alias` (re-export chain
-                // 중간 노드) 도 resolveExportChain 으로 궁극 `.semantic` source 를
-                // 도출해 포함 — 누락 시 bare scope-hoist 후 nested 가 re-export
-                // source 이름을 재사용해 silent-broken (PR (a) collision assert 가
-                // 이 누락을 잡도록 설계됨). 미해결/순환은 외부·shim 이라 mangle
-                // 대상 아님 → skip 안전.
-                var ir_buf: std.ArrayListUnmanaged(um.ImportRef) = .empty;
-                errdefer ir_buf.deinit(self.allocator);
-                const appendSem = struct {
-                    /// `local` is the import that stands for the symbol wherever this file uses it.
-                    fn f(la: std.mem.Allocator, buf: *std.ArrayListUnmanaged(um.ImportRef), graph: *const ModuleGraph, sr: bundler_symbol.SymbolRef, local: ?u32) !void {
-                        if (sr != .semantic) return;
-                        const s = sr.semantic;
-                        if (s.module.isNone() or s.symbol.isNone()) return;
-                        try buf.append(la, .{
-                            .source_module_index = @backingInt(s.module),
-                            .source_symbol_id = @backingInt(s.symbol),
-                            .local_symbol = local,
-                        });
-                        if (graph.getModule(s.module)) |provider| {
-                            if (provider.wrap_kind == .esm) {
-                                const initializer = try provider.esmInitSymbol();
-                                if (s.symbol != initializer.inner) try buf.append(la, .{
-                                    .source_module_index = @backingInt(initializer.module),
-                                    .source_symbol_id = @backingInt(initializer.inner),
-                                });
-                            }
-                        }
-                    }
-                }.f;
-                var members: @import("namespace_names.zig").Collector = .{ .linker = self };
-                defer members.deinit();
-                for (m.import_bindings) |ib| {
-                    const local_symbol: ?u32 = if (ib.local_symbol.semanticIndex()) |local| local else null;
-                    if (local_symbol) |local| {
-                        const id = bundler_symbol.SymbolID.make(m.index, local);
-                        if (self.shared_cjs_imports.readers.get(id)) |variable| try appendSem(self.allocator, &ir_buf, self.graph, variable.toRef(), local);
-                    }
-                    if (ib.import_record_index < m.import_records.len) {
-                        const target = m.import_records[ib.import_record_index].resolved;
-                        if (!target.isNone()) if (self.getModule(@backingInt(target))) |provider| {
-                            if (provider.wrap_kind == .esm) {
-                                const init_ref = try provider.esmInitSymbol();
-                                try appendSem(self.allocator, &ir_buf, self.graph, init_ref.toRef(), null);
-                                // Native environments project source named/default
-                                // reads through this exact provider namespace too.
-                                // Reserve its SID in consumer nested scopes before
-                                // selecting their final names, just like import *.
-                                if (ib.kind == .namespace or (ib.callsite_target == null and
-                                    @import("../emission/runtime/native_async_module_plan.zig").contains(self.graph, m) and
-                                    @import("../emission/runtime/native_async_module_plan.zig").contains(self.graph, provider)))
-                                    try appendSem(self.allocator, &ir_buf, self.graph, (try provider.esmNamespaceSymbol()).toRef(), null);
-                            }
-                        };
-                    }
-                    // Any function of a development module may read that object.
-                    if (self.useDevModuleRegistry()) if (self.getResolvedBinding(@intCast(mi), ib.local_span)) |binding| {
-                        if (self.graph.getModule(binding.canonical.module_index)) |owner| if (self.readsThroughDevExports(owner))
-                            try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmNamespaceSymbol()).toRef(), null);
-                    };
-                    if (self.usesCjsLiveWrapperNamespaces()) if (self.getResolvedBinding(@intCast(mi), ib.local_span)) |binding| {
-                        const owner_index = @backingInt(binding.canonical.module_index);
-                        if (self.isCrossChunkConsumer(@intCast(mi), owner_index)) if (self.getModule(owner_index)) |owner| {
-                            if (owner.wrap_kind == .esm)
-                                try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmNamespaceSymbol()).toRef(), null);
-                        };
-                    };
-                    // `ns.foo` 와 이름으로 가져온 것은 최종 export 의 변수로 쓰인다. 네임스페이스를 값으로도
-                    // 쓰면 어느 멤버를 읽는지 모르므로 `export *` 뒤의 것까지 모두 피한다.
-                    if (ib.import_record_index >= m.import_records.len) {
-                        if (ib.kind == .namespace) continue;
-                    } else {
-                        const tgt = m.import_records[ib.import_record_index].resolved;
-                        members.found.clearRetainingCapacity();
-                        members.seen.clearRetainingCapacity();
-                        if (ib.kind != .namespace)
-                            try members.export_(tgt, ib.imported_name)
-                        else
-                            try members.members(m, ib);
-                        for (members.found.items) |variable| try appendSem(self.allocator, &ir_buf, self.graph, variable.symbol, local_symbol);
-                        if (ib.kind == .namespace or members.found.items.len > 0) continue;
-                    }
-                    // fallback: 미해결/순환/non-semantic 은 외부·shim 이라 mangle 대상이
-                    // 아니지만, populateImportSymbols 가 이미 source-side symbol 을 넣은
-                    // 단순 import 는 기존 경로로 보존한다.
-                    const sr: bundler_symbol.SymbolRef = switch (ib.symbol) {
-                        .semantic => ib.symbol,
-                        .alias => |a| blk: {
-                            if (a.module.isNone()) continue;
-                            break :blk self.resolveSemanticExportSource(a.module, ib.imported_name) orelse continue;
-                        },
-                    };
-                    try appendSem(self.allocator, &ir_buf, self.graph, sr, local_symbol);
-                }
-                for (m.import_records) |record| {
-                    if (record.resolved.isNone()) continue;
-                    const owner = self.getModule(@backingInt(record.resolved)) orelse continue;
-                    if (self.tree_shaker_active and !owner.is_included) continue;
-                    // `require_X()` stands where the source said `require()`, in any function.
-                    if (owner.wrap_kind == .cjs) if (owner.require_symbol) |id| {
-                        try appendSem(self.allocator, &ir_buf, self.graph, bundler_symbol.SymbolID.make(owner.index, @backingInt(id)).toRef(), null);
-                    };
-                    const use = Module.esmRecordWrapperUse(record.kind);
-                    if (use == .none or owner.wrap_kind != .esm) continue;
-                    try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmInitSymbol()).toRef(), null);
-                    if (use == .init_and_namespace)
-                        try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmNamespaceSymbol()).toRef(), null);
-                }
-                for (m.export_bindings) |binding| {
-                    const source = m.esmReExportWrapperSource(binding) orelse continue;
-                    const owner = self.getModule(@backingInt(source)) orelse continue;
-                    if (owner.wrap_kind != .esm or (self.tree_shaker_active and !owner.is_included)) continue;
-                    try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmInitSymbol()).toRef(), null);
-                    try appendSem(self.allocator, &ir_buf, self.graph, (try owner.esmNamespaceSymbol()).toRef(), null);
-                }
-                const ir_owned = try ir_buf.toOwnedSlice(self.allocator);
-                try import_ref_slices.append(self.allocator, ir_owned);
+                try import_ref_slices.ensureUnusedCapacity(self.allocator, 1);
+                const ir_owned = try @import("written_names.zig").of(self, m);
+                import_ref_slices.appendAssumeCapacity(ir_owned);
 
                 modules[mi] = .{
                     .scopes = sem.scopes,
@@ -6875,7 +6759,7 @@ pub const Linker = struct {
     /// 끝까지 따라간 뒤 declaring 모듈 export_bindings 에서 exported_name 매칭.
     /// chain 미해결 / 매칭 없음 / non-semantic(외부·shim) 은 null.
     /// `.alias` import 와 namespace member 접근이 공유하는 source 도출 (RFC #3288).
-    fn resolveSemanticExportSource(self: *const Linker, module_idx: ModuleIndex, name: []const u8) ?bundler_symbol.SymbolRef {
+    pub fn resolveSemanticExportSource(self: *const Linker, module_idx: ModuleIndex, name: []const u8) ?bundler_symbol.SymbolRef {
         const chain = self.resolveExportChain(module_idx, name, 0) orelse return null;
         const cm = self.getModule(@backingInt(chain.module_index)) orelse return null;
         for (cm.export_bindings) |eb| {

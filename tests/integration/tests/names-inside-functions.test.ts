@@ -132,6 +132,28 @@ ${ALL_LETTERS}
 export const accessors = (one, two) => { const it = { get value() { return one + first }, set value(next) { changed = next + second }, [two](part) { return part + top } }; it.value = two; return [it.value, changed, it[two](one)] };`,
 };
 
+/** All files here run when somebody asks for them. Then a read calls a function and names the object of the file. */
+const WRAPPED: Record<string, string> = {
+  'an object behind export * as':
+    "import { z } from './star.js'; const read = () => [z.date(), Object(z).time()];",
+  'an object behind an exported import':
+    "import { z } from './named.js'; const read = () => [z.date(), Object(z).time()];",
+  'an object in an object':
+    "import * as deep from './deep.js'; const read = () => [deep.inner.z.date(), Object(deep.inner).z.time()];",
+  'an object of its own':
+    "import * as z from './all.js'; const read = () => [z.date(), Object(z).time()];",
+  'a name':
+    "import { date } from './all.js'; import other from './all.js'; const read = () => [date(), other()];",
+  'names behind export *':
+    "import { date as first } from './again.js'; import * as z from './again.js'; const read = () => [first(), z.date(), Object(z).time()];",
+  'import() inside':
+    "const read = () => import('./all.js').then((all) => [all.date(), all.time()]);",
+  'require() inside':
+    "const read = () => [require('./all.js').date(), require('./star.js').z.time(), require('./old.cjs').date()];",
+  'names of a CommonJS file':
+    "import { date } from './old-again.js'; import * as z from './old-again.js'; import old from './old.cjs'; const read = () => [date(), z.time(), Object(z).date(), old.date()];",
+};
+
 describe('names of variables inside of functions', () => {
   let dir = '';
   let native = '';
@@ -169,4 +191,47 @@ describe('names of variables inside of functions', () => {
       const { stdout } = await runNode(join(out, 'entry.js'));
       expect(JSON.parse(stdout)).toEqual(JSON.parse(native));
     });
+
+  test.each(Object.keys(WRAPPED))('a parameter does not hide %s', async (name) => {
+    const letters = PARAMETERS.map((_, index) => index);
+    const folder = join(dir, 'wrapped-' + name.replace(/\W/g, '-'));
+    const sources: Record<string, string> = {
+      'package.json': '{"type":"module"}',
+      'all.js':
+        "export const date = () => 'date'; export const time = () => 'time'; export default () => 'default';",
+      'star.js': "export * as z from './all.js';",
+      'named.js': "import * as z from './all.js'; export { z };",
+      'deep.js': "export * as inner from './star.js';",
+      'again.js': "export * from './all.js';",
+      'old.cjs': "exports.date = () => 'old date'; exports.time = () => 'old time';",
+      'old-again.js': "export * from './old.cjs';",
+      'entry.js': `${WRAPPED[name]
+        .replace('() =>', `(${PARAMETERS}) => ((made) => [made, ${PARAMETERS.join('+')}])(`)
+        .replace(/;$/, ');')}
+import('./all.js').then(async (all) => { const [made, sum] = read(${letters}); console.log(typeof all.date, String(await made), sum); });`,
+    };
+    for (const [file, text] of Object.entries(sources)) await Bun.write(join(folder, file), text);
+    await Bun.write(
+      join(folder, 'native.js'),
+      "import { createRequire } from 'node:module'; globalThis.require = createRequire(import.meta.url); await import('./entry.js');",
+    );
+    const expected = (await runNode(join(folder, 'native.js'))).stdout;
+    for (const args of [
+      ['--format=cjs'],
+      ['--format=iife', '--target=es5'],
+      ['--platform=react-native'],
+    ]) {
+      const out = join(folder, 'out.cjs');
+      const built = await runZntc([
+        '--bundle',
+        join(folder, 'entry.js'),
+        '--minify',
+        ...args,
+        '-o',
+        out,
+      ]);
+      expect(built.exitCode, built.stderr).toBe(0);
+      expect((await runNode(out)).stdout, args.join(' ')).toBe(expected);
+    }
+  });
 });
