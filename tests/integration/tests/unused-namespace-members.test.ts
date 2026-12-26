@@ -9,11 +9,14 @@ import { OUTPUT_LAYOUTS, buildAndRunEntries, createFixture, runNode } from './he
 const library = {
   'package.json': '{"type":"module"}',
   'loc.js': "export const big = 'UNREAD-LOCALE';",
-  'util.js': 'export const wrap = (x) => [x];',
+  'util.js': "export const wrap = (x) => [x]; export const spare = () => 'UNREAD-SPARE';",
   'core.js':
     "export const make = () => 1; export const extra = 'UNREAD-EXTRA'; export * as util from './util.js'; export * as locales from './loc.js';",
   'import.js': "import * as z from './core.js'; export { z, z as default };",
   'as.js': "export * as z from './core.js';",
+  'reader.js': `import * as core from './core.js'; import { util } from './core.js';
+export const live = () => [util.wrap(1), core.make()];
+export const dropped = (name) => [core.locales[name], util.spare(), core.extra];`,
   'again.js': "export { z, default } from './import.js'; export { z as y } from './as.js';",
   'star.js':
     "import * as z from './core.js'; export * from './core.js'; export { z, z as default };",
@@ -26,6 +29,8 @@ const consumers: Record<string, string> = {
   'the same as default': "import z from './import.js'; console.log(z.make());",
   'one file further on': "import { z } from './again.js'; console.log(z.make());",
   'export * as, one file further on': "import { y } from './again.js'; console.log(y.make());",
+  'a function in the same file reads more, and is dropped':
+    "import { live } from './reader.js'; console.log(live());",
   'a member behind export *':
     "import { z } from './star.js'; console.log(z.make(), z.util.wrap(2));",
 };

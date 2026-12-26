@@ -1612,7 +1612,7 @@ pub const TreeShaker = struct {
             return;
         }
 
-        if (try self.seedNamespaceMembers(@intCast(target), ib, queue, module_stmt_infos, reachable_stmts)) return;
+        if (try self.seedNamespaceMembers(@intCast(target), ib, dispatch_stmt, queue, module_stmt_infos, reachable_stmts)) return;
 
         try self.seedExport(target, ib.imported_name, queue, module_stmt_infos, reachable_stmts);
     }
@@ -1633,12 +1633,22 @@ pub const TreeShaker = struct {
         }
     }
 
+    /// The statements of a file that are needed so far, null when all may be. Wrapped and preserved files
+    /// write statements that nothing needs as well.
+    fn reachableOf(self: *const TreeShaker, module_index: u32) ?*const std.DynamicBitSet {
+        if (module_index >= self.reachable_stmts.len or self.graph.preserve_modules) return null;
+        const module = self.getModule(module_index) orelse return null;
+        if (module.wrap_kind != .none) return null;
+        return if (self.reachable_stmts[module_index]) |*statements| statements else null;
+    }
+
     /// `import { ns } from "./a.js"` 의 ns 를 다른 파일이 이름공간으로 내보내고(`export * as ns`, `import * as ns;
-    /// export { ns }`) 여기서 멤버만 읽으면, 읽는 멤버만 시드한다. 그런 import 가 아니면 false.
+    /// export { ns }`) 여기서 멤버만 읽으면, `statement` 가 읽는 멤버만 시드한다. 그런 import 가 아니면 false.
     fn seedNamespaceMembers(
         self: *TreeShaker,
         target: u32,
         ib: @import("../symbol/binding_scanner.zig").ImportBinding,
+        statement: ?u32,
         queue: *std.ArrayListUnmanaged(BfsItem),
         module_stmt_infos: []?StmtInfos,
         reachable_stmts: []?std.DynamicBitSet,
@@ -1649,7 +1659,10 @@ pub const TreeShaker = struct {
         const source = @import("../chunk/chunk.zig").nsReExportTarget(self.graph, canonical.module_index, canonical.export_name) orelse return false;
         self.included.set(source.toU32());
         try self.runOnTheWay(target, ib.imported_name, .{ .module = canonical.module_index.toU32(), .name = canonical.export_name }, queue, module_stmt_infos, reachable_stmts);
-        for (members) |member| try self.seedExport(source.toU32(), member, queue, module_stmt_infos, reachable_stmts);
+        for (members, 0..) |member, i| {
+            if (statement) |reader| if (ib.namespace_used_property_stmts) |readers| if (i < readers.len and !containsU32(readers[i], reader)) continue;
+            try self.seedExport(source.toU32(), member, queue, module_stmt_infos, reachable_stmts);
+        }
         // 이름공간을 내보내는 파일들도 쓰인다. includeReExportSources 의 tryMarkReExportNsSubset 이 이 표시를 읽는다.
         try self.markExportUsed(target, ib.imported_name);
         const exporter = canonical.module_index.toU32();
@@ -2281,14 +2294,15 @@ pub const TreeShaker = struct {
 
             if (ib.kind == .namespace) {
                 if (ib.usedNames()) |props| {
-                    for (props) |p| try self.seedExport(target, p, queue, module_stmt_infos, reachable_stmts);
+                    for (props, 0..) |p, i| if (ib.isNameRead(i, self.reachableOf(mod_idx)))
+                        try self.seedExport(target, p, queue, module_stmt_infos, reachable_stmts);
                 } else {
                     try self.markAllExportsUsed(@intCast(target));
                     self.included.set(target);
                     try self.seedAllStmts(@intCast(target), queue, module_stmt_infos, reachable_stmts);
                 }
             } else {
-                if (try self.seedNamespaceMembers(@intCast(target), ib, queue, module_stmt_infos, reachable_stmts)) {
+                if (try self.seedNamespaceMembers(@intCast(target), ib, null, queue, module_stmt_infos, reachable_stmts)) {
                     self.included.set(target);
                     continue;
                 }
@@ -2742,6 +2756,7 @@ pub const TreeShaker = struct {
         const reexporter = self.getModule(reexport_mod) orelse return;
         for (reexporter.importers.items) |consumer_idx| {
             const consumer = self.getModule(@backingInt(consumer_idx)) orelse continue;
+            const reachable = self.reachableOf(consumer_idx.toU32());
             for (consumer.import_bindings) |ib| {
                 if (ib.import_record_index >= consumer.import_records.len) continue;
                 const resolved = consumer.import_records[ib.import_record_index].resolved;
@@ -2753,7 +2768,8 @@ pub const TreeShaker = struct {
                             try usage.markOpaque(self.allocator, ib.imported_name);
                             continue;
                         };
-                        try usage.addProps(self.allocator, ib.imported_name, props);
+                        for (props, 0..) |prop, i| if (ib.isNameRead(i, reachable))
+                            try usage.addProps(self.allocator, ib.imported_name, &.{prop});
                     },
                     .namespace => {
                         const props = ib.usedNames() orelse {
@@ -2763,7 +2779,8 @@ pub const TreeShaker = struct {
                         // `import * as Lib from './barrel'; Lib.NsA` needs all of NsA, `Lib.NsA.used`
                         // is recorded with the member.
                         const paths = @import("../symbol/namespace_path.zig");
-                        for (props) |prop| {
+                        for (props, 0..) |prop, i| {
+                            if (!ib.isNameRead(i, reachable)) continue;
                             if (paths.rest(prop)) |member|
                                 try usage.addProps(self.allocator, paths.first(prop), &.{member})
                             else
@@ -2965,7 +2982,8 @@ pub const TreeShaker = struct {
                 // #1559에서 무조건 markAllExportsUsed했던 것을 #1558 Step 4에서 되돌려
                 // 정밀도 복원 — BFS가 live statement 내의 namespace access만 따라간다.
                 if (ib.namespace_used_properties) |props| {
-                    for (props) |prop_name| {
+                    for (props, 0..) |prop_name, i| {
+                        if (live_mod_idx) |index| if (!ib.isNameRead(i, self.reachableOf(index))) continue;
                         if (self.links.resolveExportChain(rec.resolved, prop_name, 0)) |c| {
                             const canon_idx = c.module_index.toU32();
                             if (self.graph.getModule(c.module_index) != null) {

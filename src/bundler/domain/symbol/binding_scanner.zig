@@ -113,6 +113,16 @@ pub const ImportBinding = struct {
         return if (self.passesNamespace(null)) null else self.namespace_used_properties;
     }
 
+    /// Whether a statement in `reachable` reads the name at `index` of `namespace_used_properties`. Yes, if that is not known.
+    pub fn isNameRead(self: *const ImportBinding, index: usize, reachable: ?*const std.DynamicBitSet) bool {
+        const statements = self.namespace_used_property_stmts orelse return true;
+        if (index >= statements.len) return true;
+        const included = reachable orelse return true;
+        return for (statements[index]) |statement| {
+            if (statement >= included.capacity() or included.isSet(statement)) break true;
+        } else false;
+    }
+
     /// Whether a call `ns.f()`, in `statement` if one is given, hands the namespace to a function that can read it.
     pub fn passesNamespace(self: *const ImportBinding, statement: ?u32) bool {
         for (self.namespace_receivers, self.namespace_called) |reads, name| {

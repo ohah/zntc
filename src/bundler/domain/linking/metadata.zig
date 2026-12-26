@@ -205,6 +205,19 @@ fn outputReadsNamespace(self: *const Linker, module_index: u32, sym_id: u32, loc
     return false;
 }
 
+/// The names that the statements in the output read of a namespace, null when that can be all. A name that
+/// only a dropped function reads would ask for an object that nobody uses. `list` holds the result.
+fn namesInOutput(self: *const Linker, module: *const Module, binding: ImportBinding, list: *std.ArrayListUnmanaged([]const u8)) !?[]const []const u8 {
+    const names = binding.usedNames() orelse return null;
+    const reachability = self.reachability orelse return names;
+    const index = module.index.toU32();
+    if (module.wrap_kind != .none or self.graph.preserve_modules or index >= reachability.reachable_stmts.len) return names;
+    const reachable = &(reachability.reachable_stmts[index] orelse return names);
+    list.clearRetainingCapacity();
+    for (names, 0..) |name, i| if (binding.isNameRead(i, reachable)) try list.append(self.allocator, name);
+    return list.items;
+}
+
 /// Resolve the current module's import binding by its captured semantic identity.
 /// If the linker-derived SID is absent, a retained scanner anchor can still prove
 /// it without publishing a repaired field. Source-backed modules with no exact
@@ -919,6 +932,8 @@ pub fn buildMetadataForAstWithHolderReservations(
 
     // PR #3742 (C7 F3 follow-up): nested bindings set 도 caller-owned cache.
     // 같은 importer 안 N 개 ns import → per-importer 1회 build (lazy init).
+    var names_read: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer names_read.deinit(self.allocator);
     var nested_bindings_cache: ?std.StringHashMapUnmanaged(void) = null;
     defer if (nested_bindings_cache) |*c| c.deinit(self.allocator);
 
@@ -1665,7 +1680,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     holder_reservations,
                     force_inline,
                     false,
-                    if (is_read) ib.usedNames() else &.{},
+                    if (is_read) try namesInOutput(self, m, ib, &names_read) else &.{},
                     module_index,
                     ns_sym_id,
                     @intCast(canonical_mod),
@@ -1790,7 +1805,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                                                 holder_reservations,
                                                 nsForceInline(self, ast, override_symbol_ids orelse sem.symbol_ids, @intCast(import_sym_id), module_index, ib.local_name, @backingInt(src)),
                                                 true,
-                                                if (outputReadsNamespace(self, module_index, @intCast(import_sym_id), ib.local_name)) ib.usedNames() else &.{},
+                                                if (outputReadsNamespace(self, module_index, @intCast(import_sym_id), ib.local_name)) try namesInOutput(self, m, ib, &names_read) else &.{},
                                                 module_index,
                                                 @intCast(import_sym_id),
                                                 @backingInt(src),
@@ -1827,7 +1842,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                                     holder_reservations,
                                     nsForceInline(self, ast, override_symbol_ids orelse sem.symbol_ids, @intCast(imp_sym), module_index, ib.local_name, @intCast(ns_target_mod)),
                                     true,
-                                    if (outputReadsNamespace(self, module_index, @intCast(imp_sym), ib.local_name)) ib.usedNames() else &.{},
+                                    if (outputReadsNamespace(self, module_index, @intCast(imp_sym), ib.local_name)) try namesInOutput(self, m, ib, &names_read) else &.{},
                                     module_index,
                                     @intCast(imp_sym),
                                     @intCast(ns_target_mod),
