@@ -372,15 +372,7 @@ pub const Plan = struct {
             if (reference.node_index.isNone()) continue;
             const raw = @backingInt(reference.node_index);
             if (raw >= self.parser_node_count) continue;
-            if (reference.flags.write) {
-                if (plan.assignments.contains(raw)) {
-                    try plan.writes.put(allocator, raw, reference.scope_id);
-                    // Lowering const to mutable storage must preserve PutValue
-                    // rejection even when this write follows initialization.
-                    if (cell.readonly) cell.demand = true;
-                } else cell.written = true;
-            }
-            if (!cell.demand) cell.demand = early: {
+            const can_be_early = early: {
                 const execution = scope_mod.enclosingExecUnit(self.scopes, reference.scope_id) orelse break :early true;
                 const cell_execution = scope_mod.enclosingExecUnit(self.scopes, cell.scope) orelse break :early true;
                 const position = if (execution == cell_execution)
@@ -389,7 +381,17 @@ pub const Plan = struct {
                     try call_order.firstRun(reference.scope_id, cell_execution);
                 break :early position <= cell.initialization_end;
             };
-            if (reference.flags.read and !reference.flags.write) try plan.reads.put(allocator, raw, sid);
+            if (can_be_early) cell.demand = true;
+            if (reference.flags.write) {
+                if (plan.assignments.contains(raw)) {
+                    // Lowering const to mutable storage must preserve PutValue
+                    // rejection even when this write follows initialization.
+                    if (cell.readonly) cell.demand = true;
+                    if (cell.readonly or can_be_early) try plan.writes.put(allocator, raw, reference.scope_id);
+                } else cell.written = true;
+            }
+            // All other reads of the variable find its value.
+            if (can_be_early and reference.flags.read and !reference.flags.write) try plan.reads.put(allocator, raw, sid);
         }
         // `delete local` does not perform GetValue. In sloppy source it is
         // false even before the lexical declaration; strict source is rejected

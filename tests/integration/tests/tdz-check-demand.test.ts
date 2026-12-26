@@ -139,6 +139,27 @@ describe('a read is only checked when it can come before the initialization', ()
   });
 });
 
+test('the other reads and writes of such a variable are not checked', async () => {
+  const fixture = await createFixture({
+    'package.json': '{"type":"module"}',
+    'entry.js': `const early = () => total; try { early(); } catch (error) { console.log(error.name); }
+      let total = 1; total += 2; total++; const late = () => (total = total * 2); [total] = [total + 1];
+      function last() { return total ??= 7; } console.log(total, late(), early(), last());`,
+  });
+  try {
+    const native = spawnSync('node', ['entry.js'], { cwd: fixture.dir, encoding: 'utf8' });
+    const args = ['--bundle', 'entry.js', '--format=iife', '--target=es5', '-o', 'out.cjs'];
+    const built = await runZntcInDir(fixture.dir, args);
+    expect(built.exitCode, built.stderr).toBe(0);
+    const child = spawnSync('node', ['out.cjs'], { cwd: fixture.dir, encoding: 'utf8' });
+    expect(child.stderr + child.stdout).toBe(native.stdout);
+    const code = await Bun.file(join(fixture.dir, 'out.cjs')).text();
+    expect(code.match(/__tdz\("total"/g)).toHaveLength(1);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 // An export that is not initialized yet reads as undefined in React Native bundles.
 test('only an export with a check of its own needs a flag', async () => {
   const fixture = await createFixture({
