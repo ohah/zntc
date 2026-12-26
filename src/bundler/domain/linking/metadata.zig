@@ -315,9 +315,8 @@ pub fn pureCjsStarTarget(self: *const Linker, mod_idx: u32) ?u32 {
     return cjs_src;
 }
 
-/// (#3975) namespace target(ESM)이 CJS 모듈을 `export *` 또는 `export * as ns` 로
-/// 재노출하는지. pureCjsStarTarget 의 일반화 — 혼합(local export + CJS star)·다중 CJS
-/// star·inner(`export * as`)를 모두 포함한다. true 면 정적 ns-object 가 CJS 동적 멤버를
+/// (#3975) namespace target(ESM)이 CJS 모듈을 `export *` 로 재노출하는지. pureCjsStarTarget 의
+/// 일반화 — 혼합(local export + CJS star)·다중 CJS star 를 모두 포함한다. true 면 정적 ns-object 가 CJS 동적 멤버를
 /// 못 담으므로 per-module preamble 에서 `var ns={...}; __copyProps(ns, require())` 로
 /// 런타임 구성한다. (pure-single 케이스는 pureCjsStarTarget redirect 가 먼저 처리.)
 pub fn namespaceHasCjsStar(self: *const Linker, mod_idx: u32) bool {
@@ -325,9 +324,7 @@ pub fn namespaceHasCjsStar(self: *const Linker, mod_idx: u32) bool {
     if (m.wrap_kind == .cjs) return false; // 직접 CJS namespace 는 별도 경로
     if (self.exportsAreNamespace(mod_idx)) return false;
     for (m.export_bindings) |eb| {
-        const is_star = eb.kind.isReExportAll() and std.mem.eql(u8, eb.exported_name, "*");
-        const is_star_as = eb.kind == .re_export_namespace;
-        if (!is_star and !is_star_as) continue;
+        if (!eb.kind.isReExportAll() or !std.mem.eql(u8, eb.exported_name, "*")) continue;
         const rec_idx = eb.import_record_index orelse continue;
         if (rec_idx >= m.import_records.len) continue;
         const src = m.import_records[rec_idx].resolved;
@@ -2710,7 +2707,10 @@ pub fn buildFinalExports(
                             continue;
                         }
                     }
-                    const syn = self.cjsMemberLocal(module_index, canon) orelse self.resolveToLocalName(canon) orelse continue;
+                    const syn = self.cjsMemberLocal(module_index, canon) orelse if (std.mem.eql(u8, canon.export_name, CJS_NS_EXPORT_NAME))
+                        try self.ensureSharedNsVar(canon.module_index)
+                    else
+                        self.resolveToLocalName(canon) orelse continue;
                     const stmt = try std.fmt.allocPrint(self.allocator, "var {s} = {s};\n", .{ syn, expr });
                     try owned_strings.append(self.allocator, stmt);
                     entries.appendAssumeCapacity(.{ .local = syn, .exported = p.exported, .materialize = stmt });

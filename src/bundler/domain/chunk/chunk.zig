@@ -1747,7 +1747,8 @@ fn linkReExportName(
 ///  - `import * as X from "m"; export { X }` (namespace import 후 named export)
 ///  - `export { X } from "m"` 가 m 에서 위 둘 중 하나면 체인을 따라간다
 ///    (중첩 re-export, bounded depth).
-/// namespace 가 아니면 null.
+/// namespace 가 아니면 null. CommonJS 모듈의 namespace 도 null 이다: 나눠 쓸 객체가 없고, 읽는 쪽이
+/// `__toESM(require_x())` 로 만든다(linker 의 cjsNamespaceOf).
 pub fn nsReExportTarget(
     graph: *const ModuleGraph,
     mod_idx: ModuleIndex,
@@ -1775,7 +1776,7 @@ fn nsReExportTargetDepth(
             if (eb.import_record_index) |rec| {
                 if (rec < m.import_records.len) {
                     const src = m.import_records[rec].resolved;
-                    if (!src.isNone()) return src;
+                    if (graph.getModule(src)) |provider| if (provider.wrap_kind != .cjs) return src;
                 }
             }
             return null;
@@ -1813,7 +1814,7 @@ fn nsReExportTargetDepth(
             }
             if (ib.import_record_index < m.import_records.len) {
                 const src = m.import_records[ib.import_record_index].resolved;
-                if (!src.isNone()) return src;
+                if (graph.getModule(src)) |provider| if (provider.wrap_kind != .cjs) return src;
             }
             return null;
         }
@@ -2730,7 +2731,12 @@ pub fn computeCrossChunkLinks(
                         .local, .re_export, .re_export_namespace => {},
                         else => continue,
                     }
-                    const ns_target = nsReExportTarget(graph, mod_idx, eb.exported_name) orelse continue;
+                    const ns_target = nsReExportTarget(graph, mod_idx, eb.exported_name) orelse {
+                        // CommonJS 모듈의 namespace 는 그 모듈의 청크가 만들어 내보낸다.
+                        if (eb.kind == .re_export_namespace)
+                            try linkReExportName(allocator, chunk_graph, chunk, &seen_static, lnk, mod_idx, eb.exported_name, module_count);
+                        continue;
+                    };
                     // 감싼 모듈의 `exports` 만 그 객체를 읽는다. 엔트리는 linkEntryNamespaces 가, 다른 청크의
                     // 소비자는 자기 import 가 맡는다.
                     if (knowsAllReaders(chunk_graph, graph) and m.wrap_kind == .none) continue;

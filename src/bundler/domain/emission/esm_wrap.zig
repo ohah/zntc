@@ -27,6 +27,7 @@ const import_usage = @import("../analysis/import_usage.zig");
 const ExportsObject = @import("unused_exports.zig").ExportsObject;
 const strict_output = @import("strict_output.zig");
 const LinkingMetadata = @import("../linking/linker.zig").LinkingMetadata;
+const CJS_NS_EXPORT_NAME = @import("../linking/linker.zig").CJS_NS_EXPORT_NAME;
 const RenameTable = @import("../symbol/symbol.zig").RenameTable;
 
 const statement_shaker = @import("../tree_shaking/statement_shaker.zig");
@@ -890,8 +891,7 @@ pub fn emitEsmWrappedModule(
                         .none => try makeHoistedNamespaceValue(allocator, l, src_mod),
                         .cjs => cjs: {
                             const call = try allocCjsRequireCall(allocator, src_mod, options, rename_tbl, hmr_names);
-                            // Imports read this getter in dev, and a namespace has a default export.
-                            if (!options.dev_mode) break :cjs call;
+                            // A namespace has a default export, too.
                             defer allocator.free(call);
                             const mode = if (cjsInteropMode(options, module) == .node) ", 1" else "";
                             break :cjs try std.fmt.allocPrint(allocator, "{s}({s}{s})", .{ esm_interop_names.get(.to_esm), call, mode });
@@ -1890,10 +1890,11 @@ fn makeCjsExportGetterValue(
     const call = try allocCjsRequireCall(allocator, source, options, &l.rename_table, l.currentHmrRuntimeInternalNames());
     if (std.mem.eql(u8, name, "default") and importer.canUseDirectCjsDefaultImport(source)) return call;
     defer allocator.free(call);
-    if (std.mem.eql(u8, name, "default")) {
+    const namespace = std.mem.eql(u8, name, CJS_NS_EXPORT_NAME);
+    if (namespace or std.mem.eql(u8, name, "default")) {
         const helper = try l.esmInteropRuntimeHelperName(.to_esm);
         const mode = if (cjsInteropMode(options, importer) == .node) ", 1" else "";
-        return std.fmt.allocPrint(allocator, "{s}({s}{s}).default", .{ helper, call, mode });
+        return std.fmt.allocPrint(allocator, "{s}({s}{s}){s}", .{ helper, call, mode, if (namespace) "" else ".default" });
     }
     const access = try @import("../linking/preamble_writer.zig").allocMemberAccess(allocator, name);
     defer allocator.free(access);
@@ -1929,6 +1930,11 @@ fn makeStarGetterValue(
                     .cjs => {},
                 }
             }
+            if (l.resolveExportChain(src_mod.index, name, 0)) |resolved| if (std.mem.eql(u8, resolved.export_name, CJS_NS_EXPORT_NAME)) {
+                const provider = l.graph.getModule(resolved.module_index) orelse return null;
+                if (l.tree_shaker_active and !provider.is_included) return null;
+                return try makeCjsExportGetterValue(allocator, l, src_mod, provider, resolved.export_name, options);
+            };
             // scope-hoisted: export의 local_name을 찾아 canonical name으로 변환
             for (src_mod.export_bindings) |src_eb| {
                 if (!std.mem.eql(u8, src_eb.exported_name, name)) continue;

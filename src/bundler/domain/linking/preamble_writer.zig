@@ -12,7 +12,13 @@ const rt_names = @import("../../../runtime_helper_names.zig");
 /// 동일 invariant 를 유지한다 — 어긋나면 preamble 이 `__toESM` 을 부르는데
 /// 정의가 없는 ReferenceError 가 발생 (#812 회귀).
 pub inline fn cjsImportNeedsToEsmInterop(is_namespace: bool, imported_name: []const u8) bool {
-    return is_namespace or isDefaultExportName(imported_name);
+    return is_namespace or isNamespaceName(imported_name) or isDefaultExportName(imported_name);
+}
+
+/// `import { ns }` of a file that exports the namespace of a CommonJS module is followed to that
+/// module, and the name is `*` then. A name that is `*` in the source has its quotes here.
+pub fn isNamespaceName(imported_name: []const u8) bool {
+    return std.mem.eql(u8, imported_name, "*");
 }
 
 /// module-export name 이 `default` 인가 — **따옴표 형태까지 포함**한다.
@@ -282,7 +288,7 @@ pub const PreambleWriter = struct {
             try self.write("(");
             try self.write(req_var);
             try self.write(toesm_suffix);
-            if (!is_namespace) try self.write(".default");
+            if (!is_namespace and !isNamespaceName(imported_name)) try self.write(".default");
             try self.writeEnd();
         } else {
             try self.write(req_var);

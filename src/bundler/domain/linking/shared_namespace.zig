@@ -440,6 +440,28 @@ pub fn registerNamespaceRewrites(
             try inner_map.put(self.allocator, exp.exported, "void 0");
             continue;
         }
+        if (!self.dev_mode and exports_object == null) if (exp.cjs_interop) |ref| if (std.mem.eql(u8, ref.export_name, @import("linker.zig").CJS_NS_EXPORT_NAME)) {
+            if (used_properties) |used| {
+                for (used) |name| {
+                    if (std.mem.eql(u8, name, exp.exported)) break;
+                } else continue;
+            }
+            // Each `__toESM` makes a new object, so the reads of a file share one.
+            const provider = ref.module_index.toU32();
+            const variable = try crossChunkNsMemberName(self, importer_mod_idx, target_mod_idx, exp.exported, owned_rewrite_values) orelse
+                ns_target_to_var.get(provider) orelse declared: {
+                const fresh = try holder_reservations.allocate(self.allocator, self.getModule(importer_mod_idx).?.path, self.getModule(provider).?.path);
+                errdefer self.allocator.free(fresh);
+                const value = try self.allocator.dupe(u8, exp.local);
+                errdefer self.allocator.free(value);
+                try ns_inline_list.ensureUnusedCapacity(self.allocator, 1);
+                try ns_target_to_var.put(self.allocator, provider, fresh);
+                ns_inline_list.appendAssumeCapacity(.{ .symbol_id = null, .object_literal = value, .var_name = fresh });
+                break :declared fresh;
+            };
+            try inner_map.put(self.allocator, exp.exported, variable);
+            continue;
+        };
         if (exp.ns_target_mod) |target| {
             // Nobody reads it here, and an object for it would only be dead code.
             if (used_properties) |used| {
@@ -860,6 +882,8 @@ pub fn appendSharedNamespacePreambleFiltered(
         for (self.ns_shared_inline_order.items) |target| {
             // Sorting all of them for each of many chunks takes longer than writing the chunk.
             if (target_filter) |filter| if (!filter.contains(target)) continue;
+            // The file that exports the namespace of a CommonJS module declares the variable itself.
+            if (self.getModule(target)) |module| if (module.wrap_kind == .cjs) continue;
             try targets.append(self.allocator, target);
         }
     }
@@ -1385,7 +1409,10 @@ pub fn buildInlineObjectStr(
             if (eb.import_record_index) |rec_idx| {
                 if (rec_idx < target.import_records.len) {
                     const src = target.import_records[rec_idx].resolved;
-                    if (!src.isNone()) {
+                    // The namespace of a CommonJS module is read by a getter: its `require_x` can be
+                    // declared after this object.
+                    const provider = self.getModule(src.toU32());
+                    if (provider != null and provider.?.wrap_kind != .cjs) {
                         try ns_re_exports.put(self.allocator, eb.exported_name, @backingInt(src));
                     }
                 }
@@ -1457,22 +1484,6 @@ pub fn buildInlineObjectStr(
         if (ns_re_exports.get(exp.exported) orelse imported) |src_mod| {
             try appendNamespaceKey(self.allocator, &buf, exp.exported, needs_quote, true);
             try buf.appendSlice(self.allocator, colon_sep);
-            // (#3975) `export * as inner from <CJS>`: CJS 멤버는 정적 열거 불가 →
-            // 빈 `{}` 대신 `__toESM(require())` 로 런타임 namespace 를 만든다. 이 literal 은
-            // namespaceHasCjsStar 경로(per-module preamble, CJS region 후)에서만 emit 되므로
-            // require_x ordering 안전.
-            if (self.getModule(src_mod)) |src_m| {
-                if (src_m.wrap_kind == .cjs) {
-                    const req = try src_m.allocRequireName(self.allocator, &self.rename_table);
-                    defer self.allocator.free(req);
-                    const toesm = (try self.currentEsmInteropRuntimeNames()).get(.to_esm);
-                    try buf.appendSlice(self.allocator, toesm);
-                    try buf.appendSlice(self.allocator, "(");
-                    try buf.appendSlice(self.allocator, req);
-                    try buf.appendSlice(self.allocator, "())");
-                    continue;
-                }
-            }
             // 중첩 객체도 같은 emitter 청크의 텍스트 — emitter 를 그대로 물려준다.
             const nested = try buildInlineObjectStr(self, emitter_mod_idx, src_mod, depth + 1);
             defer self.allocator.free(nested);
@@ -1493,7 +1504,17 @@ pub fn buildInlineObjectStr(
             // source 는 **namespace 소스(target_mod_idx = 배럴)** — decl_mod_idx(=exp.init_mod, 정의
             // 모듈)로 뿌리내리면 renamed re-export(`max as maximum`)에서 canonical 이 outer 명(`maximum`)
             // 을 못 따라간다(code-review). main 평탄화 경로와 동일하게 target 에서 chain 해석.
-            const gmember = (try selectedNamespaceGetter(self, emitter_mod_idx, target_mod_idx, exp)) orelse
+            // The variable that holds the namespace of a CommonJS module is in the file of `target`.
+            const commonjs: ?[]const u8 = if (emitter_mod_idx < self.ns_chunks.len and target_mod_idx < self.ns_chunks.len and
+                self.ns_chunks[emitter_mod_idx] != self.ns_chunks[target_mod_idx])
+                try self.cjsNamespaceValue(target_mod_idx, exp.exported)
+            else
+                null;
+            if (commonjs) |expression| owned_member_exprs.append(self.allocator, expression) catch |err| {
+                self.allocator.free(expression);
+                return err;
+            };
+            const gmember = commonjs orelse (try selectedNamespaceGetter(self, emitter_mod_idx, target_mod_idx, exp)) orelse
                 (try crossChunkNsMemberName(self, emitter_mod_idx, target_mod_idx, exp.exported, &owned_member_exprs)) orelse
                 (try cjsDefaultMember(self, exp, &owned_member_exprs)) orelse exp.local;
             if (try allocNamespaceGetterValue(self, exp, gmember)) |value| {

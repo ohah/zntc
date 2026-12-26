@@ -390,9 +390,7 @@ fn isPureCjsStarReExport(target: *const Module, graph: *const ModuleGraph) bool 
 fn namespaceTargetHasCjsStar(target: *const Module, graph: *const ModuleGraph) bool {
     if (target.wrap_kind == .cjs) return false;
     for (target.export_bindings) |eb| {
-        const is_star = eb.kind.isReExportAll() and std.mem.eql(u8, eb.exported_name, "*");
-        const is_star_as = eb.kind == .re_export_namespace;
-        if (!is_star and !is_star_as) continue;
+        if (!eb.kind.isReExportAll() or !std.mem.eql(u8, eb.exported_name, "*")) continue;
         const ri = eb.import_record_index orelse continue;
         if (ri >= target.import_records.len) continue;
         const src = target.import_records[ri].resolved;
@@ -416,8 +414,26 @@ fn namesCjsNamespace(target: *const Module, graph: *const ModuleGraph) bool {
     return false;
 }
 
+/// Whether `module` exports the namespace of a CommonJS module, itself or through other files.
+fn passesCjsNamespace(l: *const Linker, module: *const Module, depth: u32) bool {
+    if (module.wrap_kind == .cjs or depth > 100) return false;
+    for (module.export_bindings) |eb| {
+        if (eb.kind == .re_export_star) {
+            const index = eb.import_record_index orelse continue;
+            if (index >= module.import_records.len) continue;
+            const source = l.getModule(module.import_records[index].resolved.toU32()) orelse continue;
+            if (source != module and passesCjsNamespace(l, source, depth + 1)) return true;
+            continue;
+        }
+        const target = l.resolveExportChain(module.index, eb.exported_name, 0) orelse continue;
+        if (std.mem.eql(u8, target.export_name, linker_mod.CJS_NS_EXPORT_NAME)) return true;
+    }
+    return false;
+}
+
 fn moduleNeedsToEsmInterop(allocator: std.mem.Allocator, module: *const Module, graph: *const ModuleGraph, linker: ?*const Linker) !bool {
     if (linker) |l| if (try @import("../linking/external_default.zig").fileNeedsInterop(l, module)) return true;
+    if (linker) |l| if (passesCjsNamespace(l, module, 0)) return true;
     for (module.import_bindings) |ib| {
         if (ib.import_record_index >= module.import_records.len) continue;
         if (graph.interop_ast_provider != null) {
@@ -445,6 +461,7 @@ fn moduleNeedsToEsmInterop(allocator: std.mem.Allocator, module: *const Module, 
             // The getters of the namespace object read the defaults that the target re-exports.
             if (graph.preserve_modules and try moduleReExportsCjsDefaultNeedsToEsm(allocator, target, graph, linker)) return true;
             if (linker) |l| if (namespaceReadsCjsDefault(l, target)) return true;
+            if (linker) |l| if (passesCjsNamespace(l, target, 0)) return true;
             continue;
         }
 
@@ -456,7 +473,8 @@ fn moduleNeedsToEsmInterop(allocator: std.mem.Allocator, module: *const Module, 
                 const canonical_mod = graph.getModule(rb.canonical.module_index) orelse continue;
                 if (canonical_mod.wrap_kind == .cjs and
                     linker_mod.cjsImportNeedsToEsmInterop(false, rb.canonical.export_name) and
-                    !module.canUseDirectCjsDefaultImport(canonical_mod))
+                    (std.mem.eql(u8, rb.canonical.export_name, linker_mod.CJS_NS_EXPORT_NAME) or
+                        !module.canUseDirectCjsDefaultImport(canonical_mod)))
                 {
                     return true;
                 }

@@ -6972,6 +6972,9 @@ pub const Linker = struct {
 
         // 1. 직접 export 확인 — struct 키 (조회마다 문자열 빌드/해싱 없음).
         if (self.export_map.get(.{ .module_index = @intCast(mod_i), .name = name })) |entry| {
+            if (entry.binding.kind == .re_export_namespace) {
+                if (self.cjsNamespaceOf(m_any, entry.binding.import_record_index)) |namespace| return namespace;
+            }
             if (entry.binding.kind == .re_export) {
                 // re-export: 소스 모듈로 재귀
                 if (entry.binding.import_record_index) |rec_idx| {
@@ -6983,7 +6986,7 @@ pub const Linker = struct {
                             // local_name이 "*"이면 소스 모듈에서 named export를 찾을 수 없으므로
                             // 현재 모듈의 바인딩을 반환 (namespace 객체는 linker가 생성)
                             if (std.mem.eql(u8, entry.binding.local_name, "*")) {
-                                return .{
+                                return self.cjsNamespaceOf(m, rec_idx) orelse .{
                                     .module_index = module_idx,
                                     .export_name = name,
                                 };
@@ -7004,7 +7007,7 @@ pub const Linker = struct {
             for (m_local.import_bindings) |ib| {
                 if (@import("../symbol/canonical_export.zig").sameImportedSourceLocal(m_local, entry.binding, ib)) {
                     if (ib.kind == .namespace) {
-                        return .{
+                        return self.cjsNamespaceOf(m_local, ib.import_record_index) orelse .{
                             .module_index = module_idx,
                             .export_name = name,
                         };
@@ -7063,6 +7066,15 @@ pub const Linker = struct {
         }
 
         return null;
+    }
+
+    /// The namespace of a CommonJS module has no variable that a file could export. Whoever reads
+    /// it makes it from the module.
+    fn cjsNamespaceOf(self: *const Linker, m: *const Module, record_index: ?u32) ?SymbolRef {
+        const source = resolvedRecordModule(m.import_records, record_index) orelse return null;
+        const provider = self.graph.getModule(@fromBackingInt(source)) orelse return null;
+        if (provider.wrap_kind != .cjs) return null;
+        return .{ .module_index = provider.index, .export_name = CJS_NS_EXPORT_NAME };
     }
 
     /// The export is a binding of an ES module that keeps its first value. A CommonJS member is
@@ -7727,12 +7739,25 @@ pub const Linker = struct {
         const target = self.graph.getModule(ref.module_index) orelse return null;
         if (target.wrap_kind != .cjs) return null;
         if (std.mem.eql(u8, ref.export_name, "default")) return null;
+        if (std.mem.eql(u8, ref.export_name, CJS_NS_EXPORT_NAME))
+            return self.cjsInteropAccessExpr(self.allocator, target, ref.export_name, self.minify_whitespace) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.MissingWrapperSymbol;
 
         const req_var = try target.allocRequireName(self.allocator, &self.rename_table);
         defer self.allocator.free(req_var);
         const access = try preamble_writer.allocMemberAccess(self.allocator, ref.export_name);
         defer self.allocator.free(access);
         return try std.fmt.allocPrint(self.allocator, "{s}(){s}", .{ req_var, access });
+    }
+
+    /// How another preserved file reads `name` of `module_index`, if that is the namespace of a
+    /// CommonJS module. Null for everything else; chunks have a shared name for it. The caller
+    /// owns the text.
+    pub fn cjsNamespaceValue(self: *const Linker, module_index: u32, name: []const u8) WrapperNameError!?[]const u8 {
+        if (self.module_to_chunk != null) return null;
+        const target = self.resolveExportChain(@fromBackingInt(module_index), name, 0) orelse return null;
+        if (!std.mem.eql(u8, target.export_name, CJS_NS_EXPORT_NAME)) return null;
+        return self.cjsNamespaceExportAccess(target);
     }
 
     /// (#4120) CJS interop 멤버의 materialize RHS(`var <syn> = <RHS>`). cross-chunk(provider 청크,
@@ -8005,6 +8030,12 @@ pub const Linker = struct {
                 init_mod = null;
                 break :blk owner.getExportsName(null) orelse return error.MissingWrapperSymbol;
             } else if (eb.kind == .re_export_namespace) blk: {
+                if (self.cjsNamespaceOf(m, eb.import_record_index)) |namespace| {
+                    cjs_interop = namespace;
+                    owns_actual_local = true;
+                    init_mod = null;
+                    break :blk (try self.cjsNamespaceExportAccess(namespace)) orelse return error.MissingWrapperSymbol;
+                }
                 ns_target_mod = resolvedRecordModule(m.import_records, eb.import_record_index);
                 break :blk eb_local;
             } else if (eb.kind == .re_export) blk: {
@@ -8085,6 +8116,14 @@ pub const Linker = struct {
                     }
                 }
                 ns_target_mod = resolvedRecordModule(m.import_records, ns_imports.get(eb_local));
+                // The variable that the file has for it may be gone, when only other files read it.
+                if (self.cjsNamespaceOf(m, ns_imports.get(eb_local))) |namespace| {
+                    ns_target_mod = null;
+                    cjs_interop = namespace;
+                    owns_actual_local = true;
+                    init_mod = null;
+                    break :blk (try self.cjsNamespaceExportAccess(namespace)) orelse return error.MissingWrapperSymbol;
+                }
                 if (ns_target_mod == null) break :blk self.getCanonicalByRef(eb.symbol) orelse eb_local;
                 break :blk eb_local;
             };

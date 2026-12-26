@@ -2473,8 +2473,14 @@ pub const TreeShaker = struct {
             };
             try self.enqueueExportStatements(mod_idx, infos, eb.exported_name, sym_idx, reachable_stmts, queue);
             // `import * as ns; export { ns }`: 밖에서 ns 의 어떤 이름을 읽을지 알 수 없다.
-            if (sym_idx < sem.symbols.items.len and sem.symbols.items[sym_idx].decl_flags.is_namespace_import)
+            if (sym_idx < sem.symbols.items.len and sem.symbols.items[sym_idx].decl_flags.is_namespace_import) {
                 try self.seedExport(mod_idx, eb.exported_name, queue, module_stmt_infos, reachable_stmts);
+                // CommonJS 모듈의 ns 는 이 파일의 변수이다. 그것을 읽는 문장이 export 뿐이어도 있어야 한다.
+                if (m.ast) |*tree| for (infos.referencingStmts(sym_idx)) |statement| {
+                    if (statement < infos.stmts.len and tree.nodes.items[infos.stmts[statement].node_idx].tag == .export_named_declaration)
+                        try self.enqueue(mod_idx, statement, reachable_stmts, queue);
+                };
+            }
         }
         if (has_invalid_export_identity) {
             // An all-exports root cannot discard a declaration based
