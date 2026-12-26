@@ -1968,7 +1968,7 @@ fn shareNamespaceObjects(
     }
 }
 
-/// 함께 쓰는 청크에 남은 `import()` 대상(`staysInSharedChunk`)의 객체를 만들고, 다른 청크가 읽으면 내보낸다.
+/// 부르는 파일과 같은 청크나 함께 쓰는 청크에 남은(`staysInSharedChunk`) `import()` 대상의 객체를 만들고, 다른 청크가 읽으면 내보낸다.
 /// 읽는 청크는 `import()` 가 실행될 때 부르므로 정적 import 를 더하지 않는다.
 fn shareImportedNamespaces(
     allocator: std.mem.Allocator,
@@ -1983,7 +1983,7 @@ fn shareImportedNamespaces(
         if (reader.isNone()) continue;
         for (module.dynamic_imports.items) |target| {
             const home = chunk_graph.getModuleChunk(target);
-            if (home.isNone() or chunk_graph.getChunk(home).kind != .common) continue;
+            if (home.isNone() or (reader != home and chunk_graph.getChunk(home).kind != .common)) continue;
             const provider = graph.getModule(target) orelse continue;
             if (provider.wrap_kind != .none) continue;
             const chunk = &chunk_graph.chunks.items[@backingInt(home)];

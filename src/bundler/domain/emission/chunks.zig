@@ -5309,11 +5309,11 @@ fn rewriteDynamicImports(
         //    이 청크에 로컬 식별자로 바인딩됐다는 보장이 없어(타 청크 binding 을
         //    cross-chunk import 배선으로 참조) 객체에 넣으면 ReferenceError. 키가
         //    JS 식별자가 아니면(ES2022 string export) quote.
-        // The module stayed in a shared chunk because of a circle. That chunk has its namespace.
+        // The chunk of a file that has none of its own has the namespace.
         const shared_namespace: ?[]const u8 = if (linker) |l| shared: {
             const home = chunk_graph.getChunk(target_chunk_idx);
             const target_mod = graph.getModule(rec.resolved) orelse break :shared null;
-            if (home.kind != .common or target_mod.wrap_kind != .none or !l.readsNamespaceObject(rec.resolved.toU32(), rec.resolved.toU32())) break :shared null;
+            if ((!same_chunk and home.kind != .common) or target_mod.wrap_kind != .none or !l.readsNamespaceObject(rec.resolved.toU32(), rec.resolved.toU32())) break :shared null;
             const reference = l.sharedNamespaceOutputRef(rec.resolved) orelse break :shared null;
             break :shared l.sharedNamespaceEmittedName(reference);
         } else null;
