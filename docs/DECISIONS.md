@@ -408,6 +408,7 @@
   - `node` / `neutral`: `module` → `main` (ESM 우선 — `--platform=node` 도 esbuild 와 달리 ESM 경로를 먼저 시도)
   - `browser`: `browser` → `module` → `main`
   - `react_native`: `react-native` → `browser` → `main`
+  - **예외 없음 (2026-12-26)**: `main` 이 개발용과 배포용 파일을 고르기만 하는 작은 CommonJS 파일이면 `module` 보다 `main` 을 먼저 쓰던 예외(#3289)를 없앴다. 이미 줄여 놓은 배포용 파일이 있는 mobx 6 을 작게 하려던 것이었다. 그러나 쓰지 않는 이름을 하나도 뺄 수 없어 `import { getIn } from 'formik'` 이 30 kB 대신 62 kB 였고, `module` 을 적은 패키지에서 다른 파일이 나오는 번들러는 ZNTC 뿐이었다. mobx 6 은 `import *` 만 커지고 이름을 골라 쓰면 gzip 이 작아진다
   - 이유: `node`/`neutral` 의 ESM 우선은 dual-package 라이브러리(fp-ts/lodash-es/effect)에서 cross-module DCE 가 훨씬 깊게 들어가 번들 크기 이점이 크기 때문 (fp-ts 70KB → 2.4KB). `browser`/`react_native` 는 각 플랫폼의 관용 필드를 앞에 둔다. 사용자 가시 동작은 `CONFIG.md` "main fields" 섹션 참조.
 - **참고**: `references/rolldown/crates/rolldown_resolver/src/resolver_config.rs`, `references/bun/src/resolver/package_json.zig`
 
