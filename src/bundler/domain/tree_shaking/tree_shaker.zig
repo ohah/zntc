@@ -1921,9 +1921,9 @@ pub const TreeShaker = struct {
 
             try self.markExportUsed(@intCast(target_mod), imported_name);
             self.included.set(target_mod);
-            if (module_stmt_infos[target_mod]) |mid_infos| {
+            if (module_stmt_infos[target_mod]) |mid_infos| if (!self.onlyPassesOn(@intCast(target_mod), imported_name)) {
                 try self.seedSideEffectStmts(@intCast(target_mod), mid_infos, queue, reachable_stmts);
-            }
+            };
             if (self.nextEvaluatedExport(@intCast(target_mod), imported_name, .{ .module = canon_mod, .name = canonical.export_name })) |step|
                 try self.seedExport(step.module, step.name, queue, module_stmt_infos, reachable_stmts);
             // 중간 모듈의 export 선언 statement도 reachable로 마킹
@@ -1949,7 +1949,9 @@ pub const TreeShaker = struct {
         }
 
         // `export * as ns` 는 변수가 없다. ns 의 모듈은 위에서 표시했고, 이 파일에서는 실행되는 문장만 필요하다.
+        const passed_on = self.onlyPassesOn(@intCast(canon_mod), canonical.export_name);
         if (canon_m.findExportBinding(canonical.export_name)) |binding| if (binding.kind == .re_export_namespace) {
+            if (passed_on) return;
             if (module_stmt_infos[canon_mod]) |infos|
                 try self.seedSideEffectStmts(@intCast(canon_mod), infos, queue, reachable_stmts)
             else
@@ -1988,7 +1990,7 @@ pub const TreeShaker = struct {
             // A live ESM export means this module is evaluated. `sideEffects:false`
             // can drop unused modules, but it must not remove observable
             // top-level initialization inside an evaluated module.
-            try self.seedSideEffectStmts(@intCast(canon_mod), target_infos, queue, reachable_stmts);
+            if (!passed_on) try self.seedSideEffectStmts(@intCast(canon_mod), target_infos, queue, reachable_stmts);
             try self.enqueueExportStatements(@intCast(canon_mod), target_infos, canonical.export_name, @intCast(sym_idx), reachable_stmts, queue);
         }
 
@@ -2718,14 +2720,43 @@ pub const TreeShaker = struct {
     /// `import { mean } from 'd3'` does not run d3-transition.
     fn moduleRuns(self: *const TreeShaker, module_index: u32) bool {
         const m = self.getModule(module_index) orelse return true;
-        if (!m.isUserDeclaredPure() or m.wrap_kind.isWrapped() or m.is_context_dep) return true;
-        if (self.graph.preserve_modules or self.entry_set.isSet(module_index)) return true;
+        if (!self.needsReason(m, module_index)) return true;
         // Its namespace object is used: `import()`, `require()`, `import * as ns` as a value.
         if (self.isExportUsed(module_index, ALL_EXPORTS_SENTINEL)) return true;
         for (m.export_bindings) |eb| {
-            if (!eb.kind.isAnyReExport() and self.isExportUsed(module_index, eb.exported_name)) return true;
+            if (self.isExportUsed(module_index, eb.exported_name) and !self.passesOn(m, eb)) return true;
         }
         return self.hasReachableOwnStmt(m, module_index);
+    }
+
+    /// Whether a file is run for something of its own only.
+    fn needsReason(self: *const TreeShaker, m: *const Module, module_index: u32) bool {
+        return m.isUserDeclaredPure() and !m.wrap_kind.isWrapped() and !m.is_context_dep and
+            !self.graph.preserve_modules and !self.entry_set.isSet(module_index);
+    }
+
+    /// Whether the use of a name is no reason to run the file that exports it. Its statements stay
+    /// out then, or they would be the reason.
+    fn onlyPassesOn(self: *const TreeShaker, module_index: u32, name: []const u8) bool {
+        const m = self.getModule(module_index) orelse return false;
+        if (!self.needsReason(m, module_index)) return false;
+        // Without a binding the name comes from an `export *`.
+        return self.passesOn(m, (m.findExportBinding(name) orelse return true).*);
+    }
+
+    /// Whether an export belongs to another file: `export ... from`, or `export { ns }` of `import * as ns`.
+    fn passesOn(self: *const TreeShaker, m: *const Module, eb: @import("../symbol/binding_scanner.zig").ExportBinding) bool {
+        if (eb.kind.isAnyReExport()) return true;
+        if (eb.kind != .local) return false;
+        const index = m.index.toU32();
+        // `export default ns` has a value of its own.
+        if (index >= self.module_stmt_infos.len) return false;
+        const infos = self.module_stmt_infos[index] orelse return false;
+        if (infos.default_name_stmt != null and std.mem.eql(u8, eb.exported_name, "default")) return false;
+        for (m.import_bindings) |ib| {
+            if (ib.kind == .namespace and @import("../symbol/canonical_export.zig").sameImportedSourceLocal(m, eb, ib)) return true;
+        }
+        return false;
     }
 
     /// Whether anything but `import` and `export ... from` is needed in a file.

@@ -8,6 +8,10 @@ import { createFixture, runZntc } from './helpers';
 // and neither is what only it imports. "pure" and "effect" are packages of their own.
 const useA = "import { a } from 'barrel';\nconsole.log(a());";
 const star = "export * from 'pure';\nexport * from 'effect';";
+const own = "import { b } from 'effect';\nexport const own = b();";
+const useAll = "import { all } from 'barrel';\nconsole.log(Object.keys(all).join());";
+const object = "console.log('effect');\nexport default { c: 'c' };";
+const taken = "import object from './object.js';\nexport const { c } = object;";
 type Case = {
   index: string;
   entry?: string;
@@ -51,6 +55,45 @@ const cases: Record<string, Case> = {
     sideEffects: ['*.css'],
     runs: false,
   },
+  // A statement of the file that nobody asks for is no reason to run it either.
+  'a statement of its own is not used': {
+    index: `export { a } from 'pure';\n${own}`,
+    runs: false,
+  },
+  // Reading a property can run a getter.
+  'names taken out of an import are not used': {
+    index: `export { a } from 'pure';\n${taken}`,
+    more: { 'node_modules/barrel/object.js': object },
+    runs: false,
+  },
+  'a statement of its own, and export *': { index: `export * from 'pure';\n${own}`, runs: false },
+  'a statement of its own, and an imported name': {
+    index: `import { a } from 'pure';\nexport { a };\n${own}`,
+    runs: false,
+  },
+  'a statement of its own, and a namespace with a name': {
+    index: `export * as all from 'pure';\n${own}`,
+    entry: useAll,
+    runs: false,
+  },
+  'a statement of its own, and a member of that namespace': {
+    index: `export * as all from 'pure';\n${own}`,
+    entry: "import { all } from 'barrel';\nconsole.log(all.a());",
+    runs: false,
+  },
+  'a statement of its own, and an imported namespace': {
+    index: `import * as all from 'pure';\nexport { all };\n${own}`,
+    entry: useAll,
+    runs: false,
+  },
+  'a statement of its own in a barrel behind a barrel': {
+    index: "export * from 'inner';",
+    more: {
+      'node_modules/inner/package.json': '{"type":"module","main":"inner.js","sideEffects":false}',
+      'node_modules/inner/inner.js': `export { a } from 'pure';\n${own}`,
+    },
+    runs: false,
+  },
   'an unused file of the package has the import': {
     index: "export * from 'pure';\nexport * from './part.js';",
     more: { 'node_modules/barrel/part.js': "import 'effect';\nexport const part = 1;" },
@@ -68,6 +111,22 @@ const cases: Record<string, Case> = {
   'an export of its own has another file in it': {
     index:
       "import { a as pure } from 'pure';\nimport 'effect';\nconst a = () => pure();\nexport { a };",
+    runs: true,
+  },
+  'names taken out of an import are used': {
+    index: `export { a } from 'pure';\n${taken}`,
+    entry: "import { a, c } from 'barrel';\nconsole.log(a() + c);",
+    more: { 'node_modules/barrel/object.js': object },
+    runs: true,
+  },
+  'the statement of its own is used': {
+    index: `export { a } from 'pure';\n${own}`,
+    entry: "import { a, own } from 'barrel';\nconsole.log(a() + own);",
+    runs: true,
+  },
+  'the default is a namespace': {
+    index: `import * as all from 'pure';\nexport default all;\n${own}`,
+    entry: "import all from 'barrel';\nconsole.log(Object.keys(all).join());",
     runs: true,
   },
   'the namespace is a value': {
