@@ -46,4 +46,40 @@ describe('classes that nobody uses', () => {
       expect(await Bun.file(out).text()).not.toContain('GONE');
     });
   }
+
+  // 최상위의 쓰지 않는 클래스는 오류와 함께 사라진다(D109). 함수·블록·try 안의 클래스는 실행되는 코드라, 만들 때
+  // 오류가 나거나 무언가를 부를 수 있으면 남는다.
+  const running = `
+    const Base = 0, seen = [], outer = { get key() { seen.push('getter'); return 'k'; } };
+    const attempt = (name, run) => { try { run(); seen.push(name + ' none'); } catch (error) { seen.push(name + ' ' + error.name); } };
+    try { class C extends Base {} } catch (error) { seen.push('try ' + error.name); }
+    try { const C = class extends Base {}; } catch (error) { seen.push('expression ' + error.name); }
+    { let error; try { { class C extends Base {} } } catch (caught) { error = caught; } seen.push('block ' + error?.name); }
+    attempt('function', () => { class C extends Base {} });
+    attempt('own name', () => { class C { [C.x]() {} } });
+    attempt('own base', () => { class C extends C {} });
+    attempt('getter in a key', () => { class C { [outer.key]() {} } });
+    attempt('getter in a value', () => { class C { static made = outer.key; } });
+    attempt('proxy', () => { class C extends new Proxy(class {}, { get(t, k) { seen.push(String(k)); return t[k]; } }) {} });
+    attempt('quiet', () => { class C { a = 1; #b = 'GONE'; static made = 'GONE'; m() { return this.#b; } } });
+    console.log(seen.join());`;
+
+  for (const args of [
+    ['--target=es5'],
+    ['--target=es5', '--minify'],
+    ['--target=es2015', '--minify'],
+    ['--platform=react-native', '--minify'],
+  ]) {
+    test(`stay in code that runs when they can fail, ${args.join(' ')}`, async () => {
+      const fixture = await createFixture({ 'entry.js': running });
+      cleanup = fixture.cleanup;
+      const entry = join(fixture.dir, 'entry.js');
+      const out = join(fixture.dir, 'out.cjs');
+      const built = await runZntc(['--bundle', entry, '--format=iife', '-o', out, ...args]);
+      expect(built.exitCode, built.stderr).toBe(0);
+      expect((await runNode(out)).stdout).toBe((await runNode(entry)).stdout);
+      if (args.join() === '--target=es5,--minify')
+        expect(await Bun.file(out).text()).not.toContain('GONE');
+    });
+  }
 });
