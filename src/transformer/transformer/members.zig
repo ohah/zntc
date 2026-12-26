@@ -561,7 +561,8 @@ pub fn visitObjectProperty(self: *Transformer, idx: NodeIndex, node: Node) Error
     // ES2015: shorthand property 확장 ({ x } → { x: x })
     // The value of a define has no name, either.
     if (node.data.binary.right.isNone() and (self.options.unsupported.object_extensions or
-        try @import("define.zig").defineValueAt(self, node.data.binary.left) != null))
+        try @import("define.zig").defineValueAt(self, node.data.binary.left) != null or
+        try @import("../host_names.zig").readsRequire(self, node.data.binary.left)))
     {
         return es2015_shorthand.ES2015Shorthand(Transformer).expandShorthand(self, node);
     }

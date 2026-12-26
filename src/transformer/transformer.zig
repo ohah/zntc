@@ -689,6 +689,7 @@ pub const Transformer = struct {
     pure_classes: @import("pure_classes.zig").Set = .empty,
     /// Nodes that a define must not replace, see `define.zig`. Collected at the first match.
     define_names: ?std.DynamicBitSet = null,
+    host_name_uses: ?@import("host_names.zig").Uses = null,
     /// Anonymous source class NodeIndex -> the name its NamedEvaluation would
     /// give it ("" without a naming context). Class lowering that binds the
     /// class to a generated name (`_a`, `_Class`) restores it (#5519).

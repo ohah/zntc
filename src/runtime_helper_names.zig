@@ -61,6 +61,7 @@ pub const NAMES = struct {
     pub const PUBLIC_FIELD_MIN = "$pb";
     pub const TO_PROPERTY_KEY_MIN = "$pk"; // __toPropertyKey (computed class key, #5553)
     pub const POW_MIN = "$pw"; // __pow (`a ** b` that may use BigInts)
+    pub const RUNTIME_REQUIRE_MIN = "$rq"; // __runtimeRequire
     pub const GENERATOR_MIN = "$gn"; // __generator
     pub const REST_MIN = "$rs"; // __rest (object rest destructure)
     pub const TAGGED_TEMPLATE_MIN = "$tt"; // __taggedTemplateLiteral
@@ -264,6 +265,7 @@ pub const PAIRS = [_]struct { base: []const u8, short: []const u8 }{
     .{ .base = "__publicField", .short = NAMES.PUBLIC_FIELD_MIN },
     .{ .base = "__toPropertyKey", .short = NAMES.TO_PROPERTY_KEY_MIN },
     .{ .base = "__pow", .short = NAMES.POW_MIN },
+    .{ .base = "__runtimeRequire", .short = NAMES.RUNTIME_REQUIRE_MIN },
     .{ .base = "__generator", .short = NAMES.GENERATOR_MIN },
     .{ .base = "__rest", .short = NAMES.REST_MIN },
     .{ .base = "__taggedTemplateLiteral", .short = NAMES.TAGGED_TEMPLATE_MIN },

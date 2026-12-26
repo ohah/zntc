@@ -14,6 +14,7 @@ const ModuleIndex = types.ModuleIndex;
 const ModuleType = types.ModuleType;
 const ImportRecord = types.ImportRecord;
 const Ast = @import("../../../parser/ast.zig").Ast;
+const HostNames = @import("../../../transformer/host_names.zig").HostNames;
 const Span = @import("../../../lexer/token.zig").Span;
 const Comment = @import("../../../lexer/scanner.zig").Comment;
 const semantic_symbol = @import("../../../semantic/symbol.zig");
@@ -1889,6 +1890,15 @@ pub const Module = struct {
     pub fn canUseDirectCjsDefaultImport(self: *const Module, importee: *const Module) bool {
         _ = self;
         return importee.wrap_kind == .cjs and importee.can_skip_cjs_default_interop;
+    }
+
+    /// What this file finds under `require`, `module` and `exports` in an output with `build`.
+    pub fn hostNames(self: *const Module, build: HostNames) HostNames {
+        return build.ofFile(.{
+            .is_node_esm = self.def_format.isNodeEsm(),
+            .is_commonjs = self.exports_kind == .commonjs,
+            .is_runtime = @import("../../../runtime_helper_modules.zig").isVirtualId(self.path),
+        });
     }
 
     /// `module.exports = ...` shape 한정 fast path (default import 의 `__toESM` skip).

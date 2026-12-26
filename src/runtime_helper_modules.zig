@@ -172,6 +172,12 @@ const MODULES = [_]HelperModule{
         .body = .{ .plain = rt.POW_RUNTIME, .min = rt.POW_RUNTIME_MIN },
     },
     .{
+        .short = "require",
+        .only_called_in_tree = true,
+        .helpers = &.{"__runtimeRequire"},
+        .body = .{ .plain = rt.RUNTIME_REQUIRE, .min = rt.RUNTIME_REQUIRE_MIN },
+    },
+    .{
         .short = "values",
         .only_called_in_tree = true,
         .helpers = &.{"__values"},

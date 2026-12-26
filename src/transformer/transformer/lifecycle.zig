@@ -327,6 +327,7 @@ pub fn deinitExceptAst(self: *Transformer) void {
     if (self.block_rename_map) |*m| m.deinit(self.allocator);
     self.parameter_inferred_names.deinit(self.allocator);
     if (self.define_names) |*names| names.deinit();
+    if (self.host_name_uses) |*uses| uses.deinit();
     self.pure_classes.deinit(self.allocator);
     self.finished_nodes.deinit(self.allocator);
     self.class_inferred_names.deinit(self.allocator);

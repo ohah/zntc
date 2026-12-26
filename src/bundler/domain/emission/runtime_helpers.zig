@@ -861,29 +861,28 @@ pub fn emitChunkRuntimeHelpers(
     try emitOptionPathHelpers(output, allocator, needs_to_binary, options, linker);
 }
 
-/// `kind=.require and is_external` import_record 가 어느 모듈에든 존재하는지 — node ESM
-/// 빌드의 `createRequire` shim 필요성 검사. early-exit on first match.
-fn anyExternalRequire(modules: []const *const Module) bool {
-    for (modules) |m| {
-        for (m.import_records) |rec| {
-            if (rec.kind == .require and rec.is_external) return true;
-        }
+/// 모듈의 출력에 `require` 라는 이름이 남는지 — node ESM 빌드의 `createRequire` shim 필요성 검사.
+/// 외부 모듈의 `require("fs")` 와, CommonJS 파일이 값으로 읽는 `require` 가 그렇다.
+fn keepsRequire(module: *const Module) bool {
+    for (module.import_records) |rec| {
+        if (rec.kind == .require and rec.is_external) return true;
     }
-    return false;
+    const ast = if (module.ast) |*ast| ast else return false;
+    const semantic = if (module.semantic) |*semantic| semantic else return false;
+    if (module.def_format.isNodeEsm() or !semantic.unresolved_references.contains("require")) return false;
+    return @import("../../../transformer/host_names.zig").readsRequireIn(ast, semantic.symbol_ids);
 }
 
 fn needsRequireShim(modules: []const *const Module, options: *const EmitOptions) bool {
     if (options.platform != .node or options.format != .esm) return false;
-    return anyExternalRequire(modules);
+    for (modules) |module| if (keepsRequire(module)) return true;
+    return false;
 }
 
 fn needsRequireShimForChunk(chunk: *const Chunk, graph: *const ModuleGraph, options: *const EmitOptions) bool {
     if (options.platform != .node or options.format != .esm) return false;
     for (chunk.modules.items) |mod_idx| {
-        const m = graph.getModule(mod_idx) orelse continue;
-        for (m.import_records) |rec| {
-            if (rec.kind == .require and rec.is_external) return true;
-        }
+        if (keepsRequire(graph.getModule(mod_idx) orelse continue)) return true;
     }
     return false;
 }

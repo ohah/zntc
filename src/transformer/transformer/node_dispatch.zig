@@ -80,6 +80,9 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             return try new_node;
         }
     }
+    if (self.options.host_names.require and self.plugins.worklet.body_depth == 0) {
+        if (try @import("../host_names.zig").replace(self, idx, node)) |new_node| return new_node;
+    }
 
     // --------------------------------------------------------
     // 4단계: 태그별 분기 (switch 기반 visitor)

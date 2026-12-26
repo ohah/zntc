@@ -186,6 +186,10 @@ pub fn shouldRun(
         defer written.deinit(self.allocator);
         if (written.loops.count() != 0) return true;
     };
+    if (module.semantic) |semantic| {
+        const host = module.hostNames(self.transform_options_base.host_names);
+        if (@import("../../../transformer/host_names.zig").isUsed(ast, host, &semantic.unresolved_references)) return true;
+    }
     // This native syntax now creates typed helper imports and module cleanup
     // guards even when no downlevel/minifier transform was otherwise needed.
     if (!self.transform_options_base.unsupported.using and nativeModuleUsingDemand(ast)) return true;
@@ -22379,6 +22383,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
 
     var opts = self.transform_options_base;
     if (opts.hotDefine(module.source)) |define| opts.define = define;
+    opts.host_names = module.hostNames(opts.host_names);
     opts.unsupported = moduleUnsupported(opts.unsupported, module);
     // PM files and split modules have their own actual namespace/init
     // protocol, including common modules and late-discovered dynamic targets.

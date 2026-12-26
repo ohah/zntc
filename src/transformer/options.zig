@@ -126,6 +126,9 @@ pub const TransformOptions = struct {
     /// `define` plus `import.meta.hot` as undefined. Empty in a dev build. Only files that contain
     /// it get this list, since some passes do not run with defines.
     define_with_hot: []const DefineEntry = &.{},
+    /// What a bundled file finds under `require`, `module` and `exports`, see `host_names.zig`. The
+    /// options of a build say what the output has, those of a file what the file gets.
+    host_names: @import("host_names.zig").HostNames = .{},
     /// React Fast Refresh 활성화. 컴포넌트에 $RefreshReg$ 주입.
     react_refresh: bool = false,
     /// `react_refresh` 위에 hook signature ($RefreshSig$) emit 까지 활성화.

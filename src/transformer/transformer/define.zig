@@ -141,7 +141,7 @@ pub fn defineValueAt(self: *Transformer, index: NodeIndex) Error!?[]const u8 {
 
 /// `globalThis.__DEV__ = 1`, `delete process.env.X` and the `__DEV__` of `other.__DEV__` have the
 /// text of a define and do not read it. Nothing can be written to its value.
-fn readsValue(self: *Transformer, index: NodeIndex) Error!bool {
+pub fn readsValue(self: *Transformer, index: NodeIndex) Error!bool {
     if (self.define_names == null) self.define_names = try collectDefineNames(self);
     const names = &self.define_names.?;
     return @backingInt(index) >= names.capacity() or !names.isSet(@backingInt(index));

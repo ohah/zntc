@@ -2981,6 +2981,7 @@ pub fn emitModuleWithHolderReservations(
     // override 만 추가. graph.runTransformerPrePass 와 동일 매핑 — drift 자동 방지.
     var transform_opts = options.transform_options_base;
     if (transform_opts.hotDefine(module.source)) |define| transform_opts.define = define;
+    transform_opts.host_names = module.hostNames(transform_opts.host_names);
     transform_opts.react_refresh = apply_refresh;
     transform_opts.plugins = merged_plugins;
     transform_opts.jsx_transform = jsx_active;

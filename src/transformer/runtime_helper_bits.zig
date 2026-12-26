@@ -73,7 +73,9 @@ pub const RuntimeHelpers = packed struct(u64) {
     native_parameter_named_property: bool = false,
     /// __pow: `a ** b` whose operands may be BigInts.
     pow: bool = false,
-    _padding: u31 = 0,
+    /// __runtimeRequire: `require` as a value, for an output that has none.
+    runtime_require: bool = false,
+    _padding: u30 = 0,
 
     /// 어떤 helper flag 라도 set 됐는지 - emitter 의 prepend 분기에서 빈 helper 시
     /// no-op 결정에 사용.

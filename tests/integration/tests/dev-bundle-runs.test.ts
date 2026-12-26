@@ -74,4 +74,17 @@ for (const [name, cli] of clis) {
     const { printed } = await run(cli, files, 3);
     expect(printed).toEqual(['main', 'later', 'loaded']);
   });
+
+  // 브라우저에는 `require` 가 없다.
+  test(`${name} dev: a UMD file finds the file that it extends`, async () => {
+    const files = {
+      'main.js': 'import list from "./list.cjs"; import "./more.cjs"; console.log(list.join());',
+      'list.cjs': 'module.exports = ["en"];',
+      'more.cjs': `(function (factory) {
+        typeof exports === 'object' && typeof require === 'function' ? factory(require('./list.cjs')) : factory([]);
+      })((list) => list.push('ko'));`,
+    };
+    const { printed } = await run(cli, files, 1);
+    expect(printed).toEqual(['en,ko']);
+  });
 }

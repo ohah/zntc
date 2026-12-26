@@ -1323,6 +1323,17 @@ pub const POW_RUNTIME =
     \\
 ;
 pub const POW_RUNTIME_MIN = "var " ++ NAMES.POW_MIN ++ "=function(m,a,b){a=-(-a);b=-(-b);if(typeof a!=\"bigint\"||typeof b!=\"bigint\")return m.pow(a,b);var z=b-b,o=-~z,t=o+o,r=o;if(b<z)return o/z;for(;b>z;b/=t){if(b%t)r*=a;if(b>o)a*=a}return r};";
+/// __runtimeRequire: what `require` is in a CommonJS file when no import takes its place. The output
+/// can run where there is a `require` (Electron, a classic script in Node) or where there is none.
+pub const RUNTIME_REQUIRE =
+    \\var __runtimeRequire = typeof require === "function" ? require : function(id) {
+    \\  var e = new Error("Cannot find module '" + id + "'");
+    \\  e.code = "MODULE_NOT_FOUND";
+    \\  throw e;
+    \\};
+    \\
+;
+pub const RUNTIME_REQUIRE_MIN = "var " ++ NAMES.RUNTIME_REQUIRE_MIN ++ "=typeof require==\"function\"?require:function(i){i=new Error(\"Cannot find module '\"+i+\"'\");i.code=\"MODULE_NOT_FOUND\";throw i};";
 pub const PUBLIC_FIELD_RUNTIME_MIN = "var " ++ NAMES.PUBLIC_FIELD_MIN ++ "=(function(n){var f=n.defineProperty,o=n.keys;return function i(u,e,l){if(arguments.length>2)f(u,e,{__proto__:null,value:l,enumerable:!0,configurable:!0,writable:!0});else for(var r=0,t=o(e);r<t.length;r++)i(u,t[r],e[t[r]]);return l}})({}.constructor);";
 
 /// __yieldStar: async generator 안의 `yield* X` 를 위임한다 (esbuild 호환).
