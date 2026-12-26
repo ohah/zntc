@@ -78,6 +78,23 @@ describe('prepareAppCssPipelineRoot', () => {
     cleanupPostcssTempRoot(result.tempRoot);
   });
 
+  test('the copy finds the packages of every folder', async () => {
+    touch('src/a.module.css', '.a { color: red; }');
+    touch('node_modules/top/index.js', 'top');
+    touch('src/kit/node_modules/dep/index.js', 'dep');
+    const root = join(dir, 'dist');
+    const mode = { mode: 'production' } as const;
+    const result = await prepareAppCssPipelineRoot(dir, root, mode, 'silent', 'build', deps());
+    const read = (path: string) => readFileSync(join(result!.tempRoot, path), 'utf8');
+    expect(read('node_modules/top/index.js')).toBe('top');
+    expect(read('src/kit/node_modules/dep/index.js')).toBe('dep');
+    // Links, so that a package that is installed later is there as well.
+    touch('src/kit/node_modules/late/index.js', 'late');
+    expect(read('src/kit/node_modules/late/index.js')).toBe('late');
+    cleanupPostcssTempRoot(result!.tempRoot);
+    expect(readFileSync(join(dir, 'src/kit/node_modules/dep/index.js'), 'utf8')).toBe('dep');
+  });
+
   test('F1+F2 cache 가 두 번째 호출에 재사용', async () => {
     touch('src/main.ts', `import "./a.module.css";`);
     touch('src/a.module.css', '.a { color: red; }');

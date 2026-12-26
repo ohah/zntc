@@ -6,7 +6,6 @@ import {
   rmdirSync,
   rmSync,
   statSync,
-  symlinkSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
@@ -28,6 +27,7 @@ import {
   createPrivateCopyRoot,
   describePrivateCopy,
   leavePrivateCopy,
+  link,
   linkFallbackPackages,
   linkSurroundings,
   type SourceCopy,
@@ -270,6 +270,8 @@ function copyAppRootForPostcss(
   const skip = new Set(postcssExcludedDirs(root, outdir, tempRoot));
   // The application may be opened through a link, which would be copied as such.
   const realRoot = realpathSync(root);
+  // Packages are read where they are, also those of a part of the application.
+  const packages: string[] = [];
   cpSync(realRoot, tempRoot, {
     recursive: true,
     dereference: false,
@@ -278,7 +280,10 @@ function copyAppRootForPostcss(
       if (abs === resolve(root)) return true;
       // (#4678) 탐색(`walkFiles`)과 **같은 이름 규칙**을 쓴다. 복사만 걸러내고 탐색이
       // 안 걸러내면 탐색만 잡은 파일을 복사본에서 열다 죽는다(#4674 가 그 사고였다).
-      if (isSkippedDirName(basename(abs))) return false;
+      if (isSkippedDirName(basename(abs))) {
+        if (basename(abs) === 'node_modules') packages.push(relative(realRoot, source));
+        return false;
+      }
       for (const ignored of skip) {
         if (abs === ignored || abs.startsWith(`${ignored}${sep}`)) return false;
       }
@@ -286,12 +291,8 @@ function copyAppRootForPostcss(
       return true;
     },
   });
-  const appNodeModules = join(root, 'node_modules');
-  if (existsSync(appNodeModules)) {
-    symlinkSync(appNodeModules, join(tempRoot, 'node_modules'), 'dir');
-  } else {
-    linkFallbackPackages(tempRoot, cliNodeModules);
-  }
+  for (const place of packages) link(join(realRoot, place), join(tempRoot, place), true);
+  if (!existsSync(join(root, 'node_modules'))) linkFallbackPackages(tempRoot, cliNodeModules);
   return tempRoot;
 }
 

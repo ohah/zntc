@@ -186,7 +186,7 @@ function listDirectory(dir: string): Dirent[] {
   }
 }
 
-function link(target: string, path: string, isDirectory: boolean): void {
+export function link(target: string, path: string, isDirectory: boolean): void {
   try {
     // Windows allows everybody to create junctions, but not other links.
     symlinkSync(target, path, isDirectory ? 'junction' : undefined);
