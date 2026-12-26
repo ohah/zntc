@@ -702,33 +702,18 @@ export default (() => {
 
 exports[`TSC: es6/decorators decoratorOnClassMethodParameter1.es6 1`] = `
 "var __name = (function(ObjectConstructor) {
-  var objectCreate = ObjectConstructor.create;
-  var objectDefineProperty = ObjectConstructor.defineProperty;
-  var objectGetOwnPropertyDescriptor = ObjectConstructor.getOwnPropertyDescriptor;
-  var objectGetPrototypeOf = ObjectConstructor.getPrototypeOf;
-  var objectGetOwnPropertySymbols = ObjectConstructor.getOwnPropertySymbols;
-  var regexpPrototype = objectGetPrototypeOf ? objectGetPrototypeOf(/./) : null;
-  var symbolKeys = regexpPrototype && objectGetOwnPropertySymbols
-    ? objectGetOwnPropertySymbols(regexpPrototype)
-    : [];
-  var symbolPrototype = symbolKeys.length && objectGetPrototypeOf
-    ? objectGetPrototypeOf(symbolKeys[0])
-    : null;
-  var descriptionDescriptor = symbolPrototype
-    ? objectGetOwnPropertyDescriptor(symbolPrototype, "description")
-    : null;
-  var descriptionGetter = descriptionDescriptor && descriptionDescriptor.get;
-  var getSymbolDescription = descriptionGetter && descriptionGetter.call.bind(descriptionGetter);
+  var define = ObjectConstructor.defineProperty, prototype = ObjectConstructor.getPrototypeOf;
+  var symbols = ObjectConstructor.getOwnPropertySymbols;
+  symbols = prototype && symbols ? symbols(prototype(/./)) : [];
+  var describe = symbols.length ? ObjectConstructor.getOwnPropertyDescriptor(prototype(symbols[0]), "description") : null;
+  describe = describe && describe.get;
+  describe = describe && describe.call.bind(describe);
   return function(target, value, prefix) {
-    var type = typeof value;
-    if (type === "symbol") {
-      var description = getSymbolDescription ? getSymbolDescription(value) : value.description;
-      value = description === void 0 ? "" : "[" + description + "]";
-    } else if (value !== null && (type === "object" || type === "function")) return target;
-    var descriptor = objectCreate(null);
-    descriptor.value = prefix ? prefix + " " + value : "" + value;
-    descriptor.configurable = true;
-    return objectDefineProperty(target, "name", descriptor);
+    if (typeof value === "symbol") {
+      value = describe ? describe(value) : value.description;
+      value = value === void 0 ? "" : "[" + value + "]";
+    } else if (value !== null && (typeof value === "object" || typeof value === "function")) return target;
+    return define(target, "name", { __proto__: null, value: prefix ? prefix + " " + value : "" + value, configurable: true });
   };
 })(({}).constructor);
 var __defProp2 = Object.defineProperty;

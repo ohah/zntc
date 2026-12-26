@@ -3007,10 +3007,13 @@ class DerivedInBlockWithProperties extends Object {
 class DerivedInConditionalWithProperties extends Object {
 	prop = 1;
 	constructor(paramProp=2) {
+		var _fields = () => {
+			this.paramProp = paramProp;
+		};
 		if (Math.random()) {
-			super(1),this.paramProp = paramProp,this;
+			super(1),_fields(),this;
 		} else {
-			super(0),this.paramProp = paramProp,this;
+			super(0),_fields(),this;
 		}
 	}
 }

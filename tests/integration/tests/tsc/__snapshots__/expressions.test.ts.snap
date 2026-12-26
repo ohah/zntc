@@ -10715,9 +10715,12 @@ function v() {
 class Derived extends Base {
 	//super call in class constructor of derived type
 	constructor(q) {
-		super(""),this.q = q,this;
-		//type of super call expression is void
-		var p = (super(""),this.q = q,this);
+		var _fields = () => {
+			this.q = q;
+			//type of super call expression is void
+		};
+		super(""),_fields(),this;
+		var p = (super(""),_fields(),this);
 		var p = v();
 	}
 }
