@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createFixture, runZntc } from './helpers';
 
@@ -66,4 +67,42 @@ describe('CommonJS imports run at their import position (#5666)', () => {
       });
     }
   }
+
+  // Every importer had a call of its own, one line for each component of a React app.
+  test('a module with many importers is called early only once', async () => {
+    const importers = Array.from({ length: 5 }, (_, i) => `f${i}`);
+    const created = await createFixture({
+      'package.json': '{"type":"module"}',
+      'main.mjs': `${importers.map((name) => `import { ${name} } from './${name}.mjs';`).join('\n')}
+console.log(${importers.map((name) => `${name}()`).join()});`,
+      'c.cjs': "console.log('c'); exports.v = 1;",
+      ...Object.fromEntries(
+        importers.map((name, i) => [
+          `${name}.mjs`,
+          `import './before${i}.mjs'; import { v } from './c.cjs'; console.log('${name}'); export const ${name} = () => v + ${i};`,
+        ]),
+      ),
+      ...Object.fromEntries(
+        importers.map((_, i) => [`before${i}.mjs`, `console.log('before ${i}');`]),
+      ),
+    });
+    cleanup = created.cleanup;
+    for (const args of [[], ['--splitting']]) {
+      const out = join(created.dir, `out${args.length}`);
+      const built = await runZntc([
+        '--bundle',
+        join(created.dir, 'main.mjs'),
+        '--format=esm',
+        ...(args.length ? [...args, '--outdir', out] : ['-o', join(out, 'main.js')]),
+      ]);
+      expect(built.exitCode, built.stderr).toBe(0);
+      const file = join(out, 'main.js');
+      const text = readFileSync(file, 'utf8');
+      expect(text.match(/^require_c\w*\(\);$/gm) ?? []).toHaveLength(0);
+      const [native, run] = [join(created.dir, 'main.mjs'), file].map((path) =>
+        spawnSync('node', [path], { encoding: 'utf8' }),
+      );
+      expect(run.stdout).toBe(native.stdout);
+    }
+  });
 });

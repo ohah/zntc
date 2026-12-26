@@ -3797,7 +3797,7 @@ fn emitChunksWithoutFacades(
                 const m = graph.getModule(mod_idx) orelse continue;
                 try parent.collectEarlyCjsInits(allocator, graph, linker, m, &in_chunk, &early_cjs_inits);
             }
-            parent.sortEarlyCjsInits(early_cjs_inits.items);
+            parent.sortEarlyCjsInits(&early_cjs_inits);
         }
 
         // Each module body is independent after this chunk's rename table is

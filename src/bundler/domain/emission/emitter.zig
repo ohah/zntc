@@ -1444,7 +1444,7 @@ pub fn emitWithTreeShaking(
             if (results[i].code == null) continue;
             try collectEarlyCjsInits(allocator, graph, linker, m, null, &early_cjs_inits);
         }
-        sortEarlyCjsInits(early_cjs_inits.items);
+        sortEarlyCjsInits(&early_cjs_inits);
     }
 
     for (sorted.items, 0..) |m, i| {
@@ -2691,7 +2691,7 @@ pub const EarlyCjsInit = struct {
     done: bool = false,
 
     fn lessThan(_: void, a: EarlyCjsInit, b: EarlyCjsInit) bool {
-        return a.slot < b.slot;
+        return if (a.slot != b.slot) a.slot < b.slot else a.importer_exec < b.importer_exec;
     }
 };
 
@@ -2724,8 +2724,17 @@ pub fn collectEarlyCjsInits(
     }
 }
 
-pub fn sortEarlyCjsInits(entries: []EarlyCjsInit) void {
-    std.mem.sort(EarlyCjsInit, entries, {}, EarlyCjsInit.lessThan);
+/// Orders the calls. A module runs once, so only its first importer counts: that one calls it
+/// again in its own region, and the exports are there for all others.
+pub fn sortEarlyCjsInits(entries: *std.ArrayList(EarlyCjsInit)) void {
+    std.mem.sort(EarlyCjsInit, entries.items, {}, EarlyCjsInit.lessThan);
+    var kept: usize = 0;
+    for (entries.items) |entry| {
+        if (kept > 0 and entries.items[kept - 1].target == entry.target) continue;
+        entries.items[kept] = entry;
+        kept += 1;
+    }
+    entries.shrinkRetainingCapacity(kept);
 }
 
 /// Emits the pending `require_x();` calls whose CommonJS module runs before
