@@ -1507,7 +1507,9 @@ pub fn makePropertyKeyValue(self: anytype, key: NodeIndex, span: Span) !NodeInde
     if (isPlainPrimitive(self, key)) return key;
     self.runtime_helpers.to_property_key = true;
     const callee = try makeRuntimeHelperRef(self, "__toPropertyKey");
-    return makeCallExpr(self, callee, &.{key}, span);
+    const call = try makeCallExpr(self, callee, &.{key}, span);
+    self.ast.extra_data.items[self.ast.getNode(call).data.extra + 3] = ast_mod.CallFlags.converts_key;
+    return call;
 }
 
 /// Whether the value is a string, number, bigint, boolean, null or undefined, whatever runs.

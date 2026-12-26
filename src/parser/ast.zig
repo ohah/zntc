@@ -2159,6 +2159,9 @@ pub const CallFlags = struct {
     /// (`(_a = {}, __publicField(_a, key, value), _a)`). 그 객체를 아무도 읽지 않으면 필요 없다.
     /// `is_pure` 와 달리 이 호출만 따로 지울 수는 없다.
     pub const defines_own: u32 = 0x10;
+    /// transformer 전용: 그 속성의 computed key 를 이름으로 바꾸는 호출. `{ [key]: value }` 가 그렇듯
+    /// key 가 순수하면 순수하다.
+    pub const converts_key: u32 = 0x20;
 };
 
 /// static_member_expression / computed_member_expression / private_field_expression의 flags (D082).

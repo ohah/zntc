@@ -1393,11 +1393,20 @@ pub fn nameByRuntimeKeyWithProducerId(
 fn runtimeNameCall(self: anytype, value: ast_mod.NodeIndex, key_ref: ast_mod.NodeIndex, prefix: ?[]const u8, span: @import("../lexer/token.zig").Span) std.mem.Allocator.Error!ast_mod.NodeIndex {
     self.runtime_helpers.keep_names = true;
     const callee = try es_helpers.makeRuntimeHelperRef(self, "__name");
-    if (prefix) |text| {
+    const call = if (prefix) |text| blk: {
         const literal = try es_helpers.buildQuotedKeyLiteral(self, try self.ast.addString(text));
-        return es_helpers.makeCallExpr(self, callee, &.{ value, key_ref, literal }, span);
-    }
-    return es_helpers.makeCallExpr(self, callee, &.{ value, key_ref }, span);
+        break :blk try es_helpers.makeCallExpr(self, callee, &.{ value, key_ref, literal }, span);
+    } else try es_helpers.makeCallExpr(self, callee, &.{ value, key_ref }, span);
+    markNamedValue(self, value, call);
+    return call;
+}
+
+/// Around a value, the call can go with it. As a statement it names a variable or the class
+/// that a static block belongs to.
+fn markNamedValue(self: anytype, value: ast_mod.NodeIndex, call: ast_mod.NodeIndex) void {
+    const tag = self.ast.getNode(value).tag;
+    if (tag == .identifier_reference or tag == .this_expression) return;
+    self.ast.extra_data.items[self.ast.getNode(call).data.extra + 3] |= ast_mod.CallFlags.is_pure;
 }
 
 pub const CapturedKey = struct { key: ast_mod.NodeIndex, temp: es_helpers.TempIdentityCapture };
@@ -1623,9 +1632,7 @@ pub fn nameValue(self: anytype, value: ast_mod.NodeIndex, name: @import("../lexe
     self.runtime_helpers.keep_names = true;
     const callee = try es_helpers.makeRuntimeHelperRef(self, "__name");
     const call = try es_helpers.makeCallExpr(self, callee, &.{ value, string }, span);
-    // Around a value, the call can go with it. As a statement it names a variable or the class
-    // that a static block belongs to.
-    if (out.tag != .identifier_reference and out.tag != .this_expression) self.ast.extra_data.items[self.ast.getNode(call).data.extra + 3] |= ast_mod.CallFlags.is_pure;
+    markNamedValue(self, value, call);
     return call;
 }
 

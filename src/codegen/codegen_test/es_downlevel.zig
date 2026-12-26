@@ -3915,7 +3915,7 @@ test "useDefineForClassFields=false: instance to constructor" {
 test "useDefineForClassFields=false: static field outside class" {
     var r = try e2eFull(std.testing.allocator, "class Foo{static z=2;}", .{ .use_define_for_class_fields = false }, .{ .minify_whitespace = true }, ".ts");
     defer r.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "Foo.z=(function(){\"use strict\";return 2;})()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "Foo.z=2;") != null);
     // static z=2 는 class body에 없어야 함
     try std.testing.expect(std.mem.indexOf(u8, r.output, "static") == null);
 }
@@ -3923,11 +3923,11 @@ test "useDefineForClassFields=false: static field outside class" {
 test "useDefineForClassFields=false: multiple static assignments ordered" {
     var r = try e2eFull(std.testing.allocator, "class Foo{static a=1;static b=2;}", .{ .use_define_for_class_fields = false }, .{ .minify_whitespace = true }, ".ts");
     defer r.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "Foo.a=(function(){\"use strict\";return 1;})()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "Foo.b=(function(){\"use strict\";return 2;})()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "Foo.a=1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "Foo.b=2;") != null);
     // a가 b보다 먼저
-    const a_pos = std.mem.indexOf(u8, r.output, "Foo.a=(function(){\"use strict\";return 1;})()").?;
-    const b_pos = std.mem.indexOf(u8, r.output, "Foo.b=(function(){\"use strict\";return 2;})()").?;
+    const a_pos = std.mem.indexOf(u8, r.output, "Foo.a=1;").?;
+    const b_pos = std.mem.indexOf(u8, r.output, "Foo.b=2;").?;
     try std.testing.expect(a_pos < b_pos);
 }
 

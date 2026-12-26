@@ -216,6 +216,16 @@ fn moveSourceReferencesIntoFactory(self: anytype, root: NodeIndex, source: Scope
     }
 }
 
+/// Text, a number and the like, which need no function around them.
+fn sameInSloppyCode(self: anytype, value: NodeIndex) bool {
+    const node = self.ast.getNode(value);
+    return switch (node.tag) {
+        .string_literal, .numeric_literal, .bigint_literal, .boolean_literal, .null_literal => true,
+        .array_expression, .object_expression => node.data.list.len == 0,
+        else => false,
+    };
+}
+
 /// Field initializers cannot suspend in their own evaluation context. A strict
 /// zero-parameter factory preserves both evaluation errors and strictness of
 /// functions created by the initializer (including non-simple parameter lists).
@@ -235,6 +245,7 @@ pub fn visitInitializer(self: anytype, source: NodeIndex, class_scope: ScopeId, 
         self.initializer_temps = initializerTemps(self, output_scope, null);
         return self.visitNode(source);
     }
+    if (sameInSloppyCode(self, source)) return self.visitNode(source);
     const span = self.ast.getNode(source).span;
     const factory_scope = if (self.semantic_edit_enabled) try self.reserveGeneratedFunctionScope(output_scope) else output_scope;
     const body = try self.ast.addNode(.{ .tag = .block_statement, .span = span, .data = .{ .list = try self.ast.addNodeList(&.{}) } });

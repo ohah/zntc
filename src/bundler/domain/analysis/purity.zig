@@ -853,10 +853,27 @@ fn isLocalBindingUpdate(ast: *const Ast, init_idx: NodeIndex, unresolved_globals
             if ((operator != 0 and operator != @backingInt(Token.Kind.eq)) or assignmentHasSideEffects(ast, item, globals)) return false;
         } else if (item.tag == .call_expression and ast.hasExtra(item.data.extra, 3) and ast.readExtra(item.data.extra, 3) & CallFlags.defines_own != 0) {
             // The object is made right here, and only its reader needs the property.
-            if (!allArgsPure(ast, ast.readExtra(item.data.extra, 1), ast.readExtra(item.data.extra, 2), globals, 0)) return false;
+            const start = ast.readExtra(item.data.extra, 1);
+            const len = ast.readExtra(item.data.extra, 2);
+            if (len != 3 or !isExprPureDepth(ast, propertyKey(ast, ast.readExtraNode(start, 1), globals), globals, 0) or
+                !allArgsPure(ast, start + 2, len - 2, globals, 0)) return false;
         } else if (!isExprPureDepth(ast, idx, globals, 0)) return false;
     }
     return true;
+}
+
+/// The key in `__toPropertyKey(key)`, or in `_b = __toPropertyKey(key)`, whose `_b` names the value.
+fn propertyKey(ast: *const Ast, argument: NodeIndex, globals: *const GlobalRefSet) NodeIndex {
+    var call = argument;
+    if (!call.isNone() and ast.getNode(call).tag == .assignment_expression) {
+        const target = ast.getNode(ast.getNode(call).data.binary.left);
+        if ((target.tag != .identifier_reference and target.tag != .assignment_target_identifier) or globals.contains(ast.getText(target.span))) return argument;
+        call = ast.getNode(call).data.binary.right;
+    }
+    if (call.isNone() or ast.getNode(call).tag != .call_expression) return argument;
+    const extra = ast.getNode(call).data.extra;
+    if (!ast.hasExtra(extra, 3) or ast.readExtra(extra, 3) & CallFlags.converts_key == 0) return argument;
+    return ast.readExtraNode(ast.readExtra(extra, 1), 0);
 }
 
 /// top-level statement가 side effects를 가지는지 판정.

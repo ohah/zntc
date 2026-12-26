@@ -30,10 +30,6 @@ pub const Applied = struct {
     key: NodeIndex,
     value: NodeIndex,
     scope: ScopeId,
-    initializer_function: NodeIndex = .none,
-    initializer_params: NodeIndex = .none,
-    initializer_body: NodeIndex = .none,
-    initializer_scope: ScopeId = .none,
 };
 
 fn scalar(tag: ast_mod.Node.Tag) bool {
@@ -103,44 +99,11 @@ pub fn sourcePlan(a: std.mem.Allocator, ast: *const ast_mod.Ast, sem: *const mod
 
 pub fn record(self: anytype, field: NodeIndex, statement: NodeIndex, object: NodeIndex, key: NodeIndex, value: NodeIndex, scope: ScopeId) !void {
     if (self.legacy_assignment_field_source == null or field.isNone()) return;
-    var applied: Applied = .{ .field = field, .statement = statement, .object = object, .key = key, .value = value, .scope = scope };
-    if (self.ast.getNode(value).tag == .call_expression) {
-        const callee = self.ast.readExtraNode(self.ast.getNode(value).data.extra, 0);
-        if (!callee.isNone() and self.ast.getNode(callee).tag == .function_expression) {
-            applied.initializer_function = callee;
-            applied.initializer_params = self.ast.readExtraNode(self.ast.getNode(callee).data.extra, ast_mod.FunctionExtra.params);
-            applied.initializer_body = self.ast.readExtraNode(self.ast.getNode(callee).data.extra, ast_mod.FunctionExtra.body);
-            applied.initializer_scope = self.outputOwnedScope(callee) orelse .none;
-        }
-    }
-    try self.legacy_assignment_field_applications.append(self.allocator, applied);
+    try self.legacy_assignment_field_applications.append(self.allocator, .{ .field = field, .statement = statement, .object = object, .key = key, .value = value, .scope = scope });
 }
 
 /// Prove the producer's concrete output before publishing positions. No SID,
 /// Scope, declaration or reference flags are repaired here.
-fn staticScalar(ast: *const ast_mod.Ast, sem: *const module_mod.ModuleSemanticData, output: Applied, outer: ScopeId) ?NodeIndex {
-    const node = ast.getNode(output.value);
-    if (node.tag != .call_expression or ast.readExtra(node.data.extra, 2) != 0 or ast.readExtra(node.data.extra, 3) != 0) return null;
-    const callee = ast.readExtraNode(node.data.extra, 0);
-    if (callee != output.initializer_function or callee.isNone() or ast.getNode(callee).tag != .function_expression) return null;
-    const function = ast.getNode(callee);
-    if (!ast.readExtraNode(function.data.extra, ast_mod.FunctionExtra.name).isNone() or ast.readExtra(function.data.extra, ast_mod.FunctionExtra.flags) != 0) return null;
-    const owner = sem.scope_owner_map.get(@backingInt(callee)) orelse return null;
-    if (output.initializer_scope.isNone() or owner != @backingInt(output.initializer_scope) or owner >= sem.scopes.len or sem.scopes[owner].kind != .function or sem.scopes[owner].parent != outer or !sem.scopes[owner].is_strict) return null;
-    const params = ast.readExtraNode(function.data.extra, ast_mod.FunctionExtra.params);
-    const body = ast.readExtraNode(function.data.extra, ast_mod.FunctionExtra.body);
-    if (params != output.initializer_params or body != output.initializer_body or params.isNone() or body.isNone() or ast.getNode(params).tag != .formal_parameters or ast.getNode(params).data.list.len != 0 or ast.getNode(body).tag != .block_statement) return null;
-    const statements = ast.getNode(body).data.list;
-    if (statements.len != 2) return null;
-    const directive: NodeIndex = @fromBackingInt(ast.extra_data.items[statements.start]);
-    const result: NodeIndex = @fromBackingInt(ast.extra_data.items[statements.start + 1]);
-    const directive_node = ast.getNode(directive);
-    if (directive_node.tag != .directive or ast.getNode(result).tag != .return_statement) return null;
-    const text = ast.getText(directive_node.span);
-    if (!std.mem.eql(u8, text, "\"use strict\"") and !std.mem.eql(u8, text, "'use strict'")) return null;
-    return ast.getNode(result).data.unary.operand;
-}
-
 pub fn complete(self: anytype, sem: *module_mod.ModuleSemanticData, root: NodeIndex) !bool {
     const source = self.legacy_assignment_field_source orelse return false;
     if (source.owner == .unassigned or source.owner != sem.owner_token or source.ast != self.semantic_source_ast or
@@ -198,8 +161,7 @@ pub fn complete(self: anytype, sem: *module_mod.ModuleSemanticData, root: NodeIn
         if (assignment.tag != .assignment_expression or assignment.data.binary.right != output.value) return false;
         const member = ast.getNode(assignment.data.binary.left);
         if (member.tag != .static_member_expression or ast.readExtraNode(member.data.extra, 0) != output.object or ast.readExtraNode(member.data.extra, 1) != output.key) return false;
-        const value = if (field.is_static) staticScalar(ast, sem, output, field.outer_scope) orelse return false else output.value;
-        if (value != field.value or !scalar(ast.getNode(value).tag) or
+        if (output.value != field.value or !scalar(ast.getNode(output.value).tag) or
             !std.mem.eql(u8, ast.identifierNameText(ast.getNode(output.key)), ast.identifierNameText(ast.getNode(field.key)))) return false;
         var class_owner: ?NodeIndex = null;
         for (nodes) |raw| {
@@ -380,7 +342,7 @@ test "legacy scalar assignment fields reject hostile completed owner tuples atom
     }
     try std.testing.expect(static_row != null);
     const ids_before = try a.dupe(?u32, f.semantic.symbol_ids);
-    for (0..22) |mutation| {
+    for (0..18) |mutation| {
         switch (mutation) {
             0 => f.transformer.legacy_assignment_field_source.?.ast = &foreign,
             1 => f.transformer.legacy_assignment_field_source.?.owner = foreign_semantic.owner_token,
@@ -394,16 +356,12 @@ test "legacy scalar assignment fields reject hostile completed owner tuples atom
             9 => @constCast(source.fields)[0].node = application.value,
             10 => @constCast(source.fields)[0].class_scope = @fromBackingInt(0),
             11 => @constCast(f.semantic.scopes)[field_before.class_scope.toIndex()].kind = .block,
-            12 => f.transformer.legacy_assignment_field_applications.items[1].initializer_function = application.object,
-            13 => f.transformer.legacy_assignment_field_applications.items[1].initializer_params = application.key,
-            14 => f.transformer.legacy_assignment_field_applications.items[1].initializer_body = application.statement,
-            15 => f.transformer.legacy_assignment_field_applications.items[1].initializer_scope = application.scope,
-            16 => @constCast(f.semantic.scopes)[static_application.initializer_scope.toIndex()].parent = field_before.class_scope,
-            17 => @constCast(f.semantic.references)[static_row.?].flags.write = true,
-            18 => @constCast(f.semantic.references)[static_row.?].scope_id = application.scope,
-            19 => @constCast(f.semantic.references)[static_row.?].symbol_id = @fromBackingInt(0),
-            20 => @constCast(f.semantic.symbol_ids)[@backingInt(static_application.object)] = 0,
-            21 => @constCast(source.fields)[1].is_static = false,
+            12 => f.transformer.legacy_assignment_field_applications.items[1].value = application.value,
+            13 => @constCast(f.semantic.references)[static_row.?].flags.write = true,
+            14 => @constCast(f.semantic.references)[static_row.?].scope_id = application.scope,
+            15 => @constCast(f.semantic.references)[static_row.?].symbol_id = @fromBackingInt(0),
+            16 => @constCast(f.semantic.symbol_ids)[@backingInt(static_application.object)] = 0,
+            17 => @constCast(source.fields)[1].is_static = false,
             else => unreachable,
         }
         const call_references = try a.dupe(@import("../semantic/symbol.zig").Reference, f.semantic.references);

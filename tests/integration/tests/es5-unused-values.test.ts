@@ -12,6 +12,7 @@ export const template = \`unused-template \${word} and \${other}\`;
 export const constantKeys = { [1]: 'unused-number', [-1]: 'unused-negative', [\`a\`]: 'unused-text' };
 export const symbolKeys = { [Symbol.iterator]() { return 'unused-symbol'; }, a: 1 };
 export const variableKeys = { a: 1, [word]: 'unused-variable', b: 2 };
+export const memberKeys = { [other[1]]: other, [other.length]() { return 'unused-member'; } };
 export const arrow = () => 'unused-arrow';
 export const Class = class { method() { return 'unused-class'; } };
 `;
@@ -85,11 +86,11 @@ describe('unused values in old syntax', () => {
 
     test(`are complete when they are read with ${flags.join(' ')}`, async () => {
       const main = `import * as all from './library.mjs';
-console.log(all.template, JSON.stringify([all.constantKeys, all.variableKeys]));
+console.log(all.template, JSON.stringify([all.constantKeys, all.variableKeys, all.memberKeys, all.memberKeys[2]()]));
 console.log(all.symbolKeys[Symbol.iterator](), all.symbolKeys.a, all.arrow(), new all.Class().method());`;
       const { stdout } = await build(LIBRARY, main, flags);
       expect(stdout).toBe(
-        'unused-template word and word,more [{"1":"unused-number","-1":"unused-negative","a":"unused-text"},{"a":1,"word":"unused-variable","b":2}]\n' +
+        'unused-template word and word,more [{"1":"unused-number","-1":"unused-negative","a":"unused-text"},{"a":1,"word":"unused-variable","b":2},{"more":["word","more"]},"unused-member"]\n' +
           'unused-symbol 1 unused-arrow unused-class',
       );
     });
