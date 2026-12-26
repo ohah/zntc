@@ -304,9 +304,7 @@ pub fn SuperProps(comptime Transformer: type) type {
                 break :member try es_helpers.makeStaticMember(self, super_base, new_method_prop, span);
             };
 
-            // Parent.prototype.method.call
-            const call_prop = try es_helpers.makePropertyName(self, "call");
-            const call_callee = try es_helpers.makeStaticMember(self, method_member, call_prop, span);
+            const call_callee = try makeCallMember(self, node, method_member, span);
 
             // args: [this, ...original_args]
             const this_node = try buildSuperReceiver(self, span);
@@ -335,6 +333,14 @@ pub fn SuperProps(comptime Transformer: type) type {
                 .span = span,
                 .data = .{ .extra = new_extra },
             });
+        }
+
+        /// `method.call`, and `method?.call` for `super.method?.()` where the target has `?.`.
+        fn makeCallMember(self: *Transformer, call: Node, method: NodeIndex, span: Span) Transformer.Error!NodeIndex {
+            const member = try es_helpers.makeStaticMember(self, method, try es_helpers.makePropertyName(self, "call"), span);
+            if (self.readU32(call.data.extra, 3) & ast_mod.CallFlags.optional_chain != 0)
+                self.ast.extra_data.items[self.ast.getNode(member).data.extra + 2] |= ast_mod.MemberFlags.optional_chain;
+            return member;
         }
 
         /// static_member_expression의 object가 super_expression인지 확인.
@@ -843,8 +849,7 @@ pub fn SuperProps(comptime Transformer: type) type {
                 break :member try es_helpers.makeComputedMember(self, super_base, new_method_prop, span);
             };
 
-            const call_prop = try es_helpers.makePropertyName(self, "call");
-            const call_callee = try es_helpers.makeStaticMember(self, method_member, call_prop, span);
+            const call_callee = try makeCallMember(self, node, method_member, span);
 
             const this_node = try buildSuperReceiver(self, span);
 
