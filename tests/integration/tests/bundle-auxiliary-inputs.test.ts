@@ -42,18 +42,18 @@ describe('bundle inputs outside the parent module registry', () => {
   }
 
   for (const worker of [false, true]) {
-    test(`auxiliary input protection covers a rejected main candidate and manifest (worker=${worker})`, async () => {
+    test(`auxiliary input protection covers the manifest of a package (worker=${worker})`, async () => {
       const code = 'import { value } from "probe";console.log(value);';
-      const main = 'node_modules/probe/main.cjs';
       const pkg = 'node_modules/probe/package.json';
       const inputs = {
         [pkg]: '{"main":"./main.cjs","module":"./esm.js"}',
-        [main]: 'module.exports={value:4};',
       };
       fixture = await createFixture({
         'entry.js': worker ? 'new Worker(new URL("./worker.js", import.meta.url));' : code,
         'worker.js': code,
         'node_modules/probe/esm.js': 'export const value="ESM_SOURCE";',
+        // Never read, because the package has a "module" file.
+        'node_modules/probe/main.cjs': 'module.exports={value:4};',
         ...inputs,
       });
       for (const [file, data] of Object.entries(inputs)) {
