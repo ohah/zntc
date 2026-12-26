@@ -730,6 +730,9 @@ pub const Module = struct {
     /// `import_bindings.import_record_index` / `scan_result.records` 같은 index-based
     /// 참조가 영향 받지 않음. parse_arena 소유.
     context_expansion_deps: []ImportRecord = &.{},
+    /// `import.meta.glob` 을 펼치며 목록을 읽은 폴더 (parse_arena 소유). 비어 있지 않으면 소스가
+    /// 그대로여도 결과가 달라질 수 있어 다음 빌드에 재사용하지 않는다.
+    glob_dirs: []const []const u8 = &.{},
     /// 증분 cache-hit 모듈에서 resolver 재실행 없이 graph edge를 replay하기 위한
     /// path 기반 resolve 결과.
     ///
@@ -1283,7 +1286,7 @@ pub const Module = struct {
         return switch (kind) {
             .side_effect => .init_only,
             .require => .init_and_namespace,
-            .static_import, .dynamic_import, .re_export, .worker, .glob, .require_context, .css_url, .css_import, .asset_url => .none,
+            .static_import, .dynamic_import, .re_export, .worker, .require_context, .css_url, .css_import, .asset_url => .none,
         };
     }
 

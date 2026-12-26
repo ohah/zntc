@@ -225,7 +225,7 @@ pub const CodegenOptions = struct {
     /// `__zntc_modules[id]`(dev HMR 전용) 대신 사용(issue #4039 + production require.context).
     /// 비어있으면(dev 단일번들) codegen 이 `__zntc_modules` fallback. element null = resolve 실패.
     require_context_init_refs: []const []const ?[]const u8 = &.{},
-    /// import.meta.glob 레코드. codegen이 glob 호출을 객체 리터럴로 직접 출력.
+    /// 모듈의 import 레코드. codegen 이 require.context 호출을 여기서 찾아 직접 출력.
     import_records: []const types.ImportRecord = &.{},
     /// Metro x_facebook_sources function map emit 활성화.
     /// --platform=react-native 시 자동 활성화 (PR#3).

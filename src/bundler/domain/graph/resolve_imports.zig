@@ -10,8 +10,6 @@ const plugin_mod = @import("../../ports/plugin.zig");
 const resolve_cache_mod = @import("../dependency/resolve_cache.zig");
 const graph_mod = @import("graph.zig");
 const ModuleGraph = graph_mod.ModuleGraph;
-const graph_glob = @import("glob.zig");
-const expandGlobRecords = graph_glob.expandGlobRecords;
 const graph_require_context = @import("require_context.zig");
 const expandRequireContextRecords = graph_require_context.expandRecords;
 const graph_import_usage = @import("import_usage.zig");
@@ -762,14 +760,11 @@ pub fn resolveModuleImports(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) !v
     // Plugin: resolveId 훅용 runner를 루프 밖에서 한 번만 생성
     const plugin_runner: ?plugin_mod.PluginRunner = self.pluginRunnerWithBuiltins();
 
-    // import.meta.glob: glob 레코드를 파일 시스템에서 확장
-    expandGlobRecords(self.filesystem, self.allocator, io, mod_ptr.import_records, source_dir);
     // require.context: plugin 으로 matches 주입 + context_expansion_deps 로 수집 (#1579 Phase 4).
     expandRequireContextRecords(self, io, mod_idx);
 
     const records = mod_ptr.import_records;
     for (records, 0..) |record, rec_i| {
-        if (record.kind == .glob) continue;
         if (record.kind == .require_context) continue;
         if (record.kind == .dynamic_import) {
             if (record.dynamic_invalid_reason) |reason| {

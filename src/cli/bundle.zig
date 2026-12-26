@@ -194,6 +194,10 @@ pub const Watch = struct {
                 const path = entry.key_ptr.*;
                 const mtime = watch_cli.bundleInputMtime(self.io, path);
                 if (mtime == entry.value_ptr.*) continue;
+                if (self.session.sameFolder(self.io, path)) {
+                    entry.value_ptr.* = mtime;
+                    continue;
+                }
                 if (self.session.followsFolder(path)) {
                     entry.value_ptr.* = mtime;
                     const known = self.changed.items.len;

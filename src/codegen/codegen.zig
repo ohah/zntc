@@ -114,9 +114,8 @@ pub const Codegen = struct {
     /// 다음 braced block 이 함수 본문이다. 본문 최상위 함수 선언은 var 처럼 함수 스코프에
     /// 묶이므로 블록 함수 낮추기(#5454) 대상이 아니다. emitBracedList 진입 시 소비한다.
     next_block_is_function_body: bool = false,
-    /// hot-path fast-exit 플래그. tryEmitGlobObject/tryEmitRequireContextObject 가
-    /// 모든 call expression 에 대해 호출되므로, 해당 종류의 record 가 없으면 O(1) 로 빠짐.
-    has_glob_records: bool = false,
+    /// hot-path fast-exit 플래그. tryEmitRequireContextObject 가 모든 call expression 에
+    /// 대해 호출되므로, 해당 종류의 record 가 없으면 O(1) 로 빠짐.
     has_require_context_records: bool = false,
     /// 다음에 emit 할 member expression 이 assignment/update 의 *타겟*(lvalue)인지.
     /// emitAssignment/emitUpdate 가 operand emit 직전 set, emitStaticMember 가 진입
@@ -218,16 +217,9 @@ pub const Codegen = struct {
         }
         const fm = if (options.sourcemap_function_map) FunctionMapBuilder.init(allocator) else null;
 
-        var has_glob = false;
-        var has_ctx = false;
-        for (options.import_records) |rec| {
-            switch (rec.kind) {
-                .glob => has_glob = true,
-                .require_context => has_ctx = true,
-                else => {},
-            }
-            if (has_glob and has_ctx) break;
-        }
+        const has_ctx = for (options.import_records) |rec| {
+            if (rec.kind == .require_context) break true;
+        } else false;
 
         return .{
             .ast = ast,
@@ -239,7 +231,6 @@ pub const Codegen = struct {
             .fn_map_builder = fm,
             .gen_line = 0,
             .gen_col = 0,
-            .has_glob_records = has_glob,
             .has_require_context_records = has_ctx,
             // JSX 필드 제거: Transformer가 JSX lowering 담당
         };

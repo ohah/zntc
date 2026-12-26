@@ -242,7 +242,7 @@ To write native-style plugins, use `setup(build) { build.onLoad(...) }`.
 | `import.meta.env.MODE`               | App mode auto-loads `.env*`; CLI bundles can use `--define:import.meta.env.MODE=\"production\"`          |
 | `import.meta.env.DEV`                | App mode injects dev/build mode automatically; CLI bundles can use `--define:import.meta.env.DEV=true`   |
 | `.env` / `.env.production` auto-load | Supported in app mode (`--env-dir`, `--env-prefix`)                                                      |
-| `import.meta.glob`                   | Supported (Vite-compatible `eager` / `import` options)                                                   |
+| `import.meta.glob`                   | Supported (Vite-compatible `eager` / `import` / `query` options)                                         |
 | `import.meta.hot`                    | Supported (`--serve --bundle`)                                                                           |
 | `import.meta.url`                    | Supported (ESM standard)                                                                                 |
 | `?raw` import suffix                 | Supported (file contents as a string)                                                                    |

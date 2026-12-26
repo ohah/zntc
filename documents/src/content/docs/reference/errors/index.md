@@ -40,6 +40,7 @@ ZNTC는 모든 에러에 고유 코드를 부여합니다. 에러 코드를 클�
 | [`ZNTC0203`](/zntc/reference/errors/zntc0203) | Invalid require.context() call |
 | [`ZNTC0204`](/zntc/reference/errors/zntc0204) | require.context() requires a configured handler |
 | [`ZNTC0205`](/zntc/reference/errors/zntc0205) | Bundler plugin error |
+| [`ZNTC0206`](/zntc/reference/errors/zntc0206) | Invalid import.meta.glob() call |
 
 ## 파서: import/export
 

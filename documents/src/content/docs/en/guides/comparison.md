@@ -64,7 +64,7 @@ ZNTC focuses on providing a **TypeScript/Flow transpiler, library/app bundler, a
 | Less/Stylus | Unsupported | precompile or use plugin-level handling |
 | CSS-only HMR | Supported | includes PostCSS dependency watch |
 | Error overlay | Supported | build/runtime overlay with sourcemap remapping |
-| `import.meta.glob` | Supported | Vite-compatible (`eager` / `import` options) |
+| `import.meta.glob` | Supported | Vite-compatible (`eager` / `import` / `query` options) |
 | SSR build | Unsupported | outside the current app-builder boundary |
 | Dev proxy | Supported | `--proxy /api=http://...` |
 

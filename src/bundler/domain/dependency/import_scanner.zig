@@ -321,8 +321,6 @@ pub fn extractImportsAmong(
                         if (tryExtractRequireContextWithDefines(ast, node, defines)) |record| {
                             has_cjs_require = true;
                             try records.append(allocator, record);
-                        } else if (tryExtractGlob(ast, node)) |record| {
-                            try records.append(allocator, record);
                         } else if (classifyObjectDefinePropertyExports(ast, node)) |kind| {
                             switch (kind) {
                                 .module_exports => has_module_exports = true,
@@ -1318,109 +1316,17 @@ pub fn stripQuotes(text: []const u8) ?[]const u8 {
     return null;
 }
 
-/// import.meta.glob("pattern") 호출을 감지하여 glob ImportRecord를 생성한다.
-/// call_expression: extra [callee, args_start, args_len, flags]
-///   callee: static_member_expression (import.meta.glob)
-///     object: meta_property (import.meta, data.none == 0)
-///     property: "glob"
-///   args[0]: string_literal (패턴)
-///   args[1]: object_expression (옵션, optional)
-fn tryExtractGlob(ast: *const Ast, node: Node) ?ImportRecord {
-    if (node.tag != .call_expression) return null;
-    const extras = ast.extra_data.items;
-    const e = node.data.extra;
-    if (e + 2 >= extras.len) return null;
-
-    const callee_idx: NodeIndex = @fromBackingInt(@intCast(extras[e]));
-    const args_start = extras[e + 1];
-    const args_len = extras[e + 2];
-    if (args_len == 0) return null;
-    if (callee_idx.isNone() or @backingInt(callee_idx) >= ast.nodes.items.len) return null;
-
-    // callee가 static_member_expression(import.meta.glob)인지 확인
+/// `import.meta.glob(...)` 호출인지.
+pub fn isImportMetaGlob(ast: *const Ast, node: Node) bool {
+    if (node.tag != .call_expression or !ast.hasExtra(node.data.extra, 3)) return false;
+    const callee_idx = ast.readExtraNode(node.data.extra, 0);
+    if (callee_idx.isNone()) return false;
     const callee = ast.getNode(callee_idx);
-    if (callee.tag != .static_member_expression) return null;
-    if (callee.data.extra + 2 >= extras.len) return null;
-
-    const obj_idx: NodeIndex = @fromBackingInt(@intCast(extras[callee.data.extra]));
-    const prop_idx: NodeIndex = @fromBackingInt(@intCast(extras[callee.data.extra + 1]));
-    if (obj_idx.isNone() or prop_idx.isNone()) return null;
-    if (@backingInt(obj_idx) >= ast.nodes.items.len or @backingInt(prop_idx) >= ast.nodes.items.len) return null;
-
-    // object: meta_property (import.meta)
-    const obj = ast.getNode(obj_idx);
-    if (obj.tag != .meta_property) return null;
-    if (obj.data.none != 0) return null; // 0 = import.meta, 1 = new.target
-
-    // property: "glob"
-    const prop = ast.getNode(prop_idx);
-    const prop_name = ast.getText(prop.span);
-    if (!std.mem.eql(u8, prop_name, "glob")) return null;
-
-    // args[0]: string_literal (패턴)
-    if (args_start >= extras.len) return null;
-    const arg0_idx: NodeIndex = @fromBackingInt(@intCast(extras[args_start]));
-    if (arg0_idx.isNone() or @backingInt(arg0_idx) >= ast.nodes.items.len) return null;
-    const arg0 = ast.getNode(arg0_idx);
-    if (arg0.tag != .string_literal) return null;
-
-    const pattern = stripQuotes(ast.getText(arg0.span)) orelse return null;
-
-    const opts = parseGlobOptions(ast.nodes.items, ast.extra_data.items, ast.source, extras, args_start, args_len);
-
-    return ImportRecord{
-        .specifier = pattern,
-        .kind = .glob,
-        .span = node.span,
-        .glob_eager = opts.eager,
-        .glob_import_name = opts.import_name,
-    };
-}
-
-/// import.meta.glob의 두 번째 인수 (object_expression)에서 eager/import 옵션을 추출한다.
-/// scanGlobCall (expression.zig)과 tryExtractGlob 양쪽에서 공유.
-pub const GlobOptions = struct { eager: bool = false, import_name: ?[]const u8 = null };
-
-pub fn parseGlobOptions(
-    nodes: []const @import("../../../parser/ast.zig").Node,
-    extra_data: []const u32,
-    source: []const u8,
-    extras: []const u32,
-    args_start: u32,
-    args_len: u32,
-) GlobOptions {
-    var result = GlobOptions{};
-    if (args_len <= 1 or args_start + 1 >= extras.len) return result;
-
-    const arg1_raw = extras[args_start + 1];
-    if (arg1_raw >= nodes.len) return result;
-    const arg1 = nodes[arg1_raw];
-    if (arg1.tag != .object_expression) return result;
-
-    const props = arg1.data.list;
-    if (props.start + props.len > extra_data.len) return result;
-    const prop_indices = extra_data[props.start .. props.start + props.len];
-
-    for (prop_indices) |prop_raw| {
-        if (prop_raw >= nodes.len) continue;
-        const prop_node = nodes[prop_raw];
-        if (prop_node.tag != .object_property) continue;
-        const key_idx = prop_node.data.binary.left;
-        const val_idx = prop_node.data.binary.right;
-        if (key_idx.isNone() or val_idx.isNone()) continue;
-        if (@backingInt(key_idx) >= nodes.len or @backingInt(val_idx) >= nodes.len) continue;
-
-        const key = nodes[@backingInt(key_idx)];
-        const key_text = source[key.span.start..key.span.end];
-        const val = nodes[@backingInt(val_idx)];
-
-        if (std.mem.eql(u8, key_text, "eager")) {
-            if (val.tag == .boolean_literal)
-                result.eager = std.mem.eql(u8, source[val.span.start..val.span.end], "true");
-        } else if (std.mem.eql(u8, key_text, "import")) {
-            if (val.tag == .string_literal)
-                result.import_name = stripQuotes(source[val.span.start..val.span.end]);
-        }
-    }
-    return result;
+    if (callee.tag != .static_member_expression or !ast.hasExtra(callee.data.extra, 1)) return false;
+    const object = ast.readExtraNode(callee.data.extra, 0);
+    const property = ast.readExtraNode(callee.data.extra, 1);
+    if (object.isNone() or property.isNone()) return false;
+    // meta_property: 0 = import.meta, 1 = new.target
+    return ast.getNode(object).tag == .meta_property and ast.getNode(object).data.none == 0 and
+        std.mem.eql(u8, ast.getText(ast.getNode(property).span), "glob");
 }

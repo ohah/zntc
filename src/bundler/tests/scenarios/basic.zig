@@ -1638,12 +1638,7 @@ test "Circular: diamond with shared leaf" {
 }
 
 test "Bundler: import.meta.glob eager option" {
-    // glob_matches의 기존 메모리 릭 (expandGlob 할당)을 우회하기 위해 arena 사용
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var ts = threadSafeArena(&arena);
-    const alloc = ts.allocator();
-
+    const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(std.testing.io, "mods", .default_dir);
@@ -1661,16 +1656,14 @@ test "Bundler: import.meta.glob eager option" {
     defer result.deinit(alloc);
     try std.testing.expect(!result.hasErrors());
 
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "await import(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "() => import(") == null);
+    // 매칭된 파일이 번들 안에 있고, 실행 중에 다시 찾는 import 는 없다.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "const x = 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "const y = 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "import") == null);
 }
 
 test "Bundler: import.meta.glob import option" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var ts = threadSafeArena(&arena);
-    const alloc = ts.allocator();
-
+    const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(std.testing.io, "mods", .default_dir);
@@ -1687,7 +1680,9 @@ test "Bundler: import.meta.glob import option" {
     defer result.deinit(alloc);
     try std.testing.expect(!result.hasErrors());
 
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "m.setup") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "m[\"setup\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "setup = () => 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "import(") == null);
 }
 
 // ============================================================
@@ -2152,8 +2147,8 @@ test "Bundler: require.context coexists with import.meta.glob" {
     // 양쪽 모두 AST 수준에서 교체되어야 — 원본 호출 둘 다 없음.
     try std.testing.expect(std.mem.indexOf(u8, result.output, "import.meta.glob(") == null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "require.context(") == null);
-    // glob: eager → `await import(` / require.context: webpackContext IIFE.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "await import(") != null);
+    // glob: 파일이 번들에 들어온다 / require.context: webpackContext IIFE.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "x = 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "MODULE_NOT_FOUND") != null);
 }
 

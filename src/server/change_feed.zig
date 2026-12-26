@@ -333,6 +333,7 @@ pub const ChangeFeed = struct {
         if (self.unreadable) |input| {
             if (std.mem.eql(u8, input.path, path)) return self.reappeared(input);
         }
+        if (session.sameFolder(self.io, path)) return false;
         return current.kind != .file or current.size >= hash_max_bytes;
     }
 

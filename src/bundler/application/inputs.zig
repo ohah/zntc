@@ -31,13 +31,17 @@ pub const Inputs = struct {
         try self.reload.add(path);
     }
 
-    pub fn collectGraph(self: *Inputs, graph: *ModuleGraph, role: enum { parent, worker }) !void {
-        if (role == .parent and graph.asset_registry == null) return;
+    pub fn collectGraph(self: *Inputs, io: std.Io, graph: *ModuleGraph, role: enum { parent, worker }) !void {
         var it = graph.modulesIterator();
         while (it.next()) |module| {
             if (role == .worker) try self.add(module.diskPath());
             if (module.asset_data) |asset| {
                 for (asset.scale_inputs) |path| try self.add(path);
+            }
+            // A new file in one of these folders changes what import.meta.glob stands for.
+            for (module.glob_dirs) |dir| {
+                const exists = if (graph.filesystem.statFile(io, dir)) |stat| stat.is_dir else |_| false;
+                try (if (exists) &self.reload else &self.missing).add(dir);
             }
         }
     }

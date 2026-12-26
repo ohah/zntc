@@ -9,6 +9,7 @@ import {
   tmpdir,
   join,
   runCli,
+  runNodeEval,
 } from '../helpers';
 
 describe('CLI: import.meta.glob > Vite patterns', () => {
@@ -36,20 +37,13 @@ describe('CLI: import.meta.glob > Vite patterns', () => {
         '  path: path.replace("./pages/", "/").replace(".tsx", ""),',
         '  loader,',
         '}));',
-        'export { routes };',
+        'Promise.all(routes.map(async (r) => r.path + "=" + (await r.loader()).default())).then((r) => console.log(r.join()));',
       ].join('\n'),
     );
 
     const { stdout, exitCode } = runCli(['--bundle', join(viteDir, 'router.ts')]);
     expect(exitCode).toBe(0);
-    // lazy import 패턴
-    expect(stdout).toContain('() => import(');
-    // 3개 페이지 모두 포함
-    expect(stdout).toContain('./pages/Home.tsx');
-    expect(stdout).toContain('./pages/About.tsx');
-    expect(stdout).toContain('./pages/Contact.tsx');
-    // Object.entries로 라우트 매핑 코드 유지
-    expect(stdout).toContain('Object.entries');
+    expect(runNodeEval(stdout).stdout.trim()).toBe('/About=about,/Contact=contact,/Home=home');
 
     rmSync(viteDir, { recursive: true, force: true });
   });
@@ -62,16 +56,15 @@ describe('CLI: import.meta.glob > Vite patterns', () => {
     writeFileSync(join(i18nDir, 'locales', 'ko.ts'), 'export default { hello: "안녕" };');
     writeFileSync(
       join(i18nDir, 'i18n.ts'),
-      'const messages = import.meta.glob("./locales/*.ts", { eager: true, import: "default" });\nexport { messages };',
+      'const messages = import.meta.glob("./locales/*.ts", { eager: true, import: "default" });\nconsole.log(JSON.stringify(messages));',
     );
 
     const { stdout, exitCode } = runCli(['--bundle', join(i18nDir, 'i18n.ts')]);
     expect(exitCode).toBe(0);
-    // eager + import default: (await import()).default
-    expect(stdout).toContain('(await import(');
-    expect(stdout).toContain(').default');
-    expect(stdout).toContain('./locales/en.ts');
-    expect(stdout).toContain('./locales/ko.ts');
+    expect(JSON.parse(runNodeEval(stdout).stdout)).toEqual({
+      './locales/en.ts': { hello: 'Hello' },
+      './locales/ko.ts': { hello: '안녕' },
+    });
 
     rmSync(i18nDir, { recursive: true, force: true });
   });

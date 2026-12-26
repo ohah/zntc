@@ -11,6 +11,7 @@ const HotImporters = @import("../domain/emission/hot_importers.zig").HotImporter
 const CompiledOutputCache = @import("../domain/cache/compiled_cache.zig").CompiledOutputCache;
 const ModuleGraph = @import("../domain/graph/graph.zig").ModuleGraph;
 const PreservedRenames = @import("../domain/symbol/symbol.zig").PreservedRenames;
+const wyhash = @import("../../util/wyhash.zig");
 
 /// 증분 번들러. 모듈별 코드를 캐싱하여 변경 시 부분 재빌드.
 /// 파싱 캐시(PersistentModuleStore)와 resolve 캐시(ResolveCache)를 빌드 간 보존하여
@@ -178,23 +179,45 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             return self.auxiliary.contains(path);
         }
 
-        fn touchedAuxiliary(self: *const IncrementalBundler, request: Request) bool {
+        /// Whether `path` is a folder the last build listed, and it still holds the same names.
+        /// Its time also moves when an editor replaces a file in it, which is reported as such.
+        pub fn sameFolder(self: *const IncrementalBundler, io: std.Io, path: []const u8) bool {
+            const before = (self.auxiliary.get(path) orelse return false) orelse return false;
+            return before.is_dir and std.meta.eql(before, self.observe(io, path) orelse return false);
+        }
+
+        /// The state of an auxiliary input. A folder counts as its list of names.
+        fn observe(self: *const IncrementalBundler, io: std.Io, path: []const u8) ?FileStat {
+            const filesystem = self.options.filesystem;
+            var stat = filesystem.statFile(io, path) catch return null;
+            if (!stat.is_dir) return stat;
+            const entries = filesystem.listDir(io, self.allocator, path) catch return stat;
+            defer {
+                for (entries) |entry| self.allocator.free(entry.name);
+                self.allocator.free(entries);
+            }
+            stat.size = entries.len;
+            stat.mtime = 0;
+            for (entries) |entry| stat.mtime += wyhash.hashU64(entry.name);
+            return stat;
+        }
+
+        fn touchedAuxiliary(self: *const IncrementalBundler, io: std.Io, request: Request) bool {
             if (request.changed_paths) |paths| {
-                for (paths) |path| if (self.isAuxiliary(path)) return true;
+                for (paths) |path| if (self.isAuxiliary(path) and !self.sameFolder(io, path)) return true;
             } else if (request.changed_files) |files| {
                 var it = files.keyIterator();
-                while (it.next()) |path| if (self.isAuxiliary(path.*)) return true;
+                while (it.next()) |path| if (self.isAuxiliary(path.*) and !self.sameFolder(io, path.*)) return true;
             }
             return false;
         }
 
         fn auxiliaryChanged(self: *const IncrementalBundler, io: std.Io, request: Request) bool {
             if (request.changed_paths != null or request.changed_files != null)
-                return self.touchedAuxiliary(request);
+                return self.touchedAuxiliary(io, request);
             // Null means unknown. Include previously absent resolution candidates.
             for (self.auxiliary.keys(), self.auxiliary.values()) |path, stat| {
-                const now = self.options.filesystem.statFile(io, path) catch null;
-                if (!std.meta.eql(stat, now)) return true;
+                if (!std.meta.eql(stat, self.observe(io, path))) return true;
             }
             return false;
         }
@@ -210,6 +233,8 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
         /// Whether a change of `path` says that something came or went in a folder where imports look
         /// for files. Hosts ask `arrivals` then and do not pass the folder on.
         pub fn followsFolder(self: *const IncrementalBundler, path: []const u8) bool {
+            // For import.meta.glob the folder is an input itself, and its change starts over.
+            if (self.isAuxiliary(path)) return false;
             const cache = if (self.resolve_cache) |*rc| &rc.dir_cache else return false;
             return cache.follows(path);
         }
@@ -248,8 +273,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
                 if (self.isAuxiliary(path)) continue;
                 const copy = try self.allocator.dupe(u8, path);
                 errdefer self.allocator.free(copy);
-                const stat = self.options.filesystem.statFile(io, path) catch null;
-                try self.auxiliary.putNoClobber(self.allocator, copy, stat);
+                try self.auxiliary.putNoClobber(self.allocator, copy, self.observe(io, path));
             }
         }
 
@@ -321,7 +345,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             try self.rememberAuxiliary(io, result.full_reload_inputs);
             result.followed_folders = try self.resolve_cache.?.dir_cache.followedFolders(self.allocator);
             // An auxiliary path can enter or leave the graph on this build.
-            self.start_over = self.start_over or self.touchedAuxiliary(request);
+            self.start_over = self.start_over or self.touchedAuxiliary(io, request);
             self.full_reload = self.full_reload or self.start_over;
             if (result.hasErrors()) {
                 self.buildFailed();
@@ -894,6 +918,49 @@ test "a file that an import would find now is asked for by its folder" {
         try t.expect(std.mem.indexOf(u8, result.output, if (round % 2 == 0) "OLD" else "NEW") != null);
         try t.expect(session.followsFolder(folder));
         for (result.followed_folders) |path| try t.expect(std.mem.indexOf(u8, path, "node_modules") == null);
+    }
+}
+
+test "a folder of import.meta.glob counts as its list of names" {
+    const Session = @import("../composition.zig").incremental.IncrementalBundler;
+    const helpers = @import("../tests/test_helpers.zig");
+    const t = std.testing;
+    for ([_]bool{ false, true }) |reports_paths| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try helpers.writeFile(tmp.dir, "entry.js", "console.log(import.meta.glob('./pages/*.js',{eager:true,import:'default'}));");
+        try helpers.writeFile(tmp.dir, "pages/a.js", "export default 'PAGE_A';");
+        const entry = try helpers.absPath(&tmp, "entry.js");
+        defer t.allocator.free(entry);
+        const folder = try helpers.absPath(&tmp, "pages");
+        defer t.allocator.free(folder);
+        var session = Session.initWatch(t.allocator, .{ .entry_points = &.{entry}, .dev_mode = true, .collect_module_codes = true }, .live);
+        defer session.deinit();
+        const events: Session.Request = if (reports_paths) .{ .changed_paths = &.{folder} } else .{};
+        {
+            const result = try session.build(t.io, .{});
+            defer result.deinit(t.allocator);
+            try t.expect(!result.hasErrors() and session.isAuxiliary(folder));
+            // The output may still be written into the folder.
+            for (result.protected_inputs) |path| try t.expect(!std.mem.eql(u8, path, folder));
+        }
+        // An editor can write a new file and move it over the old one.
+        try tmp.dir.deleteFile(t.io, "pages/a.js");
+        try helpers.writeFile(tmp.dir, "pages/a.js", "export default 'PAGE_A';");
+        try t.expect(session.sameFolder(t.io, folder));
+        {
+            const result = try session.build(t.io, events);
+            defer result.deinit(t.allocator);
+            try t.expect(!session.full_reload);
+        }
+        try helpers.writeFile(tmp.dir, "pages/b.js", "export default 'PAGE_B';");
+        try t.expect(!session.sameFolder(t.io, folder));
+        {
+            const result = try session.build(t.io, events);
+            defer result.deinit(t.allocator);
+            try t.expect(session.full_reload);
+            try t.expect(std.mem.indexOf(u8, result.output, "PAGE_B") != null);
+        }
     }
 }
 

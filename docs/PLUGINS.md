@@ -244,7 +244,7 @@ errors[0].stack; // 훅이 예외를 던진 위치
 │ json                   │ JSON → export default + named exports  │
 │ asset                  │ 이미지/폰트 → 해시 파일명 + URL export │
 │ text                   │ 텍스트 파일 → 문자열 export            │
-│ glob-import            │ import.meta.glob(...) 처리             │
+│ glob-import            │ import.meta.glob(...) 을 객체로 펼침   │
 │ require context        │ require(`./pages/` + name) webpack식 확장 │
 └────────────────────────┴───────────────────────────────────────┘
 ```
@@ -330,16 +330,32 @@ CLI: `--loader:.json=json --loader:.txt=text --loader:.png=file --loader:.css=em
 const modules = import.meta.glob('./modules/*.ts')
 // → { './modules/a.ts': () => import('./modules/a.ts'), ... }
 
-// eager — 빌드타임 인라인
+// eager — 정적 import. 값이 바로 네임스페이스다
 const modules = import.meta.glob('./modules/*.ts', { eager: true })
 
-// named import만
+// export 하나만
 const defaults = import.meta.glob('./modules/*.ts', { import: 'default' })
 
-// 부정 패턴
+// 쿼리 — 매칭된 파일마다 붙는다
+const texts = import.meta.glob('./docs/*.md', { query: '?raw', import: 'default' })
+
+// 여러 패턴과 제외 패턴
 const modules = import.meta.glob(['./src/**/*.ts', '!**/*.test.ts'])
 ```
-구현: 렉서에서 `import.meta.glob` 감지 → 파서에서 인자 분석 → 트랜스포머에서 glob 매칭 + 코드 생성
+
+매칭된 파일은 손으로 쓴 `import()`나 `import`와 똑같이 번들에 들어갑니다. lazy는 `--splitting`에서
+파일마다 청크가 되고 단일 파일 출력에서는 안에 포함됩니다. eager는 파일의 다른 import보다 먼저
+평가됩니다.
+
+- 패턴은 `./`, `../`, `/`(프로젝트 루트)로 시작하는 문자열이어야 하고 `*`, `**`, `?`, `{a,b}`를
+  씁니다. `!`로 시작하면 제외합니다. 호출한 파일 자신, 점으로 시작하는 이름, `node_modules`는
+  빠집니다. 점으로 시작하는 이름은 패턴에 점을 쓰면 들어갑니다.
+- 옵션은 `eager`, `import`, `query`입니다. 빌드할 때 값을 알 수 있게 직접 적어야 합니다.
+- 지킬 수 없는 호출은 `ZNTC0206` 오류입니다.
+- watch와 dev 서버는 패턴의 폴더에 파일이 생기거나 없어지면 다시 빌드합니다.
+
+구현: 파싱 직후 `graph/glob.zig`가 파일을 찾아 호출을 객체 리터럴로 바꿉니다. 그 뒤 단계에는 보통의
+import만 보입니다.
 
 ### Dynamic Import Variables
 ```typescript

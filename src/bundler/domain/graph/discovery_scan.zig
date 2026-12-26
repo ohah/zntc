@@ -9,8 +9,6 @@ const profile = @import("../../../profile.zig");
 const Span = @import("../../../lexer/token.zig").Span;
 const graph_mod = @import("graph.zig");
 const ModuleGraph = graph_mod.ModuleGraph;
-const graph_glob = @import("glob.zig");
-const expandGlobRecords = graph_glob.expandGlobRecords;
 const graph_require_context = @import("require_context.zig");
 const expandRequireContextRecords = graph_require_context.expandRecords;
 
@@ -120,8 +118,6 @@ pub fn scanModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) ScanResult {
 
     const plugin_runner: ?plugin_mod.PluginRunner = self.pluginRunnerWithBuiltins();
 
-    // import.meta.glob: 워커에서 glob 확장 수행
-    expandGlobRecords(self.filesystem, self.allocator, io, mod_ptr.import_records, source_dir);
     // require.context: plugin 으로 matches 주입 + context_expansion_deps 로 수집 (#1579 Phase 4).
     // import_records 는 건드리지 않으므로 len 변화 없음.
     expandRequireContextRecords(self, io, mod_idx);
@@ -138,7 +134,7 @@ pub fn scanModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) ScanResult {
         defer resolve_scope.end();
 
         for (records, 0..) |record, rec_i| {
-            if (record.kind == .glob or record.kind == .require_context) {
+            if (record.kind == .require_context) {
                 results[rec_i].skipped = true;
                 continue;
             }

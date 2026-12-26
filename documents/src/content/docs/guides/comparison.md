@@ -64,7 +64,7 @@ ZNTC는 **TypeScript/Flow 트랜스파일러 + library/app 번들러 + dev serve
 | Less/Stylus | 미지원 | 사전 컴파일 또는 plugin 처리 |
 | CSS-only HMR | 지원 | PostCSS dependency watch 포함 |
 | error overlay | 지원 | build/runtime error overlay, sourcemap remap |
-| `import.meta.glob` | 지원 | Vite 호환 (`eager` / `import` 옵션) |
+| `import.meta.glob` | 지원 | Vite 호환 (`eager` / `import` / `query` 옵션) |
 | SSR build | 미지원 | 현재 product boundary 밖 |
 | dev proxy | 지원 | `--proxy /api=http://...` |
 

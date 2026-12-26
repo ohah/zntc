@@ -116,7 +116,6 @@ pub fn emitCall(self: anytype, node: Node, level: Level, flags: ExprFlags) !void
     const is_pure = (call_flags & CallFlags.is_pure) != 0;
 
     if (try tryRewriteRequire(self, callee, args_start, args_len)) return;
-    if (try tryEmitGlobObject(self, callee, args_start, args_len)) return;
     if (try tryEmitRequireContextObject(self, node)) return;
 
     // pure-comment 가 버퍼 위치를 밀면 callee(예: stmt-start 의 function expression)가
@@ -144,105 +143,6 @@ pub fn emitCall(self: anytype, node: Node, level: Level, flags: ExprFlags) !void
     try self.writeByte('(');
     try self.emitExpressionNodeList(args_start, args_len, self.listSep());
     try self.writeByte(')');
-}
-
-/// AST 수준 교체 — 문자열 후처리보다 안전 (minify, 문자열 리터럴 내 패턴에 영향 안 받음).
-fn tryEmitGlobObject(self: anytype, callee: ast_mod.NodeIndex, args_start: u32, args_len: u32) !bool {
-    if (!self.has_glob_records) return false;
-    if (callee.isNone() or @backingInt(callee) >= self.ast.nodes.items.len) return false;
-
-    const callee_node = self.ast.getNode(callee);
-    if (callee_node.tag != .static_member_expression) return false;
-
-    const extras = self.ast.extra_data.items;
-    if (callee_node.data.extra + 2 >= extras.len) return false;
-
-    const obj_idx = @as(ast_mod.NodeIndex, @fromBackingInt(@intCast(extras[callee_node.data.extra])));
-    const prop_idx = @as(ast_mod.NodeIndex, @fromBackingInt(@intCast(extras[callee_node.data.extra + 1])));
-    if (obj_idx.isNone() or prop_idx.isNone()) return false;
-    if (@backingInt(obj_idx) >= self.ast.nodes.items.len or @backingInt(prop_idx) >= self.ast.nodes.items.len) return false;
-
-    const obj_node = self.ast.getNode(obj_idx);
-    if (obj_node.tag != .meta_property or obj_node.data.none != 0) return false;
-
-    const prop_node = self.ast.getNode(prop_idx);
-    const prop_name = self.ast.getText(prop_node.span);
-    if (!std.mem.eql(u8, prop_name, "glob")) return false;
-
-    if (args_len == 0 or args_start >= extras.len) return false;
-    const arg0_idx = @as(ast_mod.NodeIndex, @fromBackingInt(@intCast(extras[args_start])));
-    if (arg0_idx.isNone() or @backingInt(arg0_idx) >= self.ast.nodes.items.len) return false;
-    const arg0_node = self.ast.getNode(arg0_idx);
-    if (arg0_node.tag != .string_literal) return false;
-    const raw = self.ast.getText(arg0_node.span);
-    const pattern = Ast.stripStringQuotes(raw);
-
-    for (self.options.import_records) |rec| {
-        if (rec.kind != .glob) continue;
-        if (!std.mem.eql(u8, rec.specifier, pattern)) continue;
-
-        if (rec.glob_matches) |matches| {
-            // whitespace 는 헬퍼 경유 — minify_whitespace 시 no-op, 아니면 indent_level 추적
-            // (과거 하드코딩 "\n"/"  " 는 minify 출력에 새고 nested context 에서 mis-indent).
-            try self.write("{");
-            try self.writeNewline();
-            self.indent_level += 1;
-            for (matches, 0..) |match_path, i| {
-                if (i > 0) {
-                    try self.write(",");
-                    try self.writeNewline();
-                }
-                try self.writeIndent();
-                try self.write("\"");
-                try writeJsStringContent(self, match_path);
-                try self.write("\":");
-                try self.writeSpace();
-
-                if (rec.glob_eager) {
-                    if (rec.glob_import_name) |import_name| {
-                        try self.write("(await import(\"");
-                        try writeJsStringContent(self, match_path);
-                        try self.write("\")).");
-                        try self.write(import_name);
-                    } else {
-                        try self.write("await import(\"");
-                        try writeJsStringContent(self, match_path);
-                        try self.write("\")");
-                    }
-                } else {
-                    // lazy: `() => import("...")` — `=>` 둘레 공백도 minify 시 제거(writeSpace).
-                    try self.write("()");
-                    try self.writeSpace();
-                    try self.write("=>");
-                    try self.writeSpace();
-                    if (rec.glob_import_name) |import_name| {
-                        try self.write("import(\"");
-                        try writeJsStringContent(self, match_path);
-                        try self.write("\").then(m");
-                        try self.writeSpace();
-                        try self.write("=>");
-                        try self.writeSpace();
-                        try self.write("m.");
-                        try self.write(import_name);
-                        try self.write(")");
-                    } else {
-                        try self.write("import(\"");
-                        try writeJsStringContent(self, match_path);
-                        try self.write("\")");
-                    }
-                }
-            }
-            self.indent_level -= 1;
-            try self.writeNewline();
-            try self.writeIndent();
-            try self.write("}");
-        } else {
-            try self.write("{}");
-        }
-        return true;
-    }
-
-    return false;
 }
 
 /// `require.context(...)` 호출을 webpackContext IIFE 로 emit.

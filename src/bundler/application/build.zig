@@ -1809,7 +1809,7 @@ pub fn Build(comptime Host: type) type {
                 var auxiliary = Inputs.init(self.allocator);
                 defer auxiliary.deinit();
                 try self.collectAuxiliaryInputs(io, &auxiliary);
-                try auxiliary.collectGraph(graph, .parent);
+                try auxiliary.collectGraph(io, graph, .parent);
                 if (@import("../domain/diagnostic_policy.zig").firstSourceError(graph.diagnostics.items)) |index| {
                     var failure = try snapshotInputs(self.allocator, graph, null, &auxiliary);
                     errdefer failure.deinit(self.allocator);

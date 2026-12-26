@@ -990,7 +990,6 @@ pub fn parseCallExpression(self: *Parser) ParseError2!NodeIndex {
                 const call_span = Span{ .start = expr_start, .end = self.currentSpan().start };
                 if (self.enable_scan and self.scan_dead_depth == 0) {
                     scan.scanRequireCall(self, expr, arg_list);
-                    scan.scanGlobCall(self, expr, arg_list);
                     scan.scanRequireContextCall(self, expr, arg_list, call_span);
                     scan.scanObjectDefinePropertyCjs(self, expr, arg_list);
                 }
@@ -1000,6 +999,7 @@ pub fn parseCallExpression(self: *Parser) ParseError2!NodeIndex {
                     .span = call_span,
                     .data = .{ .extra = call_extra },
                 });
+                if (self.enable_scan) scan.scanGlobCall(self, expr);
             },
             .dot => {
                 // 멤버 접근: a.b

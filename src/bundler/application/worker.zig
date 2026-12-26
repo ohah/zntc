@@ -360,7 +360,7 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
         return err;
     };
     // Keep failed worker inputs observable before releasing the child arena.
-    try state.inputs.collectGraph(&worker_graph, .worker);
+    try state.inputs.collectGraph(io, &worker_graph, .worker);
     try @import("../domain/diagnostic_policy.zig").rejectUnsupportedTransforms(worker_graph.diagnostics.items);
     if (try forwardWorkerDiagnostics(parent_graph, &worker_graph, worker_graph.diagnostics.items)) {
         try state.inputs.addResolver(&worker_resolve_cache);

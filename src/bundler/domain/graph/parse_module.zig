@@ -218,6 +218,7 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
 
     var module = self.modules.at(mod_idx);
     module.self_namespace_source_receipt = null;
+    module.glob_dirs = &.{};
     module.state = .parsing;
 
     // Plugin runner: parseModule 내에서 load + transform 훅에 공용
@@ -404,6 +405,14 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
             self.transform_options_base.verbatim_module_syntax,
         ) catch {
             self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Out of memory while preparing TypeScript exports", null);
+            module.state = .ready;
+            return;
+        };
+    }
+
+    if (parser.scan_result.has_import_meta_glob) {
+        @import("glob.zig").expandCalls(self, io, module, &parser, arena_alloc) catch {
+            self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Out of memory while expanding import.meta.glob()", null);
             module.state = .ready;
             return;
         };

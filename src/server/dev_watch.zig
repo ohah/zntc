@@ -140,8 +140,10 @@ pub const DevWatch = struct {
             try self.findArrivals(path);
             if (!is_root) return false;
         }
+        if (self.session.sameFolder(self.server.io, path)) return is_root;
         self.server.routineLog("  [watch] changed: {s}\n", .{std.fs.path.basename(path)});
-        if (!is_root and try self.addChange(path)) self.announce(path);
+        // The build can have listed the root for import.meta.glob.
+        if ((!is_root or self.session.isAuxiliary(path)) and try self.addChange(path)) self.announce(path);
         return is_root;
     }
 

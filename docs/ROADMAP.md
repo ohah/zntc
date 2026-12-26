@@ -48,7 +48,7 @@
 | 33a. CLI debug/resolve 노출 | `--conditions`, `--profile*`, `--tokenize` JS CLI 노출 및 문서 동기화                                                                                                                                                                                                                                      | ✅   |
 | 34. 플러그인 훅 확장        | renderChunk/generateBundle + buildStart/buildEnd/closeBundle NAPI 노출, watch lifecycle 매핑                                                                                                                                                                                                               | ✅   |
 | 35. async 플러그인          | 모든 훅 async/Promise 반환 지원 (MaybePromise)                                                                                                                                                                                                                                                             | ✅   |
-| 36. import.meta.glob        | Vite 호환 `import.meta.glob()`, eager/import 옵션                                                                                                                                                                                                                                                          | ✅   |
+| 36. import.meta.glob        | Vite 호환 `import.meta.glob()`, eager/import/query 옵션                                                                                                                                                                                                                                                    | ✅   |
 | 37. Stage 3 decorators      | TC39 Stage 3 데코레이터 (method/getter/setter/field/accessor/class, MobX 6 호환). ES5 타겟 lowering 포함. `accessor #x` (private key, #1511) / `accessor [k]` (computed key, #1524) ES5 direct path 까지 구현 — Babel/esbuild/oxc parity                                                                  | ✅   |
 | 38. CSS 번들링              | @import 인라이닝, 별도 .css 파일 emit, Lightning CSS minify 연동                                                                                                                                                                                                                                           | ✅   |
 | 39. Minify 확장             | 미참조 class expression name 익명화 — fast/non-fast path 통합 (#1587 + #1596)                                                                                                                                                                                                                              | ✅   |
@@ -109,7 +109,7 @@
 
 ~~**import.meta.glob**~~ — ✅ 완료
 
-- Vite 호환 `import.meta.glob()`, eager/import 옵션 지원
+- Vite 호환 `import.meta.glob()`, eager/import/query 옵션과 여러 패턴·제외 패턴 지원
 
 ## ⏳ 미완료
 
@@ -247,7 +247,7 @@ esbuild / rolldown / rspack 기준으로 ZNTC에 빠진 기능 목록.
 ### Nice to Have
 
 - **mangleProps** — `XL` | 선행: 없음 | 배치: 단독
-- ~~**import.meta.glob**~~ — ✅ 완료. Vite 호환 `import.meta.glob()` (eager/import 옵션 지원)
+- ~~**import.meta.glob**~~ — ✅ 완료. Vite 호환 `import.meta.glob()` (eager/import/query 옵션 지원)
 - ~~**Virtual modules**~~ — ✅ 완료. `\0` prefix 기반 virtual module 지원 (플러그인 resolveId/load)
 - ~~**Stage 3 decorators**~~ — ✅ 완료. TC39 Stage 3 데코레이터 다운레벨링 (method/getter/setter/field/accessor/class, initializer 체이닝, MobX 6 호환). ES5 타겟 포함 (dispatch 수정 #1389). `accessor #x` (private key, #1511) + `accessor [k]` (computed key, #1524) ES5 direct path 까지 구현 — Babel/esbuild/oxc parity.
 - **Module Concatenation 고도화** — `XL` | rspack/rolldown 수준 scope hoisting
@@ -304,7 +304,7 @@ esbuild / rolldown / rspack 기준으로 ZNTC에 빠진 기능 목록.
   플러그인 API ✅ 1-4단계 완료 — NAPI + Vite 어댑터 + async 훅
   엔진 타겟 ✅ 완료 — esbuild compat-table 기반 (8엔진 × 18 feature)
   Web Worker ✅ 완료 — new Worker(new URL(...)) 자동 감지+IIFE 번들 (esbuild 미지원)
-  import.meta.glob ✅ 완료 — Vite 호환 glob import (eager/import 옵션)
+  import.meta.glob ✅ 완료 — Vite 호환 glob import (eager/import/query 옵션)
   mangleProps (1주+) — cross-module 프로퍼티 추적
   Stage 3 decorators ✅ 완료 — TC39 Stage 3 데코레이터 (legacy + Stage 3, MobX 6 호환)
   Module Concatenation 고도화 — rspack/rolldown 수준 scope hoisting
@@ -470,7 +470,7 @@ ZNTC의 일반 번들러로 이 경계 분리 불가. Remix compiler 클론 필�
 | 항목                     | 난이도 | 현재 상태 | 설명                                                                                                                                                                                                                        |
 | ------------------------ | ------ | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **플러그인 예제**        | S~M    | 부분      | PostCSS / Tailwind / SVG / YAML 모두 현재 plugin API (`onResolve`/`onLoad`/`transform`) 또는 `vitePlugin()` Rollup 호환 어댑터로 활용 가능 — [PLUGINS.md "활용 가능한 플러그인"](./PLUGINS.md#활용-가능한-플러그인) 참조. 공식 레퍼런스 예제 (`examples/postcss` 등) 와 빌트인 통합은 미공급 — `appDev` 추상화 (4-4) 와 같이 정리 예정 |
-| ~~**import.meta.glob**~~ | ✅     | 완료      | Vite 호환 glob import (eager/import 옵션)                                                                                                                                                                                   |
+| ~~**import.meta.glob**~~ | ✅     | 완료      | Vite 호환 glob import (eager/import/query 옵션)                                                                                                                                                                             |
 | **마이그레이션 가이드**  | S      | 없음      | esbuild → ZNTC, Vite → ZNTC 설정 대응표                                                                                                                                                                                       |
 | ~~**@zntc/vite-plugin**~~  | ✅     | 완료      | Vite의 esbuild transform을 ZNTC로 교체하는 플러그인                                                                                                                                                                          |
 | **프레임워크 통합**      | XL     | 없음      | Next.js/Remix/SvelteKit 어댑터. 각 프레임워크가 번들러를 내장하고 있어 사실상 어댑터 = compiler 클론 (Next는 RSC/라우터/transform, Remix는 loader 경계 분리). 1단계 통합 테스트에서 분리된 배경은 위 "1단계 범위 결정" 참조 |

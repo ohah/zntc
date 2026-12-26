@@ -1266,10 +1266,11 @@ pub fn snapshotModuleTopology(
         entries.deinit(allocator);
     }
 
+    // import.meta.glob 과 require.context 는 build-time FS 확장이라 specifier-set 만으로 위상
+    // 불변을 증명할 수 없다 → 보존 거부(보수적 full). (plan §12 제외 빌드와 동형.)
+    if (mod.glob_dirs.len > 0) return null;
     for (mod.import_records) |rec| {
-        // glob / require.context 는 build-time FS 확장이라 specifier-set 만으로 위상 불변을
-        // 증명할 수 없다 → 보존 거부(보수적 full). (plan §12 제외 빌드와 동형.)
-        if (rec.kind == .glob or rec.kind == .require_context) {
+        if (rec.kind == .require_context) {
             for (entries.items) |e| {
                 allocator.free(e.specifier);
                 if (e.resolved_target_path) |p| allocator.free(p);
@@ -1318,7 +1319,7 @@ pub fn topologyMatches(old: *const ModuleTopologySnapshot, new_mod: *const Modul
     if (old.entries.len != mod.import_records.len) return false;
 
     for (old.entries, mod.import_records) |oe, rec| {
-        if (rec.kind == .glob or rec.kind == .require_context) return false;
+        if (rec.kind == .require_context) return false;
         if (oe.kind != rec.kind) return false;
         if (oe.is_dynamic != (rec.kind == .dynamic_import)) return false;
         if (!std.mem.eql(u8, oe.specifier, rec.specifier)) return false;
@@ -2283,7 +2284,8 @@ pub fn transferModulesToStore(self: *ModuleGraph, io: std.Io, store: *module_sto
         // 캐시에서 제외(+과거 엔트리 evict)해 다음 warm 이 무조건 clean reparse 하도록 강제한다.
         // evictConstConsumers 는 `const_providers.len>0` 게이트라 이런 baked-empty 를 못 잡으므로
         // (그냥 캐시하면 영영 cache-hit stale — crude-b 보다 나빠짐), 여기서 원천 차단.
-        if (m.const_baked and m.const_providers.len == 0) {
+        // import.meta.glob 을 펼친 모듈도 같다. 폴더에 파일이 생긴 것은 소스의 mtime 에 안 보인다.
+        if ((m.const_baked and m.const_providers.len == 0) or m.glob_dirs.len > 0) {
             store.evict(m.path);
             continue;
         }
@@ -2589,7 +2591,7 @@ test "topology: static → dynamic kind 변화 → 위상 변화(full)" {
     try std.testing.expect(!topologyMatches(&snap, &graph, 0));
 }
 
-test "topology: glob record 는 스냅샷 거부(null → 보수적 full)" {
+test "topology: import.meta.glob 을 펼친 모듈은 스냅샷 거부(null → 보수적 full)" {
     var cache = ResolveCache_t.init(std.testing.allocator, .{
         .inputs = @import("../../tests/test_helpers.zig").inputs,
     });
@@ -2598,9 +2600,9 @@ test "topology: glob record 는 스냅샷 거부(null → 보수적 full)" {
     defer graph.deinit();
 
     _ = try graph.addModule(std.testing.io, "/p/index.ts");
-    try tSetRecords(&graph, 0, &.{.{ .spec = "./pages/*.ts", .kind = .glob, .resolved = -1 }});
+    graph.modules.at(0).glob_dirs = &.{"/p/pages"};
 
-    // glob 는 build-time FS 확장이라 위상 보존 대상 아님 → snapshot=null.
+    // 폴더에 파일이 생기면 import 가 늘어난다 → 위상 보존 대상 아님 → snapshot=null.
     const snap = try snapshotModuleTopology(&graph, std.testing.allocator, 0);
     try std.testing.expect(snap == null);
 }

@@ -17,7 +17,6 @@ pub const ImportKind = enum {
     side_effect,
     require,
     worker,
-    glob,
     require_context,
     css_url,
     css_import,
@@ -64,10 +63,6 @@ pub const ScanImportRecord = struct {
     url_span: ?Span = null,
     /// worker: `new Worker(url, { type: 'module' })` — ESM 으로 방출한다 (#4603).
     worker_module: bool = false,
-    /// import.meta.glob: eager 모드
-    glob_eager: bool = false,
-    /// import.meta.glob: named export 추출 (e.g., "setup")
-    glob_import_name: ?[]const u8 = null,
     /// require.context: recursive 인자 (default true). #1579
     context_recursive: bool = true,
     /// require.context: filter regex 패턴 본문 (slashes 제외)
@@ -161,4 +156,6 @@ pub const ScanResult = struct {
     has_module_exports: bool = false,
     has_exports_dot: bool = false,
     has_esmodule_marker: bool = false,
+    /// `import.meta.glob(...)` 호출이 있는지. 파일 시스템을 볼 수 있는 번들러가 펼친다.
+    has_import_meta_glob: bool = false,
 };

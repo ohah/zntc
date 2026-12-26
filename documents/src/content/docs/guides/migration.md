@@ -242,7 +242,7 @@ export default defineConfig({
 | `import.meta.env.MODE`               | 앱 모드는 `.env*` 자동 로드, CLI 번들은 `--define:import.meta.env.MODE=\"production\"`                 |
 | `import.meta.env.DEV`                | 앱 모드는 dev/build mode로 자동 주입, CLI 번들은 `--define:import.meta.env.DEV=true`                   |
 | `.env` / `.env.production` 자동 로드 | 앱 모드에서 지원 (`--env-dir`, `--env-prefix`)                                                         |
-| `import.meta.glob`                   | 지원 (Vite 호환 `eager` / `import` 옵션)                                                              |
+| `import.meta.glob`                   | 지원 (Vite 호환 `eager` / `import` / `query` 옵션)                                                    |
 | `import.meta.hot`                    | 지원 (`--serve --bundle`)                                                                              |
 | `import.meta.url`                    | 지원 (ESM 표준)                                                                                        |
 | `@vitejs/plugin-react`               | `--jsx=automatic` (자동 런타임 내장)                                                                   |

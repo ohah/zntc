@@ -45,56 +45,9 @@ pub fn scanRequireCall(self: *Parser, callee: NodeIndex, arg_list: NodeList) voi
     self.scan_result.has_cjs_require = true;
 }
 
-/// import.meta.glob("pattern") 호출을 감지하여 glob import 레코드를 생성한다.
-pub fn scanGlobCall(self: *Parser, callee: NodeIndex, arg_list: NodeList) void {
-    if (callee.isNone() or @backingInt(callee) >= self.ast.nodes.items.len) return;
-    const callee_node = self.ast.nodes.items[@backingInt(callee)];
-    if (callee_node.tag != .static_member_expression) return;
-
-    const extras = self.ast.extra_data.items;
-    if (callee_node.data.extra + 2 >= extras.len) return;
-
-    // object: meta_property (import.meta)
-    const obj_idx: NodeIndex = @fromBackingInt(@intCast(extras[callee_node.data.extra]));
-    if (obj_idx.isNone() or @backingInt(obj_idx) >= self.ast.nodes.items.len) return;
-    const obj_node = self.ast.nodes.items[@backingInt(obj_idx)];
-    if (obj_node.tag != .meta_property) return;
-    if (obj_node.data.none != 0) return;
-
-    // property: "glob"
-    const prop_idx: NodeIndex = @fromBackingInt(@intCast(extras[callee_node.data.extra + 1]));
-    if (prop_idx.isNone() or @backingInt(prop_idx) >= self.ast.nodes.items.len) return;
-    const prop_node = self.ast.nodes.items[@backingInt(prop_idx)];
-    const prop_name = self.ast.source[prop_node.span.start..prop_node.span.end];
-    if (!std.mem.eql(u8, prop_name, "glob")) return;
-
-    // 첫 번째 인수가 string_literal인지
-    if (arg_list.len == 0) return;
-    if (arg_list.start >= extras.len) return;
-    const arg_idx: NodeIndex = @fromBackingInt(@intCast(extras[arg_list.start]));
-    if (arg_idx.isNone() or @backingInt(arg_idx) >= self.ast.nodes.items.len) return;
-    const arg_node = self.ast.nodes.items[@backingInt(arg_idx)];
-    if (arg_node.tag != .string_literal) return;
-
-    const raw = self.ast.source[arg_node.span.start..arg_node.span.end];
-    const specifier = import_specifier_unescape.extract(self.allocator, raw);
-
-    const opts = import_scanner.parseGlobOptions(
-        self.ast.nodes.items,
-        self.ast.extra_data.items,
-        self.ast.source,
-        extras,
-        arg_list.start,
-        arg_list.len,
-    );
-
-    self.scan_import_records.append(self.allocator, .{
-        .specifier = specifier,
-        .kind = .glob,
-        .span = callee_node.span,
-        .glob_eager = opts.eager,
-        .glob_import_name = opts.import_name,
-    }) catch {};
+/// 펼칠 import.meta.glob 호출이 있는 파일인지 알린다 (`graph/glob.zig`).
+pub fn scanGlobCall(self: *Parser, call: NodeIndex) void {
+    if (import_scanner.isImportMetaGlob(&self.ast, self.ast.getNode(call))) self.scan_result.has_import_meta_glob = true;
 }
 
 /// require.context(...) 호출을 감지하여 require_context 레코드를 생성한다. (#1579)

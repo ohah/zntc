@@ -334,8 +334,6 @@ pub const ImportKind = enum {
     require,
     /// new Worker(new URL('./worker.ts', import.meta.url))
     worker,
-    /// import.meta.glob("./pages/*.tsx") — Vite 호환
-    glob,
     /// require.context("./pages", true, /\.tsx$/, "sync") — webpack/Metro 호환 (#1579)
     require_context,
     /// CSS 본문의 `url(./font.woff2)` / `image-set("a.png" 1x)` 참조 (#4466).
@@ -902,12 +900,6 @@ pub const ImportRecord = struct {
     /// follow-redirects/debug.js 같은 Metro 식 optional dep 패턴 지원
     /// (try { require("debug") } catch {}).
     is_optional: bool = false,
-    /// glob: eager import 여부 (import.meta.glob의 { eager: true } 옵션)
-    glob_eager: bool = false,
-    /// glob: import할 export 이름 (import.meta.glob의 { import: "default" } 옵션)
-    glob_import_name: ?[]const u8 = null,
-    /// glob: 확장된 매칭 파일 목록 (resolve 후 graph가 설정)
-    glob_matches: ?[]const []const u8 = null,
     /// require.context: recursive flag (default true) — `require.context(dir, recursive)` 두 번째 인자
     context_recursive: bool = true,
     /// require.context: filter regex 패턴 본문 (slashes 제외, default `^\./.*$`).
@@ -1037,6 +1029,8 @@ pub const BundlerDiagnostic = struct {
         require_context_invalid,
         /// require.context 매칭 핸들러 미구현 (host plugin resolveContext hook 없음). #1579 / #1771
         require_context_no_handler,
+        /// import.meta.glob 의 패턴이나 옵션을 빌드할 때 알 수 없거나 지원하지 않음.
+        import_meta_glob_invalid,
         /// JS/native plugin hook throw/reject 실패. #1902
         plugin_error,
         /// `output.exports = "default"` 모드 + named export 섞임. Rollup 도 동일 케이스 throw. #2159

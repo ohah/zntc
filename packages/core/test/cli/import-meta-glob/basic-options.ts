@@ -11,6 +11,7 @@ import {
   tmpdir,
   join,
   runCli,
+  runNodeEval,
 } from '../helpers';
 
 describe('CLI: import.meta.glob > basic options', () => {
@@ -21,53 +22,44 @@ describe('CLI: import.meta.glob > basic options', () => {
     mkdirSync(join(dir, 'modules'), { recursive: true });
     writeFileSync(join(dir, 'modules', 'a.ts'), 'export const setup = () => "a";');
     writeFileSync(join(dir, 'modules', 'b.ts'), 'export const setup = () => "b";');
-    writeFileSync(join(dir, 'modules', 'c.ts'), 'export default 42;');
   });
 
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-  test('lazy (default): () => import() 패턴', () => {
-    writeFileSync(
-      join(dir, 'lazy.ts'),
-      'const m = import.meta.glob("./modules/*.ts");\nconsole.log(m);',
-    );
-    const { stdout, exitCode } = runCli(['--bundle', join(dir, 'lazy.ts')]);
+  /** 번들이 원본 파일 없이 혼자 실행되는지까지 본다. */
+  function run(name: string, source: string) {
+    writeFileSync(join(dir, name), source);
+    const { stdout, exitCode } = runCli(['--bundle', join(dir, name)]);
     expect(exitCode).toBe(0);
-    expect(stdout).toContain('() => import(');
-    expect(stdout).toContain('./modules/a.ts');
-    expect(stdout).not.toContain('await import(');
+    expect(stdout).not.toContain('import(');
+    return runNodeEval(stdout).stdout.trim();
+  }
+
+  test('lazy (default): 호출할 때 모듈을 준다', () => {
+    const source = `
+      const m = import.meta.glob("./modules/*.ts");
+      Promise.all(Object.entries(m).map(async ([k, load]) => k + (await load()).setup())).then((r) => console.log(r.join()));`;
+    expect(run('lazy.ts', source)).toBe('./modules/a.tsa,./modules/b.tsb');
   });
 
-  test('eager: await import() 패턴', () => {
-    writeFileSync(
-      join(dir, 'eager.ts'),
-      'const m = import.meta.glob("./modules/*.ts", { eager: true });\nconsole.log(m);',
-    );
-    const { stdout, exitCode } = runCli(['--bundle', join(dir, 'eager.ts')]);
-    expect(exitCode).toBe(0);
-    expect(stdout).toContain('await import(');
-    expect(stdout).not.toContain('() => import(');
+  test('eager: 값이 모듈이다', () => {
+    const source = `
+      const m = import.meta.glob("./modules/*.ts", { eager: true });
+      console.log(Object.entries(m).map(([k, mod]) => k + mod.setup()).join());`;
+    expect(run('eager.ts', source)).toBe('./modules/a.tsa,./modules/b.tsb');
   });
 
-  test('import option: .then(m => m.setup) 패턴', () => {
-    writeFileSync(
-      join(dir, 'named.ts'),
-      'const m = import.meta.glob("./modules/*.ts", { import: "setup" });\nconsole.log(m);',
-    );
-    const { stdout, exitCode } = runCli(['--bundle', join(dir, 'named.ts')]);
-    expect(exitCode).toBe(0);
-    expect(stdout).toContain('m.setup');
-    expect(stdout).toContain('() => import(');
+  test('import: 고른 export 를 준다', () => {
+    const source = `
+      const m = import.meta.glob("./modules/*.ts", { import: "setup" });
+      Promise.all(Object.values(m).map(async (load) => (await load())())).then((r) => console.log(r.join()));`;
+    expect(run('named.ts', source)).toBe('a,b');
   });
 
-  test('eager + import: (await import()).setup 패턴', () => {
-    writeFileSync(
-      join(dir, 'eager-named.ts'),
-      'const m = import.meta.glob("./modules/*.ts", { eager: true, import: "setup" });\nconsole.log(m);',
-    );
-    const { stdout, exitCode } = runCli(['--bundle', join(dir, 'eager-named.ts')]);
-    expect(exitCode).toBe(0);
-    expect(stdout).toContain('(await import(');
-    expect(stdout).toContain(').setup');
+  test('eager + import: 값이 고른 export 다', () => {
+    const source = `
+      const m = import.meta.glob("./modules/*.ts", { eager: true, import: "setup" });
+      console.log(Object.values(m).map((setup) => setup()).join());`;
+    expect(run('eager-named.ts', source)).toBe('a,b');
   });
 });

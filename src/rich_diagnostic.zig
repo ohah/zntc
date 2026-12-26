@@ -160,6 +160,7 @@ pub fn bundlerErrorCode(code: BundlerDiagnostic.ErrorCode) ?error_codes.Code {
         .require_context_no_handler => .require_context_no_handler,
         .plugin_error => .plugin_error,
         .import_defer_ignored, .css_import_unsupported, .output_format_conflict => null,
+        .import_meta_glob_invalid => .import_meta_glob_invalid,
         .jsx_pragma_ignored => .jsx_pragma_ignored,
         .regex_modifier_unsupported => .regex_modifier_unsupported,
         .exponentiation_dynamic_scope => .exponentiation_dynamic_scope,
@@ -306,6 +307,7 @@ test "bundlerErrorCode maps new bundler diagnostics to ZNTC numbers (#4432)" {
     try std.testing.expectEqualStrings("ZNTC0203", bundlerErrorCode(.require_context_invalid).?.format());
     try std.testing.expectEqualStrings("ZNTC0204", bundlerErrorCode(.require_context_no_handler).?.format());
     try std.testing.expectEqualStrings("ZNTC0205", bundlerErrorCode(.plugin_error).?.format());
+    try std.testing.expectEqualStrings("ZNTC0206", bundlerErrorCode(.import_meta_glob_invalid).?.format());
     try std.testing.expectEqualStrings("ZNTC1500", bundlerErrorCode(.jsx_pragma_ignored).?.format());
     try std.testing.expectEqualStrings("ZNTC1501", bundlerErrorCode(.regex_modifier_unsupported).?.format());
     try std.testing.expectEqualStrings("ZNTC1502", bundlerErrorCode(.exponentiation_dynamic_scope).?.format());

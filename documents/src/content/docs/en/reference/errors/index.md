@@ -40,6 +40,7 @@ ZNTC assigns a unique code to every diagnostic. Click a code for details and a r
 | [`ZNTC0203`](/zntc/en/reference/errors/zntc0203) | Invalid require.context() call |
 | [`ZNTC0204`](/zntc/en/reference/errors/zntc0204) | require.context() requires a configured handler |
 | [`ZNTC0205`](/zntc/en/reference/errors/zntc0205) | Bundler plugin error |
+| [`ZNTC0206`](/zntc/en/reference/errors/zntc0206) | Invalid import.meta.glob() call |
 
 ## Parser: Import/Export
 
