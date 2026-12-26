@@ -1316,7 +1316,14 @@ fn readArguments(
 }
 
 pub fn parseCliArguments(args: []const []const u8, allocator: std.mem.Allocator, io: std.Io) !?CliOptions {
-    return parseFrom(.{}, ".", args, allocator, io);
+    var opts = try parseFrom(.{}, ".", args, allocator, io) orelse return null;
+    if (args.len < 2 and opts.configured_entries.len == 0) {
+        opts.deinit(allocator);
+        var stdout = std.Io.File.stdout().writerStreaming(io, &.{});
+        try usage_cli.printUsage(&stdout.interface);
+        return null;
+    }
+    return opts;
 }
 
 /// `defaults` holds where neither `zntc.config.json` in `config_dir` nor the command line says something else.
@@ -1340,10 +1347,6 @@ pub fn parseFrom(defaults: CliOptions, config_dir: ?[]const u8, all_args: []cons
             try stderr.print("[zntc] zntc.config.json load failed: {}\n", .{err});
         },
     };
-    if (all_args.len < 2 and opts.configured_entries.len == 0) {
-        try usage_cli.printUsage(stdout);
-        return null;
-    }
 
     // config 가 채운 배열 옵션 길이 스냅샷 — 아래 CLI 루프가 끝난 뒤 CLI > config
     // 우선순위로 머지하기 위함(배열은 CLI 가 비어있지 않으면 config 를 대체).

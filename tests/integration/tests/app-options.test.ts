@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { PROBES } from '../../../packages/core/test/cli/app-builder/options/probes';
 import { type By, run } from '../../../packages/core/test/cli/app-builder/options/run';
@@ -67,6 +67,25 @@ test('the config names what goes in and out', async () => {
     } finally {
       await cleanup();
     }
+  }
+});
+
+test('the page of the current folder needs no argument', async () => {
+  const { dir, cleanup } = await createFixture({
+    'index.html': '<script type="module" src="/main.js"></script>',
+    'main.js': "console.log('MAIN');",
+  });
+  try {
+    for (const bin of ['zig', 'js'] as const) {
+      const built = await runZntcInDir(dir, ['build'], { bin });
+      expect(built.exitCode, built.stderr).toBe(0);
+      expect(readdirSync(join(dir, 'dist')), built.stdout).toContain('index.html');
+      rmSync(join(dir, 'dist'), { recursive: true });
+    }
+    const alone = await runZntcInDir(dir, []);
+    expect(alone.stdout).toContain('Usage:');
+  } finally {
+    await cleanup();
   }
 });
 
