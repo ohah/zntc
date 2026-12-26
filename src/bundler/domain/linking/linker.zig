@@ -5499,8 +5499,9 @@ pub const Linker = struct {
                         }
                         // default_export 는 wrapper 와 달리 cross-module emit 보장이 없다 —
                         // ref=0 이면 어디서도 import 하지 않아 codegen 이 binding 을 emit
-                        // 하지 않는다. 그런 candidate 는 mangle 풀에서 제외.
-                        if (sk == .default_export and self.manglingReferenceCount(m.index, si, sym.reference_count) == 0) continue;
+                        // 하지 않는다. 그런 candidate 는 mangle 풀에서 제외. `__esm` 으로 감싼
+                        // 모듈은 이 변수를 래퍼 밖에 선언하고, 다른 모듈의 getter 가 읽는다.
+                        if (sk == .default_export and m.wrap_kind != .esm and self.manglingReferenceCount(m.index, si, sym.reference_count) == 0) continue;
                         // (#4532 증상1 minify) preserve-modules 는 래퍼 심볼(exports_X/init_X/
                         // require_X)을 **canonical(미-mangle) 이름**으로 emit 한다 —
                         // `preserveModulesWrapperChunk`(chunks.zig #4528)가 wrapper export/declaration
@@ -5527,7 +5528,7 @@ pub const Linker = struct {
                         // 매우 길어지므로, 작은 0이 아닌 가중치로 최상위 망글 후보에 남긴다.
                         const weighted_count = self.manglingReferenceCount(m.index, si, sym.reference_count) +
                             (self.shared_cjs_imports.declared.get(bundler_symbol.SymbolID.make(m.index, si)) orelse 0);
-                        const ref_count: u32 = if ((sk == .cjs_exports or sk == .cjs_require or sk == .esm_init) and weighted_count == 0)
+                        const ref_count: u32 = if ((sk == .cjs_exports or sk == .cjs_require or sk == .esm_init or sk == .default_export) and weighted_count == 0)
                             1
                         else
                             weighted_count;
