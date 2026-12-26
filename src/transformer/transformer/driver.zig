@@ -72,6 +72,7 @@ pub fn transform(self: anytype) Error!NodeIndex {
         self.plugins.worklet.plugin_version_span = self.ast.addString(quoted) catch return Error.OutOfMemory;
     }
 
+    try @import("../pure_classes.zig").collect(self);
     var lexical_tdz = @import("../lexical_tdz.zig").Plan.init(self.allocator);
     defer lexical_tdz.deinit();
     const saved_lexical_tdz = self.lexical_tdz_plan;

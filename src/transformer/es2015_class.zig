@@ -835,6 +835,8 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 break :blk try es_helpers.makeCallExpr(self, wrapper_fn, &.{parent_arg}, span);
             } else try es_helpers.makeCallExpr(self, wrapper_fn, &.{}, span);
 
+            _ = @import("pure_classes.zig").mark(self, source_idx, iife_call);
+
             // var ClassName = IIFE;
             const initialized_class = try @import("module_lexical_initialization.zig").initializedValue(self, new_name, iife_call);
             const declarator = try es_helpers.makeDeclarator(self, new_name, initialized_class, span);
@@ -1263,7 +1265,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 try self.bindReservedFunctionOwner(iife_scope, wrapper);
                 if (self.semantic_edit_enabled) self.class_factory_statement_lists_changed = true;
                 try @import("worklet_class_clone.zig").recordLoweredClass(self, source_idx, func_expr, wrapper, iife_scope);
-                return es_helpers.makeCallExpr(self, wrapper, &.{}, span);
+                return @import("pure_classes.zig").mark(self, source_idx, try es_helpers.makeCallExpr(self, wrapper, &.{}, span));
             }
 
             if (source_ctor) |original| try self.remapCopiedScopeOwner(original, func_node);
@@ -1392,13 +1394,13 @@ pub fn ES2015Class(comptime Transformer: type) type {
             try @import("worklet_class_clone.zig").recordLoweredClass(self, source_idx, func_node, wrapper_fn, iife_scope);
             // (function(_super) { ... })(ParentClass) 또는 (function() { ... })()
             // IIFE callee paren 은 emitCall 자동 wrap 이 처리 (#4042 PR8)
-            return if (has_super and super_span != null) blk: {
+            return @import("pure_classes.zig").mark(self, source_idx, if (has_super and super_span != null) blk: {
                 const parent_arg = if (!expr_super_node.isNone())
                     expr_super_node
                 else
                     try self.makeIdentifierRefWithSymbol(super_span.?, super_idx);
                 break :blk try es_helpers.makeCallExpr(self, wrapper_fn, &.{parent_arg}, span);
-            } else es_helpers.makeCallExpr(self, wrapper_fn, &.{}, span);
+            } else try es_helpers.makeCallExpr(self, wrapper_fn, &.{}, span));
         }
 
         // super() / super.property lowering — es2015_class/super_props.zig로 위임

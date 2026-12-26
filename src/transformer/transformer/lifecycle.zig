@@ -309,6 +309,7 @@ pub fn deinitExceptAst(self: *Transformer) void {
     if (self.name_arena) |*a| a.deinit();
     if (self.block_rename_map) |*m| m.deinit(self.allocator);
     self.parameter_inferred_names.deinit(self.allocator);
+    self.pure_classes.deinit(self.allocator);
     self.class_inferred_names.deinit(self.allocator);
     self.runtime_key_class_names.deinit(self.allocator);
     self.synthetic_names.deinit(self.allocator);

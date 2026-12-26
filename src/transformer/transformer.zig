@@ -670,6 +670,8 @@ pub const Transformer = struct {
     default_export_copies: std.ArrayListUnmanaged(@import("module_lexical_initialization.zig").DefaultExportCopy) = .empty,
     /// Source initializer NodeIndex -> original inferred function/class name.
     parameter_inferred_names: std.AutoHashMapUnmanaged(u32, Span) = .empty,
+    /// Classes without effects, see `pure_classes.zig`.
+    pure_classes: @import("pure_classes.zig").Set = .empty,
     /// Anonymous source class NodeIndex -> the name its NamedEvaluation would
     /// give it ("" without a naming context). Class lowering that binds the
     /// class to a generated name (`_a`, `_Class`) restores it (#5519).

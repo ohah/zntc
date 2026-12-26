@@ -1199,6 +1199,7 @@ fn nameAnonymousConstClass(self: *Transformer, binding_idx: NodeIndex, init_idx:
     const new_extra = try self.ast.addExtras(&slots);
     const named = try self.ast.addNode(.{ .tag = .class_expression, .span = init.span, .data = .{ .extra = new_extra } });
     try self.remapCopiedScopeOwner(init_idx, named);
+    if (self.pure_classes.contains(@backingInt(init_idx))) try self.pure_classes.put(self.allocator, @backingInt(named), {});
     if (self.semantic_edit_enabled) {
         const class_scope = self.outputOwnedScope(named) orelse
             std.debug.panic("inferred class name has no class scope", .{});
