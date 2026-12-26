@@ -907,10 +907,13 @@ fn registerCjsWrapperParameters(m: *Module) !void {
     try semantic.symbols.appendSlice(arena, original.symbols.items);
     semantic.scopes = try arena.dupe(Scope, original.scopes);
     const maps = try arena.alloc(std.StringHashMapUnmanaged(usize), original.scope_maps.len);
-    for (original.scope_maps, maps) |map, *target| target.* = try map.clone(arena);
+    // Only the maps of the program and of the wrapper around it get names. The others are the same
+    // in both, and so are the references: they are replaced as a whole.
+    const wrapper = if (original.scopes.len == 0 or original.scopes[0].parent.isNone()) 0 else original.scopes[0].parent.toIndex();
+    for (original.scope_maps, maps, 0..) |map, *target, scope|
+        target.* = if (scope == 0 or scope == wrapper) try map.clone(arena) else map;
     semantic.scope_maps = maps;
     semantic.symbol_ids = try arena.dupe(?u32, original.symbol_ids);
-    semantic.references = try arena.dupe(semantic_symbol.Reference, original.references);
     semantic.unresolved_references = try original.unresolved_references.clone(arena);
     semantic.node_scope_provenance = try original.node_scope_provenance.clone(arena);
     candidate.semantic = semantic;
