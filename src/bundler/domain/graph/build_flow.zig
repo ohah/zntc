@@ -185,7 +185,7 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
     discover_scope.end();
 
     // Every module was parsed for this build.
-    const outdated = try finalizeGraph(self, entry_points);
+    const outdated = try finalizeGraph(self, io, entry_points);
     std.debug.assert(outdated.len == 0);
 }
 
@@ -959,7 +959,7 @@ fn collectRnAssetMetadata(self: *ModuleGraph) !void {
     }
 }
 
-fn finalizePreservedGraph(self: *ModuleGraph, entry_points: []const []const u8) ![]const usize {
+fn finalizePreservedGraph(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) ![]const usize {
     self.keeps_appended_modules = true;
     defer self.keeps_appended_modules = false;
     // Modules appended by the last link were never finalized: they are not wrapped as
@@ -972,7 +972,7 @@ fn finalizePreservedGraph(self: *ModuleGraph, entry_points: []const []const u8) 
         const module = self.modules.at(index);
         kind.* = .{ .wrap = module.wrap_kind, .exports = module.exports_kind };
     }
-    const outdated = try finalizeGraph(self, entry_points);
+    const outdated = try finalizeGraph(self, io, entry_points);
     for (kinds, first..) |kind, index| {
         const module = self.modules.at(index);
         module.wrap_kind = kind.wrap;
@@ -987,7 +987,7 @@ fn finalizeReused(self: *ModuleGraph, io: std.Io, entry_points: []const []const 
     var paths: std.ArrayListUnmanaged([]const u8) = .empty;
     errdefer paths.deinit(self.allocator);
     while (true) {
-        const outdated: []const usize = try finalize(self, entry_points);
+        const outdated: []const usize = try finalize(self, io, entry_points);
         defer self.allocator.free(outdated);
         if (outdated.len == 0) return paths;
         var linked = try collectLinkedConsumers(self, outdated);
@@ -1011,7 +1011,7 @@ fn finalizeReused(self: *ModuleGraph, io: std.Io, entry_points: []const []const 
 
 /// Returns the modules that were used with another wrapper before. The caller owns the list. When
 /// it is not empty, the graph is not finalized: parse them again and start over.
-fn finalizeGraph(self: *ModuleGraph, entry_points: []const []const u8) ![]const usize {
+fn finalizeGraph(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) ![]const usize {
     var scope = profile.begin(.graph_finalize);
     defer scope.end();
 
@@ -1156,7 +1156,7 @@ fn finalizeGraph(self: *ModuleGraph, entry_points: []const []const u8) ![]const 
         if (wrap != .none and wrap != self.modules.at(index).wrap_kind) try outdated.append(self.allocator, index);
     }
     if (outdated.items.len > 0) return outdated.toOwnedSlice(self.allocator);
-    try graph_finalize.registerWrapperSymbols(self);
+    try graph_finalize.registerWrapperSymbolsOnThreads(self, io);
     try captureTlaReadinessAll(self);
     self.pm_default_builtin = try @import("../emission/runtime/pm_default_builtin.zig").capture(self);
     self.pm_module_builtin = try @import("../emission/runtime/pm_module_builtin.zig").capture(self);

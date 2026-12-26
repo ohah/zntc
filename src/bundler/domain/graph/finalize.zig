@@ -13,6 +13,7 @@ const Scope = scope_mod.Scope;
 const ScopeId = scope_mod.ScopeId;
 const Scanner = @import("../../../lexer/scanner.zig").Scanner;
 const Ast = @import("../../../parser/ast.zig").Ast;
+const NodeIndex = @import("../../../parser/ast.zig").NodeIndex;
 const Span = @import("../../../lexer/token.zig").Span;
 const runtime_helper_names = @import("../../../runtime_helper_names.zig");
 const graph_mod = @import("graph.zig");
@@ -266,6 +267,44 @@ pub fn promoteRunBeforeMainModules(self: *ModuleGraph) void {
 /// getter 를 두 번 정의 → 두번째가 첫번째를 덮어써서 사용처에서 undefined 참조.
 /// 충돌 감지 시 `$<N>` suffix 로 deconflict.
 pub fn registerWrapperSymbols(self: *ModuleGraph) !void {
+    return registerWrapperSymbolsOnThreads(self, null);
+}
+
+/// The parameters of the CommonJS wrappers. Each module has its own tables, and this is by far
+/// the longest part of the registration.
+const WrapperParameters = struct {
+    modules: []const *Module,
+    failures: []?anyerror,
+
+    fn registerAll(self: *ModuleGraph, io: ?std.Io) !void {
+        var modules: std.ArrayList(*Module) = .empty;
+        defer modules.deinit(self.allocator);
+        var it = self.modules.iterator(0);
+        while (it.next()) |m| {
+            // The others get their tables below.
+            if (m.wrap_kind != .cjs or m.semantic == null or module_mod.CjsWrapperRegistration.isCurrent(m)) continue;
+            try modules.append(self.allocator, m);
+        }
+        const failures = try self.allocator.alloc(?anyerror, modules.items.len);
+        defer self.allocator.free(failures);
+        @memset(failures, null);
+        const work: WrapperParameters = .{ .modules = modules.items, .failures = failures };
+        @import("module_workers.zig").forEach(io, self.runtime.parallelism(self.max_threads), modules.items.len, &work, step);
+        // In the order of the modules, like the numbers that a record hands out.
+        for (modules.items, failures) |m, failure| {
+            if (failure) |err| return err;
+            module_mod.CjsWrapperRegistration.record(m);
+        }
+    }
+
+    fn step(self: *const WrapperParameters, index: usize) void {
+        registerCjsWrapperParameters(self.modules[index]) catch |err| {
+            self.failures[index] = err;
+        };
+    }
+};
+
+pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
     self.wrapper_symbols_registered = true;
     var runtime_owners = self.modules.iterator(0);
     while (runtime_owners.next()) |owner| {
@@ -346,6 +385,7 @@ pub fn registerWrapperSymbols(self: *ModuleGraph) !void {
             esm_runtime_identity_registered = true;
         }
     }
+    try WrapperParameters.registerAll(self, io);
     var it = self.modules.iterator(0);
     while (it.next()) |m| {
         if (m.wrap_kind == .none) continue;
@@ -1425,16 +1465,28 @@ const PreparedCjsReferences = struct {
     references_len: usize,
     changed: []bool,
     counts: []Counts,
+    /// The row in `references` for the node of each context.
+    rows: std.AutoHashMapUnmanaged(NodeIndex, Row),
     const Counts = struct { uses: u32, writes: u32 };
+    const Row = struct { index: ?usize = null, is_unusable: bool = false };
 
     /// The module keeps `references`. Everything else is only read until `publish` returns.
     fn init(kept: std.mem.Allocator, a: std.mem.Allocator, ast: *const Ast, sem: *const ModuleSemanticData) !?PreparedCjsReferences {
         if (ast.nodes.items.len == 0) return null;
-        const root = ast.transformed_root orelse @as(@import("../../../parser/ast.zig").NodeIndex, @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))));
+        const root = ast.transformed_root orelse @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))));
         const contexts = (try @import("../../../semantic/output_runtime_witness.zig").captureReferenceContexts(a, ast, root, sem.symbol_ids, sem.symbols.items, sem.scopes, &sem.scope_owner_map)) orelse return null;
         const changed = try a.alloc(bool, sem.symbol_ids.len);
         @memset(changed, false);
+        var rows: std.AutoHashMapUnmanaged(NodeIndex, Row) = .empty;
+        try rows.ensureTotalCapacity(a, @intCast(contexts.len));
+        for (contexts) |context| rows.putAssumeCapacity(context.node, .{});
+        if (contexts.len != 0) for (sem.references, 0..) |reference, index| {
+            const row = rows.getPtr(reference.node_index) orelse continue;
+            if (row.index != null or reference.flags.declare or !reference.declaration_node_index.isNone()) row.is_unusable = true;
+            row.index = index;
+        };
         return .{
+            .rows = rows,
             .contexts = contexts,
             .changed = changed,
             .ids = try a.dupe(?u32, sem.symbol_ids),
@@ -1511,12 +1563,9 @@ const PreparedCjsReferences = struct {
             var fuel = sem.scopes.len + 1;
             while (!cursor.isNone() and fuel > 0 and cursor != sem.symbols.items[target_raw].scope_id) : (fuel -= 1) cursor = sem.scopes[cursor.toIndex()].parent;
             if (cursor.isNone() or fuel == 0) return error.InvalidCjsWrapperReference;
-            var existing_row: ?usize = null;
-            for (self.references[0..self.references_len], 0..) |reference, index| {
-                if (reference.node_index != context.node) continue;
-                if (existing_row != null or reference.flags.declare or !reference.declaration_node_index.isNone()) return error.InvalidCjsWrapperReference;
-                existing_row = index;
-            }
+            const row = self.rows.get(context.node).?;
+            if (row.is_unusable) return error.InvalidCjsWrapperReference;
+            const existing_row = row.index;
             const before = self.ids[raw];
             if (before) |old| {
                 if (old >= sem.symbols.items.len) return error.InvalidCjsWrapperReference;
