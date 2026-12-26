@@ -33,7 +33,7 @@ if (process.argv[2] === '--measure') {
 }
 
 /** One first build in this process, or transpile() of one file. */
-async function measure({ packages, addon, reactNative, dev, app, entry, transpile }) {
+async function measure({ packages, addon, reactNative, dev, app, entry, transpile, splitting }) {
   process.chdir(app);
   const load = (name) => import(pathToFileURL(join(packages, name, 'dist/index.js')));
   const core = await load('core');
@@ -65,6 +65,7 @@ async function measure({ packages, addon, reactNative, dev, app, entry, transpil
         platform: 'browser',
         format: 'esm',
         write: false,
+        ...(splitting && { splitting, outdir: join(app, 'unused') }),
         logLevel: 'silent',
         jsx: 'automatic',
         devMode: dev,
@@ -130,12 +131,65 @@ createRoot(document.getElementById('root')).render(<App />);
   return dir;
 }
 
+/**
+ * An app whose pages are opened with `import()`. Each page has files of its own, reads some of the
+ * files that all pages share, and passes on the namespace of one file.
+ */
+function appOfPages(pages) {
+  const dir = join(work, `pages-${pages}`);
+  const own = 10;
+  const shared = pages * 2;
+  const write = (file, code) => writeFileSync(join(dir, file), code);
+  const functions = (name) =>
+    Array.from(
+      { length: 6 },
+      (_, i) =>
+        `export function ${name}_${i}(input) { const list = [${i}, input]; for (const item of list) total += String(item).length; return total; }`,
+    ).join('\n');
+  mkdirSync(join(dir, 'shared'), { recursive: true });
+  for (let i = 0; i < shared; i++) {
+    write(`shared/s${i}.js`, `let total = 0;\n${functions(`s${i}`)}`);
+  }
+  const all = Array.from({ length: shared }, (_, i) => `export * from './s${i}.js';`);
+  write('shared/index.js', all.join('\n'));
+  for (let page = 0; page < pages; page++) {
+    mkdirSync(join(dir, `page${page}`));
+    for (let i = 0; i < own; i++) {
+      const read = [(page * 7 + i) % shared, (page + i * 13 + 1) % shared];
+      const next = i + 1 < own ? `import * as next from './c${i + 1}.js';` : 'const next = {};';
+      write(
+        `page${page}/c${i}.js`,
+        `import { s${read[0]}_1 as one, s${read[1]}_2 as two } from '../shared/index.js';
+${next}
+let total = 0;
+${functions(`c${i}`)}
+export default () => [one(total), two(1), next];`,
+      );
+    }
+    write(`page${page}/index.js`, "import show from './c0.js'; export default () => show();");
+  }
+  const calls = Array.from(
+    { length: pages },
+    (_, page) => `() => import('./page${page}/index.js'),`,
+  );
+  write('main.js', `for (const open of [${calls.join('\n')}]) open().then((m) => m.default());`);
+  return dir;
+}
+
 const bare = join(repo, 'examples/react-native-bare');
 const apps = options.app ?? (existsSync(join(bare, 'node_modules/react-native')) ? [bare] : []);
 if (!apps.length)
   console.log('No React Native app: install examples/react-native-bare or use --app.');
 const inputs = [
   { name: 'web', app: webApp(), entry: 'main.jsx', reactNative: false },
+  // Four times the chunks and files. The time may grow with them, but not with their square.
+  ...[25, 100].map((pages) => ({
+    name: `${pages} pages`,
+    app: appOfPages(pages),
+    entry: 'main.js',
+    reactNative: false,
+    splitting: true,
+  })),
   ...apps.map((app) => ({
     name: basename(app),
     app: resolve(app),
@@ -172,7 +226,7 @@ async function build(version, input) {
 let failed = false;
 console.log(`published: ${old}\n`);
 for (const input of inputs) {
-  for (const dev of input.transpile ? [undefined] : [false, true]) {
+  for (const dev of input.transpile ? [undefined] : input.splitting ? [false] : [false, true]) {
     const results = versions.map(() => []);
     // The first round fills the caches of the system and does not count.
     for (let i = 0; i <= runs; i++) {
