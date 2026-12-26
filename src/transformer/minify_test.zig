@@ -452,6 +452,14 @@ test "minify_whitespace: return + prefix update `++x` — 공백 제거" {
     );
 }
 
+test "minify: == between values of one type" {
+    try expectMinify("const x = \"a\" == \"a\";", "const x = true;");
+    try expectMinify("const x = \"a\" != 'a';", "const x = false;");
+    try expectMinify("const x = 1 != 2;", "const x = true;");
+    try expectMinify("const x = null == null;", "const x = true;");
+    try expectMinify("const x = \"1\" == 1;", "const x = \"1\" == 1;");
+}
+
 test "minify: typeof X === \"number\" → typeof X == \"number\" (operator only)" {
     try expectMinify(
         \\const a = typeof v === "number";

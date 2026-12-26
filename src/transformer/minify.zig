@@ -2078,6 +2078,13 @@ fn foldBinary(ast: *Ast, allocator: std.mem.Allocator, node_idx: u32, node: Node
         return;
     }
 
+    // 형식이 같은 두 값은 `==` 도 형 변환 없이 비교한다.
+    if (op == .eq2 or op == .neq) {
+        const result = foldStrictEquality(ast, allocator, left, right) orelse return;
+        const span = ast.addString(if (result == (op == .eq2)) "true" else "false") catch return;
+        return replaceNode(ast, node_idx, .{ .tag = .boolean_literal, .span = span, .data = .{ .none = 0 } }, changed);
+    }
+
     // 숫자 산술
     if (left.tag == .numeric_literal and right.tag == .numeric_literal) {
         if (numeric.foldBinary(ast, left, right, op)) |result| {
