@@ -3,6 +3,45 @@
 const std = @import("std");
 const build = @import("build.zig");
 
+/// A script or sheet of a build, found by its name without the hash.
+const Built = struct {
+    arena: std.heap.ArenaAllocator,
+    /// As the page links it: `src/main-1a2b3c4d.css`.
+    name: []const u8,
+    text: []const u8,
+
+    fn read(root: std.Io.Dir, wanted: []const u8) !Built {
+        const io = std.testing.io;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const extension = std.fs.path.extension(wanted);
+        const stem = std.fs.path.stem(wanted);
+        const folder = std.fs.path.dirname(wanted) orelse "";
+        var dir = try root.openDir(io, try std.fs.path.join(a, &.{ "dist", folder }), .{ .iterate = true });
+        defer dir.close(io);
+        var files = dir.iterate();
+        while (try files.next(io)) |entry| {
+            if (entry.name.len != stem.len + "-12345678".len + extension.len) continue;
+            if (!std.mem.startsWith(u8, entry.name, stem) or !std.mem.endsWith(u8, entry.name, extension)) continue;
+            const text = try dir.readFileAlloc(io, entry.name, a, .limited(1024 * 1024));
+            const name = try std.mem.join(a, if (folder.len > 0) "/" else "", &.{ folder, entry.name });
+            return .{ .arena = arena, .name = name, .text = text };
+        }
+        return error.FileNotFound;
+    }
+
+    fn deinit(self: *Built) void {
+        self.arena.deinit();
+    }
+
+    fn expectLinked(self: *const Built, html: []const u8, comptime base: []const u8, comptime suffix: []const u8) !void {
+        const link = try std.mem.concat(std.testing.allocator, u8, &.{ "href=\"" ++ base, self.name, suffix ++ "\"" });
+        defer std.testing.allocator.free(link);
+        try std.testing.expect(std.mem.indexOf(u8, html, link) != null);
+    }
+};
+
 test "app build emits rewritten html and public files" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -66,18 +105,16 @@ test "app build rewrites stylesheet url assets and relative html assets" {
 
     _ = try build.buildApp(std.testing.allocator, std.testing.io, .{ .root = root, .base = "/app/", .public_dir = null });
 
-    // stylesheet 는 source root-기준 relative path 로 emit (dist/src/style.css).
-    const style_path = try std.fs.path.join(std.testing.allocator, &.{ root, "dist", "src", "style.css" });
-    defer std.testing.allocator.free(style_path);
-    const css = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, style_path, std.testing.allocator, std.Io.Limit.limited(1024 * 1024));
-    defer std.testing.allocator.free(css);
-    try std.testing.expect(std.mem.indexOf(u8, css, "url(\"/app/bg.png?v=2#hash\")") != null);
+    // stylesheet 는 source root-기준 relative path 로 emit (dist/src/style-<hash>.css).
+    var style = try Built.read(tmp.dir, "src/style.css");
+    defer style.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, style.text, "url(\"/app/bg.png?v=2#hash\")") != null);
 
     const html_path = try std.fs.path.join(std.testing.allocator, &.{ root, "dist", "index.html" });
     defer std.testing.allocator.free(html_path);
     const html = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, html_path, std.testing.allocator, std.Io.Limit.limited(1024 * 1024));
     defer std.testing.allocator.free(html);
-    try std.testing.expect(std.mem.indexOf(u8, html, "href=\"/app/src/style.css?v=1\"") != null);
+    try style.expectLinked(html, "/app/", "?v=1");
     try std.testing.expect(std.mem.indexOf(u8, html, "src=\"/app/logo.png?raw#x\"") != null);
 
     try tmp.dir.access(std.testing.io, "dist/bg.png", .{});
@@ -166,14 +203,17 @@ test "app build does not collide when bundler emits CSS that HTML also reference
     defer std.testing.allocator.free(html_path);
     const html = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, html_path, std.testing.allocator, std.Io.Limit.limited(1024 * 1024));
     defer std.testing.allocator.free(html);
-    try std.testing.expect(std.mem.indexOf(u8, html, "href=\"/src/main.css\"") != null);
-    try tmp.dir.access(std.testing.io, "dist/src/main.css", .{});
-    try tmp.dir.access(std.testing.io, "dist/main.css", .{});
+    var linked = try Built.read(tmp.dir, "src/main.css");
+    defer linked.deinit();
+    try linked.expectLinked(html, "/", "");
+    var bundled = try Built.read(tmp.dir, "main.css");
+    defer bundled.deinit();
+    try bundled.expectLinked(html, "/", "");
 }
 
 test "app build preserves nested CSS source path (no basename collision)" {
     // 서브디렉토리에 같은 basename 의 CSS 파일을 두 개 두면, root-기준 relative path 가
-    // 보존되어 outdir/src/a/style.css 와 outdir/src/b/style.css 로 분리 emit 된다.
+    // 보존되어 outdir/src/a/style-<hash>.css 와 outdir/src/b/style-<hash>.css 로 분리 emit 된다.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, "src/a");
@@ -190,20 +230,18 @@ test "app build preserves nested CSS source path (no basename collision)" {
 
     _ = try build.buildApp(std.testing.allocator, std.testing.io, .{ .root = root, .base = "/", .public_dir = null });
 
-    try tmp.dir.access(std.testing.io, "dist/src/a/style.css", .{});
-    try tmp.dir.access(std.testing.io, "dist/src/b/style.css", .{});
+    var a_css = try Built.read(tmp.dir, "src/a/style.css");
+    defer a_css.deinit();
+    var b_css = try Built.read(tmp.dir, "src/b/style.css");
+    defer b_css.deinit();
 
     const html_path = try std.fs.path.join(std.testing.allocator, &.{ root, "dist", "index.html" });
     defer std.testing.allocator.free(html_path);
     const html = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, html_path, std.testing.allocator, std.Io.Limit.limited(1024 * 1024));
     defer std.testing.allocator.free(html);
-    try std.testing.expect(std.mem.indexOf(u8, html, "href=\"/src/a/style.css\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, html, "href=\"/src/b/style.css\"") != null);
-    const a_css_path = try std.fs.path.join(std.testing.allocator, &.{ root, "dist", "src", "a", "style.css" });
-    defer std.testing.allocator.free(a_css_path);
-    const a_css = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, a_css_path, std.testing.allocator, std.Io.Limit.limited(1024));
-    defer std.testing.allocator.free(a_css);
-    try std.testing.expect(std.mem.indexOf(u8, a_css, ".a") != null);
+    try a_css.expectLinked(html, "/", "");
+    try b_css.expectLinked(html, "/", "");
+    try std.testing.expect(std.mem.indexOf(u8, a_css.text, ".a") != null);
 }
 
 test "app build takes paths and JSX from the tsconfig closest to the entry" {
@@ -227,10 +265,10 @@ test "app build takes paths and JSX from the tsconfig closest to the entry" {
         if (round == 1) try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src/tsconfig.json", .data = "{\"extends\":\"../tsconfig.json\",\"compilerOptions\":{\"jsxFactory\":\"near\"}}" });
         if (round == 2) options.explicit.jsx_factory = "own";
         _ = try build.buildApp(allocator, std.testing.io, options);
-        const js = try tmp.dir.readFileAlloc(std.testing.io, "dist/bundle.js", allocator, .limited(1024 * 1024));
-        defer allocator.free(js);
-        try std.testing.expect(std.mem.indexOf(u8, js, "FROM_PATHS") != null);
-        try std.testing.expect(std.mem.indexOf(u8, js, expected) != null);
+        var js = try Built.read(tmp.dir, "main.js");
+        defer js.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, js.text, "FROM_PATHS") != null);
+        try std.testing.expect(std.mem.indexOf(u8, js.text, expected) != null);
     }
 }
 
@@ -265,8 +303,9 @@ test "app environment uses one declared-key shell snapshot for HTML and JavaScri
     });
     const html = try tmp.dir.readFileAlloc(t.io, "dist/index.html", a, .limited(4096));
     defer a.free(html);
-    const js = try tmp.dir.readFileAlloc(t.io, "dist/bundle.js", a, .limited(1024 * 1024));
-    defer a.free(js);
+    var script = try Built.read(tmp.dir, "main.js");
+    defer script.deinit();
+    const js = script.text;
     try t.expect(std.mem.indexOf(u8, html, "<title>from-shell::%VITE_HIDDEN%:%CUSTOM_UNDECLARED%</title>") != null);
     try t.expect(std.mem.indexOf(u8, js, "from-shell") != null);
     for ([_][]const u8{ "from-file", "wrong-dir", "file-secret", "shell-secret", "undeclared-secret" }) |leak| {
@@ -310,8 +349,9 @@ test "app environment borrows resolved values, including empty maps, without a s
         defer a.free(html);
         try t.expect(std.mem.indexOf(u8, html, "<title>from-workspace:custom-mode</title>") != null);
     }
-    const js = try tmp.dir.readFileAlloc(t.io, "dist/bundle.js", a, .limited(1024 * 1024));
-    defer a.free(js);
+    var script = try Built.read(tmp.dir, "main.js");
+    defer script.deinit();
+    const js = script.text;
     try t.expect(std.mem.indexOf(u8, js, "from-workspace") != null);
     for (ready.defines) |entry| {
         if (std.mem.eql(u8, entry.key, "import.meta.env.VITE_TITLE")) {
