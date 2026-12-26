@@ -1593,9 +1593,10 @@ console.log(${sourceNames.join(', ')}, result.base, result.child, returned === r
           ? ['$aT', '$aU', '$pR']
           : ['__assertThisInitialized', '__assertThisUninitialized', '__possibleConstructorReturn'];
         const returnsWithoutSuper = helperWithoutCallsite === '__assertThisUninitialized';
+        // `this` needs its checks only where super() may not have run.
         const constructorBody = returnsWithoutSuper
           ? 'return { base: value, child: value + 2 } as any;'
-          : 'super(value); this.child = value + 1;';
+          : 'if (value) super(value); this.child = value + 1;';
         const fixture = await createFixture({
           'input.ts': `
 var ${sourceNames[0]} = 40;

@@ -850,6 +850,19 @@ fn checkDeferredSuperBirthWithFeatures(source: []const u8, unsupported: @import(
             }
             const use_scope = utils.expectedScope(t.ast, output, &parents, &owners, raw).?;
             try declarations.validateLoweredSuperSite(&t, @fromBackingInt(raw), marker, .{ .frame = frame.?, .scope = scope, .target = @fromBackingInt(id) }, use_scope);
+            if (marker.result_assignment.isNone()) {
+                // The only super() is a statement of the constructor body. `this` cannot be set
+                // before it, so the result goes there without a variable and without a check.
+                try std.testing.expect(marker.result_symbol == null and marker.evaluation_sequence.isNone());
+                try std.testing.expectEqual(ast.Node.Tag.call_expression, t.ast.getNode(assignment.data.binary.right).tag);
+                var outer = parents.get(raw).?;
+                if (t.ast.nodes.items[outer].tag == .sequence_expression) {
+                    try std.testing.expectEqual(raw, t.ast.extra_data.items[t.ast.nodes.items[outer].data.list.start]);
+                    outer = parents.get(outer).?;
+                }
+                try std.testing.expectEqual(ast.Node.Tag.expression_statement, t.ast.nodes.items[outer].tag);
+                continue;
+            }
             var result_declarations: usize = 0;
             for (t.semantic_editor.?.references.items) |row| {
                 if (row.symbol_id == marker.result_symbol.? and row.flags.declare) result_declarations += 1;
