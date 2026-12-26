@@ -1746,6 +1746,16 @@ pub fn Build(comptime Host: type) type {
                 defer auxiliary.deinit();
                 try self.collectAuxiliaryInputs(io, &auxiliary);
                 try auxiliary.collectGraph(graph, .parent);
+                if (@import("../domain/diagnostic_policy.zig").firstSourceError(graph.diagnostics.items)) |index| {
+                    var failure = try snapshotInputs(self.allocator, graph, null, &auxiliary);
+                    failure.outputs = &.{};
+                    failure.reparsed_modules = reparsed_count;
+                    failure.reparsed_paths = reparsed_paths_out;
+                    failure.rename_snapshot_invalidated = true;
+                    graph_scope.end();
+                    lifecycle.finish(&graph.diagnostics.items[index]);
+                    return failure;
+                }
                 var worker_output_files: std.ArrayList(OutputFile) = .empty;
                 defer worker_output_files.deinit(self.allocator);
                 var worker_files_owned = true;

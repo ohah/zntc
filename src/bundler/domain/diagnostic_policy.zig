@@ -12,6 +12,15 @@ pub fn firstError(diagnostics: anytype, policy: enum { all, blocking }) ?usize {
     return null;
 }
 
+/// The first file that is no valid program. Linking expects valid ones, and would fail in a way
+/// that says nothing about the mistake.
+pub fn firstSourceError(diagnostics: []const Diagnostic) ?usize {
+    for (diagnostics, 0..) |d, index| {
+        if (d.severity == .@"error" and d.step == .parse) return index;
+    }
+    return null;
+}
+
 pub fn buildError(fatal: []const Diagnostic, graph: []const Diagnostic) ?*const Diagnostic {
     if (fatal.len > 0) return &fatal[0];
     return &graph[firstError(graph, .all) orelse return null];
