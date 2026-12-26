@@ -655,10 +655,15 @@ pub fn planCssChunks(
 
     var it = graph.modulesIterator();
     while (it.next()) |m| {
-        if (m.module_type == .css) continue;
         const ci = chunk_graph.getModuleChunk(m.index);
         if (ci.isNone()) continue;
         visited.clearRetainingCapacity();
+        if (m.module_type == .css) {
+            // No script brings an entry point, or the target of `import("./x.css")`.
+            if (m.is_entry_point or m.dynamic_importers.items.len > 0)
+                try walkCssOwner(allocator, graph, chunk_graph, m.index, ci, &chunk_mods, &chunk_seen, &visited);
+            continue;
+        }
         for (m.dependencies.items) |dep| {
             if (isUnusedSheet(graph, m, dep)) continue;
             try walkCssOwner(allocator, graph, chunk_graph, dep, ci, &chunk_mods, &chunk_seen, &visited);

@@ -388,6 +388,38 @@ describe('CSS code splitting (per-chunk CSS)', () => {
     });
   }
 
+  test('import() of a stylesheet loads it, together with what it imports', async () => {
+    const fixture = await createFixture({
+      'entry.js': `export const load = () => import('./lazy.css');`,
+      'lazy.css': `@import './base.css';\n.lazy { color: crimson; }`,
+      'base.css': `.base { color: teal; }`,
+    });
+    cleanup = fixture.cleanup;
+    const result = await build({ entryPoints: [join(fixture.dir, 'entry.js')], splitting: true });
+    expect(result.errors).toEqual([]);
+
+    const outs = result.outputFiles!;
+    const sheets = cssFiles(outs);
+    expect(sheets).toHaveLength(1);
+    expect(sheets[0]!.text).toMatch(/teal[^]*crimson/);
+    expect(outs.find((o) => o.path.endsWith('entry.js'))!.text).toContain(
+      `__zntc_css(["./${sheets[0]!.path.split('/').pop()}"]`,
+    );
+  });
+
+  test('a stylesheet that is an entry point itself is written', async () => {
+    const fixture = await createFixture({
+      'entry.js': `console.log(1);`,
+      'page.css': `.page { color: crimson; }`,
+    });
+    cleanup = fixture.cleanup;
+    const entryPoints = ['entry.js', 'page.css'].map((name) => join(fixture.dir, name));
+    const result = await build({ entryPoints, splitting: true });
+    expect(cssFiles(result.outputFiles!).map((o) => o.text.trim())).toEqual([
+      '.page { color: crimson; }',
+    ]);
+  });
+
   test('CSS 가 없으면 시트를 불러오는 코드도 없다', async () => {
     const fixture = await createFixture({
       'entry.ts': `export const load = () => import('./route');`,

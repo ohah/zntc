@@ -71,6 +71,21 @@ import card from "@shared/card.module.css"; console.log(card.card, "keep/this.sc
     expect(output).toContain('"keep/this.scss", "./and.module.css"');
   });
 
+  test('are in the output when a script loads them with import()', () => {
+    const output = buildWorkspace({
+      'apps/web/index.html': page(),
+      'apps/web/src/main.js':
+        'import("../../../shared/look.scss"); import("./own.css"); import("../../../shared/plain.css");',
+      'apps/web/src/own.css': '.own { color: red }',
+      'shared/look.scss': '$c: red; .look { color: $c }',
+      'shared/plain.css': '.plain { color: red }',
+    });
+    for (const name of ['look', 'own', 'plain']) {
+      expect(rule(output, name).body).toContain('color: red');
+      expect(output).toMatch(new RegExp(`__zntc_css\\(\\["/${name}[^"]*\\.css"`));
+    }
+  });
+
   test('need no stylesheet of the app itself', () => {
     const output = buildWorkspace(
       {
