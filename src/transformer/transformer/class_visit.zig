@@ -48,6 +48,8 @@ fn trackPrivateHelperPrelude(
 pub fn visitClass(self: *Transformer, source_idx: NodeIndex, node: Node) Error!NodeIndex {
     if (try @import("../retained_class_keys.zig").maybeWrap(self, source_idx, node)) |wrapped| return wrapped;
     try @import("../native_constructor_timing.zig").prepareClass(self, node);
+    const saved_temps = self.initializer_temps;
+    defer self.initializer_temps = saved_temps;
     // `export default class {}` is an anonymous declaration: lowering that
     // needs a class name treats it as a class expression (IIFE wrapper).
     const as_expression = node.tag == .class_expression or
@@ -828,7 +830,10 @@ pub fn prepareClassExprWrapperScope(self: *Transformer, source_idx: NodeIndex, s
     if (!self.semantic_edit_enabled) return .none;
     const class_scope = self.outputOwnedScope(source_idx) orelse
         std.debug.panic("private helper class expression has no source scope", .{});
-    const wrapper_scope = try self.reserveGeneratedFunctionScope(self.outputScopeParent(class_scope));
+    const parent = self.outputScopeParent(class_scope);
+    const wrapper_scope = try self.reserveGeneratedFunctionScope(parent);
+    // The helper variables of the class are declared around the wrapper.
+    self.initializer_temps = @import("../class_strict_context.zig").initializerTemps(self, wrapper_scope, parent);
     try self.reparentGeneratedScope(class_scope, wrapper_scope);
     // This helper may run before visitClass installs the inner context.
     // A nested anonymous class must not move its enclosing class's self cell.

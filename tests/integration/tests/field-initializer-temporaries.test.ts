@@ -21,6 +21,9 @@ const classes = (value: string) => ({
   'a class with a constructor': `class P { config = { size: 3 }; }
     class A extends P { static also = outer?.mode; constructor() { super(); this.own = this.config?.size ?? 8; } field = ${value}; }`,
   'a private field': `class A { config = { size: 3 }; #field = ${value}; get field() { return this.#field; } }`,
+  'a class expression': `const A = class { config = { size: 3 }; field = ${value}; };`,
+  'a class expression with a private field': `const A = ((made) => made)(class { #config = { size: 3 }; get config() { return this.#config; } #field = ${value}; get field() { return this.#field; } });`,
+  'a class expression with private methods': `const A = class { config = { size: 3 }; static #made = outer.mode ?? 9; #get() { return this.field; } field = ${value}; get() { return this.#get(); } };`,
 });
 const places = {
   'the module': (code: string) => `{ ${code} }`,
@@ -68,7 +71,7 @@ describe('helper variables of field initializers', () => {
     cleanup = fixture.cleanup;
     const entry = join(fixture.dir, 'entry.js');
     const expected = (await runNode(entry)).stdout;
-    expect(JSON.parse(expected)).toHaveLength(9 * 4 * 6);
+    expect(JSON.parse(expected)).toHaveLength(9 * 7 * 6);
     const kind = target === 'react-native' ? '--platform=react-native' : `--target=${target}`;
     for (const args of [[], ['--minify']]) {
       const out = join(fixture.dir, 'out.cjs');
