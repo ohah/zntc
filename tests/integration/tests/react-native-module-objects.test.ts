@@ -27,6 +27,74 @@ async function run(files: Record<string, string>, ...options: string[]) {
 }
 
 const RN = '--platform=react-native';
+const VALUES =
+  'export let count = 1; export function next() { return ++count; } export default "default";';
+
+describe('a module has one namespace object', () => {
+  const files = {
+    'values.js': VALUES,
+    'one.js':
+      "import * as values from './values.js'; export const one = values; export const key = 'count'; export const read = () => values[key] + values.next();",
+    'two.js': "import * as values from './values.js'; export const two = values;",
+    'four.js':
+      "import text, * as values from './values.js'; const local = (values) => values; export const four = local(values); export { text, values };",
+    'entry.js': `
+      const { one, read } = require('./one.js');
+      const { two } = require('./two.js');
+      const { four, text, values } = require('./four.js');
+      console.log([two, four, values].map((other) => other === one).join(), text, read(), one.count, one.missing, Object.keys(one).join());
+    `,
+  };
+  test.each([
+    ['React Native', [RN]],
+    ['React Native, minified', [RN, '--minify']],
+    ['Node', ['--platform=node', '--format=cjs']],
+    ['a browser, es5', ['--format=iife', '--target=es5']],
+  ])('%s', async (_name, options) => {
+    expect((await run(files, ...options)).output).toBe(
+      'true,true,true default 3 2 undefined count,default,next\n',
+    );
+  });
+});
+
+describe('require() returns the same object each time', () => {
+  test.each([[[RN]], [[RN, '--minify']]])('%j', async (options) => {
+    const files = {
+      'values.js': VALUES,
+      'legacy.js': 'exports.name = "legacy"; exports.late = undefined;',
+      'plain.js': "import legacy, * as all from './legacy.js'; export const plain = [legacy, all];",
+      'other.js': "import legacy, * as all from './legacy.js'; export const other = [legacy, all];",
+      'entry.js': `
+        const a = require('./values.js');
+        const b = require('./values.js');
+        a.next();
+        const { plain } = require('./plain.js');
+        const { other } = require('./other.js');
+        console.log(a === b, b.count, a.default, a.__esModule, plain[0] === other[0], plain[1] === other[1], plain[1].name, plain[1].default === plain[0]);
+      `,
+    };
+    expect((await run(files, ...options)).output).toBe(
+      'true 2 default true true true legacy true\n',
+    );
+  });
+
+  // The object exists before the module has added all of its exports.
+  test('in a cycle', async () => {
+    const { output } = await run(
+      {
+        'first.js':
+          "exports.early = 1; const second = require('./second.js'); exports.late = 2; exports.second = second;",
+        'second.js':
+          "import * as first from './first.js'; export const early = first.early; export const late = () => first.late;",
+        'entry.js':
+          "import * as first from './first.js'; console.log(first.second.early, first.second.late(), first.late, Object.keys(first).sort().join());",
+      },
+      RN,
+    );
+    expect(output).toBe('1 2 2 default,early,late,second\n');
+  });
+});
+
 describe('the start of a module', () => {
   // Only the JS API reports the errors of a module to ErrorUtils by default.
   test('a dependency is started without a function of its own', async () => {

@@ -454,9 +454,10 @@ test "interop AST getter capture owns the additional min arrow child scope" {
         }
         try std.testing.expect(reads > 0);
         // All cross-helper uses are bound in this module. Only the intrinsic
-        // global Object remains external; no helper free reference is hidden.
-        try std.testing.expectEqual(@as(u32, 1), built.semantic.unresolved_references.count());
+        // globals remain external; no helper free reference is hidden.
+        try std.testing.expectEqual(@as(u32, if (options.configurable_exports) 2 else 1), built.semantic.unresolved_references.count());
         try std.testing.expect(built.semantic.unresolved_references.contains("Object"));
+        try std.testing.expectEqual(options.configurable_exports, built.semantic.unresolved_references.contains("WeakMap"));
     }
 }
 
