@@ -422,7 +422,7 @@ pub fn ES2015Arrow(comptime Transformer: type) type {
             func_body = try self.hoistArrowBodyTemps(func_body, body_temp_start, node.span, source_owner);
             const after_parameter_temps = body_temp_start;
             self.native_parameter_list_retained_for_dynamic_lookup = visited.native_params_retained;
-            func_body = try self.hoistParameterTempsAndRestore(
+            func_body = try self.hoistOwnParameterTempsAndRestore(
                 func_body,
                 parameter_temp_start,
                 after_parameter_temps,

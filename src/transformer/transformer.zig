@@ -1657,6 +1657,7 @@ pub const Transformer = struct {
     pub const hoistTempVarsInOriginalFunction = lists_mod.hoistTempVarsInOriginalFunction;
     pub const hoistArrowBodyTemps = lists_mod.hoistArrowBodyTemps;
     pub const hoistParameterTempsAndRestore = lists_mod.hoistParameterTempsAndRestore;
+    pub const hoistOwnParameterTempsAndRestore = lists_mod.hoistOwnParameterTempsAndRestore;
     pub const hoistTempVarsSkippingSpans = lists_mod.hoistTempVarsSkippingSpans;
     pub const hoistStateMachineTempsAndRestore = lists_mod.hoistStateMachineTempsAndRestore;
     pub const hoistTempVarsRecording = lists_mod.hoistTempVarsRecording;

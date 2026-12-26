@@ -337,6 +337,15 @@ pub fn hoistArrowBodyTemps(self: *Transformer, body_idx: NodeIndex, saved_counte
     return body;
 }
 
+/// For an arrow function or a member of a class, which may be inside of a method that became a
+/// function. The owner of that method is not theirs.
+pub fn hoistOwnParameterTempsAndRestore(self: *Transformer, body_idx: NodeIndex, before_params: u32, after_params: u32, span: Span) Error!NodeIndex {
+    const saved_owner = self.synthetic_function_source_owner;
+    self.synthetic_function_source_owner = .none;
+    defer self.synthetic_function_source_owner = saved_owner;
+    return hoistParameterTempsAndRestore(self, body_idx, before_params, after_params, span);
+}
+
 /// Parameter initializers run in the source function, even when its body is
 /// moved into a generated callback. Body-local temp hoisting has already
 /// restored the counter to the value after parameter visitation at this point.

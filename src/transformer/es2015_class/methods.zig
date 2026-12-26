@@ -131,7 +131,7 @@ pub fn Methods(comptime Transformer: type) type {
 
             const nt_ctx: ?Transformer.NewTargetCtx = if (self.options.unsupported.new_target) .method else null;
             const visited_body = try visitMethodBodyWithParams(self, body_idx, span, nt_ctx, param_needs_this, param_needs_arguments, param_needs_new_target);
-            const new_body = try self.hoistParameterTempsAndRestore(visited_body, parameter_temp_start, parameter_temp_end, span);
+            const new_body = try self.hoistOwnParameterTempsAndRestore(visited_body, parameter_temp_start, parameter_temp_end, span);
 
             const none = @backingInt(NodeIndex.none);
             const new_params_node = try self.ast.addFormalParameters(new_params, span);
@@ -295,7 +295,7 @@ pub fn Methods(comptime Transformer: type) type {
 
             const method_nt: ?Transformer.NewTargetCtx = if (self.options.unsupported.new_target) .method else null;
             const visited_body = if (already_lowered) body_idx else try visitMethodBodyWithParams(self, body_idx, span, method_nt, param_needs_this, param_needs_arguments, param_needs_new_target);
-            const new_body = if (already_lowered) visited_body else try self.hoistParameterTempsAndRestore(visited_body, parameter_temp_start, parameter_temp_end, span);
+            const new_body = if (already_lowered) visited_body else try self.hoistOwnParameterTempsAndRestore(visited_body, parameter_temp_start, parameter_temp_end, span);
 
             const func_flags: u32 = blk: {
                 var f: u32 = 0;
@@ -367,7 +367,7 @@ pub fn Methods(comptime Transformer: type) type {
                 .span = span,
                 .data = .{ .list = body_list },
             });
-            const final_body = try self.hoistParameterTempsAndRestore(wrapper_body, parameter_temp_start, parameter_temp_end, span);
+            const final_body = try self.hoistOwnParameterTempsAndRestore(wrapper_body, parameter_temp_start, parameter_temp_end, span);
             const none = @backingInt(NodeIndex.none);
             const params_node = try self.ast.addFormalParameters(params, span);
             const func_extra = try self.ast.addExtras(&.{

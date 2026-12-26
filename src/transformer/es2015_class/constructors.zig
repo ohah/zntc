@@ -256,7 +256,7 @@ pub fn Constructors(comptime Transformer: type) type {
             }
 
             self.options.unsupported.default_params = defaults_in_body;
-            new_body = try self.hoistParameterTempsAndRestore(new_body, parameter_temp_start, parameter_temp_end, span);
+            new_body = try self.hoistOwnParameterTempsAndRestore(new_body, parameter_temp_start, parameter_temp_end, span);
             self.options.unsupported.default_params = !native_defaults;
 
             const none = @backingInt(NodeIndex.none);
