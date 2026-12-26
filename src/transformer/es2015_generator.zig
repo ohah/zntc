@@ -718,6 +718,28 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             return producer;
         }
 
+        /// `value` was lowered as a whole and is cut at its yields afterwards. A temp made on
+        /// the way can be written in one step and read in a later one: declare it around the steps.
+        fn keepTempsBetweenSteps(self: *Transformer, value: NodeIndex, first_temp: u32) Transformer.Error!void {
+            if (!self.semantic_edit_enabled or self.state_machine_depth == 0 or
+                self.pending_loop_extraction_depth != self.state_machine_loop_extraction_base or
+                !es2015_scan.containsYield(self, value)) return;
+            const wrapper = self.generator_state_machine_scope;
+            if (wrapper.isNone()) return;
+            next: for (first_temp..self.temp_var_counter) |index| {
+                const counter: u32 = @intCast(index);
+                const span = self.temp_span_by_counter.get(counter) orelse continue;
+                const raw_id = self.temp_symbol_ids_by_counter.get(counter) orelse continue;
+                for (self.generator_temp_var_spans.items) |kept| if (kept.start == span.start and kept.end == span.end) continue :next;
+                const symbols = if (self.semantic_editor) |*editor| editor.symbols.items else self.symbols;
+                if (raw_id >= symbols.len or symbols[raw_id].scope_id != wrapper) continue;
+                try appendGeneratorTempSpanWithIdentity(self, span, @fromBackingInt(@intCast(raw_id)), wrapper);
+                const producer = &self.generator_temp_producer_identities.items[self.generator_temp_producer_identities.items.len - 1];
+                producer.temp_producer_id = self.temp_producer_id_by_counter.get(counter) orelse 0;
+                producer.producer_owned = true;
+            }
+        }
+
         /// Create a state-temp reference from the SymbolId already held by its
         /// producer. This path deliberately does not consult the span-keyed
         /// generator temp registry; only the callback reference scope is deferred.
@@ -3662,7 +3684,9 @@ pub fn ES2015Generator(comptime Transformer: type) type {
                         try collectOperations(self, ready.statement, ops, next_label);
                         return ready.value;
                     }
+                    const first_temp = self.temp_var_counter;
                     const lowered = try Destructuring.lowerDestructuringAssignmentWithRightInOutputScope(self, node, new_right, true, self.generator_state_machine_scope);
+                    try keepTempsBetweenSteps(self, lowered, first_temp);
                     // Computed keys/defaults belong to the left pattern, so
                     // they may still suspend after RHS extraction.
                     return visitExprWithYieldExtraction(self, lowered, ops, next_label);
