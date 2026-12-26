@@ -2567,9 +2567,9 @@ pub fn selectedFinalImportLocal(self: *const Linker, module_index: u32, pair: Ns
 
 /// preserve-modules 는 모듈의 export 를 모두 내보내지만, 아무도 쓰지 않는 re-export 의 원본 모듈은
 /// 출력에서 빠질 수 있다. 그 이름을 남기면 선언 없는 이름을 내보내 파일 전체가 SyntaxError 가 된다.
-/// CJS 는 getter 라 읽을 때만 문제이고, 이름을 빼면 default 하나만 남은 파일의 모양이 달라진다.
+/// CJS 는 getter 가 그 이름을 읽어 ReferenceError 가 된다.
 fn exportProviderDropped(self: *const Linker, module_index: u32, pair: Linker.NsExportPair) bool {
-    if (!self.graph.preserve_modules or self.format != .esm) return false;
+    if (!self.graph.preserve_modules or (self.format != .esm and self.format != .cjs)) return false;
     const reachable = if (self.reachability) |*view| view else return false;
     // 이름공간의 값은 그 이름을 내보낸 파일이 아니라 이름공간의 모듈에서 온다.
     const provider_index: ModuleIndex = if (pair.ns_target_mod) |target|
@@ -2617,7 +2617,11 @@ pub fn buildFinalExports(
     errdefer entries.deinit(self.allocator);
     try entries.ensureTotalCapacityPrecise(self.allocator, pairs.items.len);
     for (pairs.items) |*p| {
-        if (exportProviderDropped(self, module_index, p.*)) continue;
+        if (exportProviderDropped(self, module_index, p.*)) {
+            // 이름을 빼면 default 하나만 남은 파일의 모양이 달라진다.
+            if (self.format == .cjs) entries.appendAssumeCapacity(.{ .local = "void 0", .exported = p.exported });
+            continue;
+        }
         // 두 `export *` 가 서로 다른 값을 같은 이름으로 주면 그 이름은 export 되지 않는다.
         if (self.isAmbiguousStarExport(@fromBackingInt(module_index), p.exported)) continue;
         if (p.external) |external| if (p.owned) {

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { buildAndRunEntries, createFixture, runNode } from './helpers';
+import { buildAndRunEntries, createFixture, runNode, undeclaredNames } from './helpers';
 
 // A CommonJS file loads an ES module with `require()`. Functions of the module that are not simple
 // become variables then, so that they keep their strict mode.
@@ -91,4 +91,23 @@ describe('--preserve-modules --format=cjs', () => {
         );
         expect(printed).toBe((await runNode(join(created.dir, entry))).stdout);
       });
+
+  // A file whose exports nobody uses is left out. The file that passes them on has getters for them.
+  test('names of a file that is left out can be read', async () => {
+    const created = await createFixture({
+      'node_modules/p/package.json':
+        '{"name":"p","type":"module","main":"index.js","sideEffects":false}',
+      'node_modules/p/index.js':
+        "import { d } from './b.js'; export { a } from './a.js'; export { b, default as c } from './b.js'; export * from './star.js'; export * as e from './star.js'; export { d };",
+      'node_modules/p/a.js': "export const a = 'a';",
+      'node_modules/p/b.js': "export const b = 'b', d = 'd'; export default 'c';",
+      'node_modules/p/star.js': "export const star = 'star';",
+      'entry.js': "import { a } from 'p'; console.log(a);",
+    });
+    cleanup = created.cleanup;
+    const layout = ['preserve-modules', 'cjs'] as const;
+    const [printed] = await buildAndRunEntries(created.dir, ['entry.js'], [...layout]);
+    expect(printed).toBe('a');
+    expect(await undeclaredNames(created.dir)).toEqual([]);
+  });
 });
