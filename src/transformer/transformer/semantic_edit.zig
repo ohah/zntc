@@ -5590,6 +5590,8 @@ pub fn rebindOutputReference(self: *Transformer, node: NodeIndex, raw_id: u32) T
     if (self.symbol_ids.items.len <= index)
         try self.symbol_ids.appendNTimes(self.allocator, null, index + 1 - self.symbol_ids.items.len);
     self.symbol_ids.items[index] = raw_id;
+    // The final walk binds a generated reference to the identity that its producer noted.
+    if (self.exact_output_ref_symbol_ids.getPtr(index)) |noted| noted.* = raw_id;
 }
 
 /// A generated binding can materialize a symbol that the analyzer represented

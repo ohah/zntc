@@ -456,6 +456,10 @@ pub fn capturePrivateClassSelf(self: anytype, pm: anytype, function_node: NodeIn
 
     var references: std.ArrayList(NodeIndex) = .empty;
     defer references.deinit(self.allocator);
+    // Calls of the method in itself. They ask for the outer variable, whose name means the inner
+    // function in here.
+    var own_calls: std.ArrayList(NodeIndex) = .empty;
+    defer own_calls.deinit(self.allocator);
     var stack: std.ArrayList(NodeIndex) = .empty;
     defer stack.deinit(self.allocator);
     var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -474,6 +478,8 @@ pub fn capturePrivateClassSelf(self: anytype, pm: anytype, function_node: NodeIn
         {
             try references.append(self.allocator, current);
         }
+        if (node.tag == .identifier_reference and pm.func_outer_symbol_id != null and self.getSymbolIdAt(current) == pm.func_outer_symbol_id)
+            try own_calls.append(self.allocator, current);
         if (node.tag == .identifier_reference and pm.func_symbol_id != null and self.getSymbolIdAt(current) == pm.func_symbol_id and
             self.semantic_editor != null and (self.semantic_editor.?.referenceForNode(current) catch null) == null) own_read = current;
         if (@import("static_class_capture.zig").isDirectEvalCall(self, node)) {
@@ -511,6 +517,7 @@ pub fn capturePrivateClassSelf(self: anytype, pm: anytype, function_node: NodeIn
 
     try self.reparentGeneratedScope(if (parameter_scope.isNone()) function_scope else parameter_scope, factory_scope);
     if (!own_read.isNone()) try self.trackUserReadFromBinding(own_read, pm.func_binding_node, function_scope);
+    for (own_calls.items) |call| try self.rebindOutputReference(call, pm.func_symbol_id.?);
 
     // The reserved function still needs its factory owner after class-self
     // writes become setter calls. Only remaining reads or direct eval need
