@@ -289,6 +289,10 @@ const ALLOWLIST = {
     class: 'one_level',
     note: 'flat direct-child edge scan over nodes from the iterative reachable-node collector',
   },
+  'src/bundler/domain/graph/namespace_receivers.zig::removeFrom': {
+    class: 'one_level',
+    note: 'looks at the direct children of every call and array, which it finds in a flat list',
+  },
   'src/bundler/domain/graph/early_reads.zig::dropFlagsOf': {
     class: 'one_level',
     note: 'flat direct-child edge scan over nodes from the iterative reachable-node collector',

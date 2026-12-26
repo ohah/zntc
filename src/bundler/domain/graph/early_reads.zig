@@ -184,7 +184,8 @@ fn nameDefaultFunction(module: *Module) !void {
     try publish(module, tree, semantic, &editor);
 }
 
-fn publish(module: *Module, tree: *Ast, semantic: anytype, editor: anytype) !void {
+/// Stores the edited names of a file and what is derived from them.
+pub fn publish(module: *Module, tree: *Ast, semantic: anytype, editor: anytype) !void {
     semantic.applyEdit(try editor.finish());
     if (module.transform_cache) |*cache| cache.symbol_ids = semantic.symbol_ids;
     module.prebuilt_stmt_info = try @import("../analysis/stmt_info.zig").buildFromSemantic(module.parse_arena.?.allocator(), tree, semantic.symbols.items, semantic.scopes, semantic.references, &semantic.unresolved_references, false, false);

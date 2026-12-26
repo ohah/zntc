@@ -632,6 +632,8 @@ pub const CjsExportFact = struct {
 
 `ns.f()` 는 이름공간을 `f` 의 `this` 로 넘긴다. `f` 가 자기 본문(매개변수 기본값과 안쪽 화살표 함수 포함)에서 `this` 나 직접 `eval` 을 쓰면 호출을 `f()` 로 줄이지 않고 이름공간 객체에서 부르며, 그 파일의 모든 이름을 읽힌 것으로 센다. CommonJS 의 기본값 `x.f()` 도 같다. 다른 호출이 돌려준 함수(`const f = make()`)와 다시 대입되는 변수는 세지 않고 `f()` 로 부른다. ramda · lodash 의 함수가 모두 그런 모양이라, 세면 `import * as R` 하나로 패키지 전체가 남는다.
 
+ES5 로 낮춘 `ns.f(...args)`(`ns.f.apply(ns, args)`)와 ES2019 이하의 `ns.f?.()` 도 같은 기준이다. `this` 를 쓰는 함수가 아니면 `ns` 대신 `void 0` 을 넘긴다 (`namespace_receivers.zig`).
+
 ### 한계
 
 - **Namespace import barrel**: `import * as X; export { X }` / `re_export_namespace` 처리 완료 (`requested_exports.zig` + `linker.zig:1237` + `tree_shaker.zig:1220`). 남은 정밀화는 **wrapper-barrel body mutation** — lodash-es `lodash.default.js` 처럼 imported binding 을 mutate 하는 패턴은 `isWrapperBarrel` 가 lazy 통째 비활성화 (보수적). default import 의 부분 method 사용 시에도 모든 mutation 이 link 됨.
