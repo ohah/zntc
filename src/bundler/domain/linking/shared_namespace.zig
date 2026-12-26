@@ -176,7 +176,7 @@ fn sortNamespaceExports(allocator: std.mem.Allocator, exports: []NsExportPair) s
 
 fn selectedNamespaceGetter(self: *const Linker, importer: u32, source: u32, exp: NsExportPair) std.mem.Allocator.Error!?[]const u8 {
     if (exp.owned or exp.cjs_interop != null or exp.ns_target_mod != null) return null;
-    if (!self.graph.preserve_modules and (self.format == .esm or self.graph.lexical_tdz_builtin == null)) return null;
+    if (!self.graph.preserve_modules and self.format == .esm) return null;
     const canonical = self.resolveExportChain(@fromBackingInt(source), exp.exported, 0) orelse return null;
     if (!self.graph.preserve_modules) {
         if (canonical.synthetic_member != null) return null;

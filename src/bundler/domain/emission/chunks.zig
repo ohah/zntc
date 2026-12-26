@@ -84,6 +84,18 @@ fn needsSplitLexicalGetter(provider: cross_export.Provider) !bool {
     return provider.owner.wrap_kind == .esm or provider.owner.semantic.?.symbols.items[sid].kind != .variable_const;
 }
 
+/// Whether the value of the export can change after its chunk has run. A chunk with `exports` offers a
+/// getter for it then, and the other chunks read the property each time.
+fn changesLater(provider: cross_export.Provider) !bool {
+    if (provider.role == .semantic and provider.owner.wrap_kind == .none) {
+        if (provider.owner.exportBindingSemanticIndex(provider.role.semantic.binding.*)) |sid| {
+            const symbol = provider.owner.semantic.?.symbols.items[sid];
+            if (symbol.write_count > 0 and !symbol.decl_flags.is_const) return true;
+        }
+    }
+    return needsSplitLexicalGetter(provider);
+}
+
 /// Resolve the registered helper through its actual provider and output chunk.
 /// A canonical local is usable only inside the provider's own chunk.
 fn readinessHelperExpression(
@@ -1146,6 +1158,8 @@ fn emitPmCjsLiveImport(
     assign_host: bool,
     holders: *@import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations,
     importer: []const u8,
+    dep_chunk: *const Chunk,
+    options: *const EmitOptions,
 ) !void {
     if (!await_namespace) {
         const quoted_path = try quoteChunkPath(allocator, bind_arg);
@@ -1179,7 +1193,8 @@ fn emitPmCjsLiveImport(
         for (syms) |sym| {
             const binding = try crossChunkBindingName(linker, sym);
             const has_global = if (linker) |l| l.getCrossChunkGlobalName(sym.canonical_module, sym.name) != null else false;
-            const key = if (lazy_local_keys or has_global) binding else sym.name;
+            const binding_key = lazy_local_keys or (has_global and !entryChunkExportsPublicName(graph, dep_chunk, sym.name, options));
+            const key = if (binding_key) binding else sym.name;
             const local = try deconflictedConsumerLocal(linker, sym, binding, lazy_local_keys or has_global, null, allocator, used_locals, natural_bindings, alias_strs);
             if (graph.preserve_modules and sym.namespace_output != null) {
                 if (sym.canonical_module != dep_module.toU32() or !std.mem.eql(u8, local, binding))
@@ -1187,12 +1202,12 @@ fn emitPmCjsLiveImport(
                 try chunk_output.print(allocator, "var {s}={s};\n", .{ local, namespace });
                 continue;
             }
-            const property = try ordinaryConsumerPropertyKey(allocator, linker, sym, key, if (lazy_local_keys or has_global) .binding_spelling else .module_export_name);
+            const property = try ordinaryConsumerPropertyKey(allocator, linker, sym, key, if (binding_key) .binding_spelling else .module_export_name);
             defer property.deinit(allocator);
             if (linker) |l| {
                 // Helper calls and ordinary bindings retain real local slots.
                 // A shared chunk may contain exports from several modules.
-                const live_split = !graph.preserve_modules and try needsSplitLexicalGetter(try sym.checkedProvider(l));
+                const live_split = !graph.preserve_modules and try changesLater(try sym.checkedProvider(l));
                 if (!graph.preserve_modules or try exactInitializationHelperCrossExport(l, sym)) {
                     const quoted_key = try std.json.Stringify.valueAlloc(allocator, property.text, .{});
                     defer allocator.free(quoted_key);
@@ -3366,17 +3381,17 @@ fn emitChunksWithoutFacades(
 
                 if (!options.preserve_modules and options.format != .esm) {
                     if (async_dep) |async_provider| {
-                        try emitPmCjsLiveImport(allocator, &chunk_output, linker, graph, async_provider, import_symbols, bind_arg, lazy_local_keys, options.minify_whitespace, options.transform_options_base.unsupported.block_scoping or options.transform_options_base.unsupported.destructuring, &used_locals, &natural_bindings, &alias_strs, true, &split_async_import_depth, if (reg_split) "__zntc_require" else "require", split_assign_host, &holder_reservations, importer_identity);
+                        try emitPmCjsLiveImport(allocator, &chunk_output, linker, graph, async_provider, import_symbols, bind_arg, lazy_local_keys, options.minify_whitespace, options.transform_options_base.unsupported.block_scoping or options.transform_options_base.unsupported.destructuring, &used_locals, &natural_bindings, &alias_strs, true, &split_async_import_depth, if (reg_split) "__zntc_require" else "require", split_assign_host, &holder_reservations, importer_identity, dep_chunk, options);
                         continue;
                     }
-                    if (!lazy_local_keys and dep_chunk.kind != .entry_point and graph.lexical_tdz_builtin != null) {
+                    if (!lazy_local_keys and !exportsOnlyDefault(allocator, graph, dep_chunk, options)) {
                         if (linker) |l| {
                             const live_provider: ?ModuleIndex = for (import_symbols) |sym| {
                                 const provider = try sym.checkedProvider(l);
-                                if (try needsSplitLexicalGetter(provider)) break provider.owner.index;
+                                if (try changesLater(provider)) break provider.owner.index;
                             } else null;
                             if (live_provider) |index| {
-                                try emitPmCjsLiveImport(allocator, &chunk_output, linker, graph, index, import_symbols, bind_arg, false, options.minify_whitespace, true, &used_locals, &natural_bindings, &alias_strs, false, &split_async_import_depth, if (reg_split) "__zntc_require" else "require", split_assign_host, &holder_reservations, importer_identity);
+                                try emitPmCjsLiveImport(allocator, &chunk_output, linker, graph, index, import_symbols, bind_arg, false, options.minify_whitespace, true, &used_locals, &natural_bindings, &alias_strs, false, &split_async_import_depth, if (reg_split) "__zntc_require" else "require", split_assign_host, &holder_reservations, importer_identity, dep_chunk, options);
                                 continue;
                             }
                         }
@@ -3417,6 +3432,8 @@ fn emitChunksWithoutFacades(
                         true,
                         &holder_reservations,
                         importer_identity,
+                        dep_chunk,
+                        options,
                     );
                     continue;
                 }
@@ -4465,7 +4482,7 @@ fn emitChunksWithoutFacades(
                             (try provider.localName(l)) orelse return error.InvalidCrossChunkExport;
                         if (cjs_x) {
                             const live_split = !options.preserve_modules and !graph.lazy_compilation and !split_needs_readiness and
-                                graph.lexical_tdz_builtin != null and try needsSplitLexicalGetter(provider);
+                                try changesLater(provider);
                             try appendCjsExportBinding(allocator, &chunk_output, global, null, local, pm_wrapped_esm_provider or live_split, options.minify_whitespace);
                             if (split_needs_readiness) try split_bridge_entries.append(allocator, .{ .local = local, .exported = global });
                         } else {

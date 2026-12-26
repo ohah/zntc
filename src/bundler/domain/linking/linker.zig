@@ -5906,7 +5906,7 @@ pub const Linker = struct {
     }
 
     fn reserveSplitLexicalGetterGlobal(self: *Linker) !void {
-        if (self.format != .esm and self.graph.code_splitting and !self.graph.preserve_modules and self.graph.lexical_tdz_builtin != null)
+        if (self.format != .esm and self.graph.code_splitting and !self.graph.preserve_modules)
             try self.reserved_globals.put(self.allocator, "Object", {});
     }
 
