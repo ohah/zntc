@@ -1399,6 +1399,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     }
                     continue;
                 }
+                if (self.shared_cjs_imports.isReader(&m, ib)) continue;
                 const interop_mode = cjsInteropMode(self, &m);
                 // ESM-wrapped + helper binding: top-level 에 이미 var 선언됨 (esm_wrap) → 할당만
                 if (is_helper_binding and m.wrap_kind == .esm) {
@@ -1669,6 +1670,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                 const cjs_mod: u32 = @intCast(@backingInt(rb.canonical.module_index));
                 const cjs_mod_opt = self.graph.getModule(rb.canonical.module_index);
                 if (cjs_mod_opt != null and cjs_mod_opt.?.wrap_kind == .cjs) {
+                    if (self.shared_cjs_imports.isReader(&m, ib)) continue;
                     const preamble_name = try importBindingNameFromMetadataIdentity(
                         self,
                         module_index,

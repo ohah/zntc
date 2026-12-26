@@ -330,6 +330,15 @@ pub fn prepareEmission(io: std.Io, graph: *ModuleGraph, linker: *Linker, options
         .mangle = options.minify_identifiers,
         .dynamic = if (graph.dynamic_import_ast_provider) |provider| provider.active else false,
     });
+    const shared_cjs_imports = @import("../domain/linking/shared_cjs_imports.zig");
+    const one_file = !options.code_splitting and !options.preserve_modules;
+    if (one_file) {
+        linker.reachability = if (shaker) |active| try active.reachability(graph) else null;
+        const modules = try graph.allocator.alloc(types.ModuleIndex, graph.moduleCount());
+        defer graph.allocator.free(modules);
+        for (modules, 0..) |*module, index| module.* = .fromUsize(index);
+        try shared_cjs_imports.collect(linker, modules);
+    }
     if (plan != .none) {
         var scope = profile.begin(.shake_post_link_finalize);
         defer scope.end();
@@ -349,6 +358,7 @@ pub fn prepareEmission(io: std.Io, graph: *ModuleGraph, linker: *Linker, options
             }),
         }
     }
+    if (one_file) try shared_cjs_imports.assignNames(linker);
     linker.reachability = if (shaker) |active| try active.reachability(graph) else null;
 }
 

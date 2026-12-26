@@ -208,6 +208,9 @@ pub fn mangleAll(
         }
     }
 
+    // Names that happen to be the short name that was next.
+    var kept_names: std.AutoHashMapUnmanaged(ModuleSymKey, []const u8) = .empty;
+    defer kept_names.deinit(allocator);
     var name_counter: u32 = 0;
     var name_buf: [8]u8 = undefined;
     var phase_a_slot_name_length_sum: usize = 0;
@@ -253,6 +256,7 @@ pub fn mangleAll(
         } else {
             // 원본과 동일해도 다음 Phase A 후보가 같은 이름을 집지 못하도록 reserved.
             try reserved.put(allocator, cand.name, {});
+            try kept_names.put(allocator, .{ .module_index = cand.module_index, .symbol_id = cand.symbol_id }, cand.name);
             if (has_mod_slot) try per_mod_reserved[cand.module_index].put(allocator, cand.name, {});
         }
     }
@@ -263,7 +267,7 @@ pub fn mangleAll(
     for (input.modules, 0..) |m, mi| {
         for (m.cross_module_imports) |ref| {
             const key: ModuleSymKey = .{ .module_index = ref.source_module_index, .symbol_id = ref.source_symbol_id };
-            if (renames.get(key)) |mangled| {
+            if (renames.get(key) orelse kept_names.get(key)) |mangled| {
                 try per_mod_reserved[mi].put(allocator, mangled, {});
             }
         }

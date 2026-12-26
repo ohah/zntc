@@ -264,6 +264,8 @@ pub const Linker = struct {
     /// Variables an ES module file declares to export members of CommonJS modules. No symbol
     /// stands for them, so their names are chosen here and kept from everything that has one.
     cjs_member_locals: std.ArrayList(CjsMemberLocal) = .empty,
+    /// The members of CommonJS modules that have one variable in the current output file.
+    shared_cjs_imports: @import("shared_cjs_imports.zig").SharedCjsImports = .{},
 
     /// External factory parameters are generated wrapper bindings, not AST
     /// symbols. Keep one planned local name per emitted external and reserve it
@@ -658,6 +660,7 @@ pub const Linker = struct {
         self.reserved_globals.deinit(self.allocator);
         self.clearCjsMemberLocals();
         self.cjs_member_locals.deinit(self.allocator);
+        self.shared_cjs_imports.deinit(self.allocator);
         self.external_param_names.deinit(self.allocator);
         for (self.external_param_strings.items) |s| self.allocator.free(s);
         self.external_param_strings.deinit(self.allocator);
@@ -5376,7 +5379,9 @@ pub const Linker = struct {
                         if (std.mem.eql(u8, sym_name, "arguments")) continue;
 
                         const sym = &sem.symbols.items[sym_idx];
-                        if (sym.kind == .import_binding) continue;
+                        // The variable for a member of a CommonJS module is an import that is written.
+                        const import_id = bundler_symbol.SymbolID.make(m.index, sym_idx);
+                        if (sym.kind == .import_binding and (sym.synthetic_kind != null or !self.shared_cjs_imports.declared.contains(import_id))) continue;
                         // synthetic default 는 아래 별도 루프가 처리 —
                         // 같은 symbol 을 candidates 에 중복 추가하면
                         // mangleAll 의 renames.put 이 이전 value 를 덮어써 leak.
@@ -5399,7 +5404,7 @@ pub const Linker = struct {
                             .module_index = @intCast(mi),
                             .symbol_id = sym_idx,
                             .name = key,
-                            .ref_count = self.manglingReferenceCount(m.index, sym_idx, sym.reference_count),
+                            .ref_count = self.manglingReferenceCount(m.index, sym_idx, sym.reference_count) + (self.shared_cjs_imports.declared.get(import_id) orelse 0),
                             .needed = needed,
                             .module_path = m.path,
                             .requires_uppercase_first_char = self.graph.jsx_runtime == .preserve and
@@ -5464,6 +5469,7 @@ pub const Linker = struct {
                             // the minifier's module-scope candidate set.
                             bitsets[mi].set(si);
                         }
+                        if (sk == .runtime_helper_import and self.shared_cjs_imports.readers.contains(bundler_symbol.SymbolID.make(m.index, si))) continue;
                         if (sk == .enum_iife_member) continue;
                         if (sk == .cjs_runtime_internal_local) continue;
                         if (sk == .esm_runtime_internal_local) continue;
@@ -5519,7 +5525,8 @@ pub const Linker = struct {
                         // 번들러가 직접 emit하므로 semantic reference_count가 보통 0이다.
                         // 그래도 선언과 cross-module 호출에 실제로 등장하고 RN 번들에서는
                         // 매우 길어지므로, 작은 0이 아닌 가중치로 최상위 망글 후보에 남긴다.
-                        const weighted_count = self.manglingReferenceCount(m.index, si, sym.reference_count);
+                        const weighted_count = self.manglingReferenceCount(m.index, si, sym.reference_count) +
+                            (self.shared_cjs_imports.declared.get(bundler_symbol.SymbolID.make(m.index, si)) orelse 0);
                         const ref_count: u32 = if ((sk == .cjs_exports or sk == .cjs_require or sk == .esm_init) and weighted_count == 0)
                             1
                         else
@@ -5572,6 +5579,10 @@ pub const Linker = struct {
                     }
                 }.f;
                 for (m.import_bindings) |ib| {
+                    if (ib.local_symbol.semanticIndex()) |local| {
+                        const id = bundler_symbol.SymbolID.make(m.index, local);
+                        if (self.shared_cjs_imports.readers.get(id)) |variable| try appendSem(self.allocator, &ir_buf, self.graph, variable.toRef());
+                    }
                     if (ib.import_record_index < m.import_records.len) {
                         const target = m.import_records[ib.import_record_index].resolved;
                         if (!target.isNone()) if (self.getModule(@backingInt(target))) |provider| {
@@ -6325,6 +6336,11 @@ pub const Linker = struct {
         if (m.getExportsName(&self.rename_table)) |n| h ^= std.hash.Wyhash.hash(0x13, n);
         for (self.cjs_member_locals.items) |local| {
             if (local.exporter == m.index.toU32()) h = h *% 31 +% std.hash.Wyhash.hash(0x14, local.name);
+        }
+        for (m.import_bindings) |binding| {
+            const symbol = binding.local_symbol.semanticIndex() orelse continue;
+            const id = bundler_symbol.SymbolID.make(m.index, symbol);
+            if (self.shared_cjs_imports.readers.contains(id)) h = h *% 31 +% std.hash.Wyhash.hash(0x15, self.rename_table.get(id) orelse "");
         }
         // 3. export 별: exported_name + 자기 canonical local + 자기 인라인 const 값.
         //    ⚠️ **order-dependent 누산**(`h*31 +% eh`) — export 순서가 소비자의 inline namespace
@@ -8621,6 +8637,8 @@ pub const Linker = struct {
     ) !void {
         // 이전 청크의 리네임 결과 제거
         self.clearCanonicalNames();
+        const shared_cjs_imports = @import("shared_cjs_imports.zig");
+        try shared_cjs_imports.collect(self, module_indices);
 
         // 미해결 참조 수집 (해당 청크의 모듈만)
         self.reserved_globals.clearRetainingCapacity();
@@ -8791,6 +8809,7 @@ pub const Linker = struct {
         if (self.graph.minify_identifiers and (self.graph.code_splitting or self.graph.preserve_modules)) {
             try self.computeChunkMangling(module_indices, occupied_names);
         }
+        try shared_cjs_imports.assignNames(self);
 
         // clearCanonicalNames above also drops the graph-wide CJS callback
         // aliases. Reassign the aliases for this chunk after its final rename
