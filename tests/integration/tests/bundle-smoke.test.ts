@@ -2519,17 +2519,18 @@ describe('JSX classic 모드 번들러 rename', () => {
     const result = await bundleAndRun(
       {
         'esm.js': 'export const val = await Promise.resolve(42);',
-        'entry.cjs': 'const { val } = require("./esm.js"); console.log(val);',
+        'entry.cjs': 'import("./esm.js").then(({ val }) => console.log(val));',
       },
       'entry.cjs',
       ['--format=cjs'],
     );
     cleanup = result.cleanup;
     expect(result.exitCode).toBe(0);
+    expect(result.runOutput).toBe('42');
     // __esm body에 async 키워드가 있어야 함
     const { dir } = await createFixture({
       'esm.js': 'export const val = await Promise.resolve(42);',
-      'entry.cjs': 'const { val } = require("./esm.js"); console.log(val);',
+      'entry.cjs': 'import("./esm.js").then(({ val }) => console.log(val));',
     });
     const outFile = join(dir, 'out.js');
     await runZntc(['--bundle', join(dir, 'entry.cjs'), '-o', outFile, '--format=cjs']);
@@ -2558,7 +2559,7 @@ describe('JSX classic 모드 번들러 rename', () => {
     const { dir, cleanup: cl } = await createFixture({
       'tla.js': 'export const val = await Promise.resolve(99);',
       'mid.js': 'import { val } from "./tla.js"; export const doubled = val * 2;',
-      'entry.cjs': 'const { doubled } = require("./mid.js"); console.log(doubled);',
+      'entry.cjs': 'import("./mid.js").then(({ doubled }) => console.log(doubled));',
     });
     cleanup = cl;
     const outFile = join(dir, 'out.js');
