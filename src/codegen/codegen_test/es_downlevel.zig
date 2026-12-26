@@ -2502,9 +2502,11 @@ test "ES2015: class with instance field" {
     var r = try e2eTarget(std.testing.allocator, "class Foo{x=1;}", .es5);
     defer r.deinit();
     try std.testing.expect(std.mem.indexOf(u8, r.output, "function Foo()") != null);
-    // #4629: define 의미론(`useDefineForClassFields=true`, 기본값)이면 assign 이 아니라
-    // own property 정의다 — 바로 아래 static field 테스트가 예전부터 기대하던 것과 대칭.
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__publicField(this,\"x\",1)") != null);
+    // A field is defined, not assigned: a setter of the base does not run.
+    try expectRunsLikeSource(
+        "class Foo{x=1;}const d=Object.getOwnPropertyDescriptor(new Foo(),'x');class Base{set x(v){console.log('setter');}}class Own extends Base{x=2;}console.log(d.value,d.writable,d.enumerable,d.configurable,new Own().x);",
+        "1 true true true 2\n",
+    );
 }
 
 test "ES2015: class with static field" {
@@ -2624,16 +2626,11 @@ test "ES2015: generator try/catch/finally with yield" {
 // --- class extends/super ---
 
 test "ES2015: class extends with super()" {
-    var r = try e2eTarget(std.testing.allocator, "class C extends P{constructor(x){super(x);this.x=x;}}", .es5);
-    defer r.deinit();
-    // super(x) → _this=__callSuper(_super,[x],_newTarget) 뒤 this 접근/반환은 초기화 검사
-    // _newTarget 은 derived ctor 시작에 캡쳐된 this.constructor — multi-level chain 에서도
-    // 항상 top NewTarget 으로 평가돼 prototype propagation 이 정확.
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__callSuper(_super,[x],_newTarget)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "var _newTarget=this.constructor") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__assertThisInitialized(_this).x=x") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "return __assertThisInitialized(_this)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__extends(C,_super)") != null);
+    // The base sees the class that was called with `new`, also through several levels.
+    try expectRunsLikeSource(
+        "class P{constructor(x){this.base=x;this.direct=new.target===C;}}class C extends P{constructor(x){super(x);this.x=x;}}class D extends C{}const c=new C(3),d=new D(4);console.log(c.x,c.base,c.direct,c instanceof C,Object.getPrototypeOf(C)===P,d.x,d.direct,d instanceof D);",
+        "3 3 true true true 4 false true\n",
+    );
 }
 
 test "ES2015: class extends default constructor" {
@@ -2692,32 +2689,31 @@ test "ES2015: super property update expression receiver 보존" {
 // super() lowering 이 인스턴스를 `_this = __callSuper(...)` 에 저장하므로 base accessor 의 `this`
 // 가 인스턴스를 보려면 receiver 도 같은 _this 로 전달돼야 함.
 test "ES2015: derived constructor 안 super property set receiver = _this (#2022)" {
-    var r = try e2eTarget(std.testing.allocator, "class C extends P{constructor(){super();super.x=1;}}", .es5);
-    defer r.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__superSet(_super.prototype,\"x\",1,__assertThisInitialized(_this))") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__superSet(_super.prototype,\"x\",1,this)") == null);
+    try expectRunsLikeSource(
+        "class P{set x(v){this.seen=v;this.receiver=this;}}class C extends P{constructor(){super();super.x=1;}}const c=new C();console.log(c.seen,c.receiver===c);",
+        "1 true\n",
+    );
 }
 
 test "ES2015: derived constructor 안 super property get receiver = _this (#2022)" {
-    var r = try e2eTarget(std.testing.allocator, "class C extends P{constructor(){super();return super.x;}}", .es5);
-    defer r.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__superGet(_super.prototype,\"x\",__assertThisInitialized(_this))") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__superGet(_super.prototype,\"x\",this)") == null);
+    try expectRunsLikeSource(
+        "class P{get x(){return{receiver:this};}}class C extends P{constructor(){super();this.own=1;return super.x;}}const made=new C();console.log(made.receiver.own,made.receiver instanceof C);",
+        "1 true\n",
+    );
 }
 
 test "ES2015: derived constructor 안 super property compound assign receiver = _this (#2022)" {
-    var r = try e2eTarget(std.testing.allocator, "class C extends P{constructor(){super();super.x+=3;}}", .es5);
-    defer r.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__assertThisInitialized(_this)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__superSet(_super.prototype,\"x\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__superSet(_super.prototype,\"x\",__superGet(_super.prototype,\"x\",this)") == null);
+    try expectRunsLikeSource(
+        "class P{constructor(){this.value=4;}get x(){return this.value;}set x(v){this.value=v;}}class C extends P{constructor(){super();super.x+=3;}}const c=new C();console.log(c.value,Object.keys(c).join());",
+        "7 value\n",
+    );
 }
 
 test "ES2015: derived constructor 안 computed super[k]= receiver = _this (#2022)" {
-    var r = try e2eTarget(std.testing.allocator, "class C extends P{constructor(){super();const k=\"x\";super[k]=1;}}", .es5);
-    defer r.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__superSet(_super.prototype,k,1,__assertThisInitialized(_this))") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__superSet(_super.prototype,k,1,this)") == null);
+    try expectRunsLikeSource(
+        "class P{set x(v){this.seen=v;}}class C extends P{constructor(){super();const k='x';super[k]=1;}}const c=new C();console.log(c.seen,Object.keys(c).join());",
+        "1 seen\n",
+    );
 }
 
 // #2030: transparent wrapper(괄호, TS as/satisfies/type-assertion/!, Flow cast) 로 감싸진 super 도
@@ -2831,17 +2827,10 @@ test "ES2015: derived constructor super 중복 호출은 생성 후 할당 전 �
 }
 
 test "ES2015: derived constructor arrow this capture waits for super" {
-    var r = try e2eTarget(
-        std.testing.allocator,
-        "class B{}class C extends B{constructor(emitter){super();emitter.addListener('evt',event=>{this.seen=event.value;});}}",
-        .es5,
+    try expectRunsLikeSource(
+        "class B{}class C extends B{constructor(emitter){super();emitter.addListener('evt',event=>{this.seen=event.value;});}}let listener;const c=new C({addListener(name,call){listener=call;}});listener({value:5});class Early extends B{constructor(){const read=()=>this;try{read();}catch(error){console.log(error.name);}super();console.log(read()===this);}}new Early();console.log(c.seen);",
+        "ReferenceError\ntrue\n5\n",
     );
-    defer r.deinit();
-    const call_pos = std.mem.indexOf(u8, r.output, "=__callSuper(") orelse return error.TestExpectedEqual;
-    const check_pos = std.mem.indexOfPos(u8, r.output, call_pos, "__assertThisUninitialized(_this)") orelse return error.TestExpectedEqual;
-    try std.testing.expect(std.mem.indexOfPos(u8, r.output, check_pos, ",_this=") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "function(event){__assertThisInitialized(_this).seen=event.value;}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "var _this=this") == null);
 }
 
 test "ES2015: derived constructor arrow super uses lexical NewTarget" {
@@ -2896,16 +2885,10 @@ test "ES2015: super(...spread) 도 _newTarget 캡쳐 유지" {
 // --- class getter/setter ---
 
 test "ES2015: class getter/setter paired" {
-    var r = try e2eTarget(std.testing.allocator, "class F{get v(){return 1;}set v(x){}}", .es5);
-    defer r.deinit();
-    // 하나의 Object.defineProperty로 합쳐져야 함
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "Object.defineProperty") != null);
-    // configurable: true — ES6 class getter/setter는 스펙상 configurable
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "configurable:true") != null);
-    // "get:" 와 "set:" 가 같은 호출 안에 있어야 함
-    // Accessors are named "get v"/"set v" (not "get"/"set").
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "(function(){return 1;},\"get v\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "(function(x){},\"set v\")") != null);
+    try expectRunsLikeSource(
+        "class F{get v(){return 1;}set v(x){this.set=x;}}const d=Object.getOwnPropertyDescriptor(F.prototype,'v'),f=new F();f.v=2;console.log(f.v,f.set,d.get.name,d.set.name,d.configurable,d.enumerable);",
+        "1 2 get v set v true false\n",
+    );
 }
 
 test "ES2015: class method descriptor는 enumerable false" {
@@ -3416,22 +3399,18 @@ test "ES2015: instance computed field uses computed key expression" {
 }
 
 test "ES2015: class with multiple fields" {
-    var r = try e2eTarget(std.testing.allocator, "class F{a=1;b='hi';c=true;}", .es5);
-    defer r.deinit();
-    // #4629: define 의미론 — 순서 보존 확인도 겸한다.
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__publicField(this,\"a\",1)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__publicField(this,\"b\",\"hi\")") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__publicField(this,\"c\",true)") != null);
+    try expectRunsLikeSource(
+        "class F{a=1;b='hi';c=true;}const f=new F(),order=[];class G{a=order.push('a');b=order.push('b');c=order.push('c');}new G();console.log(Object.keys(f).join(),f.a,f.b,f.c,order.join());",
+        "a,b,c 1 hi true a,b,c\n",
+    );
 }
 
 test "ES2015: class constructor with super and field" {
-    var r = try e2eTarget(std.testing.allocator, "class B{x=0;}class D extends B{y=1;constructor(){super();this.z=2;}}", .es5);
-    defer r.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__extends") != null);
-    // super()가 있으므로 instance field 의 수신자는 `this` 가 아니라 `_this` 여야 한다.
-    // #4629 로 정의 형태가 바뀌어도 그 수신자 선택은 그대로여야 한다.
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__publicField(_this,\"y\",1)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "__assertThisInitialized(_this).z=2") != null);
+    // The fields belong to the object that super() returned, and are there when it has returned.
+    try expectRunsLikeSource(
+        "class B{x=0;}class D extends B{y=1;constructor(){super();this.z=this.y+1;}}const d=new D();console.log(Object.keys(d).join(),d.x,d.y,d.z);",
+        "x,y,z 0 1 2\n",
+    );
 }
 
 test "ES2015: parameter property with default uses bare binding for assignment" {
@@ -5144,6 +5123,11 @@ fn expectPreparedOutputRuntimeWithPrelude(output: []const u8, source: []const u8
     try std.testing.expectEqualStrings("", native.stderr);
     try std.testing.expectEqualStrings("", actual.stderr);
     try std.testing.expectEqualStrings(native.stdout, actual.stdout);
+}
+
+/// Runs `source` as it is and lowered for ES5, plain and minified. All three print `expected`.
+fn expectRunsLikeSource(source: []const u8, expected: []const u8) !void {
+    return expectGeneratorNativeValues(source, expected);
 }
 
 // Real runtime helpers and the full transpile API complement the AST checks.
