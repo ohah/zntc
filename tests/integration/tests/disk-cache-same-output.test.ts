@@ -84,6 +84,27 @@ for (const language of ['ts', 'verbatim', 'flow'] as const) {
   }
 }
 
+// The parser took `export` in a namespace for an export of the file, and the bundle got helpers for
+// modules that nothing calls.
+test('React Native: a namespace does not make a script a module', async () => {
+  const fixture = await createFixture({
+    'entry.ts': 'namespace N { export const five = 5; }\nconsole.log(N.five);\n',
+  });
+  try {
+    const [without, cold, warm] = await buildThreeTimes(fixture.dir, {
+      entryPoints: [join(fixture.dir, 'entry.ts')],
+      platform: 'react-native',
+    });
+    expect(cold).toBe(without);
+    expect(warm).toBe(without);
+    expect(without).not.toContain('__toESM');
+    await Bun.write(join(fixture.dir, 'out.js'), without);
+    expect((await runNode(join(fixture.dir, 'out.js'))).stdout.trim()).toBe('5');
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 const packages: [name: string, code: string][] = [
   [
     'vue',

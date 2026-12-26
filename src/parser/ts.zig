@@ -324,6 +324,11 @@ fn parseNamespaceBodyInContext(self: *Parser) ParseError2!NodeIndex {
     const saved_ctx = self.ctx;
     defer self.in_namespace = saved_namespace;
     defer self.ctx = saved_ctx;
+    // What a namespace exports belongs to its object. It makes no export of the file and no module.
+    const saved_module_syntax = self.scan_result.has_esm_syntax;
+    const file_exports = self.scan_export_bindings.items.len;
+    defer self.scan_result.has_esm_syntax = saved_module_syntax;
+    defer self.scan_export_bindings.shrinkRetainingCapacity(file_exports);
     self.in_namespace = true;
     self.ctx.is_top_level = true;
     return parseNamespaceBlock(self);
