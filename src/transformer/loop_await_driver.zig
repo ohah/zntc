@@ -11,9 +11,8 @@ pub const Driver = struct { statements: []ast.NodeIndex, value: ast.NodeIndex };
 fn block(self: anytype, statements: []const ast.NodeIndex, span: Span) !ast.NodeIndex {
     return self.ast.addNode(.{ .tag = .block_statement, .span = span, .data = .{ .list = try self.ast.addNodeList(statements) } });
 }
-fn slot(self: anytype, prefix: []const u8, scope: ScopeId, span: Span) !struct { value: Slot, binding: ast.NodeIndex } {
-    var counter: u32 = 0;
-    const name = try self.buildUniqueNameAvoidingDynamicEval(prefix, &counter, scope);
+fn slot(self: anytype, prefix: []const u8, counter: *u32, scope: ScopeId, span: Span) !struct { value: Slot, binding: ast.NodeIndex } {
+    const name = try self.buildUniqueNameAvoidingDynamicEval(prefix, counter, scope);
     const binding = try helpers.makeExactSyntheticBinding(self, name);
     const previous = self.current_scope;
     self.current_scope = scope;
@@ -90,9 +89,11 @@ pub fn awaitToYield(self: anytype, root: ast.NodeIndex) !void {
 }
 
 pub fn build(self: anytype, call: ast.NodeIndex, scope: ScopeId, span: Span) !Driver {
-    const iterator = try slot(self, "_awaitIterator", scope, span);
-    const step = try slot(self, "_awaitStep", scope, span);
-    const value = try slot(self, "_awaitValue", scope, span);
+    // Loops of one function share its variables, so each of them has names of its own.
+    const counters = &self.await_loop_counters;
+    const iterator = try slot(self, "_awaitIterator", &counters[0], scope, span);
+    const step = try slot(self, "_awaitStep", &counters[1], scope, span);
+    const value = try slot(self, "_awaitValue", &counters[2], scope, span);
     const declarations = [_]ast.NodeIndex{
         try helpers.makeDeclarator(self, iterator.binding, call, span),
         try helpers.makeDeclarator(self, step.binding, try invoke(self, iterator.value, scope, "next", &.{}, span), span),

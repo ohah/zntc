@@ -374,9 +374,7 @@ pub fn Constructors(comptime Transformer: type) type {
             // Lowered arrows or extracted bodies need aliases in the original
             // constructor scope. `new.target` is independent of the delayed
             // derived-constructor `this` alias and is safe before `super()`.
-            if (!new_body.isNone() and
-                ((self.options.unsupported.arrow and (self.needs_this_var or self.needs_arguments_var)) or needs_new_target_capture))
-            {
+            if (!new_body.isNone() and (self.needs_this_var or self.needs_arguments_var or needs_new_target_capture)) {
                 var capture_stmts: [3]NodeIndex = undefined;
                 var capture_count: usize = 0;
 

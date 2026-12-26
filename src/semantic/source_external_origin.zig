@@ -1229,7 +1229,7 @@ test "generator loop handoffs authenticate actual source bodies births and compu
     var analyzer = Analyzer.init(a, &parser.ast);
     analyzer.is_strict_mode = parser.is_strict_mode;
     analyzer.is_module = parser.is_module;
-    analyzer.unsupported = @import("../transformer/transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84);
+    analyzer.unsupported = @import("../transformer/transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true });
     analyzer.collect_unresolved_reference_nodes = true;
     analyzer.enable_source_external_origins = true;
     analyzer.enable_exact_declaration_anchors = true;
@@ -1237,7 +1237,7 @@ test "generator loop handoffs authenticate actual source bodies births and compu
     const initial_tree = try ast.Ast.cloneForTransformer(&parser.ast, a);
     const initial_scopes = try a.dupe(@import("scope.zig").Scope, analyzer.scopes.items);
     const initial_owners = try analyzer.scope_owner_map.clone(a);
-    var transformer = try Transformer.initFromOwnedAst(a, &parser.ast, .{ .unsupported = @import("../transformer/transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84), .use_define_for_class_fields = true });
+    var transformer = try Transformer.initFromOwnedAst(a, &parser.ast, .{ .unsupported = @import("../transformer/transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true }), .use_define_for_class_fields = true });
     try transformer.initSymbolIdsOwned(analyzer.ast, analyzer.symbol_ids.items);
     transformer.symbols = analyzer.symbols.items;
     transformer.references = analyzer.references.items;

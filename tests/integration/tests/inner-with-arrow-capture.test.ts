@@ -7,12 +7,14 @@ import { createFixture, ZNTC_BIN } from './helpers';
 const cli = process.env.ZNTC_INNER_WITH_CAPTURE_CLI ?? ZNTC_BIN;
 const warning =
   'a lexical-capturing arrow or its containing class/object literal inside a with statement is emitted unchanged';
-const cases = [
+// React Native keeps arrow functions. It lowers new.target, and before 0.84 methods with super.
+const cases: Array<{ name: string; source: string; policy: boolean; reactNative?: string[] }> = [
   {
     name: 'native parameter new target',
     source:
       'function Parent(get=()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return new.target}}){return get}console.log(new Parent()()===Parent);',
     policy: true,
+    reactNative: ['rn080', 'rn084'],
   },
   {
     name: 'body arrow this',
@@ -37,23 +39,25 @@ const cases = [
     source:
       'function Parent(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){{return new.target}}}}console.log(new Parent()()===Parent);',
     policy: true,
+    reactNative: ['rn080', 'rn084'],
   },
   {
     name: 'nested arrow new target',
     source:
       'function Parent(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return()=>new.target}}}console.log(new Parent()()()===Parent);',
     policy: true,
+    reactNative: ['rn080', 'rn084'],
   },
   {
     name: 'class heritage outer this',
     source:
-      'function Parent(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class extends this.Base{}}}}const Base=class{};const C=Parent.call({Base})();console.log(Object.getPrototypeOf(C)===Base);',
+      'function Parent(){return()=>{with(new Proxy({},{has(t,n){return/^_(this|arguments|newTarget)/.test(n)},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class extends this.Base{}}}}const Base=class{};const C=Parent.call({Base})();console.log(Object.getPrototypeOf(C)===Base);',
     policy: true,
   },
   {
     name: 'class computed key outer this',
     source:
-      "function Parent(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{[this.key](){return 7}}}}}const C=Parent.call({key:'read'})();console.log(new C().read());",
+      "function Parent(){return()=>{with(new Proxy({},{has(t,n){return/^_(this|arguments|newTarget)/.test(n)},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{[this.key](){return 7}}}}}const C=Parent.call({key:'read'})();console.log(new C().read());",
     policy: true,
   },
   {
@@ -109,6 +113,7 @@ const cases = [
     source:
       'const object={__proto__:{value:7},read(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return super.value}}}};console.log(object.read()());',
     policy: true,
+    reactNative: ['rn080'],
   },
   {
     name: 'static arguments property is not capture',
@@ -185,25 +190,10 @@ const cases = [
   },
 ];
 const targets = [
-  {
-    name: 'rn080',
-    flags: ['--platform=react-native', '--rn-version=0.80'],
-    lower: true,
-    bundleOnly: true,
-  },
-  {
-    name: 'rn084',
-    flags: ['--platform=react-native', '--rn-version=0.84'],
-    lower: true,
-    bundleOnly: true,
-  },
-  { name: 'es5', flags: ['--target=es5', '--platform=node'], lower: true, bundleOnly: false },
-  {
-    name: 'es2022',
-    flags: ['--target=es2022', '--platform=node'],
-    lower: false,
-    bundleOnly: false,
-  },
+  { name: 'rn080', flags: ['--platform=react-native', '--rn-version=0.80'], lower: false },
+  { name: 'rn084', flags: ['--platform=react-native', '--rn-version=0.84'], lower: false },
+  { name: 'es5', flags: ['--target=es5', '--platform=node'], lower: true },
+  { name: 'es2022', flags: ['--target=es2022', '--platform=node'], lower: false },
 ];
 
 describe('inner with arrow capture retention policy', () => {
@@ -237,17 +227,17 @@ describe('inner with arrow capture retention policy', () => {
               { encoding: 'utf8' },
             );
             expect(built.status, built.stderr).toBe(0);
-            // --rn-version explicitly warns that it is ignored without --bundle.
-            const effectiveLower = target.lower && (!target.bundleOnly || bundle);
-            expect(built.stderr.includes(warning)).toBe(fixture.policy && effectiveLower);
+            const lowered =
+              target.lower || (bundle && !!fixture.reactNative?.includes(target.name));
+            expect(built.stderr.includes(warning)).toBe(fixture.policy && lowered);
             const code = readFileSync(output, 'utf8');
             if (
               fixture.name === 'computed key lowering still visits expression' &&
               target.name === 'es5'
             )
               expect(code).not.toContain('??');
-            if (fixture.policy && effectiveLower) expect(code).toContain('=>');
-            else if (effectiveLower) expect(code).not.toContain('=>');
+            if (fixture.policy && lowered) expect(code).toContain('=>');
+            else if (target.lower) expect(code).not.toContain('=>');
             const actual = spawnSync('node', [output], { encoding: 'utf8' });
             expect(actual.status, actual.stderr).toBe(native.status);
             expect(actual.stdout).toBe(native.stdout);

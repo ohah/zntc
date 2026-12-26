@@ -29,7 +29,7 @@ test "native field capture preserves source values across seventeen constructor 
         const native = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", case.source }, .stdout_limit = .limited(16384), .stderr_limit = .limited(16384) });
         try std.testing.expectEqual(@as(u8, 0), native.term.exited);
         for ([_]bool{ false, true }) |define| for ([_]bool{ false, true }) |minify| {
-            var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84);
+            var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true });
             // Both modes here move initializers into their actual constructor.
             // Native retained fields have a separate initializer environment.
             if (define) unsupported.class_field = true;
@@ -63,7 +63,7 @@ test "native field capture owns exact constructor storage and references before 
         var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
         try analyzer.analyze();
         var t = try @import("transformer.zig").Transformer.init(a, &parser.ast, .{
-            .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84),
+            .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true }),
             .use_define_for_class_fields = false,
         });
         try t.initSymbolIds(analyzer.symbol_ids.items);
@@ -156,7 +156,7 @@ test "native field capture restores caller state at the field producer boundary"
     var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
     try analyzer.analyze();
     var t = try @import("transformer.zig").Transformer.init(a, &parser.ast, .{
-        .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84),
+        .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true }),
         .use_define_for_class_fields = false,
     });
     try t.initSymbolIds(analyzer.symbol_ids.items);

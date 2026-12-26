@@ -419,6 +419,8 @@ pub const Transformer = struct {
     /// Visiting an async generator's inner `function*` body: an `await` lowers
     /// to `yield __await(…)` rather than a plain `yield` (#4798).
     in_async_generator_body: bool = false,
+    /// Whether the file has a `super`. Asked for the first loop.
+    file_has_super: ?bool = null,
     /// for-await lowering temp span + var scope -> exact SymbolId. Its later
     /// hoisted declaration reuses this ID without merging unrelated temps.
     synthetic_temp_symbol_ids: std.AutoHashMapUnmanaged(u64, u32) = .empty,
@@ -1054,6 +1056,8 @@ pub const Transformer = struct {
 
     /// ES2015 block scoping: _loop 함수명 카운터 (_loop, _loop2, ...)
     loop_counter: u32 = 0,
+    /// _awaitIterator, _awaitStep, _awaitValue
+    await_loop_counters: [3]u32 = @splat(0),
     control_flow_ret_counter: u32 = 0,
 
     /// 블록 스코핑 등이 보관하는 이름 중 `string_table` 에 있던

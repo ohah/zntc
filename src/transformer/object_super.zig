@@ -327,30 +327,73 @@ fn uniqueHomeCaptureName(self: *Transformer, prefix: []const u8) Transformer.Err
     }
 }
 
+/// Whether the home stays in the function of the literal, because its values cannot move into a function of
+/// their own. It is one variable for the whole function then.
+fn isHoisted(self: *Transformer, producer_node: NodeIndex, node: Node) bool {
+    if (valuesYieldOrAwait(self, node)) return true;
+    if (!self.options.unsupported.arrow) return false;
+    const use = valuesFunctionContextUse(self, node);
+    if (use.uses_other) return true;
+    if (!self.native_parameter_list_retained_for_dynamic_lookup) return use.uses_arguments or use.uses_this;
+    // A direct eval / with in the value would observe the wrapper's
+    // lexical environment. Keep those expressions in their source frame.
+    return use.uses_arguments and valuesHaveDynamicLookup(self, producer_node);
+}
+
+/// Whether a loop with this body needs a function for it: each round has a home of its own, which
+/// methods read later.
+pub fn needsHomePerRound(self: *Transformer, body: NodeIndex) bool {
+    const has_super = self.file_has_super orelse for (self.ast.nodes.items) |node| {
+        if (node.tag == .super_expression) break true;
+    } else false;
+    self.file_has_super = has_super;
+    if (!has_super) return false;
+    var stack: std.ArrayList(NodeIndex) = .empty;
+    defer stack.deinit(self.allocator);
+    stack.append(self.allocator, body) catch return true;
+    while (stack.pop()) |current| {
+        if (current.isNone()) continue;
+        const node = self.ast.getNode(current);
+        switch (node.tag) {
+            .function_declaration, .function_expression, .function, .arrow_function_expression, .method_definition => continue,
+            .object_expression => {
+                const spread_changes_home = spreadChangesHome(self, node);
+                var literal_members = self.ast.iterateExtraList(node.data.list);
+                const has_home = while (literal_members.next()) |member| {
+                    if (needsHome(self, spread_changes_home, self.ast.getNode(member))) break true;
+                } else false;
+                if (has_home and isHoisted(self, current, node)) return true;
+            },
+            else => {},
+        }
+        ast_walk.pushChildren(self.allocator, self.ast, node, &stack) catch return true;
+    }
+    return false;
+}
+
+fn needsHome(self: *Transformer, spread_changes_home: bool, member: Node) bool {
+    if (member.tag != .method_definition) return false;
+    const flags = self.readU32(member.data.extra, ast_mod.MethodExtra.flags);
+    if (!spread_changes_home and !superMustBeLowered(self, flags) and !hasDownleveledAsyncArrowSuper(self, member)) return false;
+    return methodUsesSuper(self, member);
+}
+
 fn allocHome(self: *Transformer, producer_node: NodeIndex, node: Node, allow_late_output_name: bool) Transformer.Error!Home {
     var arguments_alias_span: ?Span = null;
-    const wrap: Home.Wrap = if (!self.options.unsupported.arrow)
-        (if (valuesYieldOrAwait(self, node)) .assign else .arrow)
+    const wrap: Home.Wrap = if (isHoisted(self, producer_node, node))
+        .assign
+    else if (!self.options.unsupported.arrow)
+        .arrow
     else blk: {
-        if (valuesYieldOrAwait(self, node)) break :blk .assign;
         const context_use = valuesFunctionContextUse(self, node);
-        if (context_use.uses_other) break :blk .assign;
         if (context_use.uses_arguments) {
-            if (!self.native_parameter_list_retained_for_dynamic_lookup) break :blk .assign;
-            // A direct eval / with in the value would observe the wrapper's
-            // lexical environment. Keep those expressions in their source frame.
-            if (valuesHaveDynamicLookup(self, producer_node)) break :blk .assign;
             arguments_alias_span = try uniqueHomeCaptureName(self, "_args");
             break :blk if (context_use.uses_this)
                 .function_with_this_and_arguments
             else
                 .function_with_arguments;
         }
-        if (context_use.uses_this) break :blk if (self.native_parameter_list_retained_for_dynamic_lookup)
-            .function_with_this
-        else
-            .assign;
-        break :blk .function;
+        break :blk if (context_use.uses_this) .function_with_this else .function;
     };
     if (wrap != .assign) {
         // 함수 파라미터 — 함수 단위 temp 카운터를 쓰지 않는다(var 로 호이스팅되면 안 됨).
@@ -394,10 +437,7 @@ pub fn prepareHome(self: *Transformer, producer_node: NodeIndex, allow_late_outp
         const m_idx: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[list.start + i]));
         if (m_idx.isNone()) continue;
         const m = self.ast.getNode(m_idx);
-        if (m.tag != .method_definition) continue;
-        const flags = self.readU32(m.data.extra, ast_mod.MethodExtra.flags);
-        if (!spread_changes_home and !superMustBeLowered(self, flags) and !hasDownleveledAsyncArrowSuper(self, m)) continue;
-        if (!methodUsesSuper(self, m)) continue;
+        if (!needsHome(self, spread_changes_home, m)) continue;
         if (home == null) {
             var created = try allocHome(self, producer_node, node, allow_late_output_name);
             if (created.arguments_alias_span) |alias_span| {

@@ -6,67 +6,68 @@ import { build, buildSync, init } from '../../../packages/core/index.ts';
 import { createFixture, ZNTC_BIN } from './helpers';
 const cli = process.env.ZNTC_RETAINED_PRIVATE_CLI ?? ZNTC_BIN;
 if (process.env.ZNTC_RETAINED_PRIVATE_NAPI) init(process.env.ZNTC_RETAINED_PRIVATE_NAPI);
+// The object of `with` has the names that a lowered arrow function would read.
 const cases = [
   {
     name: 'instance field',
     source:
-      "function Parent(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\n#value=7;[this.key](){return this.#value}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
+      "function Parent(){return()=>{with(new Proxy({},{has(t,n){return/^_(this|arguments|newTarget)/.test(n)},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\n#value=7;[this.key](){return this.#value}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
     marker: '#value',
     error: 'private',
   },
   {
     name: 'instance method',
     source:
-      "function Parent(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\n#read(){return 7}[this.key](){return this.#read()}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
+      "function Parent(){return()=>{with(new Proxy({},{has(t,n){return/^_(this|arguments|newTarget)/.test(n)},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\n#read(){return 7}[this.key](){return this.#read()}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
     marker: '#read',
     error: 'private',
   },
   {
     name: 'private getter',
     source:
-      "function Parent(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\nget #read(){return 7}[this.key](){return this.#read}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
+      "function Parent(){return()=>{with(new Proxy({},{has(t,n){return/^_(this|arguments|newTarget)/.test(n)},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\nget #read(){return 7}[this.key](){return this.#read}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
     marker: '#read',
     error: 'private',
   },
   {
     name: 'private setter',
     source:
-      "function Parent(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\nset #write(value){this.value=value}[this.key](){this.#write=7;return this.value}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
+      "function Parent(){return()=>{with(new Proxy({},{has(t,n){return/^_(this|arguments|newTarget)/.test(n)},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\nset #write(value){this.value=value}[this.key](){this.#write=7;return this.value}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
     marker: '#write',
     error: 'private',
   },
   {
     name: 'static field',
     source:
-      "function Parent(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\nstatic #value=7;static [this.key](){return this.#value}\n}}}}const Box=Parent.call({key:'read'})();console.log(Box.read());",
+      "function Parent(){return()=>{with(new Proxy({},{has(t,n){return/^_(this|arguments|newTarget)/.test(n)},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\nstatic #value=7;static [this.key](){return this.#value}\n}}}}const Box=Parent.call({key:'read'})();console.log(Box.read());",
     marker: '#value',
     error: 'private',
   },
   {
     name: 'static method',
     source:
-      "function Parent(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\nstatic #read(){return 7}static [this.key](){return this.#read()}\n}}}}const Box=Parent.call({key:'read'})();console.log(Box.read());",
+      "function Parent(){return()=>{with(new Proxy({},{has(t,n){return/^_(this|arguments|newTarget)/.test(n)},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\nstatic #read(){return 7}static [this.key](){return this.#read()}\n}}}}const Box=Parent.call({key:'read'})();console.log(Box.read());",
     marker: '#read',
     error: 'private',
   },
   {
     name: 'private brand',
     source:
-      "function Parent(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\n#value=7;[this.key](){return #value in this?7:0}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
+      "function Parent(){return()=>{with(new Proxy({},{has(t,n){return/^_(this|arguments|newTarget)/.test(n)},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\n#value=7;[this.key](){return #value in this?7:0}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
     marker: '#value',
     error: 'private',
   },
   {
     name: 'named class',
     source:
-      "function Parent(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class Named{\n#value=7;[this.key](){return this.#value}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
+      "function Parent(){return()=>{with(new Proxy({},{has(t,n){return/^_(this|arguments|newTarget)/.test(n)},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class Named{\n#value=7;[this.key](){return this.#value}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
     marker: '#value',
     error: 'private',
   },
   {
     name: 'outer with arrow creation',
     source:
-      "function Parent(){with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return()=>class{\n#value=7;[this.key](){return this.#value}\n}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
+      "function Parent(){with(new Proxy({},{has(t,n){return/^_(this|arguments|newTarget)/.test(n)},get(t,n){return n===Symbol.unscopables?undefined:42}})){return()=>class{\n#value=7;[this.key](){return this.#value}\n}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
     marker: '#value',
     error: 'private',
   },
@@ -80,7 +81,7 @@ const cases = [
   {
     name: 'UTF8 private source coordinates',
     source:
-      "const label='한글';function Parent(){return()=>{with(new Proxy({},{has(){return true},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\n/*한*/ #값=7;[this.key](){return this.#값}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
+      "const label='한글';function Parent(){return()=>{with(new Proxy({},{has(t,n){return/^_(this|arguments|newTarget)/.test(n)},get(t,n){return n===Symbol.unscopables?undefined:42}})){return class{\n/*한*/ #값=7;[this.key](){return this.#값}\n}}}}const Box=Parent.call({key:'read'})();console.log(new Box().read());",
     marker: '#값',
     error: 'private',
   },
@@ -124,12 +125,10 @@ const contexts = [
     options: { target: 'es2022' as const },
   },
 ];
+// React Native keeps arrow functions, and lowers classes before 0.84.
 function rejects(kind: string, target: string, bundle: boolean) {
-  return (
-    (kind === 'private' && (target === 'es5' || (target.startsWith('rn') && bundle))) ||
-    // Classes are lowered before 0.84.
-    (kind === 'object' && (target === 'es5' || (target === 'rn080' && bundle)))
-  );
+  if (target === 'es5') return kind !== 'none';
+  return kind === 'object' && target === 'rn080' && bundle;
 }
 describe('retained private capture diagnostic boundary', () => {
   let cleanup: (() => Promise<void>) | undefined;
