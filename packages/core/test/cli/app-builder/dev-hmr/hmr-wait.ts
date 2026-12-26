@@ -106,7 +106,8 @@ export function waitForHmrBroadcast(
     };
     ws.onmessage = (event) => {
       const msg = JSON.parse(String(event.data)) as HmrMessage;
-      if (msg.type === 'connected') return; // 핸드셰이크 무시
+      // Before the first trigger it is about an earlier change, which the caller has already seen.
+      if (msg.type === 'connected' || triggerCount === 0) return;
       received.push(msg);
       dbg(`recv ${msg.type}`);
       if (predicate(msg)) settle({ result: msg, received });
