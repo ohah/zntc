@@ -645,6 +645,8 @@ pub fn isAwaitableInit(
     //    조건을 걸었더니 es2022 에서 `await init_X()` 가 사라져 값이 `undefined` 가 됐다
     //    (리뷰 실측: main `41` → `undefined`). 다운레벨 타겟에서만 문맥을 따진다.
     if (!options.unsupported.top_level_await) return true;
+    // 청크의 async factory 에 맡긴 출력도 같다. 감싸지 않은 importer 는 그 factory 바로 안에 있다.
+    if (options.tla_chunk_wrapped and importer.wrap_kind == .none) return true;
 
     // 다운레벨: async 문법이 없으면 factory 를 async 로 못 만든다.
     return options.asyncInitWrappersAllowed() and importer.initReturnsPromise(options);
