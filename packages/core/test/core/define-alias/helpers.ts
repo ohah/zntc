@@ -3,6 +3,7 @@ export {
   test,
   expect,
   build,
+  buildAppSync,
   buildSync,
   mkdtempSync,
   writeFileSync,

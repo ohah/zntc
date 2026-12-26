@@ -208,14 +208,11 @@ describe('NAPI watch output publication', () => {
         expect(result.hasErrors).toBe(true);
         expect(result.hasBlockingErrors).toBe(true);
         expect(result.outputFiles).toEqual([]);
-        if (logLevel === 'silent') expect(result.errors).toEqual([]);
-        else {
-          expect(result.errors).toHaveLength(1);
-          expect(result.errors[0]).toMatchObject({
-            code: 'read_error',
-            location: { file: polyfill },
-          });
-        }
+        expect(result.errors).toHaveLength(1);
+        expect(result.errors[0]).toMatchObject({
+          code: 'read_error',
+          location: { file: polyfill },
+        });
       }
       expect(readdirSync(outdir)).toEqual(['bundle.js']);
       expect(readFileSync(join(outdir, 'bundle.js'), 'utf8')).toBe('LAST_GOOD');

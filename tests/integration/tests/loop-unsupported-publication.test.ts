@@ -90,7 +90,7 @@ for (const api of ['sync', 'async'] as const)
   for (const logLevel of ['warning', 'silent'] as const)
     for (const failed of [false, true])
       for (const existing of [false, true])
-        test(`unfiltered publication status ${api} ${logLevel} failed=${failed} existing=${existing}`, async () => {
+        test(`publication status ${api} ${logLevel} failed=${failed} existing=${existing}`, async () => {
           const { dir, cleanup } = await createFixture({
             'entry.cjs': failed
               ? "new Worker(new URL('./worker.cjs', import.meta.url));"
@@ -100,7 +100,7 @@ for (const api of ['sync', 'async'] as const)
           try {
             if (!process.env.ZNTC_LOOP_CAPTURE_NAPI) init();
             const outfile = join(dir, 'output.cjs');
-            const sentinel = 'unfiltered publication sentinel\n';
+            const sentinel = 'publication sentinel\n';
             if (existing) writeFileSync(outfile, sentinel);
             const options: BuildOptions = {
               entryPoints: [join(dir, 'entry.cjs')],
@@ -113,10 +113,7 @@ for (const api of ['sync', 'async'] as const)
             expect(result.hasErrors).toBe(failed);
             // A file with errors is not linked, so there is nothing that could be written.
             expect(result.outputFiles.length > 0).toBe(!failed);
-            if (logLevel === 'silent') {
-              expect(result.errors).toEqual([]);
-              expect(result.warnings).toEqual([]);
-            } else if (failed) {
+            if (failed) {
               expect(result.errors.some((diagnostic) => diagnostic.code === 'parse_error')).toBe(
                 true,
               );
@@ -138,7 +135,7 @@ for (const api of ['sync', 'async'] as const)
         });
 
 for (const failed of [false, true])
-  test(`unfiltered multi-format publication status silent failed=${failed}`, async () => {
+  test(`multi-format publication status silent failed=${failed}`, async () => {
     const { dir, cleanup } = await createFixture({
       'entry.cjs': failed ? 'console.log(import.meta.url);' : 'console.log(42);',
     });
@@ -156,8 +153,7 @@ for (const failed of [false, true])
         ],
       });
       expect(result.hasErrors).toBe(failed);
-      expect(result.errors).toEqual([]);
-      expect(result.warnings).toEqual([]);
+      expect(result.errors.length > 0).toBe(failed);
       expect(result.outputsByFormat).toHaveLength(2);
       for (const file of files) {
         const written = readFileSync(file, 'utf8');
@@ -171,7 +167,7 @@ for (const failed of [false, true])
 
 for (const api of ['sync', 'async'] as const)
   for (const phase of ['onBuildEnd', 'onCloseBundle'] as const)
-    test(`unfiltered lifecycle status ${api} ${phase}`, async () => {
+    test(`lifecycle status ${api} ${phase}`, async () => {
       const { dir, cleanup } = await createFixture({ 'entry.cjs': 'console.log(42);' });
       try {
         if (!process.env.ZNTC_LOOP_CAPTURE_NAPI) init();

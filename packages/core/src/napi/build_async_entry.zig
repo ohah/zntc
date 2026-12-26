@@ -15,8 +15,6 @@ const throwError = common.throwError;
 const getNamedProperty = common.getNamedProperty;
 const getObjectBool = common.getObjectBool;
 
-const LogFilterOptions = options_mod.LogFilterOptions;
-const parseLogFilterOptions = options_mod.parseLogFilterOptions;
 const parseBuildOptions = options_mod.parseBuildOptions;
 const freeOptionsTypedSlices = options_mod.freeOptionsTypedSlices;
 const buildResultToJS = result_napi_mod.buildResultToJS;
@@ -35,8 +33,6 @@ const BuildAsyncData = struct {
     // options 가 parseBuildOptions 결과로 채워졌는지. 에러 경로에서 undefined-options 의
     // freeOptionsTypedSlices 크래시를 막는 가드 (#4277).
     options_set: bool = false,
-    // logLevel/logLimit 필터 — buildResultToJS 가 진단 출력 시 사용 (#2158).
-    log_opts: LogFilterOptions,
     // 소유된 문자열 목록 (deinit 시 해제)
     owned_strings: std.ArrayList([]const u8),
     owned_string_arrays: std.ArrayList([]const []const u8),
@@ -99,7 +95,7 @@ fn buildCompleteTsfn(env: c.napi_env, _: c.napi_value, _: ?*anyopaque, data: ?*a
         _ = c.napi_reject_deferred(env, async_data.deferred, js_error);
     } else if (async_data.result) |*result| {
         defer result.deinit(native_alloc);
-        const js_result = buildResultToJS(env, result, async_data.log_opts);
+        const js_result = buildResultToJS(env, result);
         if (js_result) |val| {
             _ = c.napi_resolve_deferred(env, async_data.deferred, val);
         } else {
@@ -133,7 +129,6 @@ pub fn napiBuild(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
         .deferred = undefined,
         .completion_tsfn = undefined,
         .options = undefined,
-        .log_opts = parseLogFilterOptions(env, argv[0]),
         .owned_strings = .empty,
         .owned_string_arrays = .empty,
         .napi_plugins = .empty,

@@ -107,31 +107,6 @@ fn parseSourceMapMode(env: c.napi_env, obj: c.napi_value) SourceMap.SourceMapMod
     return SourceMap.SourceMapMode.fromString(buf[0..len]) orelse .linked;
 }
 
-/// `logLevel` 옵션 (#2158) — `"silent"` / `"error"` / `"warning"` / `"info"` / `"debug"` / `"verbose"`.
-/// 미지정 또는 invalid 면 `.warning` (default — errors + warnings 모두 emit).
-pub const LogLevelFilter = struct { allow_errors: bool, allow_warnings: bool };
-pub const LogFilterOptions = struct { filter: LogLevelFilter, limit: u32 };
-
-fn parseLogLevelFilter(env: c.napi_env, obj: c.napi_value) LogLevelFilter {
-    var buf: [16]u8 = undefined;
-    const val = getNamedProperty(env, obj, "logLevel") orelse return .{ .allow_errors = true, .allow_warnings = true };
-    var len: usize = 0;
-    if (c.napi_get_value_string_utf8(env, val, &buf, buf.len, &len) != c.napi_ok) {
-        return .{ .allow_errors = true, .allow_warnings = true };
-    }
-    const s = buf[0..len];
-    if (std.mem.eql(u8, s, "silent")) return .{ .allow_errors = false, .allow_warnings = false };
-    if (std.mem.eql(u8, s, "error")) return .{ .allow_errors = true, .allow_warnings = false };
-    return .{ .allow_errors = true, .allow_warnings = true };
-}
-
-pub fn parseLogFilterOptions(env: c.napi_env, obj: c.napi_value) LogFilterOptions {
-    return .{
-        .filter = parseLogLevelFilter(env, obj),
-        .limit = getObjectUint32(env, obj, "logLimit", 0),
-    };
-}
-
 /// `outputExports` 옵션 (#2159) — `"auto"` / `"named"` / `"default"` / `"none"`.
 /// 미지정 또는 invalid 면 `.auto` (Rollup default).
 fn parseOutputExports(env: c.napi_env, obj: c.napi_value) bundler_mod.OutputExports {

@@ -163,8 +163,8 @@ config 파일에서는 **camelCase 키 + kebab-case enum** (예: `platform: "rea
 
 | 옵션 | 타입 | 기본값 | 설명 |
 |---|---|---|---|
-| `logLevel` | `"silent" \| "error" \| "warning" \| "info" \| "debug" \| "verbose"` | `"warning"` | NAPI build result 의 errors/warnings 배열 필터. `"silent"` 은 둘 다 비움, `"error"` 는 warnings 만 비움 |
-| `logLimit` | `number` | `0` | errors/warnings 각 배열의 최대 항목 수. `0` 은 무제한 |
+| `logLevel` | `"silent" \| "error" \| "warning" \| "info" \| "debug" \| "verbose"` | `"warning"` | 터미널에 찍는 진단. `"silent"` 은 아무것도 찍지 않고, `"error"` 는 에러만 찍는다. `"info"` / `"debug"` / `"verbose"` 는 `"warning"` 과 같다. 결과에는 영향이 없다: `errors` 와 `warnings` 에는 항상 모두 들어 있다 |
+| `logLimit` | `number` | `0` | 터미널에 찍는 에러와 경고 각각의 최대 개수. `0` 은 무제한 |
 
 전체 enum 값·세부 시맨틱은 [Transpile 옵션 레퍼런스](/zntc/reference/options/)에서 단일 진실의 소스(Zig `TranspileOptionsDto`)로 관리됩니다.
 

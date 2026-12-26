@@ -491,10 +491,7 @@ fn unreadablePolyfill(opts: *const BundleOptions, result: *const bundler_mod.Bun
 /// synchronized subscriptions before the callback can consume its payload.
 fn sendCliResult(env: c.napi_env, callback: c.napi_value, data: *WatchAsyncData) void {
     const result = &data.cli_pending.?;
-    const value = @import("result.zig").buildResultToJS(env, result, .{
-        .filter = .{ .allow_errors = true, .allow_warnings = true },
-        .limit = 0,
-    });
+    const value = @import("result.zig").buildResultToJS(env, result);
     var receiver: c.napi_value = undefined;
     _ = c.napi_get_undefined(env, &receiver);
     var args = [_]c.napi_value{value orelse receiver};

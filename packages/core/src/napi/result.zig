@@ -2,11 +2,9 @@
 
 const zntc_lib = @import("zntc_lib");
 const common = @import("common.zig");
-const options_mod = @import("options.zig");
 
 const c = common.c;
 const bundler_mod = zntc_lib.bundler;
-const LogFilterOptions = options_mod.LogFilterOptions;
 
 /// OutputFile 의 byte contents 를 V8 Buffer 로 wrap 한다. `napi_create_buffer_copy` 는
 /// 한 번 복사하되 string copy 와 달리 UTF-8 검증을 거치지 않아 native 의 어떤 byte
@@ -57,27 +55,18 @@ const JsOutput = struct {
     }
 };
 
-/// `errors`, `warnings` and `metafile`: what a build says about itself.
-pub fn setReports(env: c.napi_env, js_result: c.napi_value, result: *const bundler_mod.BundleResult, log_opts: LogFilterOptions) void {
+/// `errors`, `warnings` and `metafile`: what a build says about itself. All of it: `logLevel` and
+/// `logLimit` are about what somebody prints.
+pub fn setReports(env: c.napi_env, js_result: c.napi_value, result: *const bundler_mod.BundleResult) void {
     var js_errors: c.napi_value = undefined;
     _ = c.napi_create_array(env, &js_errors);
     var js_warnings: c.napi_value = undefined;
     _ = c.napi_create_array(env, &js_warnings);
 
-    const log_filter = log_opts.filter;
-    const log_limit = log_opts.limit;
-
     var err_idx: u32 = 0;
     var warn_idx: u32 = 0;
     for (result.getDiagnostics()) |d| {
         const is_err = d.severity == .@"error";
-        if (is_err and !log_filter.allow_errors) continue;
-        if (!is_err and !log_filter.allow_warnings) continue;
-        if (log_limit > 0) {
-            if (is_err and err_idx >= log_limit) continue;
-            if (!is_err and warn_idx >= log_limit) continue;
-        }
-
         var js_diag: c.napi_value = undefined;
         _ = c.napi_create_object(env, &js_diag);
 
@@ -129,11 +118,10 @@ pub fn setReports(env: c.napi_env, js_result: c.napi_value, result: *const bundl
     }
 }
 
-pub fn buildResultToJS(env: c.napi_env, result: *const bundler_mod.BundleResult, log_opts: LogFilterOptions) c.napi_value {
+pub fn buildResultToJS(env: c.napi_env, result: *const bundler_mod.BundleResult) c.napi_value {
     var js_result: c.napi_value = undefined;
     if (c.napi_create_object(env, &js_result) != c.napi_ok) return null;
 
-    // Logging controls diagnostic visibility, never publication authority.
     var js_has_errors: c.napi_value = undefined;
     _ = c.napi_get_boolean(env, result.hasErrors(), &js_has_errors);
     _ = c.napi_set_named_property(env, js_result, "hasErrors", js_has_errors);
@@ -148,7 +136,7 @@ pub fn buildResultToJS(env: c.napi_env, result: *const bundler_mod.BundleResult,
     _ = bundler_mod.publication.publish(common.nativeAlloc(), result, .{}, &sink) catch return null;
     if (c.napi_set_named_property(env, js_result, "outputFiles", js_outputs) != c.napi_ok) return null;
 
-    setReports(env, js_result, result, log_opts);
+    setReports(env, js_result, result);
 
     if (result.module_dev_codes) |codes| {
         // NOTE(durability): one-shot build() 는 compiled_cache 를 주입하지 않으므로 emit 의

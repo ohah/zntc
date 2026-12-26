@@ -176,8 +176,8 @@ ESM 출력에서는 `outputExports` 가 무시됩니다.
 
 | 옵션 | 타입 | 기본값 | 설명 |
 |---|---|---|---|
-| `logLevel` | `"silent" \| "error" \| "warning" \| "info" \| "debug" \| "verbose"` | `"warning"` | NAPI build result 의 errors/warnings 배열에 적용되는 필터. `"silent"` 은 errors/warnings 둘 다 빈 배열로 만듦. `"error"` 는 warnings 만 비움. `"warning"` (default) 은 그대로. `"info"` / `"debug"` / `"verbose"` 도 현재 `"warning"` 과 동일 (info-level 진단 미emit). `build()` 는 logLevel 값과 무관하게 throw 하지 않음 — 실패도 `result.errors` 로만 확인 |
-| `logLimit` | `number` | `0` | errors/warnings 각 배열의 최대 항목 수. `0` 은 무제한. esbuild `logLimit` 동등 |
+| `logLevel` | `"silent" \| "error" \| "warning" \| "info" \| "debug" \| "verbose"` | `"warning"` | 터미널에 찍는 진단. `"silent"` 은 아무것도 찍지 않고, `"error"` 는 에러만 찍는다. `"info"` / `"debug"` / `"verbose"` 는 `"warning"` 과 같다. 결과에는 영향이 없다: `errors` 와 `warnings` 에는 항상 모두 들어 있다. `build()` 는 throw 하지 않으므로 실패는 `result.errors` 로 확인한다 |
+| `logLimit` | `number` | `0` | 터미널에 찍는 에러와 경고 각각의 최대 개수. `0` 은 무제한 |
 
 ## TS API와의 관계
 

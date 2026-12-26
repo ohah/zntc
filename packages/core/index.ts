@@ -1261,23 +1261,14 @@ interface BuildOptionsCommon {
   /** List of global function names to mark as pure. */
   pure?: string[];
   /**
-   * Diagnostic output level (esbuild-compatible, #2158). NAPI filters the
-   * build result's errors/warnings arrays by this level — the items included
-   * in `result.errors` / `result.warnings` themselves are reduced.
+   * What the command line and the development server print: `"silent"` nothing, `"error"` only
+   * errors, `"warning"` (default) both. `"info"`, `"debug"` and `"verbose"` are like `"warning"`.
    *
-   *  - `"silent"`: both errors / warnings are empty arrays — even a failure is
-   *    observed via the result object (no throw)
-   *  - `"error"`: only warnings is an empty array, errors as-is
-   *  - `"warning"` (default): both errors + warnings as-is
-   *  - `"info"` / `"debug"` / `"verbose"`: same as warning (info-level
-   *    diagnostics are not emitted currently)
+   * It does not change results. `build()`, `buildSync()` and `watch()` print nothing, and `errors`
+   * and `warnings` always hold everything. `buildAppSync()` throws its errors.
    */
   logLevel?: 'silent' | 'error' | 'warning' | 'info' | 'debug' | 'verbose';
-  /**
-   * Diagnostic count limit (esbuild `logLimit`, #2158). 0 means unlimited
-   * (default). The same limit applies to each of the errors / warnings arrays
-   * — excess items are auto-truncated.
-   */
+  /** The most errors, and the most warnings, that the command line prints. 0 (default) is no limit. */
   logLimit?: number;
   /**
    * CJS / UMD entry export format (Rollup `output.exports`-compatible, #2159).
@@ -1908,9 +1899,9 @@ export interface BuildResult {
   protectedInputs?: string[];
   /** Dynamic imports deferred by lazy compilation, including their absolute source paths. */
   lazySeeds?: NativeBuildResult['lazySeeds'];
-  /** Unfiltered build failure status, including JS lifecycle failures. */
+  /** Whether the build failed, including JS lifecycle failures. */
   hasErrors?: boolean;
-  /** Unfiltered errors that invalidate output even if imports may stay external. */
+  /** Whether an error invalidates the output, even if imports may stay external. */
   hasBlockingErrors?: boolean;
   outputFiles: OutputFile[];
   errors: Diagnostic[];

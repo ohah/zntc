@@ -176,8 +176,8 @@ Detection is based on the static graph AST. Local bindings/imports that shadow `
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `logLevel` | `"silent" \| "error" \| "warning" \| "info" \| "debug" \| "verbose"` | `"warning"` | Filter applied to the NAPI build result `errors`/`warnings` arrays. `"silent"` empties both arrays. `"error"` empties only `warnings`. `"warning"` (default) keeps both. `"info"` / `"debug"` / `"verbose"` currently behave like `"warning"` (no info-level diagnostics are emitted yet). `build()` does **not** throw based on `logLevel` — failures must be inspected via `result.errors` |
-| `logLimit` | `number` | `0` | Per-array cap on `errors` and `warnings`. `0` means unlimited. Mirrors esbuild `logLimit` |
+| `logLevel` | `"silent" \| "error" \| "warning" \| "info" \| "debug" \| "verbose"` | `"warning"` | What is printed. `"silent"` prints nothing, `"error"` only errors. `"info"` / `"debug"` / `"verbose"` are like `"warning"`. Results are not affected: `errors` and `warnings` always hold everything. `build()` does not throw: look at `result.errors` for a failure |
+| `logLimit` | `number` | `0` | The most errors, and the most warnings, that are printed. `0` is no limit |
 
 ## Relation to the TS API
 

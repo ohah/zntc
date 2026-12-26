@@ -270,7 +270,6 @@ export function moduleInputs(absPath: string): string[] {
       platform: 'node',
       format: 'esm',
       packagesExternal: true,
-      logLevel: 'silent',
     });
     const metadata = new Set(protectedInputs);
     return modulePaths.filter((p) => isAbsolute(p) && p !== absPath && !metadata.has(p));

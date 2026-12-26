@@ -17,7 +17,6 @@ const getObjectBool = common.getObjectBool;
 const getObjectString = common.getObjectString;
 const getObjectStringArray = common.getObjectStringArray;
 
-const parseLogFilterOptions = options_mod.parseLogFilterOptions;
 const parseBuildOptions = options_mod.parseBuildOptions;
 const freeOptionsTypedSlices = options_mod.freeOptionsTypedSlices;
 const buildResultToJS = result_napi_mod.buildResultToJS;
@@ -90,7 +89,7 @@ pub fn napiBuildSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c
     };
     defer result.deinit(native_alloc);
 
-    return buildResultToJS(env, &result, parseLogFilterOptions(env, argv[0])) orelse return throwError(env, "failed to create result");
+    return buildResultToJS(env, &result) orelse return throwError(env, "failed to create result");
 }
 
 pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
@@ -176,7 +175,7 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
     failure.writer.writeAll("Build failed\n") catch return throwError(env, "OutOfMemory");
     var js_result: c.napi_value = undefined;
     if (c.napi_create_object(env, &js_result) != c.napi_ok) return throwError(env, "failed to create result");
-    var reports: Reports = .{ .env = env, .js_result = js_result, .log = parseLogFilterOptions(env, opts_obj) };
+    var reports: Reports = .{ .env = env, .js_result = js_result };
     const output_count = zntc_lib.app.build.buildApp(native_alloc, io, .{
         .failure = &failure.writer,
         .inspector = .{ .context = &reports, .call = Reports.add },
@@ -226,11 +225,10 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
 const Reports = struct {
     env: c.napi_env,
     js_result: c.napi_value,
-    log: options_mod.LogFilterOptions,
 
     fn add(context: *anyopaque, result: *const bundler_mod.BundleResult) anyerror!void {
         const self: *Reports = @ptrCast(@alignCast(context));
-        result_napi_mod.setReports(self.env, self.js_result, result, self.log);
+        result_napi_mod.setReports(self.env, self.js_result, result);
     }
 };
 

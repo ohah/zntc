@@ -868,9 +868,6 @@ async function runAppBuild(opts, config, configEnv) {
   const bundle = (pipeline, unpreparedStyles) =>
     buildAppSync({
       ...options,
-      // 사람이 읽을 진단은 아래에서 한 번만 출력한다 (runBundle 과 동일).
-      logLevel: 'warning',
-      logLimit: 0,
       root: pipeline?.tempRoot ?? root,
       // The same folder in the private copy of the sources.
       outbase:
@@ -1930,9 +1927,6 @@ async function runBundle(opts, config, inspect = (result) => result) {
   // `write: true` 라 그대로 두면 아래의 "발행 차단 에러면 산출물 보류" 게이트를 건너뛰고
   // 네이티브가 먼저 파일을 써 버린다(stdout 경로는 보류, --outfile 만 기록되는 불일치).
   buildOpts.write = false;
-  // Publication and exit status need every diagnostic, independently of display options.
-  buildOpts.logLevel = 'warning';
-  buildOpts.logLimit = 0;
   // 배열형 alias 는 onResolve plugin 으로 구현돼 있고, 치환 결과를 native resolver 로 다시
   // 해석해야 확장자·index 가 붙는다. 그 `this.resolve` 는 **async build() 에서만** 주입되므로
   // (`NapiSyncPlugin.callHookFull` 의 의도된 제약) 배열 alias 가 있으면 async 경로로 보낸다.
@@ -2025,8 +2019,6 @@ async function watchBundle(opts, config, onInitial) {
   let initial = true;
   return watch({
     ...buildOpts,
-    logLevel: 'warning',
-    logLimit: 0,
     _cliResult(result) {
       const written = [];
       let retry = true;

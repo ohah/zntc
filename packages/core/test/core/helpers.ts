@@ -11,7 +11,7 @@ setupAfterAll(() => {
 });
 
 export { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-export { build, buildSync, close, init, transpile, vitePlugin } from '../../index';
+export { build, buildAppSync, buildSync, close, init, transpile, vitePlugin } from '../../index';
 
 // These fixtures use an absolute entry in a private temporary directory.
 // Native watch otherwise publishes bundle.js and its map in the checkout.

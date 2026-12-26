@@ -188,7 +188,7 @@ the host — use `build()`).
 - `metafile` / `analyze`
 - `sourcemap` / `sourcemapMode` (`"linked" | "external" | "inline"`)
 - `emitDiskSourcemap` — when `false`, skip writing `.map` to disk so dev servers can lazy-serve via `WatchHandle.getBundleSourceMap()`
-- `logLevel` (`silent | error | warning | info | debug | verbose`) — does NOT throw; check `result.errors` length to detect failure
+- `logLevel` (`silent | error | warning | info | debug | verbose`) — only decides what is printed; look at `result.errors` for a failure
 - `logOverride` / `logLimit`
 - `browserslist` — `string | string[]`. Takes precedence over `target`
 - `server` — `DevServerOptions` (defaults for `zntc dev` / `--serve`. CLI flags override)

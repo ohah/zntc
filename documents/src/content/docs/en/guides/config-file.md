@@ -163,8 +163,8 @@ When `runtimePolyfills` is an object it accepts `mode` / `provider` / `targets` 
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `logLevel` | `"silent" \| "error" \| "warning" \| "info" \| "debug" \| "verbose"` | `"warning"` | Filter for the NAPI build result errors/warnings arrays. `"silent"` empties both, `"error"` empties only warnings |
-| `logLimit` | `number` | `0` | Max items per errors/warnings array. `0` is unlimited |
+| `logLevel` | `"silent" \| "error" \| "warning" \| "info" \| "debug" \| "verbose"` | `"warning"` | What is printed. `"silent"` prints nothing, `"error"` only errors. `"info"` / `"debug"` / `"verbose"` are like `"warning"`. Results are not affected: `errors` and `warnings` always hold everything |
+| `logLimit` | `number` | `0` | The most errors, and the most warnings, that are printed. `0` is no limit |
 
 The full enum values and detailed semantics are managed in the [Transpile options reference](/zntc/reference/options/) as the single source of truth (Zig `TranspileOptionsDto`).
 

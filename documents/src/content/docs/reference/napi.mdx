@@ -187,7 +187,7 @@ Array 형태 `alias` 도 미지원 (host RegExp 위임 — `build()` 사용).
 - `metafile` / `analyze`
 - `sourcemap` / `sourcemapMode` (`"linked" | "external" | "inline"`)
 - `emitDiskSourcemap` — `false` 면 `.map` 디스크 쓰기 생략 → `WatchHandle.getBundleSourceMap()` lazy serve
-- `logLevel` (`silent | error | warning | info | debug | verbose`) — throw 안 함, `result.errors` 길이로 실패 판정
+- `logLevel` (`silent | error | warning | info | debug | verbose`) — 터미널에 찍는 것만 정한다. 실패는 `result.errors` 로 확인한다
 - `logOverride` / `logLimit`
 - `browserslist` — `string | string[]`. 지정 시 `target` 보다 우선
 - `server` — `DevServerOptions` (`zntc dev` / `--serve` 기본값. CLI flag 가 우선)

@@ -141,7 +141,7 @@ describe('OutputFile shape contract — contents (Uint8Array) + lazy text getter
     expect(readFileSync(entry, 'utf8')).toBe(source);
   });
 
-  test('로그 필터와 다중 포맷을 거쳐도 오류 종류와 쓰기 정책이 유지된다', async () => {
+  test('logLevel 과 다중 포맷을 거쳐도 오류와 쓰기 정책이 유지된다', async () => {
     const entry = join(dir, 'diagnostics.ts');
     const outfile = join(dir, 'diagnostics.js');
     for (const blocked of [false, true]) {
@@ -149,12 +149,12 @@ describe('OutputFile shape contract — contents (Uint8Array) + lazy text getter
       writeFileSync(entry, `import { absent } from "${specifier}"; console.log(absent);`);
       const options = { entryPoints: [entry], logLevel: 'silent' as const };
       const result = buildSync({ ...options, outfile });
-      expect(result.errors).toEqual([]);
+      expect(result.errors).not.toEqual([]);
       expect(result.hasErrors).toBe(true);
       expect(result.hasBlockingErrors).toBe(blocked);
       expect(existsSync(outfile)).toBe(false);
       const multi = await build({ ...options, output: [{ format: 'esm' }, { format: 'cjs' }] });
-      expect(multi.errors).toEqual([]);
+      expect(multi.errors).not.toEqual([]);
       expect(multi.hasErrors).toBe(true);
       expect(multi.hasBlockingErrors).toBe(blocked);
     }
