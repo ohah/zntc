@@ -264,26 +264,28 @@ describe.each([
   }, 30000);
 
   test('an export moves to another file behind a barrel', async () => {
+    const stars = "export * from './one'; export * from './two';";
     const files = {
       'main.js': "import './screen';",
       'one.js': "export const moved = 'one'; export const one = 1;",
       'two.js': 'export const two = 2;',
-      'index.js': "export * from './one'; export * from './two';",
+      'index.js': `export { moved } from './one'; ${stars}`,
       'screen.js': `import { moved, one, two } from './index';
         globalThis.show = () => [moved, one, two].join(' ');`,
     };
     const app = await session(files, options);
     expect(app.show()).toBe('one 1 2');
-    // Without an error in between: for one save both files have it, and the barrel says which.
-    const saved = { accept: ['screen.js'] };
-    const index = "export { moved } from './two'; export * from './one'; export * from './two';";
-    const two = "export const moved = 'two'; export const two = 2;";
-    app.write('two.js', two);
-    expect(await app.edit('index.js', index, saved)).toEqual([]);
-    expect(app.show()).toBe('two 1 2');
-    expect(await app.edit('one.js', 'export const one = 1;', saved)).toEqual([]);
-    expect(await app.edit('index.js', files['index.js'], saved)).toEqual([]);
-    expect(app.show()).toBe('two 1 2');
+    // While both files have it, the barrel says which one counts.
+    for (const [name, text, shown] of [
+      ['two.js', "export const moved = 'two'; export const two = 2;", 'one 1 2'],
+      ['index.js', `export { moved } from './two'; ${stars}`, 'two 1 2'],
+      ['one.js', 'export const one = 1;', 'two 1 2'],
+      ['index.js', stars, 'two 1 2'],
+      ['two.js', "export const moved = 'again'; export const two = 2;", 'again 1 2'],
+    ] as const) {
+      expect(await app.edit(name, text, { accept: ['screen.js'] })).toEqual([]);
+      expect(app.show()).toBe(shown);
+    }
   }, 30000);
 
   test('files whose variables only get other numbers are not part of an update', async () => {
@@ -396,10 +398,10 @@ describe.each([
     };
     const app = await session(files, options);
     expect(app.show()).toBe('js js');
-    // The barrel exports the same names, but it reads them from another module.
-    app.write('leaf.ts', "export const one: string = 'ts';");
-    const renamed = { accept: ['user.js'], otherModules: true };
-    expect(await app.edit('leaf.js', null, renamed)).toEqual([]);
+    // The barrel exports the same names, but it reads them from another module: this ending is
+    // looked for first.
+    const added = { accept: ['user.js'], otherModules: true };
+    expect(await app.edit('leaf.ts', "export const one: string = 'ts';", added)).toEqual([]);
     expect(app.show()).toBe('ts ts');
   }, 30000);
 
