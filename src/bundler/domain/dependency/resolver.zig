@@ -343,7 +343,7 @@ pub const DirEntryCache = struct {
 /// dir-level realpath cache. 같은 dir 의 여러 path 가 자주 호출되므로 dir 만 realpath
 /// 한 후 basename join (R2 #3745 — symlink-heavy workspace 에서 syscall 80%+ 감소).
 ///
-/// thread-safety (R2): 16-shard. `hash(dir) & (num_shards - 1)` 로 shard 선택 —
+/// thread-safety (R2): 16-shard. `util/shard.zig` 로 shard 선택 —
 /// `PathInternPool` / `cacheShardFor` 와 동일 방식. resolve hot path 에서 worker
 /// 들이 single mutex 에 직렬화되던 걸 분산.
 pub const RealpathCache = struct {
@@ -391,9 +391,7 @@ pub const RealpathCache = struct {
 
     /// dir → shard. `PathInternPool.shardFor` 와 동일 패턴.
     inline fn shardFor(self: *RealpathCache, dir: []const u8) *Shard {
-        const h = std.hash_map.hashString(dir);
-        const idx: usize = @intCast(h & (num_shards - 1));
-        return &self.shards[idx];
+        return &self.shards[@import("../../../util/shard.zig").shardIndex(dir, num_shards)];
     }
 
     /// path 의 realpath 를 owned slice 로 반환.

@@ -1154,7 +1154,7 @@ test "resolve: stylesheets the host has prepared are used instead of their sourc
     try std.testing.expectError(error.ModuleNotFound, resolver.resolve(std.testing.io, copy, "./late.scss"));
     const late = try std.fs.path.join(allocator, &.{ copy, "late.css.js" });
     defer allocator.free(late);
-    try std.testing.expect(missing.paths.contains(late));
+    try std.testing.expect(missing.contains(late));
 }
 
 test "resolve: a failed lookup notes the names that would satisfy it" {
@@ -1181,12 +1181,12 @@ test "resolve: a failed lookup notes the names that would satisfy it" {
         const path = try std.fs.path.join(allocator, &.{ root, name });
         defer allocator.free(path);
         errdefer std.debug.print("not noted: {s}\n", .{name});
-        try std.testing.expect(missing.paths.contains(path));
+        try std.testing.expect(missing.contains(path));
     }
     // It exists, so creating it cannot be what a build waits for.
     const folder = try std.fs.path.join(allocator, &.{ root, "src/folder" });
     defer allocator.free(folder);
-    try std.testing.expect(!missing.paths.contains(folder));
+    try std.testing.expect(!missing.contains(folder));
 }
 
 test "DirEntryCache: hasFile / hasDir / negative 캐시" {

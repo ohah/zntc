@@ -49,8 +49,8 @@ pub const Inputs = struct {
     pub fn changed(self: *const Inputs, graph: *const ModuleGraph, files: *const std.StringHashMapUnmanaged(void)) bool {
         var it = files.keyIterator();
         while (it.next()) |path| {
-            if (self.reload.paths.contains(path.*) or self.resolver.paths.contains(path.*) or self.missing.paths.contains(path.*) or
-                graph.resolve_cache.inputs.paths.contains(path.*) or graph.resolve_cache.missing.paths.contains(path.*)) return true;
+            if (self.reload.contains(path.*) or self.resolver.contains(path.*) or self.missing.contains(path.*) or
+                graph.resolve_cache.inputs.contains(path.*) or graph.resolve_cache.missing.contains(path.*)) return true;
         }
         return false;
     }
@@ -120,18 +120,18 @@ pub const Inputs = struct {
                 try css.ensureUnusedCapacity(a, 1);
                 css.appendAssumeCapacity(try a.dupe(u8, path));
             }
-            if (self.reload.paths.contains(path) or self.resolver.paths.contains(path)) continue;
+            if (self.reload.contains(path) or self.resolver.contains(path)) continue;
             paths.appendAssumeCapacity(try a.dupe(u8, path));
         }
         const reload_start = paths.items.len;
         for (aux) |path| {
-            if (!self.resolver.paths.contains(path)) paths.appendAssumeCapacity(try a.dupe(u8, path));
+            if (!self.resolver.contains(path)) paths.appendAssumeCapacity(try a.dupe(u8, path));
         }
         const resolver_start = paths.items.len;
         for (resolver) |path| paths.appendAssumeCapacity(try a.dupe(u8, path));
         const missing_start = paths.items.len;
         for (missing) |path| {
-            if (self.reload.paths.contains(path) or self.resolver.paths.contains(path) or graph.path_to_module.contains(path)) continue;
+            if (self.reload.contains(path) or self.resolver.contains(path) or graph.path_to_module.contains(path)) continue;
             paths.appendAssumeCapacity(try a.dupe(u8, path));
         }
         result.css_module_paths = try css.toOwnedSlice(a);

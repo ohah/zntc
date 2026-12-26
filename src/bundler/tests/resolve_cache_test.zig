@@ -418,8 +418,8 @@ test "resolve: names of a failed lookup are not inputs the build has read" {
     try std.testing.expectError(error.ModuleNotFound, cache.resolve(std.testing.io, root, "./late.js", .static_import));
     const late = try std.fs.path.join(allocator, &.{ root, "late.js" });
     defer allocator.free(late);
-    try std.testing.expect(cache.missing.paths.contains(late));
-    try std.testing.expect(!cache.inputs.paths.contains(late));
+    try std.testing.expect(cache.missing.contains(late));
+    try std.testing.expect(!cache.inputs.contains(late));
 }
 
 test "internResolvedModule: .virtual owns_path=true 시 원본 free + intern (#3759)" {

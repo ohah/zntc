@@ -55,7 +55,7 @@ const node_builtin_paths: []const []const u8 = &.{
 };
 
 /// resolve 결과 캐시 샤드 수 (2의 거듭제곱). 병렬 discover 에서 worker 들이 mutex 한 개에
-/// 직렬화되던 걸 분산 — `hash(cache_key) % N` 로 샤드를 골라 서로 다른 cache line 을 쓰게 한다.
+/// 직렬화되던 걸 분산 — `util/shard.zig` 로 샤드를 골라 서로 다른 cache line 을 쓰게 한다.
 const num_resolve_cache_shards = 16;
 
 /// Path string interning pool (PR resolve interning, oxc/parcel 패턴).
@@ -67,7 +67,7 @@ const num_resolve_cache_shards = 16;
 /// - `shard.arena` 가 interned bytes 소유. `ResolveCache.deinit` 시 한 번에 free.
 /// - 모든 caller 가 *borrow only* — `allocator.free(interned_path)` 호출 금지.
 ///
-/// thread-safety (PR #3750): 16-shard. `hash(path) & (num_shards - 1)` (low bits) 로
+/// thread-safety (PR #3750): 16-shard. `util/shard.zig` 로
 /// shard 선택 — `cacheShardFor` 와 동일. 같은 path 는 항상 같은 shard 에 landing 하므로
 /// uniqueness 보장. single mutex 회귀 회복.
 pub const PathInternPool = struct {
@@ -119,12 +119,9 @@ pub const PathInternPool = struct {
         }
     }
 
-    /// path → shard 선택. `hash & (num_shards - 1)` (low bits) — `cacheShardFor` 와 동일.
-    /// power-of-two assert 가 위 comptime block 에서 보장됨.
+    /// path → shard 선택. `cacheShardFor` 와 동일.
     inline fn shardFor(self: *PathInternPool, path: []const u8) *Shard {
-        const h = std.hash_map.hashString(path);
-        const idx: usize = @intCast(h & (num_shards - 1));
-        return &self.shards[idx];
+        return &self.shards[@import("../../../util/shard.zig").shardIndex(path, num_shards)];
     }
 
     /// path 가 pool 에 있으면 그 slice 반환, 없으면 dupe 후 추가.
@@ -215,8 +212,7 @@ pub const ResolveCache = struct {
     };
 
     fn cacheShardFor(self: *ResolveCache, cache_key: []const u8) *CacheShard {
-        const shard_index: usize = @intCast(std.hash_map.hashString(cache_key) % num_resolve_cache_shards);
-        return &self.cache_shards[shard_index];
+        return &self.cache_shards[@import("../../../util/shard.zig").shardIndex(cache_key, num_resolve_cache_shards)];
     }
 
     /// browser 필드 override — 4 축 분리 (path-key / module-key) × (disabled / remap).
@@ -621,8 +617,6 @@ pub const ResolveCache = struct {
                             const result = try self.internDisabled(disabled_path, .js, .owned);
                             var store_scope = profile.begin(.resolve_cache_store);
                             defer store_scope.end();
-                            cache_shard.mutex.lock();
-                            defer cache_shard.mutex.unlock();
                             self.putCache(cache_key, .{ .resolved = result }) catch {};
                             return result;
                         },
@@ -687,8 +681,6 @@ pub const ResolveCache = struct {
                     }
                     var store_scope = profile.begin(.resolve_cache_store);
                     defer store_scope.end();
-                    cache_shard.mutex.lock();
-                    defer cache_shard.mutex.unlock();
                     self.putCache(cache_key, if (err == error.MappedTargetNotFound) .mapped_not_found else .not_found) catch {};
                     return err;
                 },
@@ -696,9 +688,8 @@ pub const ResolveCache = struct {
             };
         };
 
-        // browser override 체크 + 캐시 저장 (disabled / remap / normal).
-        cache_shard.mutex.lock();
-        defer cache_shard.mutex.unlock();
+        // browser override 체크 + 캐시 저장 (disabled / remap / normal). `putCache` 만 락을 잡는다 —
+        // 여기서 package.json 을 읽거나 다시 해석할 수 있어 그동안 다른 스레드를 세우면 안 된다.
 
         // resolver 가 `--fallback:NAME=false` (또는 다른 disabled 경로) 로 빈 모듈을
         // 반환한 경우 — disabled variant 로 캐싱 + 반환. 이 분기 없이는 `.file` 로
@@ -739,12 +730,10 @@ pub const ResolveCache = struct {
                             return file_result;
                         };
                         defer self.allocator.free(spec_buf);
-                        cache_shard.mutex.unlock();
                         // 0.16: resolve() 진입부가 self.io 를 쓰므로, 공유 self.resolver 대신
                         // worker-local 사본(resolve_ptr)을 써 동시쓰기 data race 제거(+ dir/
                         // realpath/pkg_json 캐시가 wired 된 사본이라 비캐시 fallback 도 제거).
                         const maybe_replaced = resolve_ptr.resolve(io, pkg_root, spec_buf);
-                        cache_shard.mutex.lock();
                         if (maybe_replaced) |replaced| {
                             // 원본 result free — replaced 가 새 owner.
                             self.allocator.free(result.path);
@@ -819,15 +808,18 @@ pub const ResolveCache = struct {
     }
 
     /// 캐시에 엔트리 저장. 기존 키가 있으면 이전 키 free (value 의 path 는 pool 소유).
-    /// 호출자는 `cacheShardFor(cache_key)` 의 mutex 를 쥔 상태여야 한다 (resolveInner 가 그렇게 한다).
+    /// The key is copied before the lock, so that nothing but the map is touched under it.
     fn putCache(self: *ResolveCache, cache_key: []const u8, value: CachedResult) !void {
-        const map = &self.cacheShardFor(cache_key).map;
-        // 기존 엔트리가 있으면 key 만 free (value 의 path 는 path_pool 소유).
-        if (map.fetchRemove(cache_key)) |old| {
-            self.allocator.free(old.key);
-        }
-        const key_owned = self.allocator.dupe(u8, cache_key) catch return error.OutOfMemory;
-        map.put(self.allocator, key_owned, value) catch return error.OutOfMemory;
+        const owned = try self.allocator.dupe(u8, cache_key);
+        const shard = self.cacheShardFor(cache_key);
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        const slot = shard.map.getOrPut(self.allocator, owned) catch |err| {
+            self.allocator.free(owned);
+            return err;
+        };
+        if (slot.found_existing) self.allocator.free(owned);
+        slot.value_ptr.* = value;
     }
 
     /// 해석된 절대 경로가 package.json "browser" 필드에서 override (disabled / remap) 되었는지 판별.
