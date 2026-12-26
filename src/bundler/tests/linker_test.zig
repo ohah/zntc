@@ -7216,6 +7216,37 @@ test "reuse #4545 hole 2: cjs provider interop 모드 flip → provider emitFing
     try std.testing.expectEqual(fp_other_a, fp_other_b);
 }
 
+test "findExport finds what a look at every export finds" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "many.js",
+        \\export const a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8, i = 9;
+        \\export * from './few.js';
+        \\export * as few from './few.js';
+        \\export { x as y } from './few.js';
+        \\export default a;
+    );
+    try writeFile(tmp.dir, "few.js", "export const x = 1, z = 2;\n");
+    try writeFile(tmp.dir, "main.js", "import * as many from './many.js';\nconsole.log(many);\n");
+    var r = try buildAndLink(std.testing.allocator, &tmp, "main.js");
+    defer r.linker.deinit();
+    defer r.destroyGraph();
+    defer r.cache.deinit();
+
+    const many = r.graph.moduleAtMut(findModuleIdx(r.graph, "many.js").?).?;
+    try std.testing.expect(many.export_bindings.len > 8);
+    const names = [_][]const u8{ "a", "i", "few", "y", "default", "*", "x", "none" };
+    for (names) |name| try std.testing.expectEqual(many.findExportBinding(name), r.linker.findExport(many, name));
+    // A list that the map was not made from.
+    const other = try std.testing.allocator.dupe(@TypeOf(many.export_bindings[0]), many.export_bindings);
+    defer std.testing.allocator.free(other);
+    std.mem.reverse(@TypeOf(other[0]), other);
+    const own = many.export_bindings;
+    defer many.export_bindings = own;
+    many.export_bindings = other;
+    for (names) |name| try std.testing.expectEqual(many.findExportBinding(name), r.linker.findExport(many, name));
+}
+
 test "how a CommonJS file is read: each importer counts, in whatever order they were found" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

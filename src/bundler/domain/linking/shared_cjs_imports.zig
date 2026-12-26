@@ -118,6 +118,7 @@ fn keyOf(l: *const Linker, module: *const Module, binding: ImportBinding) ?Key {
         name = member.export_name;
         is_default = std.mem.eql(u8, name, "default");
         const provider = l.graph.getModule(target) orelse return null;
+        if (provider.wrap_kind != .cjs) return null;
         interop = if (l.reexportCjsInteropIsNode(provider, target.toU32(), module, record.resolved, binding.imported_name)) .node else .babel;
     }
     const provider = l.graph.getModule(target) orelse return null;

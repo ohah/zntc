@@ -6,7 +6,73 @@ const ModuleIndex = @import("../types.zig").ModuleIndex;
 const SymbolRef = @import("../symbol/symbol.zig").SymbolRef;
 const Module = @import("../graph/module.zig").Module;
 const ImportBinding = @import("../symbol/binding_scanner.zig").ImportBinding;
+const ExportBinding = @import("../symbol/binding_scanner.zig").ExportBinding;
 const Linker = @import("linker.zig").Linker;
+
+/// What a name of `import { name } from file` stands for. No chunk and no importer changes that, only
+/// the names of the variables, which are not here.
+const Meaning = struct {
+    variable: ?Collector.Variable = null,
+    /// The CommonJS file that has the export.
+    commonjs: ModuleIndex = .none,
+    /// The file whose exports are the object that the name stands for.
+    object: ModuleIndex = .none,
+    /// Not a name, but `export * from` this file.
+    star: ModuleIndex = .none,
+};
+
+/// The meanings of all exports of a file, for the files that are imported as a namespace. Large
+/// packages are, by many files.
+pub const Members = struct {
+    lists: std.AutoHashMapUnmanaged(ModuleIndex, []const Meaning) = .empty,
+
+    pub fn deinit(self: *Members, allocator: std.mem.Allocator) void {
+        self.clear(allocator);
+        self.lists.deinit(allocator);
+    }
+
+    /// Call this when exports or what they stand for can have changed.
+    pub fn clear(self: *Members, allocator: std.mem.Allocator) void {
+        var lists = self.lists.valueIterator();
+        while (lists.next()) |list| allocator.free(list.*);
+        self.lists.clearRetainingCapacity();
+    }
+
+    fn of(self: *Members, linker: *const Linker, file: *const Module) std.mem.Allocator.Error![]const Meaning {
+        if (self.lists.get(file.index)) |known| {
+            // Whoever changes an export has to call `clear`.
+            if (std.debug.runtime_safety) for (known, file.export_bindings) |meaning, binding|
+                std.debug.assert(std.meta.eql(meaning, meaningOfExport(linker, file, binding)));
+            return known;
+        }
+        const list = try linker.allocator.alloc(Meaning, file.export_bindings.len);
+        errdefer linker.allocator.free(list);
+        for (list, file.export_bindings) |*meaning, binding| meaning.* = meaningOfExport(linker, file, binding);
+        try self.lists.put(linker.allocator, file.index, list);
+        return list;
+    }
+};
+
+fn meaningOfExport(linker: *const Linker, file: *const Module, binding: ExportBinding) Meaning {
+    if (!binding.kind.isReExportAll() or !std.mem.eql(u8, binding.exported_name, "*")) return meaningOf(linker, file.index, binding.exported_name);
+    const index = binding.import_record_index orelse return .{};
+    return if (index < file.import_records.len) .{ .star = file.import_records[index].resolved } else .{};
+}
+
+fn meaningOf(linker: *const Linker, module: ModuleIndex, name: []const u8) Meaning {
+    var meaning: Meaning = .{};
+    const chain = linker.resolveExportChain(module, name, 0) orelse return meaning;
+    const owner = linker.graph.getModule(chain.module_index) orelse return meaning;
+    if (owner.wrap_kind == .cjs) meaning.commonjs = owner.index;
+    const binding = linker.findExport(owner, chain.export_name) orelse return meaning;
+    if (binding.symbol == .semantic)
+        meaning.variable = .{ .symbol = binding.symbol, .owner = owner.index, .exported = binding.exported_name };
+    const record = if (binding.kind == .re_export_namespace) binding.import_record_index else Collector.namespaceImport(owner, binding.symbol);
+    if (record) |index| if (index < owner.import_records.len) {
+        meaning.object = owner.import_records[index].resolved;
+    };
+    return meaning;
+}
 
 /// Finds the variables behind imports. A module is read once, so cycles of `export *` end.
 pub const Collector = struct {
@@ -33,14 +99,13 @@ pub const Collector = struct {
     /// What `import { name } from module` can stand for: one variable, or the members of a
     /// namespace that `module` exports under this name.
     pub fn export_(self: *Collector, module: ModuleIndex, name: []const u8) std.mem.Allocator.Error!void {
-        const chain = self.linker.resolveExportChain(module, name, 0) orelse return;
-        const owner = self.linker.graph.getModule(chain.module_index) orelse return;
-        if (owner.wrap_kind == .cjs) try self.objects.append(self.linker.allocator, owner.index);
-        const binding = owner.findExportBinding(chain.export_name) orelse return;
-        if (binding.symbol == .semantic)
-            try self.found.append(self.linker.allocator, .{ .symbol = binding.symbol, .owner = owner.index, .exported = binding.exported_name });
-        const record = if (binding.kind == .re_export_namespace) binding.import_record_index else namespaceImport(owner, binding.symbol);
-        if (record) |index| if (index < owner.import_records.len) try self.object(owner.import_records[index].resolved);
+        try self.add(meaningOf(self.linker, module, name));
+    }
+
+    fn add(self: *Collector, meaning: Meaning) std.mem.Allocator.Error!void {
+        if (!meaning.commonjs.isNone()) try self.objects.append(self.linker.allocator, meaning.commonjs);
+        if (meaning.variable) |variable| try self.found.append(self.linker.allocator, variable);
+        if (!meaning.object.isNone()) try self.object(meaning.object);
     }
 
     fn object(self: *Collector, module: ModuleIndex) std.mem.Allocator.Error!void {
@@ -62,11 +127,9 @@ pub const Collector = struct {
         const file = self.linker.graph.getModule(module) orelse return;
         if ((try self.seen.getOrPut(self.linker.allocator, module)).found_existing) return;
         if (file.wrap_kind == .cjs) try self.objects.append(self.linker.allocator, module);
-        for (file.export_bindings) |binding| {
-            if (binding.kind.isReExportAll() and std.mem.eql(u8, binding.exported_name, "*")) {
-                const index = binding.import_record_index orelse continue;
-                if (index < file.import_records.len) try self.all(file.import_records[index].resolved);
-            } else try self.export_(module, binding.exported_name);
+        const known = &@constCast(self.linker).namespace_members;
+        for (try known.of(self.linker, file)) |meaning| {
+            if (!meaning.star.isNone()) try self.all(meaning.star) else try self.add(meaning);
         }
     }
 

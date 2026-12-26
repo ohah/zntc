@@ -227,6 +227,8 @@ pub const Linker = struct {
 
     /// 모듈별 export 맵: (module_index, exported_name) → ExportEntry. 키는 name 을 borrow.
     export_map: std.HashMapUnmanaged(ExportKey, ExportEntry, ExportKeyContext, 80) = .empty,
+    /// The exports of each file that `export_map` was made from.
+    mapped_exports: std.ArrayListUnmanaged([]const ExportBinding) = .empty,
     canonical_export_receipts: std.AutoHashMapUnmanaged(usize, @import("../symbol/canonical_export.zig").Receipt) = .empty,
 
     /// import→export 바인딩 결과: (module_index, local_span_key) → ResolvedBinding
@@ -336,6 +338,8 @@ pub const Linker = struct {
     /// 조회는 const(레이스 없음). 캐시 미존재(per-chunk/빌드 전) 는 소스 이름만 스캔한다.
     nested_binding_cache: std.AutoHashMapUnmanaged(u32, std.StringHashMapUnmanaged(void)) = .empty,
 
+    /// What the exports of a file stand for, for files that somebody imports as a namespace.
+    namespace_members: @import("namespace_names.zig").Members = .{},
     /// How the CommonJS files are imported. See `collectCjsImporters`.
     cjs_importers: std.AutoHashMapUnmanaged(ModuleIndex, CjsImporters) = .empty,
 
@@ -532,6 +536,8 @@ pub const Linker = struct {
         /// A helper named `__esm` becomes `__esm$1` at worst, and nearly all helpers start with
         /// `_` or `$`. For them the many other names of a graph are not worth collecting.
         every_name: bool = false,
+        /// With the names that chunks have for each other, for helpers that no chunk exports.
+        has_chunk_names: bool = false,
         all: std.StringHashMapUnmanaged(void) = .empty,
         /// 둘 이상의 곳에서 쓰인 이름. 헬퍼 자신의 선언을 빼고도 남는 이름인지 가린다.
         repeated: std.StringHashMapUnmanaged(void) = .empty,
@@ -560,6 +566,8 @@ pub const Linker = struct {
     const ExportEntry = struct {
         binding: ExportBinding,
         module_index: ModuleIndex,
+        /// The first export of the file with this name, in `export_bindings`.
+        position: u32,
     };
 
     /// Exact ordinary provider selected by the export resolver. The semantic
@@ -659,6 +667,7 @@ pub const Linker = struct {
 
         // 키 name 은 borrow(export_bindings 소유) → 개별 free 불필요.
         self.export_map.deinit(self.allocator);
+        self.mapped_exports.deinit(self.allocator);
         self.semantic_import_fanout.deinit(self.allocator);
         self.canonical_export_receipts.deinit(self.canonical_export_allocator);
         self.resolved_bindings.deinit(self.allocator);
@@ -695,6 +704,7 @@ pub const Linker = struct {
         // nested-binding 캐시: inner set 해제(computeRenames 에러 경로 안전망; 정상 경로는 defer 가 이미 clear).
         self.clearNestedBindingCache();
         self.nested_binding_cache.deinit(self.allocator);
+        self.namespace_members.deinit(self.allocator);
         self.cjs_importers.deinit(self.allocator);
         self.nonminify_nested_shadow_modules.deinit(self.allocator);
         self.redirected.deinit(self.allocator);
@@ -2816,12 +2826,14 @@ pub const Linker = struct {
         errdefer if (previous_name) |name| self.canonical_names_used.put(self.allocator, name, {}) catch {};
 
         const like_helper = GraphSourceNames.startsLikeHelper(base);
-        const shared = !avoid_dynamic_eval and like_helper and self.cross_chunk_global_names.count() == 0 and self.graph_source_names != null;
+        const shared = !avoid_dynamic_eval and like_helper and self.graph_source_names != null and
+            (self.cross_chunk_global_names.count() == 0 or (self.graph_source_names.?.has_chunk_names and cross_chunk_export_name == null));
         var own_names: GraphSourceNames = .{ .every_name = !like_helper };
         defer own_names.deinit(self.allocator);
         const names = if (shared) &self.graph_source_names.? else &own_names;
-        if (names.all.count() == 0) try self.collectGraphSourceNames(names);
-        if (!shared) try self.reserveLinkSpecificNames(names, symbol_id, cross_chunk_export_name, avoid_dynamic_eval, eval_names.allocator());
+        const is_new = names.all.count() == 0;
+        if (is_new) try self.collectGraphSourceNames(names);
+        if (!shared or (is_new and names.has_chunk_names)) try self.reserveLinkSpecificNames(names, symbol_id, cross_chunk_export_name, avoid_dynamic_eval, eval_names.allocator());
 
         // The helper's own declaration is not a collision with itself.
         var declarations: std.ArrayList([]const u8) = .empty;
@@ -3627,6 +3639,13 @@ pub const Linker = struct {
     }
 
     fn selectEsmInteropRuntimeNames(self: *Linker) !void {
+        // One look at the names of the whole program is enough for all helpers.
+        const is_own = self.graph_source_names == null;
+        if (is_own) self.graph_source_names = .{ .has_chunk_names = true };
+        defer if (is_own) {
+            self.graph_source_names.?.deinit(self.allocator);
+            self.graph_source_names = null;
+        };
         var names: rt_names.EsmInteropRuntimeNames = .{};
         var owned_names: [rt_names.ESM_INTEROP_RUNTIME_HELPERS.len][]const u8 = undefined;
         var owned_count: usize = 0;
@@ -3964,6 +3983,7 @@ pub const Linker = struct {
 
         self.nonminify_nested_shadow_modules.clearRetainingCapacity();
         self.names_restored = false;
+        self.namespace_members.clear(self.allocator);
         self.graph_source_names = .{};
         defer {
             if (self.graph_source_names) |*names| names.deinit(self.allocator);
@@ -5058,6 +5078,16 @@ pub const Linker = struct {
             const pc = self.chunkOfModule(cmod);
             break :blk !cc.isNone() and !pc.isNone() and cc == pc;
         };
+        // (#4566 C) same-chunk 라도 target 이 **cross-chunk-export** 되면, dev-split 의 lazy override
+        // (computeRenamesForModules 2.5)가 target canonical 을 전역 공개명으로 되돌려 target-rename 이
+        // 무효화(shadow 부활 → self-TDZ)된다. 그 경우 target 대신 **consumer** 를 리네임(2.5 는 target
+        // 만 건드리므로 consumer-rename 은 안전). cross-chunk-export 여부 = 전역명 맵에 있는가.
+        const target_cross_exported = per_chunk and
+            self.getCrossChunkGlobalName(cmod, canonical.export_name) != null;
+        const use_target_rename = !per_chunk or (target_same_chunk and !target_cross_exported);
+        // Then the mangler chooses the names of the functions and avoids this one.
+        if (!use_target_rename and self.manglerActive()) return;
+
         // 소비자 본문이 이 import 를 참조하는 **이름**: cross-chunk(다른 청크)면 전역 공개명(import 로
         // 그 이름을 들여옴), same-chunk/글로벌이면 canonical **local**(같은 청크 참조는 로컬명). 이
         // 이름과 동명인 nested 바인딩이 self-TDZ 를 낸다. ⚠️ same-chunk 에 전역명을 쓰면(local!=global)
@@ -5072,14 +5102,6 @@ pub const Linker = struct {
         // references bypass lexical resolution by SymbolId and can be captured in output.
         if (import) |ib| if (!ib.is_helper and std.mem.eql(u8, ib.local_name, ref_name)) return;
         if (!self.hasNestedBinding(mod_i, ref_name) and (import == null or !self.helperFactoryScopeZeroShadow(m, import.?, ref_name))) return;
-
-        // (#4566 C) same-chunk 라도 target 이 **cross-chunk-export** 되면, dev-split 의 lazy override
-        // (computeRenamesForModules 2.5)가 target canonical 을 전역 공개명으로 되돌려 target-rename 이
-        // 무효화(shadow 부활 → self-TDZ)된다. 그 경우 target 대신 **consumer** 를 리네임(2.5 는 target
-        // 만 건드리므로 consumer-rename 은 안전). cross-chunk-export 여부 = 전역명 맵에 있는가.
-        const target_cross_exported = per_chunk and
-            self.getCrossChunkGlobalName(cmod, canonical.export_name) != null;
-        const use_target_rename = !per_chunk or (target_same_chunk and !target_cross_exported);
 
         if (use_target_rename) {
             // target canonical 을 한 단계 더 rename (글로벌 경로 / same-chunk splitting, #4563).
@@ -5710,6 +5732,8 @@ pub const Linker = struct {
         var scope = profile.begin(.link_compute_mangling);
         defer scope.end();
         try self.collectReservedGlobals();
+        // The graph knows more about its imports than when the names were chosen.
+        self.namespace_members.clear(self.allocator);
         // 전역 mangle: 청크 필터 없음(null), cross-chunk 예약 없음.
         try self.runUnifiedMangle(null, &.{});
     }
@@ -6383,13 +6407,28 @@ pub const Linker = struct {
         return hashes;
     }
 
+    /// `Module.findExportBinding` without looking at every export of a large file.
+    pub fn findExport(self: *const Linker, m: *const Module, name: []const u8) ?*const ExportBinding {
+        const exports = m.export_bindings;
+        const index = m.index.toUsize();
+        const is_mapped = exports.len > 8 and index < self.mapped_exports.items.len and
+            self.mapped_exports.items[index].ptr == exports.ptr and self.mapped_exports.items[index].len == exports.len;
+        if (!is_mapped or std.mem.eql(u8, name, "*")) return m.findExportBinding(name);
+        const entry = self.export_map.getPtr(.{ .module_index = m.index.toU32(), .name = name }) orelse return null;
+        return &exports[entry.position];
+    }
+
     /// Consume the export-map producer's actual source binding or alias receipt.
     /// The public key selects an ExportBinding, never a lexical SymbolId.
     /// Late canonical names remain owned by the known SID or original AliasId.
     pub fn getCanonicalForExport(self: *const Linker, eb: ExportBinding, module_index: u32) ?[]const u8 {
         const owner = self.getModule(module_index) orelse return null;
-        const actual = owner.findExportBinding(eb.exported_name) orelse return null;
+        const actual = self.findExport(owner, eb.exported_name) orelse return null;
         if (!std.meta.eql(actual.*, eb)) return null;
+        return self.canonicalOfExport(owner, actual);
+    }
+
+    fn canonicalOfExport(self: *const Linker, owner: *const Module, actual: *const ExportBinding) ?[]const u8 {
         const receipt = self.canonical_export_receipts.get(@intFromPtr(actual)) orelse {
             // Split-entry guards are installed after the source export map.
             // Their registered AST producer already owns an exact binding
@@ -6400,7 +6439,7 @@ pub const Linker = struct {
             };
             // This compatibility branch has no analyzer or source AST and
             // performs no lexical lookup, even when a spelling is reserved.
-            if (owner.ast == null and owner.semantic == null) return materializedPublicName(eb.local_name);
+            if (owner.ast == null and owner.semantic == null) return materializedPublicName(actual.local_name);
             return null;
         };
         return receipt.localName(self) catch null;
@@ -6451,6 +6490,8 @@ pub const Linker = struct {
         defer scope.end();
         self.canonical_export_receipts.clearRetainingCapacity();
         self.export_map.clearRetainingCapacity();
+        self.mapped_exports.clearRetainingCapacity();
+        try self.mapped_exports.appendNTimes(self.allocator, &.{}, self.graph.moduleCount());
 
         for (0..self.graph.moduleCount()) |i| {
             const m = self.getModule(@intCast(i)) orelse continue;
@@ -6458,18 +6499,21 @@ pub const Linker = struct {
             const actual = self.moduleAtMut(@intCast(i)) orelse return error.InvalidCrossChunkExport;
             if (actual != m) return error.InvalidCrossChunkExport;
             if (actual.semantic) |*sem| _ = sem.captureOwnerToken();
-            for (m.export_bindings) |*binding| {
+            self.mapped_exports.items[i] = m.export_bindings;
+            for (m.export_bindings, 0..) |*binding, position| {
                 const eb = binding.*;
                 if (std.mem.eql(u8, eb.exported_name, "*")) continue;
                 if (!m.ts_type_export_names.contains(eb.exported_name)) {
                     const receipt = try @import("../symbol/canonical_export.zig").Receipt.capture(self, m, binding);
                     try self.canonical_export_receipts.put(self.canonical_export_allocator, @intFromPtr(binding), receipt);
                 }
-                // 키는 name borrow → 중복 키는 put 이 value 만 덮어씀(free 불필요).
-                try self.export_map.put(self.allocator, .{ .module_index = @intCast(i), .name = eb.exported_name }, .{
+                // 키는 name borrow → 중복 키는 value 만 덮어씀(free 불필요).
+                const entry = try self.export_map.getOrPut(self.allocator, .{ .module_index = @intCast(i), .name = eb.exported_name });
+                entry.value_ptr.* = .{
                     .binding = eb,
                     .module_index = mod_idx,
-                });
+                    .position = if (entry.found_existing) entry.value_ptr.position else @intCast(position),
+                };
             }
         }
     }
@@ -7286,7 +7330,7 @@ pub const Linker = struct {
     pub fn resolveToLocalName(self: *const Linker, ref: SymbolRef) ?[]const u8 {
         const cmod = ref.module_index.toU32();
         const m = self.getModule(cmod) orelse return null;
-        if (m.findExportBinding(ref.export_name)) |eb| return self.getCanonicalForExport(eb.*, cmod);
+        if (self.findExport(m, ref.export_name)) |binding| return self.canonicalOfExport(m, binding);
         // A CJS member is materialized from the registered require runtime,
         // not from a private lexical binding with the same public spelling.
         if (m.wrap_kind == .cjs and m.getRequireName(&self.rename_table) != null)

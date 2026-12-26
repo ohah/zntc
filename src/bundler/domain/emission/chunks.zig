@@ -2391,6 +2391,7 @@ fn emitChunksWithoutFacades(
     if (linker) |l| {
         @constCast(l).use_shared_ns_preamble = true;
         @constCast(l).ns_preamble_chunked = true;
+        @constCast(l).namespace_members.clear(l.allocator);
         try @constCast(l).prepareEsmInteropRuntimeNamesIfNeeded();
         try @constCast(l).prepareHmrRuntimeInternalNames();
         try @constCast(l).prepareCjsRuntimeName();
