@@ -4985,7 +4985,7 @@ test "loop capture init releases partial collector storage on OOM" {
             try std.testing.expect(!body.isNone());
             var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = failure_index });
             transformer.allocator = failing.allocator();
-            var capture = Capture.init(&transformer, &.{"header"}, body) catch |err| {
+            var capture = Capture.init(&transformer, &.{"header"}, &body) catch |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
                 failures += 1;
                 continue;

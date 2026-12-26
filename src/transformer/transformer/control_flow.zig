@@ -45,6 +45,12 @@ fn visitExtractedLoopBody(self: *Transformer, body: NodeIndex) Error!NodeIndex {
     return self.visitNode(body);
 }
 
+/// Variables that the transform makes for each round, in a body that stays a block.
+fn prepareNativeLoopBody(self: *Transformer, body: *NodeIndex) Error!void {
+    _ = try @import("../retained_class_keys.zig").prepareLoopBody(self, body);
+    try @import("../object_super.zig").prepareLoopBody(self, body);
+}
+
 /// What a loop body needs that becomes a function of its own.
 const BodySuspension = struct {
     awaits: bool = false,
@@ -95,12 +101,13 @@ pub const LoopCapture = struct {
     /// The transform makes a variable in the body that a closure reads later.
     made_captured: bool = false,
 
-    pub fn init(self: *Transformer, head_names: []const []const u8, body: NodeIndex) Error!LoopCapture {
+    pub fn init(self: *Transformer, head_names: []const []const u8, loop_body: *NodeIndex) Error!LoopCapture {
         const BlockScoping = es2015_block_scoping.ES2015BlockScoping(Transformer);
         var c: LoopCapture = .{};
         errdefer c.deinit(self);
-        c.made_captured = try @import("../retained_class_keys.zig").prepareLoopBody(self, body) or
-            @import("../object_super.zig").needsHomePerRound(self, body);
+        c.made_captured = try @import("../retained_class_keys.zig").prepareLoopBody(self, loop_body) or
+            @import("../object_super.zig").needsHomePerRound(self, loop_body.*);
+        const body = loop_body.*;
         try c.names.appendSlice(self.allocator, head_names);
         try BlockScoping.collectLoopBodyLexicalNames(self, body, false, &c.names);
         if (c.names.items.len > head_names.len) {
@@ -325,12 +332,13 @@ pub fn visitWithStatement(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
 /// 경로 자체가 없었다 — 모든 클로저가 마지막 값을 봤다.
 pub fn visitWhileLoop(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
     const node = self.ast.getNode(idx);
+    var orig_body = node.data.binary.right;
     if (!self.options.unsupported.block_scoping) {
-        _ = try @import("../retained_class_keys.zig").prepareLoopBody(self, node.data.binary.right);
+        try prepareNativeLoopBody(self, &orig_body);
+        self.ast.nodes.items[@backingInt(idx)].data.binary.right = orig_body;
         return visitBinaryStatementBody(self, idx);
     }
-    const orig_body = node.data.binary.right;
-    var capture = try LoopCapture.init(self, &.{}, orig_body);
+    var capture = try LoopCapture.init(self, &.{}, &orig_body);
     defer capture.deinit(self);
     if (!capture.body_captured) return visitBinaryStatementBody(self, idx);
 
@@ -383,8 +391,8 @@ pub fn visitWhileLoop(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
 /// `a`(left) 방문 시 in_for_in_of_header 플래그를 켜서, block_scoping 다운레벨로
 /// let/const → var 변환 시 불필요한 `= void 0` init 주입을 막는다 (#1386).
 pub fn visitForInOfTernary(self: *Transformer, idx: NodeIndex, node: Node) Error!NodeIndex {
-    if (!self.options.unsupported.block_scoping)
-        _ = try @import("../retained_class_keys.zig").prepareLoopBody(self, node.data.ternary.c);
+    var orig_body_idx = node.data.ternary.c;
+    if (!self.options.unsupported.block_scoping) try prepareNativeLoopBody(self, &orig_body_idx);
     if (self.options.unsupported.block_scoping) {
         const BlockScoping = es2015_block_scoping.ES2015BlockScoping(Transformer);
         var lexical_names = try BlockScoping.collectLexicalVarNames(self, node.data.ternary.a);
@@ -393,11 +401,10 @@ pub fn visitForInOfTernary(self: *Transformer, idx: NodeIndex, node: Node) Error
         defer lexical_bindings.deinit(self.allocator);
         try BlockScoping.collectLexicalVarBindings(self, node.data.ternary.a, &lexical_bindings);
         // 본문에서 선언한 let/const/class 도 반복마다 새로 생겨야 한다 — 캡처되면 추출 (#4743).
-        var capture = try LoopCapture.init(self, lexical_names.items, node.data.ternary.c);
+        var capture = try LoopCapture.init(self, lexical_names.items, &orig_body_idx);
         defer capture.deinit(self);
 
         if (lexical_names.items.len > 0 or capture.body_captured) {
-            const orig_body_idx = node.data.ternary.c;
             // 원본 AST 에서 capture 검사 — visitNode 가 closure 경계를 변환하기 전 시점.
             const has_capture = capture.made_captured or BlockScoping.hasCapturedClosure(self, orig_body_idx, capture.names.items);
             // body 에 await 가 있으면 _loop 도 async 여야 (호출부도 await wrap).
@@ -481,8 +488,8 @@ pub fn visitForInOfTernary(self: *Transformer, idx: NodeIndex, node: Node) Error
     const new_a = try self.visitNode(node.data.ternary.a);
     self.in_for_in_of_header = saved;
     const new_b = try self.visitNode(node.data.ternary.b);
-    const raw_c = try self.visitNode(node.data.ternary.c);
-    const new_c = try ensureStatementBody(self, node.data.ternary.c, raw_c, node.span);
+    const raw_c = try self.visitNode(orig_body_idx);
+    const new_c = try ensureStatementBody(self, orig_body_idx, raw_c, node.span);
     return self.ast.addNode(.{
         .tag = node.tag,
         .span = node.span,
@@ -716,8 +723,8 @@ fn visitForStatementCore(self: *Transformer, idx: NodeIndex, has_ready_initializ
     const node = self.ast.getNode(idx);
     const e = node.data.extra;
     const init_idx = self.readNodeIdx(e, 0);
-    if (!self.options.unsupported.block_scoping)
-        _ = try @import("../retained_class_keys.zig").prepareLoopBody(self, self.readNodeIdx(e, 3));
+    var orig_body_idx = self.readNodeIdx(e, 3);
+    if (!self.options.unsupported.block_scoping) try prepareNativeLoopBody(self, &orig_body_idx);
 
     // ES2015 block scoping: let/const 변수 캡처 감지
     if (self.options.unsupported.block_scoping) {
@@ -728,12 +735,11 @@ fn visitForStatementCore(self: *Transformer, idx: NodeIndex, has_ready_initializ
         defer lexical_bindings.deinit(self.allocator);
         try BlockScoping.collectLexicalVarBindings(self, init_idx, &lexical_bindings);
         // 본문에서 선언한 let/const/class 도 반복마다 새로 생겨야 한다 — 캡처되면 추출 (#4743).
-        var capture = try LoopCapture.init(self, lexical_names.items, self.readNodeIdx(e, 3));
+        var capture = try LoopCapture.init(self, lexical_names.items, &orig_body_idx);
         defer capture.deinit(self);
 
         if (lexical_names.items.len > 0 or capture.body_captured) {
             // 원본 body에서 캡처/제어흐름 분석 (new AST에서는 extra 레이아웃이 변경됨)
-            const orig_body_idx = self.readNodeIdx(e, 3);
             const has_capture = capture.made_captured or BlockScoping.hasCapturedClosure(self, orig_body_idx, capture.names.items);
             const suspension: BodySuspension = if (has_capture) .of(self, orig_body_idx, lexical_names.items.len) else .{};
             const preserve_this = if (has_capture) BlockScoping.hasLexicalThisReference(self, orig_body_idx) else false;
@@ -824,9 +830,8 @@ fn visitForStatementCore(self: *Transformer, idx: NodeIndex, has_ready_initializ
     const new_init: NodeIndex = if (has_ready_initializer) .none else try @import("../lexical_tdz.zig").headerDeclaration(self, init_idx, try self.visitNode(init_idx));
     const new_test = try self.visitNode(self.readNodeIdx(e, 1));
     const new_update = try self.visitNode(self.readNodeIdx(e, 2));
-    const old_body = self.readNodeIdx(e, 3);
-    const raw_body = try self.visitNode(old_body);
-    const new_body = try ensureStatementBody(self, old_body, raw_body, node.span);
+    const raw_body = try self.visitNode(orig_body_idx);
+    const new_body = try ensureStatementBody(self, orig_body_idx, raw_body, node.span);
     const output = try self.addExtraNode(.for_statement, node.span, &.{
         @backingInt(new_init), @backingInt(new_test), @backingInt(new_update), @backingInt(new_body),
     });

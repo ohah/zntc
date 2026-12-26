@@ -102,7 +102,8 @@ fn collectCells(self: anytype, original: ast.Node, cells: *std.ArrayList(Cell)) 
 /// Publish cells before loop capture analysis, while the original lexical
 /// body and class owners are still known. The loop closure then owns a fresh
 /// storage binding on every iteration without moving class keys into an IIFE.
-pub fn prepareLoopBody(self: anytype, body_idx: ast.NodeIndex) !bool {
+pub fn prepareLoopBody(self: anytype, loop_body: *ast.NodeIndex) !bool {
+    const body_idx = loop_body.*;
     if (!self.semantic_edit_enabled or !self.options.unsupported.arrow or self.options.unsupported.class or
         self.options.unsupported.class_field or !self.options.use_define_for_class_fields or self.options.experimental_decorators or body_idx.isNone()) return false;
     const body = self.ast.getNode(body_idx);
@@ -131,16 +132,8 @@ pub fn prepareLoopBody(self: anytype, body_idx: ast.NodeIndex) !bool {
                 defer cells.deinit(self.allocator);
                 try collectCells(self, node, &cells);
                 if (cells.items.len == 0) continue;
-                if (body_owner == null) {
-                    if (body.tag != .block_statement) {
-                        const original_statement = try self.ast.addNode(body);
-                        self.ast.nodes.items[@backingInt(body_idx)] = .{ .tag = .block_statement, .span = body.span, .data = .{ .list = try self.ast.addNodeList(&.{original_statement}) } };
-                    }
-                    const scope = try self.addGeneratedScope(self.current_scope, body_idx, .block);
-                    try self.reparentGeneratedBodyScopes(self.current_scope, scope, body_idx);
-                    body_owner = scope;
-                }
-                const owner = body_owner.?;
+                const owner = body_owner orelse try loopBodyScope(self, loop_body);
+                body_owner = owner;
                 for (cells.items) |*cell| {
                     const name = try self.buildUniqueNameAvoidingDynamicEval("_fieldKey", &counter, owner);
                     const binding = try helpers.makeExactSyntheticBinding(self, name);
@@ -159,12 +152,28 @@ pub fn prepareLoopBody(self: anytype, body_idx: ast.NodeIndex) !bool {
             },
         }
     }
-    if (declarations.items.len != 0) {
-        const list = self.ast.getNode(body_idx).data.list;
-        for (0..list.len) |i| try declarations.append(self.allocator, @fromBackingInt(self.ast.extra_data.items[list.start + i]));
-        self.ast.nodes.items[@backingInt(body_idx)].data.list = try self.ast.addNodeList(declarations.items);
-    }
+    try declareInLoopBody(self, loop_body.*, &declarations);
     return found;
+}
+
+/// The scope of a loop body. A body that is a single statement is put into a block.
+pub fn loopBodyScope(self: anytype, loop_body: *ast.NodeIndex) !@import("../semantic/scope.zig").ScopeId {
+    const statement = loop_body.*;
+    const body = self.ast.getNode(statement);
+    if (body.tag == .block_statement) {
+        if (self.outputOwnedScope(statement)) |scope| return scope;
+    } else loop_body.* = try self.ast.addNode(.{ .tag = .block_statement, .span = body.span, .data = .{ .list = try self.ast.addNodeList(&.{statement}) } });
+    const scope = try self.addGeneratedScope(self.current_scope, loop_body.*, .block);
+    try self.reparentGeneratedBodyScopes(self.current_scope, scope, loop_body.*);
+    return scope;
+}
+
+/// Put declarations in front of the statements of a loop body.
+pub fn declareInLoopBody(self: anytype, body_idx: ast.NodeIndex, declarations: *std.ArrayList(ast.NodeIndex)) !void {
+    if (declarations.items.len == 0) return;
+    const list = self.ast.getNode(body_idx).data.list;
+    for (0..list.len) |i| try declarations.append(self.allocator, @fromBackingInt(self.ast.extra_data.items[list.start + i]));
+    self.ast.nodes.items[@backingInt(body_idx)].data.list = try self.ast.addNodeList(declarations.items);
 }
 
 pub fn maybeWrap(self: anytype, source: ast.NodeIndex, original: ast.Node) !?ast.NodeIndex {

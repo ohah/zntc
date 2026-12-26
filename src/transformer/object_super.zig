@@ -374,6 +374,30 @@ pub fn needsHomePerRoundInState(self: *Transformer, body: NodeIndex) bool {
     return false;
 }
 
+/// The same where `let` stays: the body stays a block, and the homes are variables of it.
+pub fn prepareLoopBody(self: *Transformer, body: *NodeIndex) Transformer.Error!void {
+    if (!self.semantic_edit_enabled) return;
+    const class_keys = @import("retained_class_keys.zig");
+    var literals: std.ArrayList(NodeIndex) = .empty;
+    defer literals.deinit(self.allocator);
+    try collectHoisted(self, body.*, &literals);
+    if (literals.items.len == 0) return;
+    const scope = try class_keys.loopBodyScope(self, body);
+    var declarations: std.ArrayList(NodeIndex) = .empty;
+    defer declarations.deinit(self.allocator);
+    for (literals.items) |literal| {
+        const span = self.ast.getNode(literal).span;
+        const name = try uniqueHomeCaptureName(self, "_obj");
+        const binding = try es_helpers.makeExactSyntheticBindingFromSpan(self, name);
+        const id = (try self.declareSyntheticInScope(binding, span, .variable_let, scope)) orelse
+            return giveUp(self, "an object home of a loop body has no SymbolId", .{});
+        try declareHome(self, literal, .{ .span = name, .symbol_id = id });
+        const declarator = try es_helpers.makeDeclarator(self, binding, .none, span);
+        try declarations.append(self.allocator, try es_helpers.makeVarDeclaration(self, &.{declarator}, .let, span));
+    }
+    try class_keys.declareInLoopBody(self, body.*, &declarations);
+}
+
 /// Use a variable that is declared elsewhere as the home of this literal.
 pub fn declareHome(self: *Transformer, literal: NodeIndex, declared: Home.Declared) Transformer.Error!void {
     try self.declared_object_homes.put(self.allocator, @backingInt(literal), declared);

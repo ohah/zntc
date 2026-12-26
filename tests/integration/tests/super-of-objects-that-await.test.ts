@@ -88,7 +88,7 @@ describe('super of objects that await', () => {
   });
 
   test.each(
-    ['es5', 'chrome45', 'react-native'].flatMap((target) => [
+    ['es5', 'chrome45', 'es2015', 'es2017', 'react-native'].flatMap((target) => [
       [target, ''],
       [target, '--minify'],
     ]),
