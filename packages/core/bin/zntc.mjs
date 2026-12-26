@@ -888,7 +888,7 @@ async function runAppBuild(opts, config, configEnv) {
     // Only the bundler knows which stylesheets the app uses from outside its directory. It
     // writes nothing until all of them are prepared. One that cannot be is an error.
     let result;
-    for (let repeat = true; repeat;) {
+    for (let repeat = true; repeat; ) {
       const found = [];
       result = bundle(pipeline, found);
       if (found.length === 0) break;
