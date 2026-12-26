@@ -499,6 +499,7 @@ pub const Scanner = struct {
         self.token.has_no_side_effects_comment = false;
         self.token.has_escape = false;
         self.token.has_legacy_octal = false;
+        self.token.has_invalid_escape = false;
 
         // 주석을 만나면 스킵하고 다시 스캔해야 하므로 루프
         while (true) {
