@@ -946,6 +946,7 @@ pub const SemanticEditor = struct {
             !(old_tag == .class_declaration and new_tag == .class_expression) and
             !(old_tag == .class_expression and new_tag == .class_declaration) and
             !(old_tag == .function_declaration and new_tag == .function_expression) and
+            !(old_tag == .function_expression and new_tag == .method_definition) and
             !(old_tag == .method_definition and (new_tag == .function_declaration or new_tag == .function_expression)))
             return error.InvalidNode;
         const scope_id = self.scope_owner_map.get(old_key) orelse return error.InvalidScope;

@@ -1472,7 +1472,7 @@ test "ES5: class with async method + non-async method" {
     defer r.deinit();
     try std.testing.expect(std.mem.indexOf(u8, r.output, "__generator") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "yield") == null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "Object.defineProperty(Foo.prototype,\"sync\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "__classMethods(Foo.prototype,{sync:function(){return 1;}") != null);
 }
 
 test "ES5: class expression with arrow `this` field declares _this alias (#4279)" {
@@ -2079,8 +2079,8 @@ test "ES2015: arrow simple params — no unnecessary lowering" {
 test "ES2015: class method destructuring params lowered" {
     var r = try e2eTarget(std.testing.allocator, "class Foo { method({x,...rest}:any) { return rest; } }", .es5);
     defer r.deinit();
-    // The lowered method keeps its name (`value: function method() {}`).
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "function method(_") != null);
+    // The method takes its name from the key.
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "{method:function(_") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "__rest") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "...rest") == null);
 }
@@ -2479,14 +2479,14 @@ test "ES2015: class with constructor and methods" {
     var r = try e2eTarget(std.testing.allocator, "class Foo{constructor(x){this.x=x;}method(){return this.x;}}", .es5);
     defer r.deinit();
     try std.testing.expect(std.mem.indexOf(u8, r.output, "function Foo(x)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "Object.defineProperty(Foo.prototype,\"method\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "__classMethods(Foo.prototype,{method:function(){return this.x;}});") != null);
 }
 
 test "ES2015: class with static method" {
     var r = try e2eTarget(std.testing.allocator, "class Foo{static create(){return 1;}}", .es5);
     defer r.deinit();
     try std.testing.expect(std.mem.indexOf(u8, r.output, "function Foo()") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "Object.defineProperty(Foo,\"create\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "__classMethods(Foo,{create:function(){return 1;}});") != null);
 }
 
 test "ES2015: empty class" {
@@ -2892,29 +2892,26 @@ test "ES2015: class getter/setter paired" {
 }
 
 test "ES2015: class method descriptor는 enumerable false" {
-    var r = try e2eTarget(std.testing.allocator, "class F{m(){return 1;}static s(){return 2;}}", .es5);
-    defer r.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "Object.defineProperty(F.prototype,\"m\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "Object.defineProperty(F,\"s\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "configurable:true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "writable:true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "F.prototype.m=function") == null);
+    try expectRunsLikeSource(
+        "class F{m(){return 1;}static s(){return 2;}}for(const [o,k] of [[F.prototype,'m'],[F,'s']]){const d=Object.getOwnPropertyDescriptor(o,k);console.log(d.value(),d.value.name,d.writable,d.enumerable,d.configurable);}",
+        "1 m true false true\n2 s true false true\n",
+    );
 }
 
 test "ES2015: class static getter" {
     var r = try e2eTarget(std.testing.allocator, "class F{static get n(){return 1;}}", .es5);
     defer r.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "Object.defineProperty(F") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "__classMethods(F,{get n(){return 1;}});") != null);
 }
 
 test "ES2015: IIFE getter uses inner function name, not outer renamed variable" {
     // class Foo extends Bar { get x() {} } → IIFE 내부에서
-    // Object.defineProperty(Foo.prototype, ...) 여야 함 (Foo$1.prototype 아님).
+    // __classMethods(Foo.prototype, ...) 여야 함 (Foo$1.prototype 아님).
     // IIFE 반환 전에는 외부 변수가 undefined이므로 외부 이름을 쓰면 TypeError 발생.
     var r = try e2eTarget(std.testing.allocator, "class Foo extends Bar{get x(){return 1;}}", .es5);
     defer r.deinit();
     // IIFE 내부에서 내부 함수명(Foo)으로 prototype 접근
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "Object.defineProperty(Foo.prototype") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "__classMethods(Foo.prototype,{get x(){") != null);
     // IIFE 패턴 확인
     try std.testing.expect(std.mem.indexOf(u8, r.output, "(function(") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "__extends(Foo,_super)") != null);
@@ -3858,7 +3855,7 @@ test "ES2020: temp var hoisted for ?? in function" {
 test "ES2020: temp var hoisted for ?? in class method" {
     var r = try e2eTarget(std.testing.allocator, "class C{m(options){var queryHash=options.queryHash??hash(options.queryKey);return queryHash;}}", .es5);
     defer r.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "value:function m(options){var _a;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "{m:function(options){var _a;") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "(_a=options.queryHash)") != null);
 }
 

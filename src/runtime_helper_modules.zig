@@ -212,6 +212,11 @@ const MODULES = [_]HelperModule{
         .body = .{ .plain = rt.CLASS_DEFINE_PROPERTY_RUNTIME, .min = rt.CLASS_DEFINE_PROPERTY_RUNTIME_MIN },
     },
     .{
+        .short = "class-methods",
+        .helpers = &.{"__classMethods"},
+        .body = .{ .plain = rt.CLASS_METHODS_RUNTIME, .min = rt.CLASS_METHODS_RUNTIME_MIN },
+    },
+    .{
         .short = "call-super",
         .helpers = &.{"__callSuper"},
         .body = .{ .plain = rt.CALL_SUPER_RUNTIME, .min = rt.CALL_SUPER_RUNTIME_MIN },

@@ -9103,7 +9103,7 @@ test "explicit-global shadow lookup rejects a same-name SID from another scope" 
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = "entry.mjs",
-        .data = "function run(Object) { function nested(Object) { return Object; } class C { static value() { return 10; } } return [C.value(), Object, nested(3)]; }",
+        .data = "function run(Object) { function nested(Object) { return Object; } class C { static ['val' + 'ue']() { return 10; } } return [C.value(), Object, nested(3)]; }",
     });
     const entry_path = try @import("../../tests/test_helpers.zig").absPath(&tmp, "entry.mjs");
     defer std.testing.allocator.free(entry_path);

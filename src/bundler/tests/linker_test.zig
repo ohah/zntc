@@ -10646,9 +10646,9 @@ test "foreign namespace provider source proof rejects reserved declaration flag 
 fn checkGeneratedClassObjectAuthority(comptime nested: bool) !void {
     const a = std.testing.allocator;
     const source = if (nested)
-        "function run(Object){class C{static value(){return 10}}return[C.value(),Object]}console.log(JSON.stringify(run(17)));"
+        "function run(Object){class C{static['val'+'ue'](){return 10}}return[C.value(),Object]}console.log(JSON.stringify(run(17)));"
     else
-        "let calls=0;class C{static value(){return 10}}var Object=function(){calls++};console.log(C.value(),calls);";
+        "let calls=0;class C{static['val'+'ue'](){return 10}}var Object=function(){calls++};console.log(C.value(),calls);";
     const expected = if (nested) "[10,17]\n" else "10 0\n";
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10815,9 +10815,9 @@ test "generated class Object globals keep parameter authority through graph meta
 fn checkPinnedClassDescriptorAuthority(comptime static_probe: bool) !void {
     const a = std.testing.allocator;
     const source = if (static_probe)
-        "function run(Object){class C{static value(){return 7}}return[C.value(),Object,eval(\"Object\"),eval(\"typeof __classDefineProperty\")]}console.log(JSON.stringify(run(17)));"
+        "function run(Object){class C{static['val'+'ue'](){return 7}}return[C.value(),Object,eval(\"Object\"),eval(\"typeof __classDefineProperty\")]}console.log(JSON.stringify(run(17)));"
     else
-        "function run(Object){class C{static value(){return 7}}return[C.value(),Object,eval(\"Object\")]}console.log(JSON.stringify(run(17)));";
+        "function run(Object){class C{static['val'+'ue'](){return 7}}return[C.value(),Object,eval(\"Object\")]}console.log(JSON.stringify(run(17)));";
     const expected = if (static_probe) "[7,17,17,\"undefined\"]\n" else "[7,17,17]\n";
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11052,7 +11052,7 @@ test "generated class Object globals omit the unused descriptor import and provi
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeFile(tmp.dir, "entry.mjs", "class C{value(){return 7}}console.log(new C().value());");
+    try writeFile(tmp.dir, "entry.mjs", "class C{['val'+'ue'](){return 7}}console.log(new C().value());");
     var result = try buildAndLinkWithTransformOptions(a, &tmp, "entry.mjs", .{
         .unsupported = TransformOptions.compat.fromESTarget(.es5),
     }, false);
@@ -11651,6 +11651,12 @@ test "generated class Object globals preserve pinned callable families and descr
     var runtime_failures: usize = 0;
     var missing_providers: usize = 0;
     for (cases) |case| {
+        // Members with plain keys are defined together, one with a computed key alone.
+        const alone = std.mem.startsWith(u8, case.name, "computed-");
+        const prefix = @import("../../runtime_helper_modules.zig").ID_PREFIX;
+        const helper_name = if (alone) "__classDefineProperty" else "__classMethods";
+        const helper_module = if (alone) "class-define-property" else "class-methods";
+        const argument_count: u32 = if (alone) 3 else 2;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try writeFile(tmp.dir, "native.cjs", case.source);
@@ -11710,7 +11716,7 @@ test "generated class Object globals preserve pinned callable families and descr
         var providers: usize = 0;
         var modules = result.graph.modulesIterator();
         while (modules.next()) |provider| {
-            if (std.mem.eql(u8, provider.path, @import("../../runtime_helper_modules.zig").ID_PREFIX ++ "class-define-property")) providers += 1;
+            if (std.mem.startsWith(u8, provider.path, prefix) and std.mem.eql(u8, provider.path[prefix.len..], helper_module)) providers += 1;
         }
         if (providers == 0) missing_providers += 1;
         var parents: std.AutoHashMapUnmanaged(u32, u32) = .empty;
@@ -11724,22 +11730,22 @@ test "generated class Object globals preserve pinned callable families and descr
         var helper_imports: usize = 0;
         var helper_calls: usize = 0;
         for (module.import_bindings) |binding| {
-            if (!binding.is_helper or !std.mem.eql(u8, binding.imported_name, "__classDefineProperty")) continue;
+            if (!binding.is_helper or !std.mem.eql(u8, binding.imported_name, helper_name)) continue;
             const anchor = binding.local_symbol_node orelse return error.MissingFamilyHelperAnchor;
             try std.testing.expect(@backingInt(anchor) < sem.symbol_ids.len);
             const helper_sid = sem.symbol_ids[@backingInt(anchor)] orelse return error.MissingFamilyHelperSid;
             try std.testing.expectEqual(binding.local_symbol.semanticIndex().?, helper_sid);
             const resolved = result.linker.getResolvedBinding(module.index.toU32(), binding.local_span) orelse return error.MissingFamilyResolvedHelper;
             const provider = result.graph.getModule(resolved.canonical.module_index) orelse return error.MissingFamilyResolvedProvider;
-            try std.testing.expectEqualStrings(@import("../../runtime_helper_modules.zig").ID_PREFIX ++ "class-define-property", provider.path);
+            try std.testing.expectEqualStrings(helper_module, provider.path[prefix.len..]);
             const exported = provider.findExportBinding(resolved.canonical.export_name) orelse return error.MissingFamilyHelperExport;
             const export_anchor = exported.local_symbol_node orelse return error.MissingFamilyExportAnchor;
             const provider_sem = provider.semantic.?;
             try std.testing.expect(@backingInt(export_anchor) < provider_sem.symbol_ids.len);
-            try std.testing.expectEqual(provider.findLocalExportSemanticIndex("__classDefineProperty"), provider_sem.symbol_ids[@backingInt(export_anchor)]);
+            try std.testing.expectEqual(provider.findLocalExportSemanticIndex(helper_name), provider_sem.symbol_ids[@backingInt(export_anchor)]);
             for (reachable) |raw| {
                 const node = ast.nodes.items[raw];
-                if (node.tag != .call_expression or ast.extra_data.items[node.data.extra + 2] != 3) continue;
+                if (node.tag != .call_expression or ast.extra_data.items[node.data.extra + 2] != argument_count) continue;
                 const callee = ast.extra_data.items[node.data.extra];
                 if (callee >= sem.symbol_ids.len or sem.symbol_ids[callee] != @as(?u32, helper_sid)) continue;
                 var cursor = callee;

@@ -4,9 +4,9 @@
 //!
 //! class Foo { constructor(x) { this.x = x; } method() {} }
 //! → function Foo(x) { this.x = x; }
-//!   Foo.prototype.method = function() {};
+//!   __classMethods(Foo.prototype, { method: function() {} });
 //!
-//! static method() {} → Foo.method = function() {};
+//! static method() {} → __classMethods(Foo, { method: function() {} });
 //!
 //! extends/super:
 //!   class Child extends Parent { constructor(x) { super(x); } }
@@ -17,7 +17,7 @@
 //!
 //! getter/setter:
 //!   get prop() {} / set prop(v) {}
-//!   → Object.defineProperty(Foo.prototype, "prop", { get: function() {}, ... })
+//!   → __classMethods(Foo.prototype, { get prop() {}, set prop(v) {} })
 //!
 //! 제한사항:
 //!   - class expression: 미지원 (declaration만)
@@ -740,19 +740,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 self.runtime_helpers.extends = true;
             }
 
-            // prototype assignment — 문자열 기반 참조 (linker 무관)
-            for (cm.methods.items) |info| {
-                try self.scratch.append(self.allocator, try buildPrototypeAssignment(self, info, fresh_name_span, span, iife_scope));
-            }
-
-            const pending_top = self.pending_nodes.items.len;
-            if (cm.accessors.items.len > 0) {
-                try emitAccessors(self, cm.accessors.items, fresh_name_span, span, iife_scope);
-            }
-            for (self.pending_nodes.items[pending_top..]) |p| {
-                try self.scratch.append(self.allocator, p);
-            }
-            self.pending_nodes.shrinkRetainingCapacity(pending_top);
+            try emitMembers(self, cm.methods.items, cm.accessors.items, fresh_name_span, span, iife_scope);
 
             // `export default class {}` is named "default" before its static
             // elements run, not after its generated binding (#5519).
@@ -1339,16 +1327,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 self.runtime_helpers.extends = true;
             }
 
-            for (cm.methods.items) |info| {
-                try self.scratch.append(self.allocator, try buildPrototypeAssignment(self, info, name_span, span, iife_scope));
-            }
-
-            const pending_top = self.pending_nodes.items.len;
-            defer self.pending_nodes.shrinkRetainingCapacity(pending_top);
-            if (cm.accessors.items.len > 0) {
-                try emitAccessors(self, cm.accessors.items, name_span, span, iife_scope);
-            }
-            try self.scratch.appendSlice(self.allocator, self.pending_nodes.items[pending_top..]);
+            try emitMembers(self, cm.methods.items, cm.accessors.items, name_span, span, iife_scope);
 
             const static_capture_position = self.scratch.items.len;
             for (cm.static_elements.items) |element| {
@@ -1467,8 +1446,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
 
         // Method/prototype/accessor emission — es2015_class/methods.zig로 위임
         const methods_mod = class_methods.Methods(Transformer);
-        const buildPrototypeAssignment = methods_mod.buildPrototypeAssignment;
-        const emitAccessors = methods_mod.emitAccessors;
+        const emitMembers = methods_mod.emitMembers;
 
         // Class body member classification and field emission — es2015_class/members.zig로 위임
         const members_mod = class_members.Members(Transformer);

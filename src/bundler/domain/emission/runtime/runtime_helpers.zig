@@ -55,6 +55,7 @@ pub const StandaloneRuntimeHelperLocalNames = struct {
     super_set: ?[]const u8 = null,
     class_call_check: ?[]const u8 = null,
     class_define_property: ?[]const u8 = null,
+    class_methods: ?[]const u8 = null,
     spread_props: ?[]const u8 = null,
     spread_intrinsics_isolated: bool = false,
     spread_values: ?[]const u8 = null,
@@ -725,6 +726,25 @@ pub const CLASS_DEFINE_PROPERTY_RUNTIME =
     \\
 ;
 pub const CLASS_DEFINE_PROPERTY_RUNTIME_MIN = "var " ++ NAMES.CLASS_DEFINE_PROPERTY_MIN ++ "=function(t,k,d){return Object.defineProperty(t,k,d)};";
+
+/// Defines the methods and accessors of an object literal on a class or its prototype. In a class
+/// they are not enumerable. The other half of an accessor may be there already.
+pub const CLASS_METHODS_RUNTIME =
+    \\var __classMethods = (function(O) {
+    \\  var names = O.getOwnPropertyNames, descriptor = O.getOwnPropertyDescriptor, define = O.defineProperty;
+    \\  return function(target, methods) {
+    \\    for (var i = 0, all = names(methods), d; i < all.length; i++) {
+    \\      d = descriptor(methods, all[i]);
+    \\      d.enumerable = false;
+    \\      if (!d.get) delete d.get;
+    \\      if (!d.set) delete d.set;
+    \\      define(target, all[i], d);
+    \\    }
+    \\  };
+    \\})({}.constructor);
+    \\
+;
+pub const CLASS_METHODS_RUNTIME_MIN = "var " ++ NAMES.CLASS_METHODS_MIN ++ "=(function(O){var n=O.getOwnPropertyNames,g=O.getOwnPropertyDescriptor,f=O.defineProperty;return function(t,m){for(var i=0,a=n(m),d;i<a.length;i++)d=g(m,a[i]),d.enumerable=!1,d.get||delete d.get,d.set||delete d.set,f(t,a[i],d)}})({}.constructor);";
 
 /// __callSuper: super() 호출을 Reflect.construct로 래핑 (SWC _call_super 호환).
 /// 네이티브 ES6 클래스(Error, Map 등)를 extends할 때 .call()이 불가하므로
@@ -2649,6 +2669,8 @@ fn appendRuntimeHelpersInternal(
             local_names.class_call_check orelse default_name,
         );
     }
+    if (local_names.class_methods) |local|
+        try appendRuntimeTemplateWithLocalName(buf, allocator, if (minify) CLASS_METHODS_RUNTIME_MIN else CLASS_METHODS_RUNTIME, helperName("__classMethods", minify), local);
     if (helpers.class_call_check) {
         if (local_names.class_define_property) |local| {
             try appendRuntimeTemplateWithLocalName(

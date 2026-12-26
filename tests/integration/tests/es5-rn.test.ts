@@ -408,13 +408,8 @@ function transpileES5Inline(code: string): string {
 }
 
 function expectMethodEmit(out: string, name: string) {
-  expect(out).toContain('Object.defineProperty');
-  expect(out).toContain(`"${name}"`);
-  expect(out).toMatch(
-    new RegExp(
-      `Object\\.defineProperty\\([^\\n]+,\\s*"${name}"[\\s\\S]*?value:\\s*(?:__name\\()?function`,
-    ),
-  );
+  // `__classMethods(C.prototype, { name: function() {} })`
+  expect(out).toMatch(new RegExp(`__classMethods\\([^{]+\\{[\\s\\S]*?\\b${name}: function\\(`));
 }
 
 /**
@@ -461,7 +456,7 @@ describe('RN ES5 다운레벨링: abstract/declare/overload 메서드 스트리�
       }
     `);
     // 오버로드 시그니처 2개는 제거, 구현만 남아야 함
-    const methodCount = (out.match(/Object\.defineProperty\([^,]+,\s*"method"/g) || []).length;
+    const methodCount = (out.match(/\bmethod: function\(/g) || []).length;
     expect(methodCount).toBe(1);
     expect(out).toContain('console.log(x)');
   });
@@ -514,7 +509,7 @@ describe('RN ES5 다운레벨링: abstract/declare/overload 메서드 스트리�
         }
       }
     `);
-    const fetchCount = (out.match(/Object\.defineProperty\([^,]+,\s*"fetch"/g) || []).length;
+    const fetchCount = (out.match(/\bfetch: function\(/g) || []).length;
     expect(fetchCount).toBe(1);
     expect(out).toContain('Promise.resolve');
   });

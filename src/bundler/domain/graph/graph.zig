@@ -5876,7 +5876,8 @@ test "graph ES5 class and object method defaults preserve every binding identity
     };
     try expectES5DefaultParameterGraphCacheIdentity(&cases, "methods", .{
         .minify_whitespace = true,
-        .expected_additional_graph_modules = 1,
+        // The check of the constructor and the definition of the methods.
+        .expected_additional_graph_modules = 2,
     });
 }
 

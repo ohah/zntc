@@ -2420,7 +2420,9 @@ test "worklet class clone lowered fragments remain exact after real Pass2" {
 }
 
 test "worklet class clone name environment rejects foreign SID kind and parent" {
-    try checkWorkletSourceBirthMode(worklet_class_birth_sources[4], false, compat.fromESTarget(.es5), false, true);
+    // A method with this name is still a function expression with a name.
+    const source = "const outside=42;class Clazz{__workletClass=true;['__proto__'](){class Inner{read(){return outside}}return new Inner().read()}}";
+    try checkWorkletSourceBirthMode(source, false, compat.fromESTarget(.es5), false, true);
 }
 
 test "worklet class clone native wrapper storage preserves exact creator tuple" {

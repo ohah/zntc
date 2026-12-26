@@ -174,6 +174,7 @@ pub fn appendHelperImports(
     }
     if (self.spread_props_used) try emitOne(self, &.{"__spreadProps"}, span, out);
     if (self.spread_values_used) try emitOne(self, &.{"__spreadValues"}, span, out);
+    if (self.class_methods_used) try emitOne(self, &.{"__classMethods"}, span, out);
     if (self.native_setter_used) try emitOne(self, &.{"__nativeSetter"}, span, out);
     if (self.suspension_invoke_used) try emitOne(self, &.{"__suspensionInvoke"}, span, out);
     if (self.class_define_property_used) {

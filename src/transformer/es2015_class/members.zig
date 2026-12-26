@@ -929,7 +929,7 @@ pub fn Members(comptime Transformer: type) type {
         }
 
         /// `accessor [k] = init;` — 사이드이펙트 없는 key memoization 을 IIFE 범위에 var 선언으로 캐시,
-        /// private backing `#_comp_N_acc` + computed get/set 를 accessors 에 등록 — emitAccessors 가 computed
+        /// private backing `#_comp_N_acc` + computed get/set 를 accessors 에 등록 — emitMembers 가 computed
         /// 분기로 Object.defineProperty(proto, _k, { get, set }) 를 emit (#1524 공용 경로 재사용).
         fn classifyComputedAccessorProperty(
             self: *Transformer,
@@ -961,7 +961,7 @@ pub fn Members(comptime Transformer: type) type {
             }
 
             // key memoization — IIFE body 앞에 `var _acc_key_N = <key_expr>;` 선언 추가, 이후 get/set 은
-            // 이 변수를 computed_property_key 로 참조. emitAccessors 는 computed 분기로 Object.defineProperty(proto, _acc_key_N, ...).
+            // 이 변수를 computed_property_key 로 참조. emitMembers 는 computed 분기로 Object.defineProperty(proto, _acc_key_N, ...).
             const key_node = self.ast.getNode(key_idx);
             const inner_expr = key_node.data.unary.operand;
             const mem_var_base = try std.fmt.allocPrint(self.allocator, "_acc_key_{d}", .{seq});

@@ -11936,7 +11936,7 @@ test "quiet output identity preserves actual class global producer findings" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const source = "const Object=17;class C{static read(){return 42}}console.log(C.read());";
+    const source = "const Object=17;class C{static['re'+'ad'](){return 42}}console.log(C.read());";
     var scanner = try Scanner.init(a, source);
     var parser = Parser.init(a, &scanner);
     parser.configureFromExtension(".cjs");

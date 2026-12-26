@@ -993,6 +993,7 @@ pub const Transformer = struct {
     runtime_helpers: RuntimeHelpers = .{},
     /// A real pinned class-descriptor callsite requires this standalone helper.
     class_define_property_used: bool = false,
+    class_methods_used: bool = false,
     native_setter_used: bool = false,
     spread_props_used: bool = false,
     spread_values_used: bool = false,

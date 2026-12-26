@@ -152,16 +152,6 @@ pub fn Methods(comptime Transformer: type) type {
             return func_expr;
         }
 
-        /// 두 key 노드의 소스 텍스트가 같은지 확인.
-        fn keysMatch(self: *const Transformer, a: NodeIndex, b: NodeIndex) bool {
-            if (a.isNone() or b.isNone()) return false;
-            const na = self.ast.getNode(a);
-            const nb = self.ast.getNode(b);
-            const ta = self.ast.getText(na.span);
-            const tb = self.ast.getText(nb.span);
-            return std.mem.eql(u8, ta, tb);
-        }
-
         /// IIFE 내부용 ClassName.prototype — symbol 전파 없이 span 텍스트만 사용.
         /// fresh identifier를 받으므로 파서 영역 symbol_ids 조회 불가.
         fn buildFreshPrototypeRef(self: *Transformer, class_name_span: Span, span: Span, reference_scope: @import("../../semantic/scope.zig").ScopeId) Transformer.Error!NodeIndex {
@@ -170,9 +160,9 @@ pub fn Methods(comptime Transformer: type) type {
             return es_helpers.makeStaticMember(self, class_ref, proto_prop, span);
         }
 
-        /// method → ClassName.prototype.method = function() {} (expression_statement)
-        /// static method → ClassName.method = function() {}
-        pub fn buildPrototypeAssignment(self: *Transformer, info: MethodInfo, class_name_span: Span, span: Span, reference_scope: @import("../../semantic/scope.zig").ScopeId) Transformer.Error!NodeIndex {
+        const LoweredMethod = struct { key: NodeIndex, function: NodeIndex };
+
+        fn lowerMethod(self: *Transformer, info: MethodInfo, span: Span) Transformer.Error!LoweredMethod {
             const saved_extracted_body = self.in_extracted_fn_body;
             self.in_extracted_fn_body = false;
             defer self.in_extracted_fn_body = saved_extracted_body;
@@ -268,7 +258,7 @@ pub fn Methods(comptime Transformer: type) type {
                     defer GenMod.leaveStateMachineTemps(self, &saved_sm_temps);
                     var sm_result = try GenMod.buildStateMachine(self, body_idx, span, state_parent_scope);
                     defer sm_result.hoisted_temps.deinit(self.allocator);
-                    if (self.unsupported_generator_native_lexical != null) return .none;
+                    if (self.unsupported_generator_native_lexical != null) return .{ .key = .none, .function = .none };
                     // body == none 은 buildStateMachine 의 empty-body 조기반환뿐
                     // (temp 미할당) → counter 복원 불필요, non-generator 경로로
                     // fall-through 안전. hoist+복원은 if 안에서만 수행.
@@ -277,7 +267,7 @@ pub fn Methods(comptime Transformer: type) type {
                         const gen = try GenMod.buildGeneratorHelperCall(self, sm_result.body, span);
                         const gen_wrapper = try es_helpers.wrapInFunction(self, gen.call, span);
                         try GenMod.bindWrappedStateMachine(self, info.source_member_idx, gen_wrapper, gen, &saved_sm_temps, sm_result.hoisted_temps.items, span, generator_source);
-                        if (self.unsupported_generator_native_lexical != null) return .none;
+                        if (self.unsupported_generator_native_lexical != null) return .{ .key = .none, .function = .none };
                         const async_call = try es_helpers.buildAsyncHelperCall(self, gen_wrapper, span);
                         const func_expr = try buildWrappedFunc(
                             self,
@@ -290,7 +280,7 @@ pub fn Methods(comptime Transformer: type) type {
                         );
                         try self.remapCopiedScopeOwner(info.source_member_idx, func_expr);
                         self.current_scope = saved_scope;
-                        return buildMethodAssignment(self, info, class_name_span, key_idx, func_expr, span, reference_scope);
+                        return .{ .key = key_idx, .function = func_expr };
                     }
                 }
                 const method_nt: ?Transformer.NewTargetCtx = if (self.options.unsupported.new_target) .method else null;
@@ -299,7 +289,7 @@ pub fn Methods(comptime Transformer: type) type {
                 const func_expr = try buildWrappedFunc(self, async_call, .none, new_params, parameter_temp_start, parameter_temp_end, span);
                 try self.remapCopiedScopeOwner(info.source_member_idx, func_expr);
                 self.current_scope = saved_scope;
-                return buildMethodAssignment(self, info, class_name_span, key_idx, func_expr, span, reference_scope);
+                return .{ .key = key_idx, .function = func_expr };
             }
 
             const method_nt: ?Transformer.NewTargetCtx = if (self.options.unsupported.new_target) .method else null;
@@ -338,7 +328,7 @@ pub fn Methods(comptime Transformer: type) type {
             // function is visited by lowerAsyncOrGeneratorMethod.
             try self.remapCopiedScopeOwner(info.source_member_idx, func_expr);
             self.current_scope = saved_scope;
-            return buildMethodAssignment(self, info, class_name_span, key_idx, func_expr, span, reference_scope);
+            return .{ .key = key_idx, .function = func_expr };
         }
 
         /// return call_expr 를 body로 하는 function expression 생성.
@@ -509,167 +499,171 @@ pub fn Methods(comptime Transformer: type) type {
         fn buildMethodAssignment(self: *Transformer, info: MethodInfo, class_name_span: Span, key_idx: NodeIndex, func_expr: NodeIndex, span: Span, reference_scope: @import("../../semantic/scope.zig").ScopeId) Transformer.Error!NodeIndex {
             try es_helpers.trackKnownHoistedComputedKeyRef(self, key_idx, reference_scope);
             // The emitted function replaces the original method boundary.
-            const target = if (info.is_static)
-                try self.makeCurrentClassRefAtScope(class_name_span, reference_scope)
-            else
-                try buildFreshPrototypeRef(self, class_name_span, span, reference_scope);
-
-            const config_prop = try buildBooleanProp(self, "configurable", true, span);
-            const writable_prop = try buildBooleanProp(self, "writable", true, span);
             const member = if (info.source_member_idx.isNone()) info.member_idx else info.source_member_idx;
             const named = try @import("../parameter_environment.zig").nameLoweredMember(self, func_expr, member, key_idx, "", reference_scope, span);
-            const value_prop = try buildValueProp(self, named, span);
-            const desc_list = try self.ast.addNodeList(&.{ config_prop, writable_prop, value_prop });
-            const desc_obj = try self.ast.addNode(.{
-                .tag = .object_expression,
-                .span = span,
-                .data = .{ .list = desc_list },
-            });
-
-            const obj_str_span = try self.ast.addString("Object");
-            const dp_str_span = try self.ast.addString("defineProperty");
-            const key_arg = try es_helpers.buildDefinePropertyKeyArg(self, key_idx);
-            const call = if (try makePinnedClassDescriptorCallee(self, info.source_member_idx, reference_scope)) |helper_ref|
-                try es_helpers.makeCallExpr(self, helper_ref, &.{ target, key_arg, desc_obj }, span)
-            else
-                try es_helpers.buildObjectDefinePropertyCall(self, obj_str_span, dp_str_span, target, key_arg, desc_obj, span);
-            return self.ast.addNode(.{
-                .tag = .expression_statement,
-                .span = info.member_span,
-                .data = .{ .unary = .{ .operand = call, .flags = 0 } },
-            });
+            const descriptor = [_]NodeIndex{
+                try buildBooleanProp(self, "configurable", true, span),
+                try buildBooleanProp(self, "writable", true, span),
+                try buildValueProp(self, named, span),
+            };
+            return defineMember(self, info.source_member_idx, info.is_static, &descriptor, class_name_span, key_idx, info.member_span, span, reference_scope);
         }
 
-        /// getter/setter → Object.defineProperty(target, "prop", { get/set: function() {} })
-        pub fn emitAccessors(self: *Transformer, items: []const AccessorInfo, class_name_span: Span, span: Span, reference_scope: @import("../../semantic/scope.zig").ScopeId) Transformer.Error!void {
-            const obj_str_span = try self.ast.addString("Object");
-            const dp_str_span = try self.ast.addString("defineProperty");
-
-            // 처리 완료된 accessor 추적 (비인접 getter/setter 쌍 지원)
-            var used = try self.allocator.alloc(bool, items.len);
-            defer self.allocator.free(used);
-            @memset(used, false);
-
-            for (items, 0..) |info, i| {
-                if (used[i]) continue;
-                used[i] = true;
-
-                const member = self.ast.getNode(info.member_idx);
-                const me = member.data.extra;
-                // mutation 이전 읽기 — 캐시 불필요, readNodeIdx 사용.
-                const key_idx = self.readNodeIdx(me, MethodExtra.key);
-                try es_helpers.trackKnownHoistedComputedKeyRef(self, key_idx, reference_scope);
-
-                const func_expr = try buildAccessorFunc(
-                    self,
-                    info.member_idx,
-                    info.source_member_idx,
-                    info.generated_setter_parameter,
-                    info.generated_setter_value_reference,
-                    span,
-                    reference_scope,
-                );
-                const accessor_key = try es_helpers.makePropertyName(self, if (info.is_getter) "get" else "set");
-                const named_func = try @import("../parameter_environment.zig").nameLoweredMember(
-                    self,
-                    func_expr,
-                    if (info.source_member_idx.isNone()) info.member_idx else info.source_member_idx,
-                    key_idx,
-                    if (info.is_getter) "get " else "set ",
-                    reference_scope,
-                    span,
-                );
-                const prop1 = try self.ast.addNode(.{
-                    .tag = .object_property,
-                    .span = info.member_span,
-                    .data = .{ .binary = .{ .left = accessor_key, .right = named_func, .flags = 0 } },
-                });
-
-                // 전체 리스트에서 같은 key의 짝(getter↔setter) 찾기
-                var paired_prop: ?NodeIndex = null;
-                for (items[i + 1 ..], i + 1..) |next, j| {
-                    if (used[j]) continue;
-                    const next_member = self.ast.getNode(next.member_idx);
-                    const next_me = next_member.data.extra;
-                    // buildAccessorFunc 이후 extra_data가 재할당될 수 있으므로 캐시 금지 (#788).
-                    const next_key = self.readNodeIdx(next_me, 0);
-                    if (info.is_static == next.is_static and info.is_getter != next.is_getter and
-                        keysMatch(self, key_idx, next_key))
-                    {
-                        used[j] = true;
-                        const pair_func = try buildAccessorFunc(
-                            self,
-                            next.member_idx,
-                            next.source_member_idx,
-                            next.generated_setter_parameter,
-                            next.generated_setter_value_reference,
-                            span,
-                            reference_scope,
-                        );
-                        const pair_key = try es_helpers.makePropertyName(self, if (next.is_getter) "get" else "set");
-                        const named_pair = try @import("../parameter_environment.zig").nameLoweredMember(
-                            self,
-                            pair_func,
-                            if (next.source_member_idx.isNone()) next.member_idx else next.source_member_idx,
-                            next_key,
-                            if (next.is_getter) "get " else "set ",
-                            reference_scope,
-                            span,
-                        );
-                        paired_prop = try self.ast.addNode(.{
+        /// Defines the methods and accessors of a class, in the order of the source: of two with one
+        /// name the later one counts.
+        ///   __classMethods(C.prototype, { a: function() {}, get b() {} }); __classMethods(C, { c: function() {} });
+        /// Computed keys are definitions of their own. The caller finds the statements in `scratch`.
+        pub fn emitMembers(self: *Transformer, methods: []const MethodInfo, accessors: []const AccessorInfo, class_name_span: Span, span: Span, scope: ScopeId) Transformer.Error!void {
+            var literals = [2]Literal{ .{ .is_static = false }, .{ .is_static = true } };
+            defer for (&literals) |*literal| literal.members.deinit(self.allocator);
+            var method: usize = 0;
+            var accessor: usize = 0;
+            while (method < methods.len or accessor < accessors.len) {
+                const is_method = accessor == accessors.len or
+                    (method < methods.len and methods[method].member_span.start <= accessors[accessor].member_span.start);
+                if (is_method) {
+                    const info = methods[method];
+                    method += 1;
+                    const lowered = try lowerMethod(self, info, span);
+                    if (lowered.function.isNone()) continue;
+                    const literal = &literals[@intFromBool(info.is_static)];
+                    if (try literalKey(self, lowered.key)) |key| {
+                        try literal.append(self, info.member_span, try self.ast.addNode(.{
                             .tag = .object_property,
-                            .span = next.member_span,
-                            .data = .{ .binary = .{ .left = pair_key, .right = named_pair, .flags = 0 } },
-                        });
-                        break;
+                            .span = info.member_span,
+                            .data = .{ .binary = .{ .left = key, .right = lowered.function, .flags = 0 } },
+                        }));
+                    } else {
+                        try flush(self, literal, class_name_span, span, scope);
+                        try self.scratch.append(self.allocator, try buildMethodAssignment(self, info, class_name_span, lowered.key, lowered.function, span, scope));
+                    }
+                } else {
+                    const info = accessors[accessor];
+                    accessor += 1;
+                    const key_idx = self.readNodeIdx(self.ast.getNode(info.member_idx).data.extra, MethodExtra.key);
+                    const function = try buildAccessorFunc(self, info.member_idx, info.source_member_idx, info.generated_setter_parameter, info.generated_setter_value_reference, span, scope);
+                    const literal = &literals[@intFromBool(info.is_static)];
+                    const key = if (hasAccessorSyntax(self, function, info.is_getter)) try literalKey(self, key_idx) else null;
+                    if (key) |name| {
+                        try literal.append(self, info.member_span, try accessorOf(self, function, name, info));
+                    } else {
+                        try flush(self, literal, class_name_span, span, scope);
+                        try self.scratch.append(self.allocator, try buildAccessorDefinition(self, info, class_name_span, key_idx, function, span, scope));
                     }
                 }
-
-                // configurable: true — ES6 class getter/setter는 스펙상 configurable.
-                // ES5 Object.defineProperty의 기본값은 false이므로 명시 필요.
-                // 이를 누락하면 이후 Object.defineProperties로 재정의 시 TypeError 발생.
-                const config_key = try es_helpers.makePropertyName(self, "configurable");
-                const true_span = try self.ast.addString("true");
-                const config_val = try self.ast.addNode(.{
-                    .tag = .boolean_literal,
-                    .span = true_span,
-                    .data = .{ .none = 0 },
-                });
-                const config_prop = try self.ast.addNode(.{
-                    .tag = .object_property,
-                    .span = span,
-                    .data = .{ .binary = .{ .left = config_key, .right = config_val, .flags = 0 } },
-                });
-
-                // descriptor object: { configurable: true, get: fn, set: fn } 또는 { configurable: true, get: fn }
-                const obj_list = if (paired_prop) |pp|
-                    try self.ast.addNodeList(&.{ config_prop, prop1, pp })
-                else
-                    try self.ast.addNodeList(&.{ config_prop, prop1 });
-                const desc_obj = try self.ast.addNode(.{
-                    .tag = .object_expression,
-                    .span = span,
-                    .data = .{ .list = obj_list },
-                });
-
-                // target (IIFE fresh identifier — symbol 전파 없음)
-                const target = if (info.is_static)
-                    try self.makeCurrentClassRefAtScope(class_name_span, reference_scope)
-                else
-                    try buildFreshPrototypeRef(self, class_name_span, span, reference_scope);
-
-                const key_str = try es_helpers.buildDefinePropertyKeyArg(self, key_idx);
-                const call = if (try makePinnedClassDescriptorCallee(self, info.source_member_idx, reference_scope)) |helper_ref|
-                    try es_helpers.makeCallExpr(self, helper_ref, &.{ target, key_str, desc_obj }, span)
-                else
-                    try es_helpers.buildObjectDefinePropertyCall(self, obj_str_span, dp_str_span, target, key_str, desc_obj, span);
-                const stmt = try self.ast.addNode(.{
-                    .tag = .expression_statement,
-                    .span = info.member_span,
-                    .data = .{ .unary = .{ .operand = call, .flags = 0 } },
-                });
-                try self.pending_nodes.append(self.allocator, stmt);
             }
+            for (&literals) |*literal| try flush(self, literal, class_name_span, span, scope);
+        }
+
+        const Literal = struct {
+            is_static: bool,
+            members: std.ArrayList(NodeIndex) = .empty,
+            span: Span = undefined,
+
+            fn append(literal: *Literal, self: *Transformer, span: Span, member: NodeIndex) Transformer.Error!void {
+                if (literal.members.items.len == 0) literal.span = span;
+                try literal.members.append(self.allocator, member);
+            }
+        };
+
+        fn flush(self: *Transformer, literal: *Literal, class_name_span: Span, span: Span, scope: ScopeId) Transformer.Error!void {
+            if (literal.members.items.len == 0) return;
+            const target = try memberTarget(self, literal.is_static, class_name_span, span, scope);
+            const object = try self.ast.addNode(.{ .tag = .object_expression, .span = span, .data = .{ .list = try self.ast.addNodeList(literal.members.items) } });
+            literal.members.clearRetainingCapacity();
+            self.class_methods_used = true;
+            const helper = blk: {
+                const previous = self.current_scope;
+                if (!scope.isNone()) self.current_scope = scope;
+                defer self.current_scope = previous;
+                break :blk try es_helpers.makeRuntimeHelperRef(self, "__classMethods");
+            };
+            try self.scratch.append(self.allocator, try self.ast.addNode(.{
+                .tag = .expression_statement,
+                .span = literal.span,
+                .data = .{ .unary = .{ .operand = try es_helpers.makeCallExpr(self, helper, &.{ target, object }, span), .flags = 0 } },
+            }));
+        }
+
+        /// The key for an object literal. Null when it is computed, and for `__proto__`, which would
+        /// set the prototype of the literal.
+        fn literalKey(self: *Transformer, key_idx: NodeIndex) Transformer.Error!?NodeIndex {
+            const key = self.ast.getNode(key_idx);
+            if (key.tag == .computed_property_key or key.tag == .bigint_literal) return null;
+            const name = try self.ast.directStaticKeyName(self.allocator, key_idx) orelse return null;
+            defer self.allocator.free(name);
+            if (std.mem.eql(u8, name, "__proto__")) return null;
+            if (key.tag == .string_literal or key.tag == .numeric_literal or std.mem.indexOfScalar(u8, self.ast.getText(key.span), '\\') != null)
+                return try es_helpers.buildDefinePropertyKeyArg(self, key_idx);
+            return try es_helpers.makePropertyNameFromSpan(self, key.span);
+        }
+
+        /// ES5 writes a setter with exactly one plain parameter. One with a default value has none left.
+        fn hasAccessorSyntax(self: *Transformer, function: NodeIndex, is_getter: bool) bool {
+            const params = self.ast.functionParamsList(self.ast.getNode(function));
+            if (is_getter) return params.len == 0;
+            if (params.len != 1) return false;
+            const param = self.ast.getNode(@fromBackingInt(self.ast.extra_data.items[params.start]));
+            if (param.tag == .binding_identifier) return true;
+            return param.tag == .formal_parameter and self.ast.getNode(self.readNodeIdx(param.data.extra, ast_mod.FormalParameterExtra.pattern)).tag == .binding_identifier and
+                self.readNodeIdx(param.data.extra, ast_mod.FormalParameterExtra.default).isNone();
+        }
+
+        fn accessorOf(self: *Transformer, function: NodeIndex, key: NodeIndex, info: AccessorInfo) Transformer.Error!NodeIndex {
+            const extra = self.ast.getNode(function).data.extra;
+            const accessor = try self.ast.addNode(.{
+                .tag = .method_definition,
+                .span = info.member_span,
+                .data = .{ .extra = try self.ast.addExtras(&.{
+                    @backingInt(key),
+                    @backingInt(self.readNodeIdx(extra, ast_mod.FunctionExtra.params)),
+                    @backingInt(self.readNodeIdx(extra, ast_mod.FunctionExtra.body)),
+                    if (info.is_getter) ast_mod.MethodFlags.is_getter else ast_mod.MethodFlags.is_setter,
+                    0,
+                    0,
+                }) },
+            });
+            try self.remapCopiedScopeOwner(function, accessor);
+            return accessor;
+        }
+
+        fn memberTarget(self: *Transformer, is_static: bool, class_name_span: Span, span: Span, scope: ScopeId) Transformer.Error!NodeIndex {
+            return if (is_static) self.makeCurrentClassRefAtScope(class_name_span, scope) else buildFreshPrototypeRef(self, class_name_span, span, scope);
+        }
+
+        /// getter/setter → Object.defineProperty(target, key, { configurable: true, get/set: function() {} })
+        fn buildAccessorDefinition(self: *Transformer, info: AccessorInfo, class_name_span: Span, key_idx: NodeIndex, function: NodeIndex, span: Span, scope: ScopeId) Transformer.Error!NodeIndex {
+            try es_helpers.trackKnownHoistedComputedKeyRef(self, key_idx, scope);
+            const named = try @import("../parameter_environment.zig").nameLoweredMember(
+                self,
+                function,
+                if (info.source_member_idx.isNone()) info.member_idx else info.source_member_idx,
+                key_idx,
+                if (info.is_getter) "get " else "set ",
+                scope,
+                span,
+            );
+            const property = try self.ast.addNode(.{
+                .tag = .object_property,
+                .span = info.member_span,
+                .data = .{ .binary = .{ .left = try es_helpers.makePropertyName(self, if (info.is_getter) "get" else "set"), .right = named, .flags = 0 } },
+            });
+            return defineMember(self, info.source_member_idx, info.is_static, &.{ try buildBooleanProp(self, "configurable", true, span), property }, class_name_span, key_idx, info.member_span, span, scope);
+        }
+
+        fn defineMember(self: *Transformer, source_member_idx: NodeIndex, is_static: bool, descriptor: []const NodeIndex, class_name_span: Span, key_idx: NodeIndex, member_span: Span, span: Span, scope: ScopeId) Transformer.Error!NodeIndex {
+            const object = try self.ast.addNode(.{ .tag = .object_expression, .span = span, .data = .{ .list = try self.ast.addNodeList(descriptor) } });
+            const target = try memberTarget(self, is_static, class_name_span, span, scope);
+            const key_arg = try es_helpers.buildDefinePropertyKeyArg(self, key_idx);
+            const call = if (try makePinnedClassDescriptorCallee(self, source_member_idx, scope)) |helper|
+                try es_helpers.makeCallExpr(self, helper, &.{ target, key_arg, object }, span)
+            else
+                try es_helpers.buildObjectDefinePropertyCall(self, try self.ast.addString("Object"), try self.ast.addString("defineProperty"), target, key_arg, object, span);
+            return self.ast.addNode(.{
+                .tag = .expression_statement,
+                .span = member_span,
+                .data = .{ .unary = .{ .operand = call, .flags = 0 } },
+            });
         }
     };
 }

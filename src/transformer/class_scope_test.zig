@@ -3018,7 +3018,7 @@ test "#4819 ES5 class methods retain original scope on emitted functions and bin
         }
         const owner = final_owner orelse return error.TestUnexpectedResult;
         const tag = transformer.ast.getNode(owner).tag;
-        try std.testing.expect(tag == .function_declaration or tag == .function_expression);
+        try std.testing.expect(tag == .function_declaration or tag == .function_expression or tag == .method_definition);
         try std.testing.expect(std.mem.indexOfScalar(u32, reachable, @backingInt(owner)) != null);
     }
     for (edited.references) |ref| {

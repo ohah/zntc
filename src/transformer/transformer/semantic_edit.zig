@@ -3150,6 +3150,7 @@ pub fn remapCopiedScopeOwner(self: *Transformer, old: NodeIndex, new: NodeIndex)
         !(old_tag == .class_expression and new_tag == .class_declaration) and
         !(old_tag == .class_declaration and new_tag == .class_expression) and
         !(old_tag == .function_declaration and new_tag == .function_expression) and
+        !(old_tag == .function_expression and new_tag == .method_definition) and
         !(old_tag == .method_definition and (new_tag == .function_declaration or new_tag == .function_expression))) return;
     const old_key = @backingInt(old);
     const new_key = @backingInt(new);
