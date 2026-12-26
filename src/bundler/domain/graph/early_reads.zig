@@ -145,14 +145,43 @@ fn markEarly(graph: *const ModuleGraph, circle: []const u32, early: *std.Dynamic
 }
 
 /// Simplifies the ES5 form of the files that no other file can read too early: their exports
-/// need no flag.
+/// need no flag, and an anonymous default function does not have to exist before the file runs.
 pub fn simplify(graph: *ModuleGraph, early: EarlyFiles) !void {
-    if (graph.lexical_tdz_builtin == null) return;
+    if (!graph.transform_options_base.unsupported.block_scoping) return;
     for (0..graph.moduleCount()) |i| {
         const module = graph.moduleAtMut(.fromUsize(i)) orelse continue;
         if (early.contains(module.index)) continue;
-        try dropFlagsOf(module);
+        if (graph.lexical_tdz_builtin != null) try dropFlagsOf(module);
+        if (module.wrap_kind == .none) try nameDefaultFunction(module);
     }
+}
+
+/// `export default function () {}` is called "default". `{ "default": function() {} }["default"]`
+/// says so without a helper, but has a value only when the file runs.
+fn nameDefaultFunction(module: *Module) !void {
+    const tree = if (module.ast) |*value| value else return;
+    const semantic = if (module.semantic) |*value| value else return;
+    const arena = module.parse_arena orelse return;
+    const exported = for (module.export_bindings) |binding| {
+        if (binding.kind == .local and binding.has_default_export_facade) break binding.default_export_node orelse continue;
+    } else return;
+    const statement = tree.getNode(exported);
+    if (statement.tag != .export_default_declaration) return;
+    const function = statement.data.unary.operand;
+    if (function.isNone() or tree.getNode(function).tag != .function_declaration or
+        !tree.readExtraNode(tree.getNode(function).data.extra, ast_mod.FunctionExtra.name).isNone()) return;
+
+    var editor = try semantic.beginEdit(arena.allocator(), tree);
+    defer editor.deinit();
+    const span = tree.getNode(function).span;
+    const text = try tree.addString("\"default\"");
+    const key = ast_mod.Node{ .tag = .string_literal, .span = text, .data = .{ .string_ref = text } };
+    tree.nodes.items[@backingInt(function)].tag = .function_expression;
+    const property = try tree.addNode(.{ .tag = .object_property, .span = span, .data = .{ .binary = .{ .left = try tree.addNode(key), .right = function, .flags = 0 } } });
+    const object = try tree.addNode(.{ .tag = .object_expression, .span = span, .data = .{ .list = try tree.addNodeList(&.{property}) } });
+    const member = try tree.addExtras(&.{ @backingInt(object), @backingInt(try tree.addNode(key)), 0 });
+    tree.nodes.items[@backingInt(exported)].data.unary.operand = try tree.addNode(.{ .tag = .computed_member_expression, .span = span, .data = .{ .extra = member } });
+    try publish(module, tree, semantic, &editor);
 }
 
 fn publish(module: *Module, tree: *Ast, semantic: anytype, editor: anytype) !void {

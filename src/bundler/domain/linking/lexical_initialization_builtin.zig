@@ -60,7 +60,7 @@ pub fn captureNames(graph: anytype) !@TypeOf(graph.legacy_name_builtin) {
         const semantic = provider.semantic orelse return error.InvalidDefaultNameBuiltin;
         if (semantic.owner_token == .unassigned) return error.InvalidDefaultNameBuiltin;
         const exports = @import("../../../runtime_helper_modules.zig").catalogExports(.keep_names);
-        if (exports.len != 2) return error.InvalidDefaultNameBuiltin;
+        if (exports.len != 1) return error.InvalidDefaultNameBuiltin;
         var found = false;
         for (provider.export_bindings, 0..) |binding, index| {
             // The immutable catalog export protocol selects this export row;
@@ -86,7 +86,7 @@ pub fn exactNames(graph: anytype) !SymbolID {
         known.export_index >= provider.export_bindings.len) return error.InvalidDefaultNameBuiltin;
     const binding = provider.export_bindings[known.export_index];
     const exports = @import("../../../runtime_helper_modules.zig").catalogExports(.keep_names);
-    if (exports.len != 2 or !std.mem.eql(u8, binding.exported_name, exports[0]) or
+    if (exports.len != 1 or !std.mem.eql(u8, binding.exported_name, exports[0]) or
         provider.exportBindingLocalNodeSemanticIndex(binding) != @backingInt(known.symbol_id)) return error.InvalidDefaultNameBuiltin;
     return SymbolID.make(provider.index, @backingInt(known.symbol_id));
 }

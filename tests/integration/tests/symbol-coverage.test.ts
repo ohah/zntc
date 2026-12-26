@@ -144,29 +144,30 @@ const EXACT_MATRIX_REPORT_PREFIX_BY_KIND = {
 // 불일치 항목은 모두 0이고, 같은 fixture의 실행 결과는 downlevel-oracle이 Node와 비교한다.
 // 파서가 Flow match를 바로 JavaScript로 바꾸면서 flow-match-symbols.flow.mjs의 18셀에서
 // 합성 이름 6개, 참조 16개, 범위 8개씩 줄었다. 다른 fixture의 값은 그대로다.
+// 이름 없는 함수의 이름을 헬퍼 대신 객체 속성으로 지키면서 헬퍼와 그 참조가 87개 줄었다.
 const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
-  'a60f0a3ddc23fc8253f45e440e3cf9faf56adf4aacca98b6b296e22dfe273a94';
+  'f5c092f736fe144d666f3a3bfe1f1f4c2972d0ca65cb4f03df710247b22db735';
 // Qualified 325-fixture observations retain all invariant and field checks.
 // The original 321 inputs are unchanged; four suspension/class-key fixtures
 // add 72 cells. ES5 switch discriminants now have exact frozen producers,
 // and destructuring temps use their actual state-machine storage owner.
 // Refresh only with the row-level baseline/candidate attribution retained.
 const EXACT_MATRIX_OBSERVATION_TOTALS = {
-  'exact.generated_bindings': 15747,
-  'exact.generated_references': 50346,
+  'exact.generated_bindings': 15738,
+  'exact.generated_references': 50202,
   'exact.generated_scope_owners_checked': 13572,
   'exact.external': 14577,
-  'exact.declaration_anchors_checked': 50670,
+  'exact.declaration_anchors_checked': 50661,
   'exact.namespace_iife_params': 270,
   'exact.enum_iife_params': 36,
   'coverage.new_user_idents': 8517,
-  'strict.bound': 64971,
+  'strict.bound': 64818,
   'strict.external': 993,
-  'strict.marked_synthetic': 56631,
-  'post.bindings': 52271,
-  'post.references': 120265,
+  'strict.marked_synthetic': 56478,
+  'post.bindings': 52262,
+  'post.references': 120121,
   'post.external': 14577,
-  'post.helpers': 9741,
+  'post.helpers': 9627,
   'post.preserved_transform_refs': 546,
 } as const;
 // These module entries intentionally contain top-level await. The identity
@@ -261,9 +262,9 @@ const REQUIRED_PRODUCER_OBSERVATIONS: ReadonlyArray<{
     expectedStdout: '7\n',
     observations: [
       { report: 'exact', field: 'generated_bindings', minimum: 1 },
-      // The isolated fixture produces 8 generated references without the
-      // captured class-this reference and 9 with it.
-      { report: 'exact', field: 'generated_references', minimum: 9 },
+      // The isolated fixture produces 7 generated references without the
+      // captured class-this reference and 8 with it.
+      { report: 'exact', field: 'generated_references', minimum: 8 },
       { report: 'exact', field: 'generated_scope_owners_checked', minimum: 2 },
       { report: 'strict', field: 'marked_synthetic', minimum: 1 },
     ],
@@ -2463,7 +2464,7 @@ describe('symbol identity coverage gate (#4819)', () => {
       '4819-generator-state-scopes.mjs:es5:exact.generated_bindings>=16,exact.generated_references>=68,exact.generated_scope_owners_checked>=28,strict.marked_synthetic>=1',
       '4819-for-in-loop-capture.mjs:es5:exact.generated_bindings>=1,exact.generated_references>=1,exact.generated_scope_owners_checked>=4,strict.marked_synthetic>=1',
       '4819-private-generator.mjs:es5:exact.generated_bindings>=1,exact.generated_references>=1,exact.generated_scope_owners_checked>=5,strict.marked_synthetic>=1',
-      '4801-static-field-arrow-this-observation.mjs:es5:exact.generated_bindings>=1,exact.generated_references>=9,exact.generated_scope_owners_checked>=2,strict.marked_synthetic>=1',
+      '4801-static-field-arrow-this-observation.mjs:es5:exact.generated_bindings>=1,exact.generated_references>=8,exact.generated_scope_owners_checked>=2,strict.marked_synthetic>=1',
       '4819-import-equals-producer-observation.ts:es5:exact.generated_bindings>=1',
       '4819-standalone-named-regexp-helper.mjs:es5:exact.generated_references>=1,strict.marked_synthetic>=1',
       '4819-namespace-iife-params.ts:es5:exact.namespace_iife_params>=3,exact.generated_references>=6,exact.declaration_anchors_checked>=13',
@@ -2609,7 +2610,7 @@ describe('symbol identity coverage gate (#4819)', () => {
         }
         if (entry.file === '4801-static-field-arrow-this-observation.mjs') {
           // Removing only the captured class-this expression leaves a clean
-          // generic report, but drops this fixture's reference count from 9 to 8.
+          // generic report, but drops this fixture's reference count from 8 to 7.
           const source = readFileSync(file, 'utf8');
           const withoutCapture = source.replace('() => this.count', '() => 7');
           expect(withoutCapture).not.toBe(source);
@@ -2631,7 +2632,7 @@ describe('symbol identity coverage gate (#4819)', () => {
               entry.observations,
               mutantFile,
             ),
-          ).toContain('exact.generated_references=8, required >=9');
+          ).toContain('exact.generated_references=7, required >=8');
         }
         if (entry.file === '4819-namespace-generated-scopes.ts') {
           // Removing both namespace declarations keeps this input executable,

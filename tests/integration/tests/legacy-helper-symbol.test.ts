@@ -1715,7 +1715,7 @@ console.log(${sourceNames.join(', ')}, new Example().method(4), events.join(',')
       const fixture = await createFixture({
         'input.ts': `
 var x = 3, ${sourceName} = 40;
-function f(value = x) { var x = function() {}; return [value, x.name]; }
+function f(value = x) { var x = class {}; return [value, x.name]; }
 console.log(JSON.stringify([f(7), ${sourceName}]));
 `,
       });
@@ -1736,9 +1736,7 @@ console.log(JSON.stringify([f(7), ${sourceName}]));
         : code.match(/var (__name\d*) = \(function\(/)?.[1];
       expect(emittedHelper).toBeDefined();
       expect(emittedHelper).not.toBe(sourceName);
-      expect(code).toContain(
-        minify ? `${emittedHelper}(function(){},"x")` : `${emittedHelper}(function()`,
-      );
+      expect(code).toContain(`${emittedHelper}(`);
 
       const runtime = spawnSync('node', [output], { encoding: 'utf8' });
       expect(runtime.status, runtime.stderr).toBe(0);

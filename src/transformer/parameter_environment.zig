@@ -1587,10 +1587,10 @@ pub fn classNameStatement(self: anytype, ref: ast_mod.NodeIndex, name: @import("
     return es_helpers.makeExprStmt(self, try nameValue(self, ref, name, span), span);
 }
 
-/// A helper call preserves the inferred name without introducing a named
-/// function-expression binding (which would intercept recursive outer reads).
-/// Unlike an object-literal naming wrapper this also handles `__proto__` and
-/// functions/classes that lowered to a capture-factory call or class IIFE.
+/// Preserves the inferred name without introducing a named function-expression
+/// binding (which would intercept recursive outer reads). A helper call does so
+/// for `__proto__` and for functions/classes that lowered to a capture-factory
+/// call or class IIFE.
 pub fn preserveInferredName(self: anytype, source: ast_mod.NodeIndex, output: ast_mod.NodeIndex) std.mem.Allocator.Error!ast_mod.NodeIndex {
     if (output.isNone()) return output;
     const name = self.parameter_inferred_names.get(@backingInt(source)) orelse return output;
@@ -1608,9 +1608,18 @@ pub fn nameValue(self: anytype, value: ast_mod.NodeIndex, name: @import("../lexe
         entry.named = true;
         return nameByRuntimeKeyWithProducerId(self, value, entry.key, null, self.current_scope, span, entry.temp_producer_id);
     }
+    const string = try es_helpers.buildQuotedKeyLiteral(self, name);
+    const out = self.ast.getNode(value);
+    if (out.tag == .function_expression and self.ast.readExtraNode(out.data.extra, ast_mod.FunctionExtra.name).isNone() and
+        !std.mem.eql(u8, self.ast.getText(name), "__proto__"))
+    {
+        // `{ "x": function() {} }["x"]`: the property names the function, without a helper.
+        const property = try self.ast.addNode(.{ .tag = .object_property, .span = span, .data = .{ .binary = .{ .left = string, .right = value, .flags = 0 } } });
+        const object = try self.ast.addNode(.{ .tag = .object_expression, .span = span, .data = .{ .list = try self.ast.addNodeList(&.{property}) } });
+        return es_helpers.makeComputedMember(self, object, try es_helpers.buildQuotedKeyLiteral(self, name), span);
+    }
     self.runtime_helpers.keep_names = true;
     const callee = try es_helpers.makeRuntimeHelperRef(self, "__name");
-    const string = try es_helpers.buildQuotedKeyLiteral(self, name);
     return es_helpers.makeCallExpr(self, callee, &.{ value, string }, span);
 }
 

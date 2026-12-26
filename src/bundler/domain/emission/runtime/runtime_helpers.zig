@@ -1481,44 +1481,29 @@ pub fn appendToBinaryRuntimeNamed(
 // before this module starts. The factory itself uses ES5 syntax.
 /// `__name(fn, name[, prefix])`. A runtime computed key (#5527) may be a
 /// symbol (SetFunctionName: "[description]") or a primitive; an object key is
-/// left unnamed so its toString is not called a second time. Discover the
-/// intrinsic Symbol prototype through RegExp's well-known symbol keys instead
-/// of reading `globalThis.Symbol`, which may be an observable accessor.
+/// left unnamed so its toString is not called a second time. The getter of a symbol's
+/// description is found through the symbol keys of RegExp, since reading
+/// `globalThis.Symbol` may run code. Old engines have no symbols, or no such getter.
 pub const KEEP_NAMES_RUNTIME =
     \\var __name = (function(ObjectConstructor) {
-    \\  var objectCreate = ObjectConstructor.create;
-    \\  var objectDefineProperty = ObjectConstructor.defineProperty;
-    \\  var objectGetOwnPropertyDescriptor = ObjectConstructor.getOwnPropertyDescriptor;
-    \\  var objectGetPrototypeOf = ObjectConstructor.getPrototypeOf;
-    \\  var objectGetOwnPropertySymbols = ObjectConstructor.getOwnPropertySymbols;
-    \\  var regexpPrototype = objectGetPrototypeOf ? objectGetPrototypeOf(/./) : null;
-    \\  var symbolKeys = regexpPrototype && objectGetOwnPropertySymbols
-    \\    ? objectGetOwnPropertySymbols(regexpPrototype)
-    \\    : [];
-    \\  var symbolPrototype = symbolKeys.length && objectGetPrototypeOf
-    \\    ? objectGetPrototypeOf(symbolKeys[0])
-    \\    : null;
-    \\  var descriptionDescriptor = symbolPrototype
-    \\    ? objectGetOwnPropertyDescriptor(symbolPrototype, "description")
-    \\    : null;
-    \\  var descriptionGetter = descriptionDescriptor && descriptionDescriptor.get;
-    \\  var getSymbolDescription = descriptionGetter && descriptionGetter.call.bind(descriptionGetter);
+    \\  var define = ObjectConstructor.defineProperty, prototype = ObjectConstructor.getPrototypeOf;
+    \\  var symbols = ObjectConstructor.getOwnPropertySymbols;
+    \\  symbols = prototype && symbols ? symbols(prototype(/./)) : [];
+    \\  var describe = symbols.length ? ObjectConstructor.getOwnPropertyDescriptor(prototype(symbols[0]), "description") : null;
+    \\  describe = describe && describe.get;
+    \\  describe = describe && describe.call.bind(describe);
     \\  return function(target, value, prefix) {
-    \\    var type = typeof value;
-    \\    if (type === "symbol") {
-    \\      var description = getSymbolDescription ? getSymbolDescription(value) : value.description;
-    \\      value = description === void 0 ? "" : "[" + description + "]";
-    \\    } else if (value !== null && (type === "object" || type === "function")) return target;
-    \\    var descriptor = objectCreate(null);
-    \\    descriptor.value = prefix ? prefix + " " + value : "" + value;
-    \\    descriptor.configurable = true;
-    \\    return objectDefineProperty(target, "name", descriptor);
+    \\    if (typeof value === "symbol") {
+    \\      value = describe ? describe(value) : value.description;
+    \\      value = value === void 0 ? "" : "[" + value + "]";
+    \\    } else if (value !== null && (typeof value === "object" || typeof value === "function")) return target;
+    \\    return define(target, "name", { __proto__: null, value: prefix ? prefix + " " + value : "" + value, configurable: true });
     \\  };
     \\})(({}).constructor);
     \\
 ;
 pub const KEEP_NAMES_RUNTIME_MIN =
-    "var " ++ NAMES.NAME_MIN ++ "=(function(O){var c=O.create,d=O.defineProperty,e=O.getOwnPropertyDescriptor,p=O.getPrototypeOf,s=O.getOwnPropertySymbols,r=p?p(/./):null,k=r&&s?s(r):[],P=k.length&&p?p(k[0]):null,D=P?e(P,\"description\"):null,G=D&&D.get,Q=G&&G.call.bind(G);return function(t,v,p){var y=typeof v;if(y==\"symbol\"){var s=Q?Q(v):v.description;v=s===void 0?\"\":\"[\"+s+\"]\"}else if(v!==null&&(y==\"object\"||y==\"function\"))return t;var x=c(null);x.value=p?p+\" \"+v:\"\"+v;x.configurable=true;return d(t,\"name\",x)}})(({}).constructor);";
+    "var " ++ NAMES.NAME_MIN ++ "=(function(O){var d=O.defineProperty,g=O.getPrototypeOf,s=O.getOwnPropertySymbols;s=g&&s?s(g(/./)):[];s=s.length?O.getOwnPropertyDescriptor(g(s[0]),\"description\"):null;s=s&&s.get;s=s&&s.call.bind(s);return function(t,v,p){if(typeof v==\"symbol\"){v=s?s(v):v.description;v=v===void 0?\"\":\"[\"+v+\"]\"}else if(v!==null&&(typeof v==\"object\"||typeof v==\"function\"))return t;return d(t,\"name\",{__proto__:null,value:p?p+\" \"+v:\"\"+v,configurable:true})}})(({}).constructor);";
 
 /// A genuine ES5 setter stays non-constructible and has no own prototype.
 /// Invoke the lowered source body without exposing its ordinary-function ABI.
@@ -1563,6 +1548,15 @@ pub const NAMED_PROPERTY_RUNTIME =
     \\
 ;
 pub const NAMED_PROPERTY_RUNTIME_MIN = "var " ++ NAMES.NAMED_PROPERTY_MIN ++ "=(function(){var k=[],p=[].constructor.prototype.push.bind(k),o=[].constructor.prototype.pop.bind(k);return function(b,v){if(b){p(v);return v}var n=o();" ++ NAMES.NAME_MIN ++ "(v,n);return v}})();";
+
+/// The same as a module of its own, with `__name` inside.
+pub const NAMED_PROPERTY_MODULE = withNameInside(NAMED_PROPERTY_RUNTIME, KEEP_NAMES_RUNTIME);
+pub const NAMED_PROPERTY_MODULE_MIN = withNameInside(NAMED_PROPERTY_RUNTIME_MIN, KEEP_NAMES_RUNTIME_MIN);
+
+fn withNameInside(comptime text: []const u8, comptime name: []const u8) []const u8 {
+    const body = std.mem.indexOfScalar(u8, text, '{').? + 1;
+    return text[0..body] ++ name ++ text[body..];
+}
 
 // ============================================================
 // Private Method (ES2022 downlevel)
