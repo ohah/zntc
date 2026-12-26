@@ -144,26 +144,22 @@ pub const PAIRS = names_mod.PAIRS;
 pub const ALL_SHORT_NAMES = names_mod.ALL_SHORT_NAMES;
 pub const helperName = names_mod.helperName;
 
-// non-minify wrapper 는 cb 가 *object* (디버깅 친화 — `{"path"(exports, module){...}}`
-// 의 module path 보존). minify wrapper 는 cb 가 *함수* — emit 도 직접 함수 인자
-// (`$c((exports,module)=>{...})`) 와 한 쌍. dev 번들은 `Object.keys(cb)[0]`로 module id 를
-// 읽으므로 minify 여도 object 형태를 쓴다 (`EmitOptions.shortCommonJsWrapper`).
-//
-// minify 의 returned function 은 anonymous arrow — stack trace 의 함수 이름 손실은
-// production 빌드에서 trade-off 수용.
+// cb 는 모듈의 함수다. 개발 빌드만 모듈 id 를 이름으로 가진 객체(`{"path"(exports, module){...}}`)를
+// 넘기고 `*_NAMED` 를 쓴다 — HMR 레지스트리가 그 이름을 읽는다. 여는 쪽은 `Wrapper`.
 //
 // Node 처럼 `exports` 를 `this` 로 넘긴다 (`this.x = 1`, UMD 의 `}(this, …)`).
 //
 // Node/Metro 처럼 factory 가 throw 하면 미완성 module 캐시를 버린다. RN dev 의
 // ErrorUtils guard 가 첫 예외를 보고만 하고 계속 진행해도 빈 exports 객체가 이후
 // require 결과로 고정되지 않아야 한다.
-pub const CJS_RUNTIME = "var __commonJS = (cb, mod) => function __require() {\n\tif (mod) return mod.exports;\n\tmod = { exports: {} };\n\ttry { cb[Object.keys(cb)[0]].call(mod.exports, mod.exports, mod); }\n\tcatch (e) { mod = void 0; throw e; }\n\treturn mod.exports;\n};\n";
+pub const CJS_RUNTIME = "var __commonJS = (cb, mod) => function __require() {\n\tif (mod) return mod.exports;\n\tmod = { exports: {} };\n\ttry { cb.call(mod.exports, mod.exports, mod); }\n\tcatch (e) { mod = void 0; throw e; }\n\treturn mod.exports;\n};\n";
 pub const CJS_RUNTIME_MIN = "var " ++ NAMES.CJS_FACTORY_MIN ++ "=(cb,mod)=>()=>{if(mod)return mod.exports;mod={exports:{}};try{cb.call(mod.exports,mod.exports,mod)}catch(e){mod=void 0;throw e}return mod.exports};";
 
 // __commonJS ES5 호환 (RN/Hermes — `configurable_exports=true`): arrow → function.
 // ES5 는 arrow expression body 가 없어 function expression 그대로지만, 이름은 제거.
 // #1751: trailing `;` — 뒤따르는 `var __xxx=...` 와 문법 구분 필수 (minify 연속 emit).
-pub const CJS_RUNTIME_ES5 = "var __commonJS = function(cb, mod) { return function __require() {\n\tif (mod) return mod.exports;\n\tmod = { exports: {} };\n\ttry { cb[Object.keys(cb)[0]].call(mod.exports, mod.exports, mod); }\n\tcatch (e) { mod = void 0; throw e; }\n\treturn mod.exports;\n}; };\n";
+pub const CJS_RUNTIME_ES5 = "var __commonJS = function(cb, mod) { return function __require() {\n\tif (mod) return mod.exports;\n\tmod = { exports: {} };\n\ttry { cb.call(mod.exports, mod.exports, mod); }\n\tcatch (e) { mod = void 0; throw e; }\n\treturn mod.exports;\n}; };\n";
+const CJS_RUNTIME_NAMED = "var __commonJS = function(cb, mod) { return function __require() {\n\tif (mod) return mod.exports;\n\tmod = { exports: {} };\n\ttry { cb[Object.keys(cb)[0]].call(mod.exports, mod.exports, mod); }\n\tcatch (e) { mod = void 0; throw e; }\n\treturn mod.exports;\n}; };\n";
 pub const CJS_RUNTIME_ES5_MIN = "var " ++ NAMES.CJS_FACTORY_MIN ++ "=function(cb,mod){return function(){if(mod)return mod.exports;mod={exports:{}};try{cb.call(mod.exports,mod.exports,mod)}catch(e){mod=void 0;throw e}return mod.exports}};";
 
 /// __toESM: CJS 모듈을 ESM namespace로 변환 (rolldown 호환).
@@ -318,13 +314,14 @@ pub const TOESM_RUNTIME_CONFIGURABLE_MIN =
 /// __esm: ESM 모듈의 지연 초기화 팩토리.
 /// factory throw 시 fn을 복원하여 cascade 실패 방지.
 /// circular dep 재진입 시 fn=0(진행 중)이므로 skip.
-pub const ESM_RUNTIME = "var __esm = (fn, res) => function __init() {\n\tif (!fn) return res;\n\tvar f = fn; fn = 0;\n\ttry { res = (0, f[Object.keys(f)[0]])(); }\n\tcatch(e) { fn = f; throw e; }\n\treturn res;\n};\n";
-pub const ESM_RUNTIME_MIN = "var " ++ NAMES.ESM_FACTORY_MIN ++ "=(fn,res)=>function __init(){if(!fn)return res;var f=fn;fn=0;try{res=(0,f[Object.keys(f)[0]])()}catch(e){fn=f;throw e}return res};";
+pub const ESM_RUNTIME = "var __esm = (fn, res) => function __init() {\n\tif (!fn) return res;\n\tvar f = fn; fn = 0;\n\ttry { res = f(); }\n\tcatch(e) { fn = f; throw e; }\n\treturn res;\n};\n";
+pub const ESM_RUNTIME_MIN = "var " ++ NAMES.ESM_FACTORY_MIN ++ "=(fn,res)=>function __init(){if(!fn)return res;var f=fn;fn=0;try{res=f()}catch(e){fn=f;throw e}return res};";
 
 /// __esm ES5 호환: arrow → function.
-pub const ESM_RUNTIME_ES5 = "var __esm = function(fn, res) { return function __init() {\n\tif (!fn) return res;\n\tvar f = fn; fn = 0;\n\ttry { res = (0, f[Object.keys(f)[0]])(); }\n\tcatch(e) { fn = f; throw e; }\n\treturn res;\n}; };\n";
+pub const ESM_RUNTIME_ES5 = "var __esm = function(fn, res) { return function __init() {\n\tif (!fn) return res;\n\tvar f = fn; fn = 0;\n\ttry { res = f(); }\n\tcatch(e) { fn = f; throw e; }\n\treturn res;\n}; };\n";
+const ESM_RUNTIME_NAMED = "var __esm = function(fn, res) { return function __init() {\n\tif (!fn) return res;\n\tvar f = fn; fn = 0;\n\ttry { res = (0, f[Object.keys(f)[0]])(); }\n\tcatch(e) { fn = f; throw e; }\n\treturn res;\n}; };\n";
 // #1751: trailing `;` — 뒤따르는 `var __xxx=...` 와 문법 구분 필수.
-pub const ESM_RUNTIME_ES5_MIN = "var " ++ NAMES.ESM_FACTORY_MIN ++ "=function(fn,res){return function __init(){if(!fn)return res;var f=fn;fn=0;try{res=(0,f[Object.keys(f)[0]])()}catch(e){fn=f;throw e}return res}};";
+pub const ESM_RUNTIME_ES5_MIN = "var " ++ NAMES.ESM_FACTORY_MIN ++ "=function(fn,res){return function __init(){if(!fn)return res;var f=fn;fn=0;try{res=f()}catch(e){fn=f;throw e}return res}};";
 
 // ============================================================
 // 런타임 require 레지스트리 코어 (P3-B / P3-C 수렴점)
@@ -2886,57 +2883,53 @@ fn appendRuntimeHelpersInternal(
     }
 }
 
-/// 객체 리터럴 안의 모듈 래퍼 헤더를 쓴다 — `__commonJS({ … })` / `__esm({ … })`.
-///
-/// 기본형은 ES2015 **단축 메서드**(`"id"(exports, module) {`)인데, 그 문법을 모르는
-/// 타겟(`--target=es5`)에선 산출물이 파싱되지 않는다. 그럴 땐 값 형태로 쓴다:
-/// `"id": function(exports, module) {`. 헬퍼 상수만 ES5 로 바꿔도 이 헤더가 남아 있으면
-/// 번들 전체가 여전히 파싱 불가라, 방출 지점 네 곳이 같은 판단을 공유해야 한다 (#4630).
-///
-/// `shorthand` = 타겟이 단축 메서드를 아는가 (`!unsupported.object_extensions`).
-pub fn appendWrapperMemberHeader(
-    buf: *std.ArrayList(u8),
-    allocator: std.mem.Allocator,
-    key: []const u8,
-    params: []const u8,
-    is_async: bool,
+/// `var init_a = __esm(() => {` … `});`: a module's function on its way to `__esm` or `__commonJS`.
+pub const Wrapper = struct {
+    variable: []const u8,
+    factory: []const u8,
+    params: []const []const u8 = &.{},
+    is_async: bool = false,
+    /// The id of the module in a development build, whose registry reads it from the function's
+    /// name: `__esm({ "a.js"() {` … `} });`.
+    id: ?[]const u8 = null,
+    arrow: bool,
+    /// Does the target know methods in objects?
     shorthand: bool,
     minify: bool,
-) !void {
-    if (shorthand) {
-        if (is_async) try buf.appendSlice(allocator, "async ");
-        try buf.appendSlice(allocator, "\"");
-        try buf.appendSlice(allocator, key);
-        try buf.appendSlice(allocator, "\"(");
-        try buf.appendSlice(allocator, params);
-        try buf.appendSlice(allocator, if (minify) ") {" else ") {");
-        return;
+
+    pub fn open(self: Wrapper, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
+        const space: []const u8 = if (self.minify) "" else " ";
+        try buf.print(allocator, "var {s}{s}={s}{s}(", .{ self.variable, space, space, self.factory });
+        if (self.id != null) try buf.appendSlice(allocator, if (self.minify) "{" else "{\n\t");
+        if (self.id) |id| if (!self.shorthand) try buf.print(allocator, "\"{s}\":{s}", .{ id, space });
+        if (self.is_async) try buf.appendSlice(allocator, "async ");
+        if (self.id == null) {
+            if (!self.arrow) try buf.appendSlice(allocator, "function");
+        } else if (self.shorthand) {
+            try buf.print(allocator, "\"{s}\"", .{self.id.?});
+        } else try buf.appendSlice(allocator, "function");
+        try buf.append(allocator, '(');
+        for (self.params, 0..) |param, i| {
+            if (i > 0) try buf.print(allocator, ",{s}", .{space});
+            try buf.appendSlice(allocator, param);
+        }
+        try buf.append(allocator, ')');
+        if (self.id == null and self.arrow) try buf.print(allocator, "{s}=>", .{space});
+        try buf.appendSlice(allocator, if (self.minify) "{" else " {\n");
     }
-    try buf.appendSlice(allocator, "\"");
-    try buf.appendSlice(allocator, key);
-    try buf.appendSlice(allocator, if (minify) "\":" else "\": ");
-    if (is_async) try buf.appendSlice(allocator, "async ");
-    try buf.appendSlice(allocator, "function(");
-    try buf.appendSlice(allocator, params);
-    try buf.appendSlice(allocator, ") {");
-}
 
-/// __commonJS factory 만 주입. named-only CJS import (`require_xxx().name`) 는
-/// __toESM 클러스터가 필요 없으므로, namespace/default import 가 없을 때 호출.
-///
-/// `es5_syntax` 는 **문법** 축(arrow 를 쓸 수 있는가), `configurable` 은 **의미** 축
-/// (속성 서술자에 `configurable: true` 를 넣는가)이다. `__commonJS` 는 서술자를 만들지
-/// 않으므로 문법 축만 본다 — 예전엔 `configurable` 하나로 둘을 같이 골라, RN 이 아닌
-/// `--target=es5` 사용자에게 arrow 가 그대로 나갔다 (#4630).
-pub fn appendCommonJsFactoryRuntime(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, minify: bool, es5_syntax: bool, configurable: bool) !void {
-    const factory_name = if (minify) NAMES.CJS_FACTORY_MIN else "__commonJS";
-    try appendCommonJsFactoryRuntimeNamed(buf, allocator, minify, es5_syntax, configurable, factory_name);
-}
-
-/// Emit the CJS runtime with the exact factory name selected by the linker.
-pub fn appendCommonJsFactoryRuntimeNamed(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, minify: bool, es5_syntax: bool, configurable: bool, factory_name: []const u8) !void {
-    try appendCommonJsFactoryRuntimeWithNames(buf, allocator, minify, es5_syntax, configurable, factory_name, .{});
-}
+    /// `rest` are further arguments of the factory.
+    pub fn close(self: Wrapper, buf: *std.ArrayList(u8), allocator: std.mem.Allocator, rest: []const []const u8) !void {
+        if (!self.minify) try buf.append(allocator, '\n');
+        if (self.id != null) try buf.appendSlice(allocator, if (self.minify) "}" else "\t}\n");
+        try buf.append(allocator, '}');
+        for (rest) |argument| {
+            try buf.appendSlice(allocator, if (self.minify) "," else ", ");
+            try buf.appendSlice(allocator, argument);
+        }
+        try buf.appendSlice(allocator, if (self.minify) ");" else ");\n");
+    }
+};
 
 /// Emit the raw CJS runtime using exact helper-local names selected from the
 /// graph's synthetic SymbolIDs. Default names preserve the existing byte form.
@@ -2946,12 +2939,15 @@ pub fn appendCommonJsFactoryRuntimeWithNames(
     minify: bool,
     es5_syntax: bool,
     configurable: bool,
+    named: bool,
     factory_name: []const u8,
     internal_names: names_mod.CjsRuntimeInternalNames,
 ) !void {
     const fn_syntax = es5_syntax or configurable;
-    const default_name = if (minify) NAMES.CJS_FACTORY_MIN else "__commonJS";
-    const source = if (minify)
+    const default_name = if (minify and !named) NAMES.CJS_FACTORY_MIN else "__commonJS";
+    const source = if (named)
+        CJS_RUNTIME_NAMED
+    else if (minify)
         (if (fn_syntax) CJS_RUNTIME_ES5_MIN else CJS_RUNTIME_MIN)
     else
         (if (fn_syntax) CJS_RUNTIME_ES5 else CJS_RUNTIME);
@@ -3166,28 +3162,6 @@ pub fn appendToEsmRuntimeWithInternalNames(
     try appendRuntimeWithEsmInteropAndInternalNames(buf, allocator, source, minify, names, &replacements);
 }
 
-/// ESM wrap 런타임을 주입한다 (__esm + __export + __toCommonJS).
-/// __toCommonJS는 __copyProps/__defProp에 의존하므로 __toESM 런타임 후에 주입해야 함.
-/// `es5_syntax`(문법) 와 `configurable`(의미) 은 별개 축이다 — #4630 참고.
-pub fn appendEsmWrapRuntime(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, minify: bool, es5_syntax: bool, configurable: bool) !void {
-    const factory_name = if (minify) NAMES.ESM_FACTORY_MIN else "__esm";
-    try appendEsmWrapRuntimeWithNames(buf, allocator, minify, es5_syntax, configurable, factory_name, names_mod.defaultEsmInteropRuntimeNames(minify));
-}
-
-/// Emit all ESM runtime bindings with the exact graph-wide names selected by
-/// the linker. `__esm` remains a separate identity from the interop cluster.
-pub fn appendEsmWrapRuntimeWithNames(
-    buf: *std.ArrayList(u8),
-    allocator: std.mem.Allocator,
-    minify: bool,
-    es5_syntax: bool,
-    configurable: bool,
-    factory_name: []const u8,
-    names: names_mod.EsmInteropRuntimeNames,
-) !void {
-    try appendEsmWrapRuntimeWithInternalNames(buf, allocator, minify, es5_syntax, configurable, factory_name, names, .{});
-}
-
 /// Emit the ESM wrapper runtime using exact graph-selected names for its
 /// factory, interop helpers, and lexical locals inside the raw factory body.
 pub fn appendEsmWrapRuntimeWithInternalNames(
@@ -3196,11 +3170,12 @@ pub fn appendEsmWrapRuntimeWithInternalNames(
     minify: bool,
     es5_syntax: bool,
     configurable: bool,
+    named: bool,
     factory_name: []const u8,
     names: names_mod.EsmInteropRuntimeNames,
     internal_names: names_mod.EsmRuntimeInternalNames,
 ) !void {
-    try appendEsmWrapRuntimeWithGraphInternalNames(buf, allocator, minify, es5_syntax, configurable, factory_name, names, internal_names, .{});
+    try appendEsmWrapRuntimeWithGraphInternalNames(buf, allocator, minify, es5_syntax, configurable, named, factory_name, names, internal_names, .{});
 }
 
 /// Emit only the raw __esm factory. AST-backed interop providers emit their
@@ -3211,16 +3186,19 @@ pub fn appendEsmFactoryRuntimeWithNames(
     minify: bool,
     es5_syntax: bool,
     configurable: bool,
+    named: bool,
     factory_name: []const u8,
     internal_names: names_mod.EsmRuntimeInternalNames,
 ) !void {
     // __esm 은 서술자를 만들지 않으므로 문법 축만 본다.
     const fn_syntax = es5_syntax or configurable;
-    const runtime = if (minify)
+    const runtime = if (named)
+        ESM_RUNTIME_NAMED
+    else if (minify)
         (if (fn_syntax) ESM_RUNTIME_ES5_MIN else ESM_RUNTIME_MIN)
     else
         (if (fn_syntax) ESM_RUNTIME_ES5 else ESM_RUNTIME);
-    const default_factory_name = if (minify) NAMES.ESM_FACTORY_MIN else "__esm";
+    const default_factory_name = if (minify and !named) NAMES.ESM_FACTORY_MIN else "__esm";
     const default_internal_names: names_mod.EsmRuntimeInternalNames = .{};
     if (std.mem.eql(u8, internal_names.factory_parameter, default_internal_names.factory_parameter) and
         std.mem.eql(u8, internal_names.result_parameter, default_internal_names.result_parameter) and
@@ -3241,12 +3219,13 @@ pub fn appendEsmWrapRuntimeWithGraphInternalNames(
     minify: bool,
     es5_syntax: bool,
     configurable: bool,
+    named: bool,
     factory_name: []const u8,
     names: names_mod.EsmInteropRuntimeNames,
     internal_names: names_mod.EsmRuntimeInternalNames,
     interop_internal_names: names_mod.EsmInteropRuntimeInternalNames,
 ) !void {
-    try appendEsmFactoryRuntimeWithNames(buf, allocator, minify, es5_syntax, configurable, factory_name, internal_names);
+    try appendEsmFactoryRuntimeWithNames(buf, allocator, minify, es5_syntax, configurable, named, factory_name, internal_names);
 
     try appendEsmInteropWrappersWithGraphInternalNames(buf, allocator, minify, es5_syntax, configurable, names, interop_internal_names);
 }
@@ -3303,24 +3282,6 @@ fn appendEsmRuntimeWithNames(
         .{ .from = "f", .to = internal_names.factory_local },
     };
     try appendRuntimeWithIdentifierReplacements(buf, allocator, source, &replacements);
-}
-
-/// Legacy helper API kept for tests and low-level callers that do not have a
-/// linker-selected ESM factory name.
-pub fn appendEsmWrapRuntimeLegacyNamed(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, minify: bool, es5_syntax: bool, configurable: bool, factory_name: []const u8) !void {
-    try appendEsmWrapRuntimeWithNames(buf, allocator, minify, es5_syntax, configurable, factory_name, names_mod.defaultEsmInteropRuntimeNames(minify));
-}
-
-/// Emit the ESM wrapper runtime with the exact factory name chosen by the linker.
-pub fn appendEsmWrapRuntimeNamed(
-    buf: *std.ArrayList(u8),
-    allocator: std.mem.Allocator,
-    minify: bool,
-    es5_syntax: bool,
-    configurable: bool,
-    factory_name: []const u8,
-) !void {
-    try appendEsmWrapRuntimeLegacyNamed(buf, allocator, minify, es5_syntax, configurable, factory_name);
 }
 
 /// Decorator 런타임을 주입한다.

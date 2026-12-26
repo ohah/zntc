@@ -1504,8 +1504,8 @@ test "ESM live binding: init only contains dependency init calls" {
 
     try std.testing.expect(!result.hasErrors());
     // mod.js의 init에 init_dep 호출이 있어야 함
-    const mod_init = std.mem.indexOf(u8, result.output, "\"mod.js\"()") orelse unreachable;
-    const init_end2 = std.mem.indexOf(u8, result.output[mod_init..], "\n\t}\n});") orelse
+    const mod_init = std.mem.indexOf(u8, result.output, "init_mod = __esm(") orelse unreachable;
+    const init_end2 = std.mem.indexOf(u8, result.output[mod_init..], "\n});") orelse
         std.mem.indexOf(u8, result.output[mod_init..], "}});") orelse unreachable;
     const mod_body = result.output[mod_init .. mod_init + init_end2];
     try std.testing.expect(std.mem.indexOf(u8, mod_body, "init_") != null);
@@ -1599,7 +1599,7 @@ test "ESM live binding: class stays inside __esm init (block-scoped)" {
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    const esm_start = std.mem.indexOf(u8, result.output, "__esm({") orelse unreachable;
+    const esm_start = std.mem.indexOf(u8, result.output, "__esm(() => {") orelse unreachable;
     // class는 할당문으로 __esm 안에 있어야 함
     const class_pos = std.mem.indexOf(u8, result.output, "Greeter = class") orelse unreachable;
     try std.testing.expect(class_pos > esm_start);
@@ -1631,15 +1631,15 @@ test "ESM live binding: RN platform forces __esm wrapping with live binding" {
 
     try std.testing.expect(!result.hasErrors());
     // __esm 래핑이 존재
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__esm({") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "__esm(function() {") != null);
     // function이 __esm 밖에 호이스팅
-    const esm_pos = std.mem.indexOf(u8, result.output, "__esm({") orelse unreachable;
+    const esm_pos = std.mem.indexOf(u8, result.output, "__esm(function() {") orelse unreachable;
     const fn_pos = std.mem.indexOf(u8, result.output, "function format(") orelse unreachable;
     try std.testing.expect(fn_pos < esm_pos);
     // helper.js의 init에 __toCommonJS 스냅샷 없음
     // (엔트리에서 require() 시 __toCommonJS가 사용될 수 있지만, 모듈 간 import에는 없어야 함)
-    const helper_init = std.mem.indexOf(u8, result.output, "\"helper.js\"()") orelse unreachable;
-    const helper_end = std.mem.indexOf(u8, result.output[helper_init..], "\n\t}\n});") orelse
+    const helper_init = std.mem.indexOf(u8, result.output, "init_helper = __esm(") orelse unreachable;
+    const helper_end = std.mem.indexOf(u8, result.output[helper_init..], "\n});") orelse
         std.mem.indexOf(u8, result.output[helper_init..], "}});") orelse unreachable;
     const helper_body = result.output[helper_init .. helper_init + helper_end];
     try std.testing.expect(std.mem.indexOf(u8, helper_body, "__toCommonJS") == null);
@@ -2261,8 +2261,7 @@ test "RN platform: entry __esm contains import bindings inside init body" {
     // 엔트리가 __esm 래핑됨
     try std.testing.expect(std.mem.indexOf(u8, result.output, "init_entry = __esm(") != null);
     // __esm body 안에서 require_math() 호출이 있어야 함 (lazy 평가)
-    // __esm body는 "entry.ts"() { ... } 형태
-    const body_start = std.mem.indexOf(u8, result.output, "\"entry.ts\"()") orelse {
+    const body_start = std.mem.indexOf(u8, result.output, "init_entry = __esm(") orelse {
         return error.TestUnexpectedResult;
     };
     const body_slice = result.output[body_start..];
@@ -3732,7 +3731,7 @@ test "entry_error_guard #5d: scope-hoisted named import from ESM wrap keeps live
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__esm({") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "__esm(function() {") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "IS_TEST_ENV = isTestEnv()") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "isTestEnv$") == null);
 }
@@ -5105,8 +5104,8 @@ test "react_native inlineRequires: named import of namespace re-export stays eag
 
     try std.testing.expect(!result.hasErrors());
 
-    const actions_init = std.mem.indexOf(u8, result.output, "\"actions.js\"()") orelse unreachable;
-    const actions_end = std.mem.indexOf(u8, result.output[actions_init..], "\n\t}\n});") orelse
+    const actions_init = std.mem.indexOf(u8, result.output, "init_actions = __esm(") orelse unreachable;
+    const actions_end = std.mem.indexOf(u8, result.output[actions_init..], "\n});") orelse
         std.mem.indexOf(u8, result.output[actions_init..], "}});") orelse unreachable;
     const actions_body = result.output[actions_init .. actions_init + actions_end];
     try std.testing.expect(std.mem.indexOf(u8, actions_body, "init_api") != null);

@@ -936,7 +936,7 @@ describe('__esm 실행 순서 보장', () => {
 
     // wrapper의 __esm body에서 init_dep가 1회만 호출되는지 검증
     const output = await Bun.file(outFile).text();
-    const wrapperEsm = output.match(/init_wrapper\s*=\s*__esm\(\{[\s\S]*?\}\s*\}\);/);
+    const wrapperEsm = output.match(/init_wrapper\s*=\s*__esm\(\(\) => \{[\s\S]*?\n\}\);/);
     expect(wrapperEsm).not.toBeNull();
     if (wrapperEsm) {
       const initCalls = (wrapperEsm[0].match(/init_dep\(\)/g) || []).length;
@@ -964,7 +964,7 @@ describe('__esm 실행 순서 보장', () => {
     await runZntc(['--bundle', join(dir, 'entry.cjs'), '-o', outFile]);
 
     const output = await Bun.file(outFile).text();
-    const modEsm = output.match(/init_mod\s*=\s*__esm\(\{[\s\S]*?\}\s*\}\);/);
+    const modEsm = output.match(/init_mod\s*=\s*__esm\(\(\) => \{[\s\S]*?\n\}\);/);
     expect(modEsm).not.toBeNull();
     if (modEsm) {
       // body 안에 "var " + require 패턴이 없어야 한다
@@ -1337,9 +1337,11 @@ describe('_default 합성 변수 충돌 방지', () => {
     expect(bundle.stdout).toMatch(/init_foo\s*=\s*__esm/);
     expect(bundle.stdout).toMatch(/_default(?:\$\d+)?\s*=\s*"fooValue"/);
     // barrel의 init body가 init_foo()를 호출해야 한다 (lazy 체인 보존)
-    // init_barrel의 __esm body 안에 init_foo() 호출이 있는지 — body는 `__esm({...})` 안.
+    // init_barrel의 __esm body 안에 init_foo() 호출이 있는지 — body는 `__esm(() => {...})` 안.
     // {...} 닫힘 직전까지만 매칭하도록 anchor (다른 모듈 init이 끼어드는 false-positive 방지).
-    expect(bundle.stdout).toMatch(/init_barrel\s*=\s*__esm\(\{[\s\S]*?init_foo\(\)[\s\S]*?\}\)/);
+    expect(bundle.stdout).toMatch(
+      /init_barrel\s*=\s*__esm\(\(\) => \{[\s\S]*?init_foo\(\)[\s\S]*?\}\)/,
+    );
   });
 
   test('export { default } from re-export가 __esm 래퍼에서 할당된다 (#705, #1340)', async () => {
@@ -1356,9 +1358,11 @@ describe('_default 합성 변수 충돌 방지', () => {
     expect(bundle.stdout).toMatch(/init_foo\s*=\s*__esm/);
     expect(bundle.stdout).toMatch(/_default(?:\$\d+)?\s*=\s*"fooValue"/);
     // barrel의 init body가 init_foo()를 호출 (lazy 체인 보존)
-    // init_barrel의 __esm body 안에 init_foo() 호출이 있는지 — body는 `__esm({...})` 안.
+    // init_barrel의 __esm body 안에 init_foo() 호출이 있는지 — body는 `__esm(() => {...})` 안.
     // {...} 닫힘 직전까지만 매칭하도록 anchor (다른 모듈 init이 끼어드는 false-positive 방지).
-    expect(bundle.stdout).toMatch(/init_barrel\s*=\s*__esm\(\{[\s\S]*?init_foo\(\)[\s\S]*?\}\)/);
+    expect(bundle.stdout).toMatch(
+      /init_barrel\s*=\s*__esm\(\(\) => \{[\s\S]*?init_foo\(\)[\s\S]*?\}\)/,
+    );
   });
 
   test('export default <identifier>가 mangling 시 할당문을 생성한다', async () => {
@@ -2244,7 +2248,7 @@ describe('에셋 로더 + RN 프리셋', () => {
     expect(result.exitCode).toBe(0);
     expect(result.runOutput).toBe('source\n42');
     expect(result.bundleOutput).toContain('var __esm$1 =');
-    expect(result.bundleOutput).toContain('__esm$1({');
+    expect(result.bundleOutput).toContain('__esm$1(() => {');
   });
 
   test('minified ESM factory SID avoids a direct-eval source binding collision', async () => {
@@ -2262,7 +2266,7 @@ describe('에셋 로더 + RN 프리셋', () => {
     expect(result.exitCode).toBe(0);
     expect(result.runOutput).toBe('source\n42');
     expect(result.bundleOutput).toContain('var $e$1=');
-    expect(result.bundleOutput).toContain('$e$1({');
+    expect(result.bundleOutput).toContain('$e$1(()=>{');
   });
 
   test('ESM interop runtime helper SIDs preserve direct-eval bindings in plain and minified bundles', async () => {
@@ -2530,7 +2534,7 @@ describe('JSX classic 모드 번들러 rename', () => {
     const outFile = join(dir, 'out.js');
     await runZntc(['--bundle', join(dir, 'entry.cjs'), '-o', outFile, '--format=cjs']);
     const code = readFileSync(outFile, 'utf-8');
-    expect(code).toContain('async "esm.js"()');
+    expect(code).toMatch(/init_esm = __esm\(async \(\) => \{/);
   });
 
   test('TLA: scope-hoisted IIFE에서 async 래퍼로 감싼다 (#779)', async () => {
@@ -2561,7 +2565,7 @@ describe('JSX classic 모드 번들러 rename', () => {
     await runZntc(['--bundle', join(dir, 'entry.cjs'), '-o', outFile, '--format=cjs']);
     const code = readFileSync(outFile, 'utf-8');
     // mid.js의 __esm body에 async가 포함되어야 함 (TLA 전이)
-    expect(code).toContain('async "mid.js"()');
+    expect(code).toMatch(/init_mid = __esm\(async \(\) => \{/);
   });
 });
 

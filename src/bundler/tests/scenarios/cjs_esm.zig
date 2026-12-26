@@ -1101,7 +1101,7 @@ test "CJS: React Native mixed import plus module.exports uses Metro CJS wrapper"
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "\"AlertAdapter.js\"(exports, module)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "__commonJS(function(exports, module) {") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "var require_AlertAdapter = __commonJS") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "var init_AlertAdapter = __esm") == null);
 }
@@ -1400,7 +1400,7 @@ test "ESM wrap: factory SymbolId avoids source binding collision" {
     try std.testing.expect(!result.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, result.output, "const __esm = \"source\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "var __esm$1 =") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__esm$1({") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "__esm$1(() =>") != null);
 }
 
 test "ESM wrap: CJS requires ESM — (init_xxx(), __toCommonJS(exports_xxx)) pattern" {
@@ -1633,7 +1633,7 @@ test "ESM wrap: var hoisting + __export outside __esm (esbuild/rolldown 방식)"
 
     try std.testing.expect(!result.hasErrors());
     // __export가 __esm 래퍼 밖(앞)에 있어야 함 (var 호이스팅 방식)
-    const esm_start = std.mem.indexOf(u8, result.output, "__esm({") orelse unreachable;
+    const esm_start = std.mem.indexOf(u8, result.output, "__esm(() => {") orelse unreachable;
     const export_pos = std.mem.indexOf(u8, result.output, "__export(") orelse unreachable;
     try std.testing.expect(export_pos < esm_start);
     // function greet()가 __esm 밖으로 호이스팅되어야 함 (rolldown 방식)
@@ -1715,8 +1715,8 @@ test "ESM wrap: var hoisting + default export 접근 가능" {
 
     try std.testing.expect(!result.hasErrors());
     // var 호이스팅: _default가 __esm 래퍼 밖에 선언
-    // __esm({ 이전에 "var" 선언이 있어야 함
-    const esm_pos = std.mem.indexOf(u8, result.output, "__esm({") orelse unreachable;
+    // __esm( 이전에 "var" 선언이 있어야 함
+    const esm_pos = std.mem.indexOf(u8, result.output, "__esm(() => {") orelse unreachable;
     const var_decl = std.mem.indexOf(u8, result.output, "var ");
     try std.testing.expect(var_decl != null and var_decl.? < esm_pos);
 }
@@ -1873,7 +1873,7 @@ test "TLA: warning for CJS output" {
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(std.mem.indexOf(u8, result.output, "[ZNTC0002]") == null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "async \"entry.ts\"()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "= __esm(async () => {") != null);
 }
 
 test "TLA: no warning for ESM output" {
@@ -1920,7 +1920,7 @@ test "TLA: for-await-of detected" {
     const result = try b.bundle(std.testing.io);
     defer result.deinit(std.testing.allocator);
 
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "async \"entry.ts\"()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "= __esm(async () => {") != null);
 }
 
 test "TLA: await inside object literal at top level" {
@@ -2008,7 +2008,7 @@ test "TLA: for_await_of_statement detected via AST tag" {
 
     try std.testing.expect(!result.hasErrors());
     // for await 감지 → CJS 경고
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "async \"entry.ts\"()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "= __esm(async () => {") != null);
     // codegen이 for await of를 올바르게 출력
     try std.testing.expect(std.mem.indexOf(u8, result.output, "for await") != null);
 }

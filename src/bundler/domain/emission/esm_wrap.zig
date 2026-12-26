@@ -271,7 +271,6 @@ pub fn emitEsmWrappedModule(
     if (chunk_options.preserve_modules or (chunk_options.code_splitting and !chunk_options.dev_mode))
         chunk_options.entry_error_guard = false; // `Linker.writesGuard`
     const options = &chunk_options;
-    const basename = module.wrapperId();
     const worker_map = options.workerMapFor(module.path);
     // RFC #3940 L.4c-2a-ii: wrapper-name 을 build-scope rename_table 경유로. parity 로 byte-identical.
     const rename_tbl: ?*const RenameTable = if (linker) |l| &l.rename_table else null;
@@ -1420,14 +1419,17 @@ pub fn emitEsmWrappedModule(
 
     var body_start: TextPosition = .{};
 
+    const wrapper: rt.Wrapper = .{
+        .variable = init_name,
+        .factory = esm_factory_name,
+        .is_async = is_async,
+        .id = if (options.dev_mode) module.wrapperId() else null,
+        .arrow = !options.unsupported.arrow,
+        .shorthand = !options.unsupported.object_extensions,
+        .minify = options.minify_whitespace,
+    };
+    try wrapper.open(&wrapped, allocator);
     if (options.minify_whitespace) {
-        try wrapped.appendSlice(allocator, "var ");
-        try wrapped.appendSlice(allocator, init_name);
-        // #1621: minify 시 기본 __esm → $e 축약. Linker alias가 있으면 그 이름을 사용.
-        try wrapped.append(allocator, '=');
-        try wrapped.appendSlice(allocator, esm_factory_name);
-        try wrapped.appendSlice(allocator, "({");
-        try rt.appendWrapperMemberHeader(&wrapped, allocator, basename, "", is_async, !options.unsupported.object_extensions, true);
         try wrapped.appendSlice(allocator, directive_code);
         if (has_refresh) {
             try appendHmrNamedTemplate(&wrapped, allocator, "var __prevRefreshReg=__zntc_g.$RefreshReg$,__prevRefreshSig=__zntc_g.$RefreshSig$;", hmr_names);
@@ -1457,21 +1459,7 @@ pub fn emitEsmWrappedModule(
                 "\").accept(function(m){if(__zntc_isReactRefreshBoundary(m))__zntc_enqueueUpdate();else __zntc_reload()});",
             }, hmr_names);
         }
-        if (options.dev_mode) {
-            try wrapped.appendSlice(allocator, "}},void 0,");
-            try wrapped.appendSlice(allocator, exports_name);
-            try wrapped.appendSlice(allocator, ");");
-        } else {
-            try wrapped.appendSlice(allocator, "}});");
-        }
     } else {
-        try wrapped.appendSlice(allocator, "var ");
-        try wrapped.appendSlice(allocator, init_name);
-        try wrapped.appendSlice(allocator, " = ");
-        try wrapped.appendSlice(allocator, esm_factory_name);
-        try wrapped.appendSlice(allocator, "({\n\t");
-        try rt.appendWrapperMemberHeader(&wrapped, allocator, basename, "", is_async, !options.unsupported.object_extensions, false);
-        try wrapped.appendSlice(allocator, "\n");
         try appendIndented(&wrapped, allocator, directive_code);
         if (has_refresh) {
             try appendHmrNamedTemplate(&wrapped, allocator, "\tvar __prevRefreshReg = __zntc_g.$RefreshReg$, __prevRefreshSig = __zntc_g.$RefreshSig$;\n", hmr_names);
@@ -1519,14 +1507,8 @@ pub fn emitEsmWrappedModule(
             try appendHmrNamedTemplate(&wrapped, allocator, "\t\telse __zntc_reload();\n", hmr_names);
             try wrapped.appendSlice(allocator, "\t});\n");
         }
-        if (options.dev_mode) {
-            try wrapped.appendSlice(allocator, "\n\t}\n}, void 0, ");
-            try wrapped.appendSlice(allocator, exports_name);
-            try wrapped.appendSlice(allocator, ");\n");
-        } else {
-            try wrapped.appendSlice(allocator, "\n\t}\n});\n");
-        }
     }
+    try wrapper.close(&wrapped, allocator, if (options.dev_mode) &.{ "void 0", exports_name } else &.{});
 
     // 소스맵 매핑 수집: hoisted + body 매핑을 병합하여 단일 슬라이스로 할당.
     // hoist/func/body 각 codegen builder 의 names 도 concat — 각 partition 의 mapping

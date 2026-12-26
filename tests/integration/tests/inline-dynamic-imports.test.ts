@@ -122,7 +122,7 @@ describe('inlineDynamicImports (structural)', () => {
     expect(text).not.toMatch(/import\s*\(\s*["']\.\/lazy["']\s*\)/);
     // wrapper 호출 패턴 등장
     expect(text).toMatch(/Promise\.resolve\(\)\.then/);
-    expect(text).toMatch(/__esm\(\{/);
+    expect(text).toMatch(/__esm\(\(\) => \{/);
     expect(text).toMatch(/exports_lazy/);
     expect(text).toMatch(/init_lazy/);
   });

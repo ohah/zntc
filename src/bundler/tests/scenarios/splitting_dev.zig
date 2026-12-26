@@ -160,7 +160,7 @@ test "CodeSplitting: ESM factory identity is stable in lazy chunk" {
     var found_factory_chunk = false;
     var found_source_binding = false;
     for (outs) |output| {
-        if (std.mem.indexOf(u8, output.contents, "__esm$1({") != null) {
+        if (std.mem.indexOf(u8, output.contents, "__esm$1(() =>") != null) {
             found_factory_chunk = true;
             try std.testing.expect(std.mem.indexOf(u8, output.contents, "var __esm$1 =") != null);
         }
@@ -2170,8 +2170,8 @@ test "Bundler: dev mode HMR registry uses stable ids for disabled CJS shims" {
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "\"(disabled):stream\"(exports, module)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "\"(optional-missing):missing-peer\"(exports, module)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "\"(disabled):stream\"()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "\"(optional-missing):missing-peer\"()") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "__zntc_modules[\"(disabled):stream\"].fn()") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "__zntc_modules[\"(optional-missing):missing-peer\"].fn()") != null);
 

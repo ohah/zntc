@@ -12,24 +12,38 @@ const RenameTable = @import("../symbol/symbol.zig").RenameTable;
 const EmitOptions = @import("emitter.zig").EmitOptions;
 const rt_names = @import("../../../runtime_helper_names.zig");
 
-/// 래퍼 방출이 쓰는 두 문법 축 (#4630). 옵션 전체를 넘기지 않는 이유는 이 파일이
+/// 래퍼 방출이 쓰는 축들 (#4630). 옵션 전체를 넘기지 않는 이유는 이 파일이
 /// minify 만 받는 자리에서도 불리기 때문 — 필요한 것만 좁혀 전달한다.
 pub const WrapperSyntax = struct {
     /// arrow 를 쓸 수 있는가 (`!unsupported.arrow`).
     arrow: bool = true,
     /// 객체 단축 메서드를 쓸 수 있는가 (`!unsupported.object_extensions`).
     shorthand: bool = true,
+    /// 개발 빌드의 레지스트리는 래퍼에서 모듈 id 를 읽는다.
+    named: bool = false,
 
     pub fn from(options: *const EmitOptions) WrapperSyntax {
         return .{
             .arrow = !options.unsupported.arrow,
             .shorthand = !options.unsupported.object_extensions,
+            .named = options.dev_mode,
+        };
+    }
+
+    fn wrapper(self: WrapperSyntax, module: *const Module, variable: []const u8, factory: []const u8, params: []const []const u8, minify: bool) rt.Wrapper {
+        return .{
+            .variable = variable,
+            .factory = factory,
+            .params = params,
+            .id = if (self.named) module.wrapperId() else null,
+            .arrow = self.arrow,
+            .shorthand = self.shorthand,
+            .minify = minify,
         };
     }
 };
 
 /// Disabled 모듈: platform=browser에서 Node 빌트인 모듈을 빈 __commonJS wrapper로 출력.
-/// wrapper key는 dev/HMR registry 조회와 일치해야 하므로 module.wrapperId()를 쓴다.
 pub fn emitDisabledModule(allocator: std.mem.Allocator, module: *const Module, minify: bool, syn: WrapperSyntax) !?[]const u8 {
     const factory_name = if (minify) rt.NAMES.CJS_FACTORY_MIN else "__commonJS";
     return emitDisabledModuleWithFactoryName(allocator, module, minify, syn, factory_name, null);
@@ -46,44 +60,16 @@ pub fn emitDisabledModuleWithFactoryName(
     // RFC #3940 L.5b: disabled/asset 모듈은 semantic 없어 syntheticName 이 즉시 fallback (rt 무관).
     const var_name = try module.allocRequireName(allocator, rename_table);
     defer allocator.free(var_name);
-    const wrapper_id = module.wrapperId();
 
     var buf: std.ArrayList(u8) = .empty;
+    // The body reads neither `exports` nor `module`.
+    const wrapper = syn.wrapper(module, var_name, factory_name, &.{}, minify);
+    try wrapper.open(&buf, allocator);
     if (module.disabled_throw_on_require) {
-        const specifier = optionalMissingSpecifier(module);
-        if (minify) {
-            try buf.appendSlice(allocator, "var ");
-            try buf.appendSlice(allocator, var_name);
-            // body 가 throw 만 — exports/module 참조 없음 → param 인자 0개.
-            try buf.appendSlice(allocator, "=");
-            try buf.appendSlice(allocator, factory_name);
-            try buf.appendSlice(allocator, "(");
-            try buf.appendSlice(allocator, if (syn.arrow) "()=>{" else "function(){");
-            try appendOptionalMissingThrow(allocator, &buf, specifier, true);
-            try buf.appendSlice(allocator, "});");
-        } else {
-            try buf.print(allocator, "var {s} = {s}({{\n\t", .{ var_name, factory_name });
-            try rt.appendWrapperMemberHeader(&buf, allocator, wrapper_id, "exports, module", false, syn.shorthand, false);
-            try buf.appendSlice(allocator, "\n\t\t");
-            try appendOptionalMissingThrow(allocator, &buf, specifier, false);
-            try buf.appendSlice(allocator, "\t}\n});\n");
-        }
-        return try buf.toOwnedSlice(allocator);
+        if (!minify) try buf.append(allocator, '\t');
+        try appendOptionalMissingThrow(allocator, &buf, optionalMissingSpecifier(module), minify);
     }
-
-    if (minify) {
-        try buf.appendSlice(allocator, "var ");
-        try buf.appendSlice(allocator, var_name);
-        // #1621: minify 시 __commonJS → $cj 축약. 빈 body — param 0개.
-        try buf.appendSlice(allocator, "=");
-        try buf.appendSlice(allocator, factory_name);
-        try buf.appendSlice(allocator, "(");
-        try buf.appendSlice(allocator, if (syn.arrow) "()=>{});" else "function(){});");
-    } else {
-        try buf.print(allocator, "var {s} = {s}({{\n\t", .{ var_name, factory_name });
-        try rt.appendWrapperMemberHeader(&buf, allocator, wrapper_id, "exports, module", false, syn.shorthand, false);
-        try buf.appendSlice(allocator, "\n\t}\n});\n");
-    }
+    try wrapper.close(&buf, allocator, &.{});
     return try buf.toOwnedSlice(allocator);
 }
 
@@ -169,7 +155,7 @@ pub fn emitAssetModuleWithRuntimeNames(
         binary_source = try std.fmt.allocPrint(allocator, "{s}({s})", .{ to_binary_name, module.source });
         break :blk binary_source.?;
     } else module.source;
-    return emitCjsWrapperWithFactoryName(allocator, module, source, options.shortCommonJsWrapper(), WrapperSyntax.from(options), factory_name, rename_table);
+    return emitCjsWrapperWithFactoryName(allocator, module, source, options.minify_whitespace, WrapperSyntax.from(options), factory_name, rename_table);
 }
 
 /// `var require_X = __commonJS({ "filename"(exports, module) { module.exports = <source>; } });`
@@ -193,28 +179,11 @@ pub fn emitCjsWrapperWithFactoryName(
     defer allocator.free(var_name);
 
     var buf: std.ArrayList(u8) = .empty;
-    if (minify) {
-        try buf.appendSlice(allocator, "var ");
-        try buf.appendSlice(allocator, var_name);
-        // #1621: minify 시 __commonJS → $cj 축약. callback parameter 는 Node/Metro
-        // 호환성을 위해 `exports, module` 유지.
-        try buf.appendSlice(allocator, "=");
-        try buf.appendSlice(allocator, factory_name);
-        try buf.appendSlice(allocator, "(");
-        try buf.appendSlice(allocator, if (syn.arrow) "(exports,module)=>{" else "function(exports,module){");
-        try buf.appendSlice(allocator, "module.exports=");
-        try buf.appendSlice(allocator, source);
-        try buf.appendSlice(allocator, "});");
-    } else {
-        try buf.appendSlice(allocator, "var ");
-        try buf.appendSlice(allocator, var_name);
-        try buf.appendSlice(allocator, " = ");
-        try buf.appendSlice(allocator, factory_name);
-        try buf.appendSlice(allocator, "({\n\t");
-        try rt.appendWrapperMemberHeader(&buf, allocator, module.wrapperId(), "exports, module", false, syn.shorthand, false);
-        try buf.appendSlice(allocator, "\nmodule.exports=");
-        try buf.appendSlice(allocator, source);
-        try buf.appendSlice(allocator, ";\n\t}\n});\n");
-    }
+    const wrapper = syn.wrapper(module, var_name, factory_name, &.{ "exports", "module" }, minify);
+    try wrapper.open(&buf, allocator);
+    try buf.appendSlice(allocator, "module.exports=");
+    try buf.appendSlice(allocator, source);
+    if (!minify) try buf.append(allocator, ';');
+    try wrapper.close(&buf, allocator, &.{});
     return try buf.toOwnedSlice(allocator);
 }

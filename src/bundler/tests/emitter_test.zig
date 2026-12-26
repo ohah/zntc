@@ -2814,10 +2814,14 @@ test "CJS runtime: factory 실패 시 빈 module 캐시를 재사용하지 않�
     try std.testing.expect(std.mem.indexOf(u8, rt.CJS_RUNTIME_MIN, "catch(e){mod=void 0;throw e}") != null);
     try std.testing.expect(std.mem.indexOf(u8, rt.CJS_RUNTIME_ES5_MIN, "catch(e){mod=void 0;throw e}") != null);
 
-    try expectCjsRuntimeRetriesAfterThrow(rt.CJS_RUNTIME, false);
-    try expectCjsRuntimeRetriesAfterThrow(rt.CJS_RUNTIME_ES5, false);
-    try expectCjsRuntimeRetriesAfterThrow(rt.CJS_RUNTIME_MIN, true);
-    try expectCjsRuntimeRetriesAfterThrow(rt.CJS_RUNTIME_ES5_MIN, true);
+    try expectCjsRuntimeRetriesAfterThrow(rt.CJS_RUNTIME, "__commonJS", false);
+    try expectCjsRuntimeRetriesAfterThrow(rt.CJS_RUNTIME_ES5, "__commonJS", false);
+    try expectCjsRuntimeRetriesAfterThrow(rt.CJS_RUNTIME_MIN, "$c", false);
+    try expectCjsRuntimeRetriesAfterThrow(rt.CJS_RUNTIME_ES5_MIN, "$c", false);
+    var development: std.ArrayList(u8) = .empty;
+    defer development.deinit(std.testing.allocator);
+    try rt.appendCommonJsFactoryRuntimeWithNames(&development, std.testing.allocator, false, false, false, true, "__commonJS", .{});
+    try expectCjsRuntimeRetriesAfterThrow(development.items, "__commonJS", true);
 }
 
 test "CJS runtime: raw helper declarations and references use exact internal names" {
@@ -2829,11 +2833,13 @@ test "CJS runtime: raw helper declarations and references use exact internal nam
         .catch_parameter = "caughtError",
         .require_function = "requireRef",
     };
-    const variants = [_]struct { minify: bool, es5: bool }{
+    const variants = [_]struct { minify: bool, es5: bool, named: bool = false }{
         .{ .minify = false, .es5 = false },
         .{ .minify = false, .es5 = true },
         .{ .minify = true, .es5 = false },
         .{ .minify = true, .es5 = true },
+        .{ .minify = false, .es5 = false, .named = true },
+        .{ .minify = true, .es5 = true, .named = true },
     };
 
     for (variants) |variant| {
@@ -2845,6 +2851,7 @@ test "CJS runtime: raw helper declarations and references use exact internal nam
             variant.minify,
             variant.es5,
             false,
+            variant.named,
             "factoryAlias",
             internal_names,
         );
@@ -2853,12 +2860,12 @@ test "CJS runtime: raw helper declarations and references use exact internal nam
         try std.testing.expect(std.mem.indexOf(u8, text, "callbackRef") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "moduleRef.exports") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "caughtError") != null);
-        try std.testing.expect(std.mem.indexOf(u8, text, "Object.keys(callbackRef)") != null or variant.minify);
+        try std.testing.expect((std.mem.indexOf(u8, text, "Object.keys(callbackRef)") != null) == variant.named);
         try std.testing.expect(std.mem.indexOf(u8, text, "catch (e)") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "catch(e)") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "__commonJS") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "__require") == null);
-        if (variant.minify) {
+        if (variant.minify and !variant.named) {
             try std.testing.expect(std.mem.indexOf(u8, text, "requireRef") == null);
         } else {
             try std.testing.expect(std.mem.indexOf(u8, text, "function requireRef()") != null);
@@ -2876,11 +2883,13 @@ test "ESM runtime: raw factory declarations and references use exact internal na
         .init_function = "initializeRef",
         .factory_local = "currentFactory",
     };
-    const variants = [_]struct { minify: bool, es5: bool }{
+    const variants = [_]struct { minify: bool, es5: bool, named: bool = false }{
         .{ .minify = false, .es5 = false },
         .{ .minify = false, .es5 = true },
         .{ .minify = true, .es5 = false },
         .{ .minify = true, .es5 = true },
+        .{ .minify = false, .es5 = false, .named = true },
+        .{ .minify = true, .es5 = true, .named = true },
     };
 
     for (variants) |variant| {
@@ -2892,6 +2901,7 @@ test "ESM runtime: raw factory declarations and references use exact internal na
             variant.minify,
             variant.es5,
             false,
+            variant.named,
             "esmFactoryAlias",
             runtime_names.defaultEsmInteropRuntimeNames(variant.minify),
             internal_names,
@@ -2962,6 +2972,7 @@ test "ESM interop runtime: every raw local uses its own exact internal name" {
             variant.minify,
             variant.es5,
             variant.configurable,
+            false,
             "__esm",
             helpers,
             .{},
@@ -3026,21 +3037,13 @@ fn containsJsIdentifier(source: []const u8, name: []const u8) bool {
     return false;
 }
 
-fn expectCjsRuntimeRetriesAfterThrow(runtime: []const u8, minified: bool) !void {
-    const factory = if (minified)
-        \\$c(function(exports, module) {
+fn expectCjsRuntimeRetriesAfterThrow(runtime: []const u8, factory: []const u8, named: bool) !void {
+    const module =
+        \\function(exports, module) {
         \\  calls++;
         \\  if (calls === 1) throw new Error("first failure");
         \\  exports.value = 42;
-        \\})
-    else
-        \\__commonJS({
-        \\  "dep.js": function(exports, module) {
-        \\    calls++;
-        \\    if (calls === 1) throw new Error("first failure");
-        \\    exports.value = 42;
-        \\  }
-        \\})
+        \\}
     ;
 
     var script: std.ArrayList(u8) = .empty;
@@ -3050,7 +3053,7 @@ fn expectCjsRuntimeRetriesAfterThrow(runtime: []const u8, minified: bool) !void 
         \\var calls = 0;
         \\var req = 
     );
-    try script.appendSlice(std.testing.allocator, factory);
+    try script.print(std.testing.allocator, "{s}({s}{s}{s})", .{ factory, if (named) "{ \"dep.js\": " else "", module, if (named) "}" else "" });
     try script.appendSlice(std.testing.allocator,
         \\;
         \\try { req(); } catch (e) {}

@@ -3175,8 +3175,8 @@ test "#1621 minify: __esm/__export/__toCommonJS → $e/$x/$tC short names" {
     try std.testing.expect(std.mem.indexOf(u8, result.output, "var $e=") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "var $x=") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "var $tC=") != null);
-    // 호출부: `=$e({` (ESM wrap) / `$x(` (export getter) / `$tC(` (require rewrite).
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "=$e({") != null);
+    // 호출부: `=$e(()=>{` (ESM wrap) / `$x(` (export getter) / `$tC(` (require rewrite).
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "=$e(()=>{") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "$x(") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "$tC(") != null);
     // 원본 긴 이름은 나타나지 않아야 함.
@@ -5001,7 +5001,7 @@ test "#4598 다운레벨 ESM: export 선언 안의 TLA 가 최상위 await 를 �
         try std.testing.expect(std.mem.indexOf(u8, line, "await ") == null);
     }
     // 소비자가 기다릴 수 있도록 모듈이 래핑돼야 한다.
-    try std.testing.expect(std.mem.indexOf(u8, js, "__esm({") != null);
+    try std.testing.expect(std.mem.indexOf(u8, js, "__esm(async () => {") != null);
     try std.testing.expect(std.mem.indexOf(u8, js, "await init_dep()") != null);
 }
 
@@ -5020,7 +5020,7 @@ test "#4598 다운레벨 ESM: async IIFE 는 정확히 한 번만 방출된다 (
 
     // The module body runs inside its async `__esm` factory: no inner async
     // IIFE (#5570), and its top-level await is emitted exactly once.
-    try std.testing.expect(std.mem.indexOf(u8, js, "(async () =>") == null);
+    try std.testing.expectEqual(std.mem.count(u8, js, "__esm(async () =>"), std.mem.count(u8, js, "(async () =>"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, js, "Promise.resolve(41)"));
 }
 
@@ -5470,7 +5470,7 @@ test "#4819 minified asset declarations and rewritten imports share the exact wr
     // The declaration must use the same RenameTable spelling as its generated
     // import call (`require_X()`). Comparing each exact RHS owner catches a
     // silent mismatch where the declaration kept its canonical name.
-    const wrapper_decl_marker = " = __commonJS({";
+    const wrapper_decl_marker = " = __commonJS(";
     var search_from: usize = 0;
     var wrapper_count: usize = 0;
     while (std.mem.indexOfPos(u8, result.output, search_from, wrapper_decl_marker)) |rhs_start| {

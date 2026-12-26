@@ -502,12 +502,6 @@ pub const EmitOptions = struct {
         return self.dev_mode and (!self.code_splitting or self.lazy_compilation);
     }
 
-    /// Whether a CommonJS module is `$c((exports,module)=>{…})` instead of
-    /// `__commonJS({"id"(exports, module) {…}})`. A development bundle finds modules by that id.
-    pub fn shortCommonJsWrapper(self: *const EmitOptions) bool {
-        return self.minify_whitespace and !self.dev_mode;
-    }
-
     /// Whether the output is an ES module, the only place where `import.meta` exists. React Native
     /// runs its bundles as scripts, and the update of a module is evaluated on its own.
     pub fn hasImportMeta(self: *const EmitOptions) bool {
@@ -1513,9 +1507,15 @@ pub fn emitWithTreeShaking(
         else
             code_after_rewrite;
 
+        const scope: ?[]const u8 = if (scopes_modules and !skip_bundle_concat and m.wrap_kind != .none)
+            try update_imports.allocScope(allocator, linker.?, m, code_to_append, linker.?.currentHmrRuntimeInternalNames().make_hot)
+        else
+            null;
+        defer if (scope) |text| allocator.free(text);
+
         // sequential CJS var wrap 모듈을 single declaration 으로 합침
         // (`var X=...;var Y=...;` → `var X=...,Y=...;`).
-        const is_cjs_var_minify = options.minify_whitespace and m.wrap_kind == .cjs and
+        const is_cjs_var_minify = scope == null and options.minify_whitespace and m.wrap_kind == .cjs and
             std.mem.startsWith(u8, code_to_append, "var ") and
             std.mem.endsWith(u8, code_to_append, ";");
         const joins_declaration = is_cjs_var_minify and prev_was_cjs_var_minify and joinsVarDeclaration(module_output.items, code_to_append);
@@ -1526,12 +1526,6 @@ pub fn emitWithTreeShaking(
         else
             null;
         defer if (copied_mappings) |maps| allocator.free(maps);
-
-        const scope: ?[]const u8 = if (scopes_modules and !skip_bundle_concat and m.wrap_kind != .none)
-            try update_imports.allocScope(allocator, linker.?, m, code_to_append, linker.?.currentHmrRuntimeInternalNames().make_hot)
-        else
-            null;
-        defer if (scope) |text| allocator.free(text);
 
         // 소스맵: 모듈 매핑을 번들 오프셋으로 조정하여 추가. region/endregion
         // marker 와 wrap closing brace 까지 last source line 으로 채움 (#2648).
@@ -2852,7 +2846,7 @@ pub fn emitModuleWithHolderReservations(
         return cjs_wrap.emitDisabledModuleWithFactoryName(
             allocator,
             module,
-            options.shortCommonJsWrapper(),
+            options.minify_whitespace,
             cjs_wrap.WrapperSyntax.from(options),
             factory_name,
             rename_table,
@@ -3800,21 +3794,19 @@ pub fn emitModuleWithHolderReservations(
         var wrapped: std.ArrayList(u8) = .empty;
         defer wrapped.deinit(allocator);
 
-        if (options.shortCommonJsWrapper()) {
-            // emit 의 직접 함수 패턴은 `runtime_helpers.zig` 의 `CJS_RUNTIME_*` 가 cb 를
-            // function 으로 받는 것과 한 쌍 — 한쪽만 바꾸면 runtime TypeError.
+        const wrapper: rt.Wrapper = .{
+            .variable = var_name,
+            .factory = cjs_factory_name,
             // param 이름은 codegen 합성/free-ref 와 동일 소스(cjs_ex_name/cjs_mod_name).
             // kill-switch OFF 면 default `exports`/`module` (Node/Metro 호환 유지).
-            try wrapped.appendSlice(allocator, "var ");
-            try wrapped.appendSlice(allocator, var_name);
-            try wrapped.append(allocator, '=');
-            try wrapped.appendSlice(allocator, cjs_factory_name);
-            // arrow 를 모르는 타겟(`--target=es5`)에선 function expression 으로 (#4630).
-            try wrapped.appendSlice(allocator, if (factory_is_arrow) "((" else "(function(");
-            try wrapped.appendSlice(allocator, cjs_ex_name);
-            try wrapped.appendSlice(allocator, ",");
-            try wrapped.appendSlice(allocator, cjs_mod_name);
-            try wrapped.appendSlice(allocator, if (factory_is_arrow) ")=>{" else "){");
+            .params = &.{ cjs_ex_name, cjs_mod_name },
+            .id = if (options.dev_mode) module.wrapperId() else null,
+            .arrow = factory_is_arrow,
+            .shorthand = !options.unsupported.object_extensions,
+            .minify = options.minify_whitespace,
+        };
+        try wrapper.open(&wrapped, allocator);
+        if (options.minify_whitespace) {
             if (preamble_code) |p| try wrapped.appendSlice(allocator, p);
             if (node_function) |f| try wrapped.appendSlice(allocator, f.open);
             // body 의 trailing `;` 제거 — 다음 `})` 가 block close 라 ASI 안전.
@@ -3822,29 +3814,14 @@ pub fn emitModuleWithHolderReservations(
             text_moves.placeMappings(mappings, (text_moves.TextPosition{}).after(wrapped.items), false);
             try wrapped.appendSlice(allocator, body_trimmed);
             if (node_function) |f| try wrapped.appendSlice(allocator, f.close);
-            try wrapped.appendSlice(allocator, "});");
         } else {
-            const basename = module.wrapperId();
-            // Identifier-only minification also renames the exact CJS wrapper
-            // parameter SymbolIds. Keep the textual callback declaration in
-            // sync with body references just like the whitespace-minified
-            // function/arrow wrapper above.
-            const wrapper_params = try std.fmt.allocPrint(allocator, "{s}, {s}", .{ cjs_ex_name, cjs_mod_name });
-            defer allocator.free(wrapper_params);
-            try wrapped.appendSlice(allocator, "var ");
-            try wrapped.appendSlice(allocator, var_name);
-            try wrapped.appendSlice(allocator, " = ");
-            try wrapped.appendSlice(allocator, cjs_factory_name);
-            try wrapped.appendSlice(allocator, "({\n\t");
-            try rt.appendWrapperMemberHeader(&wrapped, allocator, basename, wrapper_params, false, !options.unsupported.object_extensions, false);
-            try wrapped.appendSlice(allocator, "\n");
             if (preamble_code) |p| try appendIndented(&wrapped, allocator, p);
             if (node_function) |f| try appendIndented(&wrapped, allocator, f.open);
             text_moves.placeMappings(mappings, (text_moves.TextPosition{}).after(wrapped.items), true);
             try wrapped.appendSlice(allocator, code);
             if (node_function) |f| try appendIndented(&wrapped, allocator, f.close);
-            try wrapped.appendSlice(allocator, "\n\t}\n});\n");
         }
+        try wrapper.close(&wrapped, allocator, &.{});
 
         return try allocator.dupe(u8, wrapped.items);
     }
