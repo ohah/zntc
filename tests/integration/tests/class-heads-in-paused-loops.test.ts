@@ -52,18 +52,22 @@ describe('classes in loops that pause', () => {
     cleanup = undefined;
   });
 
-  test.each(['es5', 'es2015', 'es2017', 'react-native'])('%s', async (target) => {
+  const targets = ['es5', 'es2015', 'es2017', 'react-native'];
+  const forms: [string, string[]][] = [
+    ['plain', []],
+    ['minified', ['--minify', '--keep-names']],
+  ];
+  test.each(
+    targets.flatMap((target) => forms.map(([form, args]) => [target, form, args] as const)),
+  )('%s, %s', async (target, _form, args) => {
     const fixture = await createFixture({ 'entry.js': lines.join('\n') });
     cleanup = fixture.cleanup;
     const entry = join(fixture.dir, 'entry.js');
-    const expected = (await runNode(entry)).stdout;
+    const out = join(fixture.dir, 'out.cjs');
     const kind = target === 'react-native' ? '--platform=react-native' : `--target=${target}`;
-    for (const args of [[], ['--minify', '--keep-names']]) {
-      const out = join(fixture.dir, 'out.cjs');
-      const built = await runZntc(['--bundle', entry, kind, '--format=iife', '-o', out, ...args]);
-      expect(built.exitCode, built.stderr).toBe(0);
-      const ran = await runNode(out);
-      expect(ran.stdout, ran.stderr).toBe(expected);
-    }
+    const built = await runZntc(['--bundle', entry, kind, '--format=iife', '-o', out, ...args]);
+    expect(built.exitCode, built.stderr).toBe(0);
+    const ran = await runNode(out);
+    expect(ran.stdout, ran.stderr).toBe((await runNode(entry)).stdout);
   });
 });
