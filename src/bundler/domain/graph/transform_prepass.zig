@@ -321,6 +321,7 @@ fn prepassDecisionForPluginTest(source: []const u8, plugin: plugin_mod.Plugin) !
     module.ast = parser.ast;
     const plugins = [_]plugin_mod.Plugin{plugin};
     var context = .{
+        .allocator = std.testing.allocator,
         .plugins = &plugins,
         .pm_cjs_module_environments = false,
         .minify_identifiers = false,
