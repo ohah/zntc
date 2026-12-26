@@ -207,6 +207,8 @@ const Builder = struct {
         const literal: NodeIndex = @fromBackingInt(c.args[0]);
         const n = get(self.ast, literal) orelse return false;
         if (n.tag != .string_literal or !self.isBundled(literal)) return false;
+        // Node's lexer does not see a path that is put together from parts.
+        if (n.span.start & Ast.STRING_TABLE_BIT != 0) return false;
         const specifier = try keyValue(self.a, self.ast, literal) orelse return false;
         try self.reexports.append(self.a, .{ .source_node = literal, .call = try datum(self.a, self.ast, idx), .literal = try datum(self.a, self.ast, literal), .specifier = specifier, .specifier_hash = std.hash.Wyhash.hash(0, specifier), .role = role });
         return true;

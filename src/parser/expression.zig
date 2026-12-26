@@ -990,7 +990,7 @@ pub fn parseCallExpression(self: *Parser) ParseError2!NodeIndex {
                 // Inline scan: require("specifier") → CJS import record
                 const call_span = Span{ .start = expr_start, .end = self.currentSpan().start };
                 if (self.enable_scan and self.scan_dead_depth == 0) {
-                    scan.scanRequireCall(self, expr, arg_list);
+                    scan.scanRequireCall(self, expr, arg_list, call_span);
                     scan.scanRequireContextCall(self, expr, arg_list, call_span);
                     scan.scanObjectDefinePropertyCjs(self, expr, arg_list);
                 }

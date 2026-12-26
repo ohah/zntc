@@ -671,7 +671,7 @@ fn tryExtractDynamicImport(ast: *const Ast, node: Node, call_node: NodeIndex) ?I
         .specifier = specifier,
         .kind = .dynamic_import,
         .call_node = call_node,
-        .span = arg_node.span,
+        .span = positionOfPath(arg_node.span, node.span),
         .has_attributes = hasOnlyAttributes(ast, call_node),
         .attribute_type = callAttributeType(ast, call_node),
     };
@@ -917,6 +917,11 @@ fn parseRequireContextMode(s: []const u8) ?@import("../types.zig").RequireContex
     return null;
 }
 
+/// Where an import is. A path that was put together from constants is not in the source, but its call is.
+pub fn positionOfPath(path: Span, call: Span) Span {
+    return if (path.start & Ast.STRING_TABLE_BIT != 0) call else path;
+}
+
 /// require("string_literal") 호출을 감지하여 ImportRecord로 변환.
 /// call_expression extra: [callee, args_start, args_len, flags]
 /// callee가 identifier_reference "require"이고 인수가 string_literal 1개인 경우만 추출.
@@ -952,7 +957,7 @@ fn tryExtractRequire(ast: *const Ast, node: Node) ?ImportRecord {
         .source_node = arg_idx,
         .specifier = specifier,
         .kind = .require,
-        .span = arg_node.span,
+        .span = positionOfPath(arg_node.span, node.span),
     };
 }
 

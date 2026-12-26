@@ -717,10 +717,11 @@ export default { entryNames: '[name]', cssNames: '[name]' };
 
 ### 동적 import specifier 정책 (literal-only)
 
-**지원**: `import("./page.js")` 처럼 **문자열 리터럴** specifier 만 정적 분석되어
-청크 경계로 인식·분할된다.
+**지원**: `import("./page.js")` 처럼 **빌드할 때 정해지는 문자열** specifier 만 정적 분석되어
+청크 경계로 인식·분할된다. 상수를 `+` 로 이은 것(`import("./a" + ".js")`)과 값이 없는 템플릿(``import(`./a.js`)``)도
+그렇다. 파서가 문자열 하나로 바꾸므로(`foldConstantPath`) `require()` 도 같고, 압축 여부와도 상관없다.
 
-**한계**: 변수 / 템플릿 리터럴 / 문자열 연결 등 **비-리터럴 specifier**
+**한계**: 변수가 들어간 **비-리터럴 specifier**
 (`import(name)`, ``import(`./m-${n}.js`)``, `import("./a"+b)`) 는 정적 분석
 범위 밖이라 **코드 분할 대상이 아니다**. 해당 호출은 변형 없이 네이티브 런타임
 `import()` 로 그대로 남아 브라우저/런타임이 처리한다(번들에 미수집·미인라인,
@@ -728,7 +729,7 @@ export default { entryNames: '[name]', cssNames: '[name]' };
 
 **원리**: 어떤 모듈이 로드될지 빌드 타임에 알 수 없으면 안전한 청크 그래프를
 구성할 수 없다. 무분별한 디렉터리 통째 번들링(over-bundling)을 피하기 위한
-의도된 제약이며 esbuild/Rollup 과 동일한 경계다. 디렉터리 단위 동적 로딩이
+의도된 제약이며 esbuild 와 동일한 경계다. 디렉터리 단위 동적 로딩이
 필요하면 `require.context`(Metro/webpack 호환, 인자 전부 리터럴)를 쓴다.
 
 ## 테스트 전략 (TDD)

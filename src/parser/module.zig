@@ -225,11 +225,12 @@ pub fn parseImportCallArgs(self: *Parser, start: u32) ParseError2!NodeIndex {
 
     // Inline scan: dynamic import — 인자가 string_literal이면 레코드 추가
     if (self.enable_scan and !arg.isNone() and @backingInt(arg) < self.ast.nodes.items.len) {
+        @import("expression/scan.zig").foldConstantPath(self, arg);
         const arg_node = self.ast.getNode(arg);
         if (arg_node.tag == .string_literal) {
-            const raw = self.ast.source[arg_node.span.start..arg_node.span.end];
-            const spec = extractImportSpecifier(self, raw);
-            const idx = appendImportRecord(self, spec, .dynamic_import, arg_node.span);
+            const spec = extractImportSpecifier(self, try self.ast.getTextStable(self.allocator, arg_node.span));
+            const position = import_scanner.positionOfPath(arg_node.span, self.ast.getNode(call_node).span);
+            const idx = appendImportRecord(self, spec, .dynamic_import, position);
             if (idx < self.scan_import_records.items.len) {
                 self.scan_import_records.items[idx].call_node = call_node;
                 self.scan_import_records.items[idx].has_attributes = import_scanner.hasOnlyAttributes(&self.ast, call_node);

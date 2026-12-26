@@ -5,15 +5,48 @@ const ast_mod = @import("../ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const NodeList = ast_mod.NodeList;
 const Span = @import("../../lexer/token.zig").Span;
+const Kind = @import("../../lexer/token.zig").Kind;
+const string_escape = @import("../../string_escape.zig");
 const Parser = @import("../parser.zig").Parser;
 const scan_results_mod = @import("../scan_results.zig");
 const import_scanner = @import("../../bundler/domain/dependency/import_scanner.zig");
 const import_specifier_unescape = @import("../import_specifier.zig");
 
+/// `require('./a' + '.js')` and ``import(`./a.js`)`` name a file as well as a single string does. All
+/// that comes after the parser looks for a single string, so the tree gets one.
+pub fn foldConstantPath(self: *Parser, path: NodeIndex) void {
+    if (self.ast.getNode(path).tag == .string_literal) return;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(self.allocator);
+    if (!appendConstant(self, &text, path, 0)) return;
+    var quoted: std.ArrayList(u8) = .empty;
+    defer quoted.deinit(self.allocator);
+    string_escape.appendJsonString(&quoted, self.allocator, text.items) catch return;
+    const span = self.ast.addString(quoted.items) catch return;
+    self.ast.nodes.items[@backingInt(path)] = .{ .tag = .string_literal, .span = span, .data = .{ .string_ref = span } };
+}
+
+fn appendConstant(self: *Parser, text: *std.ArrayList(u8), index: NodeIndex, depth: u32) bool {
+    if (index.isNone() or depth > 64) return false;
+    const node = self.ast.getNode(index);
+    switch (node.tag) {
+        .parenthesized_expression => return appendConstant(self, text, node.data.unary.operand, depth + 1),
+        .binary_expression => return node.data.binary.flags == @backingInt(Kind.plus) and
+            appendConstant(self, text, node.data.binary.left, depth + 1) and appendConstant(self, text, node.data.binary.right, depth + 1),
+        .template_literal => if (node.data.list.len != 0) return false,
+        .string_literal => {},
+        else => return false,
+    }
+    const part = string_escape.decodeJsStringLiteral(self.allocator, self.ast.getText(node.span)) catch return false;
+    defer self.allocator.free(part);
+    text.appendSlice(self.allocator, part) catch return false;
+    return true;
+}
+
 /// require("specifier") 호출을 감지하여 CJS import record를 추가한다.
 /// call_expression이 생성되기 직전, callee(expr)와 arg_list가 확정된 시점에서 호출.
 /// import_scanner.tryExtractRequire와 동일한 패턴을 인라인으로 검사한다.
-pub fn scanRequireCall(self: *Parser, callee: NodeIndex, arg_list: NodeList) void {
+pub fn scanRequireCall(self: *Parser, callee: NodeIndex, arg_list: NodeList, call_span: Span) void {
     // callee가 identifier_reference "require"인지 확인
     if (callee.isNone()) return;
     if (@backingInt(callee) >= self.ast.nodes.items.len) return;
@@ -30,17 +63,19 @@ pub fn scanRequireCall(self: *Parser, callee: NodeIndex, arg_list: NodeList) voi
     const arg_idx: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[arg_list.start]));
     if (arg_idx.isNone()) return;
     if (@backingInt(arg_idx) >= self.ast.nodes.items.len) return;
+    foldConstantPath(self, arg_idx);
     const arg_node = self.ast.nodes.items[@backingInt(arg_idx)];
     if (arg_node.tag != .string_literal) return;
 
-    const raw = self.ast.source[arg_node.span.start..arg_node.span.end];
+    // The table of strings moves when somebody adds one.
+    const raw = self.ast.getTextStable(self.allocator, arg_node.span) catch return;
     const specifier = import_specifier_unescape.extract(self.allocator, raw);
 
     self.scan_import_records.append(self.allocator, .{
         .source_node = arg_idx,
         .specifier = specifier,
         .kind = .require,
-        .span = arg_node.span,
+        .span = import_scanner.positionOfPath(arg_node.span, call_span),
     }) catch {};
     self.scan_result.has_cjs_require = true;
 }
