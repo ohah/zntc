@@ -53,6 +53,15 @@ fn captureHoistedClassComputedKey(self: *Transformer, value: NodeIndex, span: Sp
 fn makeClassComputedKeyRead(self: *Transformer, capture: es_helpers.TempCapture, span: Span) Error!NodeIndex {
     var scoped = capture;
     scoped.reference_scope = self.current_scope;
+    // In the default of a parameter the variable belongs to the body of the function, where the
+    // class moves to later. The read waits until then.
+    if (capture.symbol_id) |id| if (self.semantic_editor) |*editor| if (!editor.visibleFrom(id, self.current_scope)) {
+        if (capture.temp_producer_id orelse self.tempProducerIdForSymbolId(id)) |producer| {
+            const read = try es_helpers.makeTempVarRef(self, capture.span, span);
+            try self.trackCapturedTempReference(producer, capture.span, read, self.current_scope, .{ .read = true });
+            return read;
+        }
+    };
     return es_helpers.makeCapturedTempRef(self, scoped, span, .{ .read = true });
 }
 

@@ -456,6 +456,23 @@ fn ownerIsLoweredSyncGenerator(self: *Transformer, owner: NodeIndex) bool {
     return is_generator and !is_async;
 }
 
+/// The default of a parameter runs in the body of the function. A class or function in it still
+/// hangs below the parameters, where it cannot see a variable of the body.
+fn reparentLoweredDefault(self: *Transformer, scope: ScopeId, body: ScopeId, editor: *SemanticEditor) Transformer.Error!void {
+    const scopes = editor.scopes.items;
+    if (body.isNone() or body.toIndex() >= scopes.len) return;
+    const parameters = scopes[body.toIndex()].parent;
+    if (parameters.isNone()) return;
+    const owner = scopeOwnerNode(self, parameters) orelse return;
+    if (self.ast.getNode(owner).tag != .formal_parameters) return;
+    var root = scope;
+    while (!root.isNone() and root != body and root.toIndex() < scopes.len) : (root = scopes[root.toIndex()].parent) {
+        if (scopes[root.toIndex()].parent != parameters) continue;
+        editor.reparentScope(root, body) catch |err| return editError(err);
+        return;
+    }
+}
+
 fn reparentLoweredGeneratorParameterScope(
     self: *Transformer,
     reference_scope: ScopeId,
@@ -4862,6 +4879,8 @@ pub fn bindPendingTempProducerReferencesInScope(
             reference_scope = target_scope;
         } else if (try reparentLoweredGeneratorParameterScope(self, reference_scope, target_scope, editor)) |mapped_scope| {
             reference_scope = mapped_scope;
+        } else if (self.options.unsupported.default_params) {
+            try reparentLoweredDefault(self, reference_scope, target_scope, editor);
         }
         try bindPendingHoistedTempReference(self, editor, pending.node, symbol_id, reference_scope, pending.flags);
     }
@@ -5225,6 +5244,11 @@ pub fn trackUserReadFromBinding(self: *Transformer, target: NodeIndex, binding: 
         if (hoistedTempProducerIdForBinding(self, binding)) |producer_id| {
             if (!try es_helpers.trackKnownHoistedTempRefByProducerId(self, producer_id, target, scope, .{ .read = true }))
                 return editError(error.InvalidSymbol);
+            return;
+        }
+        // The variable can still wait for the scope that declares it. The copy waits along.
+        if (try duplicateDeferredReference(self, &self.pending_temp_producer_refs, binding, target)) {
+            _ = try trackPendingTempProducerReferenceInScope(self, target, scope, .{ .read = true });
             return;
         }
         _ = try es_helpers.trackKnownHoistedTempRef(self, target, scope, .{ .read = true });
