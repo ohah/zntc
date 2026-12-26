@@ -16,6 +16,7 @@ describe('names that come through several files', () => {
       'old.cjs': "exports.old = 'old';",
       'has-old.js': "export * from './old.cjs'; export const own = 'own';",
       'has-pkg.js': "export * from 'pkg'; export const own = 'own';",
+      'inner.js': "export * as inner from './has-old.js'; export const last = 'last';",
       'behind-old.js': "export * from './has-old.js'; export const last = 'last';",
       'behind-pkg.js': "export * from './has-pkg.js'; export const last = 'last';",
     });
@@ -40,6 +41,10 @@ describe('names that come through several files', () => {
     'a member of an external package': [
       "import * as all from './behind-pkg.js'; console.log(all.outside, all.own, all.last);",
       'outside own last',
+    ],
+    'a namespace that nobody reads': [
+      "import * as all from './inner.js'; console.log(all.last);",
+      'last',
     ],
     'only one file between': [
       `import * as all from './has-old.js'; import * as other from './has-pkg.js'; const list = [all, other]; console.log(list[0].old, list[1].outside, ${keys});`,

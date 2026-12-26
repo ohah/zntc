@@ -1208,7 +1208,7 @@ pub const TreeShaker = struct {
                     // 보존된 파일은 번들 안에서 안 쓰는 이름까지 자기 export 를 모두 내보낸다.
                     // 그 선언과 그것이 읽는 import 도 출력에 있어야 한다.
                     for (m.export_bindings) |eb| {
-                        if (eb.kind != .local) continue;
+                        if (eb.kind != .local and eb.kind != .re_export_namespace) continue;
                         try self.seedExport(@intCast(i), eb.exported_name, &queue, module_stmt_infos, reachable_stmts);
                     }
                 }
