@@ -21773,18 +21773,26 @@ fn genericPreparedOutputHasNormalForm(
     pre_transform_scope_history_event_count: usize,
     source_unresolved: *const std.AutoHashMapUnmanaged(u32, void),
     published_exact: *?@import("../../../transformer/symbol_coverage.zig").ExactReport,
+    known_reachable: ?*const std.DynamicBitSet,
 ) !bool {
     const ast = if (module.ast) |*value| value else return false;
     const semantic = if (module.semantic) |*value| value else return false;
 
-    const reachable_nodes = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root);
-    var reachable = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len);
-    for (reachable_nodes) |raw| {
-        if (raw >= ast.nodes.items.len) return false;
-        reachable.set(raw);
+    const reachable: std.DynamicBitSet = if (known_reachable != null and known_reachable.?.capacity() == ast.nodes.items.len)
+        known_reachable.?.*
+    else
+        .{ .allocator = allocator, .unmanaged = (try ast_walk.reachableSet(allocator, ast, root)).present };
+    if (std.debug.runtime_safety and known_reachable != null) {
+        const fresh = try ast_walk.reachableSet(allocator, ast, root);
+        if (!fresh.present.eql(reachable.unmanaged)) return false;
     }
     var source_reachable = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len);
-    if (source_root) |source| {
+    // Only the owner of a class name that is not in the output is looked for in the source.
+    var class_owners = semantic.class_self_symbol_map.keyIterator();
+    const asks_source = while (class_owners.next()) |raw| {
+        if (!isNodeReachableInOutputGraph(raw.*, &reachable)) break true;
+    } else false;
+    if (if (asks_source) source_root else null) |source| {
         // Lowering can edit source nodes in place, so read the input snapshot.
         const source_nodes = try ast_walk.collectReachableSourceNodeIndicesFrom(allocator, source_classes.tree, source);
         for (source_nodes) |raw| {
@@ -21865,6 +21873,7 @@ fn genericPreparedOutputHasNormalForm(
             .pre_transform_scope_history_event_count = pre_transform_scope_history_event_count,
             .namespace_member_owners = &semantic.namespace_member_owners,
             .namespace_declaration_owners = &semantic.namespace_declaration_owners,
+            .reachable = &reachable,
         },
         &semantic.source_owned_retirements,
         .{
@@ -21979,6 +21988,7 @@ fn completeGenericPrepassCandidate(
     candidate_completed: *bool,
     source_unresolved: *const std.AutoHashMapUnmanaged(u32, void),
     published_exact: *?@import("../../../transformer/symbol_coverage.zig").ExactReport,
+    known_reachable: ?*const std.DynamicBitSet,
 ) void {
     const has_normal_form = genericPreparedOutputHasNormalForm(
         work,
@@ -21994,6 +22004,7 @@ fn completeGenericPrepassCandidate(
         pre_transform_scope_history_event_count,
         source_unresolved,
         published_exact,
+        known_reachable,
     ) catch |err| {
         self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Generic prepass identity validation failed", @errorName(err));
         module.state = .ready;
@@ -23311,6 +23322,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
             candidate_completed,
             &unresolved_nodes,
             published_exact,
+            live_after_minify,
         );
         if (candidate_completed.*) {
             if (plugin_output_self_tla) |uses_tla| {

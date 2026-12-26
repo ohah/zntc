@@ -654,9 +654,9 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'NodeIndex stack + reachable set; direct parent edges are recorded before children are pushed',
   },
-  'src/transformer/symbol_coverage.zig::checkExactImpl': {
+  'src/transformer/symbol_coverage.zig::collectTraces': {
     class: 'iterative_safe',
-    note: 'reachable_stack + reachable_nodes set; ambiguous-parent scope checks use a bounded parent-chain loop',
+    note: 'explicit stack of trace visits; the direct children only record their parent edge',
   },
   'src/transformer/symbol_coverage.zig::countCyclicAstEdges': {
     class: 'iterative_safe',

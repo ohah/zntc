@@ -554,26 +554,32 @@ function auditPrepass(source, label = 'src/bundler/domain/graph/transform_prepas
     `${label}: generic prepass must return the exact output normal-form result`,
   );
   const genericReachabilityWalk = normalForm.body.indexOf(
-    'ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root)',
+    'ast_walk.reachableSet(allocator, ast, root)',
   );
-  const genericSourceReachabilityBranch = normalForm.body.indexOf('if (source_root) |source|');
+  // A set from the caller has to fit the tree, and builds with safety compare it with a fresh one.
+  const genericKnownReachableIsProven =
+    /if\s*\(\s*known_reachable\s*!=\s*null\s+and\s+known_reachable\.\?\.capacity\(\)\s*==\s*ast\.nodes\.items\.len\s*\)\s*known_reachable\.\?\.\*\s*else/.test(
+      normalForm.body,
+    ) &&
+    /if\s*\(\s*std\.debug\.runtime_safety\s+and\s+known_reachable\s*!=\s*null\s*\)\s*\{\s*const\s+fresh\s*=\s*try\s+ast_walk\.reachableSet\(allocator,\s*ast,\s*root\);\s*if\s*\(\s*!fresh\.present\.eql\(reachable\.unmanaged\)\s*\)\s*return\s+false;/.test(
+      normalForm.body,
+    );
+  // The source is only read when the owner of a class name is not in the output.
+  const genericSourceIsAskedWhenNeeded =
+    /const\s+asks_source\s*=\s*while\s*\(class_owners\.next\(\)\)\s*\|raw\|\s*\{\s*if\s*\(\s*!isNodeReachableInOutputGraph\(raw\.\*,\s*&reachable\)\s*\)\s*break\s+true;\s*\}\s*else\s+false;/.test(
+      normalForm.body,
+    );
+  const genericSourceReachabilityBranch = normalForm.body.indexOf(
+    'if (if (asks_source) source_root else null) |source|',
+  );
   const genericSourceReachabilityWalk = normalForm.body.indexOf(
     'ast_walk.collectReachableSourceNodeIndicesFrom(allocator, source_classes.tree, source)',
   );
-  const genericReachableInit = normalForm.body.indexOf(
-    'std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len)',
-  );
   const genericSourceReachableInit = normalForm.body.indexOf(
     'std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len)',
-    genericReachableInit + 1,
   );
-  const genericBoundsCheck = normalForm.body.indexOf(
-    'if (raw >= ast.nodes.items.len) return false;',
-  );
-  const genericReachableSet = normalForm.body.search(/(?<!source_)\breachable\.set\(raw\)/);
   const genericSourceBoundsCheck = normalForm.body.indexOf(
     'if (raw >= ast.nodes.items.len) return false;',
-    genericBoundsCheck + 1,
   );
   const genericSourceReachableSet = normalForm.body.indexOf('source_reachable.set(raw)');
   const genericSidecarGate = normalForm.body.indexOf(
@@ -584,11 +590,10 @@ function auditPrepass(source, label = 'src/bundler/domain/graph/transform_prepas
     /if\s*\(\s*!outputGraphSidecarsRemainReachableWithSourceClassOwners\(module,\s*semantic,\s*&reachable,\s*&source_reachable,\s*&class_sidecars\)\)\s*return\s+false\s*;/.test(
       normalForm.body,
     ) &&
+    genericKnownReachableIsProven &&
+    genericSourceIsAskedWhenNeeded &&
     genericReachabilityWalk >= 0 &&
-    genericReachableInit > genericReachabilityWalk &&
-    genericBoundsCheck > genericReachableInit &&
-    genericReachableSet > genericBoundsCheck &&
-    genericSourceReachableInit > genericReachableSet &&
+    genericSourceReachableInit > genericReachabilityWalk &&
     genericSourceReachabilityBranch > genericSourceReachableInit &&
     genericSourceReachabilityWalk > genericSourceReachabilityBranch &&
     genericSourceBoundsCheck > genericSourceReachabilityWalk &&
@@ -598,7 +603,6 @@ function auditPrepass(source, label = 'src/bundler/domain/graph/transform_prepas
       normalForm.body,
     ) &&
     genericSidecarGate >= 0 &&
-    genericSidecarGate > genericReachableSet &&
     genericSidecarGate > genericSourceReachableSet &&
     genericIdentityGate > genericSidecarGate;
   requireCondition(
@@ -606,9 +610,8 @@ function auditPrepass(source, label = 'src/bundler/domain/graph/transform_prepas
     `${label}: generic prepass must reject unreachable graph sidecars before output identity admission (${JSON.stringify(
       {
         genericReachabilityWalk,
-        genericReachableInit,
-        genericBoundsCheck,
-        genericReachableSet,
+        genericKnownReachableIsProven,
+        genericSourceIsAskedWhenNeeded,
         genericSourceReachabilityWalk,
         genericSourceReachabilityBranch,
         genericSourceReachableInit,
@@ -997,7 +1000,7 @@ function selfTest() {
     'if (!outputGraphSidecarsRemainReachableWithSourceClassOwners(module, semantic, &reachable, &source_reachable, &class_sidecars)) return false;';
   const genericClassProof =
     'var class_sidecars = (try ClassSidecars.prepare(allocator, module, source_classes, source_receipt, root, &reachable, &source_reachable, transformer)) orelse return false;';
-  const genericGateFixture = `fn genericPreparedOutputHasNormalForm() { const reachable_nodes = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root); var reachable = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len); for (reachable_nodes) |raw| { if (raw >= ast.nodes.items.len) return false; reachable.set(raw); } var source_reachable = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len); if (source_root) |source| { const source_nodes = try ast_walk.collectReachableSourceNodeIndicesFrom(allocator, source_classes.tree, source); for (source_nodes) |raw| { if (raw >= ast.nodes.items.len) return false; source_reachable.set(raw); } } ${genericClassProof} ${genericSidecarGuard} const report = report_mod.checkOutputNormalFormQuiet(&origins, ${outputNormalFormOptions}); const valid = report.hasCompleteOutputIdentityBeforeNames(); return valid; }\n`;
+  const genericGateFixture = `fn genericPreparedOutputHasNormalForm() { const reachable: std.DynamicBitSet = if (known_reachable != null and known_reachable.?.capacity() == ast.nodes.items.len) known_reachable.?.* else .{ .allocator = allocator, .unmanaged = (try ast_walk.reachableSet(allocator, ast, root)).present }; if (std.debug.runtime_safety and known_reachable != null) { const fresh = try ast_walk.reachableSet(allocator, ast, root); if (!fresh.present.eql(reachable.unmanaged)) return false; } var source_reachable = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len); var class_owners = semantic.class_self_symbol_map.keyIterator(); const asks_source = while (class_owners.next()) |raw| { if (!isNodeReachableInOutputGraph(raw.*, &reachable)) break true; } else false; if (if (asks_source) source_root else null) |source| { const source_nodes = try ast_walk.collectReachableSourceNodeIndicesFrom(allocator, source_classes.tree, source); for (source_nodes) |raw| { if (raw >= ast.nodes.items.len) return false; source_reachable.set(raw); } } ${genericClassProof} ${genericSidecarGuard} const report = report_mod.checkOutputNormalFormQuiet(&origins, ${outputNormalFormOptions}); const valid = report.hasCompleteOutputIdentityBeforeNames(); return valid; }\n`;
   const genericSourceClassOwnerFixture =
     'fn classSelfSidecarHasExactSourceOwner() bool { ' +
     'if (!isNodeReachableInOutputGraph(owner_raw, source_reachable) or owner_raw >= ast.nodes.items.len or symbol_raw >= semantic.symbols.items.len) return false; ' +
@@ -1544,29 +1547,26 @@ function selfTest() {
   }
   const genericReachabilityMutants = [
     [
-      genericGateFixture.replace(
-        'const reachable_nodes = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root);',
-        '',
-      ),
+      genericGateFixture.replaceAll('ast_walk.reachableSet(allocator, ast, root)', 'nothing'),
       'removed the candidate-root reachability walk',
     ],
     [
       genericGateFixture.replace(
-        'std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len)',
-        'std.DynamicBitSet.initEmpty(allocator, 0)',
+        'known_reachable.?.capacity() == ast.nodes.items.len',
+        'known_reachable.?.capacity() != 0',
       ),
-      'sized the reachability bitmap for no AST nodes',
+      'accepted a reachable set of another tree',
     ],
     [
       genericGateFixture.replace(
-        'if (raw >= ast.nodes.items.len) return false;',
-        'if (raw >= ast.nodes.items.len) {}',
+        'if (!fresh.present.eql(reachable.unmanaged)) return false;',
+        '_ = fresh;',
       ),
-      'continued after an out-of-range reachable node',
+      'did not compare the reachable set of the caller',
     ],
     [
-      genericGateFixture.replace('reachable.set(raw);', 'reachable.set(0);'),
-      'marked a different node reachable',
+      genericGateFixture.replace('break true; } else false;', 'break false; } else false;'),
+      'never read the source of a class whose owner is not in the output',
     ],
     [
       genericGateFixture.replace(

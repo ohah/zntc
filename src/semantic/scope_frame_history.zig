@@ -529,10 +529,10 @@ fn ownerValid(tree: *const ast_mod.Ast, owner: Owner) bool {
     };
 }
 
-fn matchesOwnerEdge(owners: *const std.AutoHashMapUnmanaged(u32, u32), scope: ScopeId, witness: ?Owner) bool {
+fn matchesOwnerEdge(owners: *const @import("../parser/ast_walk.zig").NodeMap(u32), scope: ScopeId, witness: ?Owner) bool {
     if (witness) |owner| return owners.get(@backingInt(owner.node)) == @as(?u32, @backingInt(scope));
-    var values = owners.valueIterator();
-    while (values.next()) |value| if (value.* == @backingInt(scope)) return false;
+    var entries = owners.iterator();
+    while (entries.next()) |entry| if (entry.value_ptr.* == @backingInt(scope)) return false;
     return true;
 }
 
@@ -564,8 +564,9 @@ pub fn validateAndIndex(
     try frames.ensureTotalCapacity(a, current_scopes.len);
     frames.appendSliceAssumeCapacity(history.source_scopes);
     for (frames.items, 0..) |_, raw| if (!frameValid(frames.items, raw)) return result;
-    var owners: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    var owners: @import("../parser/ast_walk.zig").NodeMap(u32) = .empty;
     defer owners.deinit(a);
+    try owners.ensureNodes(a, tree.nodes.items.len);
     for (history.source_owners) |binding| {
         if (binding.scope.isNone() or binding.scope.toIndex() >= frames.items.len or !ownerValid(tree, binding.owner) or owners.contains(@backingInt(binding.owner.node))) return result;
         inline for (.{ binding.edges.parameters, binding.edges.body, binding.edges.heritage }) |node| if (!node.isNone() and @backingInt(node) >= tree.nodes.items.len) return result;
