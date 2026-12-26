@@ -150,3 +150,29 @@ test.each([[], ['--minify'], ['--target=es5'], ['--platform=react-native']])(
     }
   },
 );
+
+// 클래스 필드의 이름은 값이 아니다. `static __DEV__ = 1` 이 `static false = 1` 이 되었다.
+test.each([[], ['--minify'], ['--target=es2021'], ['--target=es5']])(
+  'a define leaves the names of class fields alone, %p',
+  async (...args) => {
+    const fixture = await createFixture({
+      'entry.js': `
+        class Flags { __DEV__ = __DEV__; static __DEV__ = 'static'; [String(__DEV__)] = 'computed'; }
+        console.log(JSON.stringify([new Flags(), Flags['__DEV__'], Object.keys(Flags)]));`,
+    });
+    try {
+      const out = join(fixture.dir, 'out.cjs');
+      const entry = join(fixture.dir, 'entry.js');
+      const options = ['--define:__DEV__=false', '--format=iife', '-o', out, ...args.flat()];
+      const built = await runZntc(['--bundle', entry, ...options]);
+      expect(built.exitCode, built.stderr).toBe(0);
+      expect(JSON.parse((await runNode(out)).stdout)).toEqual([
+        { __DEV__: false, false: 'computed' },
+        'static',
+        ['__DEV__'],
+      ]);
+    } finally {
+      await fixture.cleanup();
+    }
+  },
+);

@@ -154,6 +154,7 @@ fn collectDefineNames(self: *Transformer) Error!std.DynamicBitSet {
     errdefer names.deinit();
     for (ast.nodes.items[0..count]) |node| switch (node.tag) {
         .static_member_expression => markName(self, &names, ast.readExtraNode(node.data.extra, 1)),
+        .property_definition, .accessor_property => markName(self, &names, ast.readExtraNode(node.data.extra, 0)),
         .assignment_expression, .assignment_target_with_default => markName(self, &names, node.data.binary.left),
         .update_expression => markName(self, &names, ast.readExtraNode(node.data.extra, 0)),
         .unary_expression => if (@as(Kind, @fromBackingInt(@intCast(ast.readExtra(node.data.extra, 1) & 0xff))) == .kw_delete)
