@@ -283,7 +283,6 @@ test "resolve: a field of package.json may name a folder" {
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     var cache = DirEntryCache.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
-    cache.io = std.testing.io;
     defer cache.deinit();
     for ([_]?*DirEntryCache{ null, &cache }) |dir_cache| {
         for ([_][]const []const u8{ &.{}, &.{ "browser", "module", "main" } }) |fields| {
@@ -311,7 +310,6 @@ test "resolve: a linked package may name its own folder" {
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     var cache = DirEntryCache.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
-    cache.io = std.testing.io;
     defer cache.deinit();
     var resolver = Resolver.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
     resolver.dir_cache = &cache;
@@ -933,7 +931,6 @@ test "resolve.alias — symlink package root resolves package entry" {
     defer std.testing.allocator.free(react_root);
 
     var cache = DirEntryCache.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
-    cache.io = std.testing.io;
     defer cache.deinit();
 
     const aliases: []const AliasEntry = &.{
@@ -969,7 +966,6 @@ test "resolve.alias — package root keeps the subpaths its exports name" {
     defer allocator.free(package);
 
     var cache = DirEntryCache.init(allocator, @import("test_helpers.zig").filesystem);
-    cache.io = std.testing.io;
     defer cache.deinit();
     var resolver = Resolver.init(allocator, @import("test_helpers.zig").filesystem);
     resolver.dir_cache = &cache;
@@ -1001,7 +997,6 @@ test "resolve: 형제 파일이 동명 디렉토리 index 를 이긴다 (`./util
     defer std.testing.allocator.free(source_dir);
 
     var cache = DirEntryCache.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
-    cache.io = std.testing.io;
     defer cache.deinit();
 
     var resolver = Resolver.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
@@ -1028,7 +1023,6 @@ test "resolve: 형제 파일이 없으면 디렉토리 index 로 간다 (`./util
     defer std.testing.allocator.free(source_dir);
 
     var cache = DirEntryCache.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
-    cache.io = std.testing.io;
     defer cache.deinit();
 
     var resolver = Resolver.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
@@ -1209,22 +1203,21 @@ test "DirEntryCache: hasFile / hasDir / negative 캐시" {
     defer std.testing.allocator.free(missing_path);
 
     var cache = DirEntryCache.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
-    cache.io = std.testing.io;
     defer cache.deinit();
 
     // 첫 조회 → readdir, 두 번째 → 캐시 hit. 결과는 동일해야 한다.
-    try std.testing.expect(cache.hasFile(dir_path, "a.ts"));
-    try std.testing.expect(cache.hasFile(dir_path, "a.ts"));
-    try std.testing.expect(!cache.hasFile(dir_path, "missing.ts"));
-    try std.testing.expect(cache.hasDir(dir_path, "sub"));
-    try std.testing.expect(!cache.hasDir(dir_path, "a.ts")); // 파일은 dir 아님
-    try std.testing.expect(cache.hasFile(sub_path, "b.ts"));
+    try std.testing.expect(cache.hasFile(std.testing.io, dir_path, "a.ts"));
+    try std.testing.expect(cache.hasFile(std.testing.io, dir_path, "a.ts"));
+    try std.testing.expect(!cache.hasFile(std.testing.io, dir_path, "missing.ts"));
+    try std.testing.expect(cache.hasDir(std.testing.io, dir_path, "sub"));
+    try std.testing.expect(!cache.hasDir(std.testing.io, dir_path, "a.ts")); // 파일은 dir 아님
+    try std.testing.expect(cache.hasFile(std.testing.io, sub_path, "b.ts"));
 
     // 존재하지 않는 디렉토리 → negative 캐시 (반복 조회해도 일관)
-    try std.testing.expect(!cache.hasFile(missing_path, "x.ts"));
-    try std.testing.expect(!cache.hasFile(missing_path, "x.ts"));
-    try std.testing.expect(!cache.dirExists(missing_path));
-    try std.testing.expect(cache.dirExists(sub_path));
+    try std.testing.expect(!cache.hasFile(std.testing.io, missing_path, "x.ts"));
+    try std.testing.expect(!cache.hasFile(std.testing.io, missing_path, "x.ts"));
+    try std.testing.expect(!cache.dirExists(std.testing.io, missing_path));
+    try std.testing.expect(cache.dirExists(std.testing.io, sub_path));
 }
 
 test "DirEntryCache: 동시 조회 — 같은 디렉토리에 여러 스레드" {
@@ -1238,16 +1231,15 @@ test "DirEntryCache: 동시 조회 — 같은 디렉토리에 여러 스레드" 
     defer std.testing.allocator.free(dir_path);
 
     var cache = DirEntryCache.init(std.testing.allocator, @import("test_helpers.zig").filesystem);
-    cache.io = std.testing.io;
     defer cache.deinit();
 
     const Worker = struct {
         fn run(c: *DirEntryCache, base: []const u8) void {
             var i: usize = 0;
             while (i < 200) : (i += 1) {
-                _ = c.hasFile(base, "f1.ts");
-                _ = c.hasFile(base, "missing.ts");
-                _ = c.hasDir(base, "d2");
+                _ = c.hasFile(std.testing.io, base, "f1.ts");
+                _ = c.hasFile(std.testing.io, base, "missing.ts");
+                _ = c.hasDir(std.testing.io, base, "d2");
             }
         }
     };
@@ -1257,7 +1249,7 @@ test "DirEntryCache: 동시 조회 — 같은 디렉토리에 여러 스레드" 
     for (threads) |t| t.join();
 
     // 경합 후에도 정답은 그대로.
-    try std.testing.expect(cache.hasFile(dir_path, "f1.ts"));
-    try std.testing.expect(!cache.hasFile(dir_path, "missing.ts"));
-    try std.testing.expect(cache.hasDir(dir_path, "d2"));
+    try std.testing.expect(cache.hasFile(std.testing.io, dir_path, "f1.ts"));
+    try std.testing.expect(!cache.hasFile(std.testing.io, dir_path, "missing.ts"));
+    try std.testing.expect(cache.hasDir(std.testing.io, dir_path, "d2"));
 }
