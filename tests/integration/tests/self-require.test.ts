@@ -24,3 +24,34 @@ for (const layout of OUTPUT_LAYOUTS) {
     },
   );
 }
+
+// The same for ES modules, whether a function wraps them (what `require` and React Native ask for)
+// or not.
+for (const layout of OUTPUT_LAYOUTS) {
+  const forms = [[], ['--minify']];
+  if (layout.join() === 'single,iife') {
+    const native = '--platform=react-native';
+    forms.push(['--dev'], ['--dev', '--minify'], [native], [native, '--minify'], [native, '--dev']);
+  }
+  for (const args of forms)
+    test(`a file that imports itself: ${[...layout, ...args].join(' ')}`, async () => {
+      const own = `import * as self from './NAME'; import own, { count as again, call as run } from './NAME';
+        console.log(run()); export function call() { return 'called'; }
+        export let count = 1; export default function () { return own === self.default; } count = 2;
+        console.log(again, self.count, own(), Object.keys(self).join());`;
+      const { dir, cleanup } = await createFixture({
+        'package.json': '{ "type": "commonjs" }',
+        'imported.mjs': own.replaceAll('NAME', 'imported.mjs'),
+        'required.mjs': own.replaceAll('NAME', 'required.mjs'),
+        'main.mjs': "import './imported.mjs'; import './other.cjs';",
+        'other.cjs': "require('./required.mjs');",
+      });
+      try {
+        const [output] = await buildAndRunEntries(dir, ['main.mjs'], layout, args);
+        const once = 'called\n2 2 true call,count,default';
+        expect(output.trim()).toBe(`${once}\n${once}`);
+      } finally {
+        await cleanup();
+      }
+    });
+}

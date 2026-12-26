@@ -1242,9 +1242,9 @@ pub fn buildMetadataForAstWithHolderReservations(
                 if (pureCjsStarTarget(self, canonical_mod)) |cjs_idx| canonical_mod = cjs_idx;
             }
 
-            // __esm 모듈에서 CJS 타겟 또는 self-import: body의 require_rewrites가
+            // __esm 모듈에서 CJS 타겟: body의 require_rewrites가
             // 할당문 + init 호출을 처리하므로 preamble 생성 skip.
-            // __esm → __esm은 live binding (preamble init + canonical rename) 사용.
+            // __esm → __esm은 자기 자신이어도 live binding (preamble init + canonical rename) 사용.
             // 단, synthetic binding(JSX runtime 등)은 AST body에 require()가 없으므로 skip하지 않음.
             //
             // ESM-wrapped 모듈에서 CJS target을 import하는 경우:
@@ -1289,48 +1289,44 @@ pub fn buildMetadataForAstWithHolderReservations(
                 }
             }
 
-            if (!is_helper_binding and m.wrap_kind == .esm and canonical_m_opt != null and
-                (canonical_m_opt.?.wrap_kind == .cjs or canonical_mod == module_index))
-            {
-                if (canonical_m_opt.?.wrap_kind == .cjs) {
-                    const req_var = try getOrCreateCjsRequireRef(self, &cjs_var_cache, @intCast(canonical_mod));
-                    if (ib.kind == .named and
-                        !std.mem.eql(u8, ib.imported_name, "default") and
-                        !isMetroNonInlinedRequireSpecifier(rec.specifier))
-                    {
-                        if (importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index)) |sym_idx| {
-                            // (#4510) 비-식별자 멤버명(`import { 'foo-bar' as x }`)은 점 접근이
-                            // 문법 오류 → `require_x()["foo-bar"]` computed 접근. 두 형태 모두
-                            // `isImportExpressionRename` 이 인식해야 codegen 이 import 선언을 skip 한다.
-                            const access = try preamble_writer.allocMemberAccess(self.allocator, ib.imported_name);
-                            defer self.allocator.free(access);
-                            const direct_access = try std.fmt.allocPrint(self.allocator, "{s}(){s}", .{ req_var, access });
-                            errdefer self.allocator.free(direct_access);
-                            try owned_nested_renames.append(self.allocator, direct_access);
-                            try renames.put(self.allocator, sym_idx, direct_access);
-                        }
+            if (!is_helper_binding and m.wrap_kind == .esm and canonical_m_opt != null and canonical_m_opt.?.wrap_kind == .cjs) {
+                const req_var = try getOrCreateCjsRequireRef(self, &cjs_var_cache, @intCast(canonical_mod));
+                if (ib.kind == .named and
+                    !std.mem.eql(u8, ib.imported_name, "default") and
+                    !isMetroNonInlinedRequireSpecifier(rec.specifier))
+                {
+                    if (importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index)) |sym_idx| {
+                        // (#4510) 비-식별자 멤버명(`import { 'foo-bar' as x }`)은 점 접근이
+                        // 문법 오류 → `require_x()["foo-bar"]` computed 접근. 두 형태 모두
+                        // `isImportExpressionRename` 이 인식해야 codegen 이 import 선언을 skip 한다.
+                        const access = try preamble_writer.allocMemberAccess(self.allocator, ib.imported_name);
+                        defer self.allocator.free(access);
+                        const direct_access = try std.fmt.allocPrint(self.allocator, "{s}(){s}", .{ req_var, access });
+                        errdefer self.allocator.free(direct_access);
+                        try owned_nested_renames.append(self.allocator, direct_access);
+                        try renames.put(self.allocator, sym_idx, direct_access);
+                    }
+                } else {
+                    const interop_mode = cjsInteropMode(self, &m);
+                    const preamble_name = try importBindingNameFromMetadataIdentity(
+                        self,
+                        module_index,
+                        ib,
+                        &m,
+                        &sem,
+                        &module_scope,
+                    );
+                    const hoisted_name = try self.allocator.dupe(u8, preamble_name);
+                    errdefer self.allocator.free(hoisted_name);
+                    try ns_var_list.append(self.allocator, hoisted_name);
+                    if (ib.importsDefault() and m.canUseDirectCjsDefaultImport(canonical_m_opt.?)) {
+                        try preamble.writeCjsDirectDefault(preamble_name, req_var, true);
                     } else {
-                        const interop_mode = cjsInteropMode(self, &m);
-                        const preamble_name = try importBindingNameFromMetadataIdentity(
-                            self,
-                            module_index,
-                            ib,
-                            &m,
-                            &sem,
-                            &module_scope,
-                        );
-                        const hoisted_name = try self.allocator.dupe(u8, preamble_name);
-                        errdefer self.allocator.free(hoisted_name);
-                        try ns_var_list.append(self.allocator, hoisted_name);
-                        if (ib.importsDefault() and m.canUseDirectCjsDefaultImport(canonical_m_opt.?)) {
-                            try preamble.writeCjsDirectDefault(preamble_name, req_var, true);
-                        } else {
-                            try preamble.writeCjsImportAssignOnly(preamble_name, ib.imported_name, req_var, ib.kind == .namespace, interop_mode);
-                        }
+                        try preamble.writeCjsImportAssignOnly(preamble_name, ib.imported_name, req_var, ib.kind == .namespace, interop_mode);
+                    }
 
-                        if (importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index)) |sym_idx| {
-                            try putOwnedRename(self, &renames, &owned_nested_renames, sym_idx, preamble_name);
-                        }
+                    if (importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index)) |sym_idx| {
+                        try putOwnedRename(self, &renames, &owned_nested_renames, sym_idx, preamble_name);
                     }
                 }
                 continue;
@@ -1952,14 +1948,13 @@ pub fn buildMetadataForAstWithHolderReservations(
                     if (has_binding) {
                         try hoisted_specifiers.put(self.allocator, rec.specifier, {});
                     }
-                } else if (tmod.wrap_kind == .esm and tidx != module_index) {
+                } else if (tmod.wrap_kind == .esm) {
                     // __esm → __esm live binding: named import만 skip.
                     // namespace import는 공유 객체가 없을 때만 body codegen이 exports_xxx 할당을 생성한다.
                     // 단 tree-shaking 이 target wrapper 를 제거한 경우에는 원본 import
                     // lowering 도 반드시 제거해야 한다. 그렇지 않으면 body 에
                     // `(init_removed(), __toCommonJS(exports_removed))` orphan 호출이 남아
                     // RN release 런타임에서 ReferenceError 가 난다.
-                    // self-import는 제외 (순환 자기 참조 시 body codegen이 처리).
                     var has_namespace = false;
                     for (m.import_bindings) |binding| {
                         if (binding.import_record_index == rec_i and binding.kind == .namespace and !binding.guarded_eager_init_lowered and
@@ -1968,7 +1963,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     // The name of a namespace read from the exports object is the variable of its
                     // own module. An assignment here would replace it. The object that chunks share is
                     // imported or declared already, and a second declaration is a SyntaxError.
-                    if (!has_namespace or self.readsThroughDevExports(tmod) or shared_namespaces.contains(tidx) or
+                    if (!has_namespace or tidx == module_index or self.readsThroughDevExports(tmod) or shared_namespaces.contains(tidx) or
                         self.exportsAreNamespace(tidx) or (self.tree_shaker_active and !tmod.is_included))
                     {
                         try hoisted_specifiers.put(self.allocator, rec.specifier, {});
