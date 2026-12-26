@@ -278,7 +278,7 @@ pub const AddedStatements = struct { by_module: []?[]const NodeIndex };
 
 /// Whether `lower` changes this module.
 pub fn changes(module: *const Module) bool {
-    if (!module.is_included or module.wrap_kind != .esm or module.ast == null) return false;
+    if ((module.tree_shaker_active and !module.is_included) or module.wrap_kind != .esm or module.ast == null) return false;
     const semantic = if (module.semantic) |*value| value else return false;
     return semantic.scopes.len != 0 and semantic.scopes[0].is_strict;
 }

@@ -111,6 +111,48 @@ describe('ES modules in scripts and CommonJS files are strict', () => {
     expect(printed.split('\n')[0]).toBe('deep2,assign/mapped/own/self/value,undefined');
   });
 
+  // require() wraps it. Its functions stand outside of the wrapper, except on React Native.
+  test.each([
+    ['iife', ['--format=iife']],
+    ['cjs', ['--format=cjs']],
+    ['React Native', ['--platform=react-native']],
+    ['iife, chunks', ['--format=iife', '--splitting']],
+    ['cjs, chunks', ['--format=cjs', '--splitting']],
+    ['preserved files', ['--format=cjs', '--preserve-modules']],
+  ])('a wrapped module next to a file that is not strict: %s', async (name, args) => {
+    const fixture = await createFixture({
+      'package.json': '{"type":"module"}',
+      'old.cjs':
+        "exports.sloppy = function () { return typeof this; }; exports.load = () => require('./strict.js');",
+      'strict.js': `${MODULES['strict.js']} export function withDefault(value = this) { return typeof value; }`,
+      'main.js': `import old from './old.cjs'; const { self, value, assign, mapped, withDefault } = old.load();
+        console.log([typeof self(), typeof value(), assign(), mapped('given'), withDefault(), old.sloppy()].join()); import('./lazy.js');`,
+      'lazy.js': 'export const lazy = 1;',
+    });
+    try {
+      const split = args.some((arg) => arg === '--splitting' || arg === '--preserve-modules');
+      const output = split ? ['--outdir', 'out'] : ['-o', 'out/main.js'];
+      const built = await runZntcInDir(fixture.dir, ['--bundle', 'main.js', ...args, ...output]);
+      expect(built.exitCode, built.stderr).toBe(0);
+      await Bun.write(join(fixture.dir, 'out/package.json'), '{"type":"commonjs"}');
+      const load = `globalThis.importScripts = (url) => require('./out/' + url); for (const f of require('fs').readdirSync('out'))
+        if (/^chunk.*js$/.test(f)) require('./out/' + f); require('./out/main.js');`;
+      const child = spawnSync('node', ['-e', load], { cwd: fixture.dir, encoding: 'utf8' });
+      expect(child.stderr + child.stdout).toBe(
+        'undefined,undefined,ReferenceError,given,undefined,object\n',
+      );
+      if (name === 'React Native') {
+        const code = await Bun.file(join(fixture.dir, 'out/main.js')).text();
+        // Its functions stand inside of the wrapper, which says it once.
+        expect(code).toMatch(
+          /__esm\(\(\) => \{\s*"use strict";[\s\S]*\bmapped = function\(first\) \{\s*first = /,
+        );
+      }
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   test('a banner stays in front, and a polyfill is no module', async () => {
     const files = {
       ...print(MODULES),

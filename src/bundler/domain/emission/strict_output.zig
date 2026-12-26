@@ -71,6 +71,20 @@ pub const Function = struct {
     }
 };
 
+/// Whether every file of the build is strict. `tree_shaken`: files that are left out do not count.
+pub fn areAllStrict(graph: anytype, tree_shaken: bool) bool {
+    for (0..graph.moduleCount()) |index| {
+        const module = graph.getModule(types.ModuleIndex.fromUsize(index)) orelse continue;
+        if (tree_shaken and !module.is_included) continue;
+        if (isStrict(module) == false) return false;
+    }
+    return true;
+}
+
+pub fn isDirective(text: []const u8) bool {
+    return std.mem.eql(u8, text, "\"use strict\"") or std.mem.eql(u8, text, "'use strict'");
+}
+
 pub const DIRECTIVE = "\"use strict\";\n";
 
 fn allStrict(modules: []const *const Module) bool {
@@ -79,7 +93,7 @@ fn allStrict(modules: []const *const Module) bool {
 }
 
 /// Null for modules without code of their own, such as JSON, assets and CSS.
-fn isStrict(module: *const Module) ?bool {
+pub fn isStrict(module: *const Module) ?bool {
     const semantic = module.semantic orelse return null;
     if (semantic.scopes.len == 0) return null;
     return semantic.scopes[0].is_strict;

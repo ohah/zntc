@@ -314,7 +314,10 @@ pub fn prepareEmission(io: std.Io, graph: *ModuleGraph, linker: *Linker, options
     try @import("../domain/emission/runtime/pm_dynamic_namespace.zig").lower(graph, options.format);
     try @import("../domain/emission/runtime/interop_callsite.zig").lower(graph, linker, updates);
     try @import("../domain/emission/runtime/static_import_callsite.zig").lower(graph, linker);
-    const strict = !options.code_splitting and options.format != .esm;
+    // Functions of a wrapped module stand outside of its strict wrapper, unless the modules run in a
+    // strict order. A preserved file is strict as a whole.
+    const strict = options.format != .esm and !options.preserve_modules and !options.strict_execution_order and
+        (options.polyfills.len != 0 or !@import("../domain/emission/strict_output.zig").areAllStrict(graph, shaker != null));
     const strict_functions = @import("../domain/linking/strict_function_context.zig");
     var added: strict_functions.AddedStatements = .{ .by_module = try graph.allocator.alloc(?[]const @import("../../parser/ast.zig").NodeIndex, graph.moduleCount()) };
     defer graph.allocator.free(added.by_module);

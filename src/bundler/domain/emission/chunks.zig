@@ -2621,11 +2621,13 @@ fn emitChunksWithoutFacades(
         // A preserve-modules file has its own strictness boundary. Preserve
         // the source program's strictness outside its initialization wrapper,
         // where exported function declarations are created.
+        var strict_scope = false;
         if (options.preserve_modules and options.format == .cjs and chunk.modules.items.len == 1) {
             if (graph.getModule(chunk.modules.items[0])) |module| {
                 if (module.semantic) |sem| {
                     if (sem.scopes.len > 0 and sem.scopes[0].is_strict) {
                         try chunk_output.appendSlice(allocator, if (options.quotes == .single) "'use strict';\n" else "\"use strict\";\n");
+                        strict_scope = true;
                     }
                 }
             }
@@ -2633,6 +2635,7 @@ fn emitChunksWithoutFacades(
         // The function of a registered chunk contains no polyfills, a CommonJS file does.
         const has_scripts = !reg_split and options.polyfills.len != 0;
         const chunk_is_strict = !options.preserve_modules and try chunkStrictness(allocator, graph, chunk.modules.items, options.format, has_scripts) == .whole;
+        strict_scope = strict_scope or chunk_is_strict;
         if (chunk_is_strict and !reg_split) try chunk_output.appendSlice(allocator, if (options.quotes == .single) "'use strict';\n" else strict_output.DIRECTIVE);
 
         // 출력 확장자 (cross-chunk import 경로 + 파일명에 공용)
@@ -3939,6 +3942,7 @@ fn emitChunksWithoutFacades(
         }
         var literal_emit_options = base_module_emit_options.*;
         literal_emit_options.browser_worker_base = browser_worker_base;
+        literal_emit_options.strict_scope = strict_scope;
         var native_self_specifier: ?[]const u8 = null;
         defer if (native_self_specifier) |specifier| allocator.free(specifier);
         if (options.preserve_modules and options.format == .esm and chunk.modules.items.len == 1) {

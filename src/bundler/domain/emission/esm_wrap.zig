@@ -25,6 +25,7 @@ const Linker = @import("../linking/linker.zig").Linker;
 const wrapped_external = @import("../linking/wrapped_external.zig");
 const import_usage = @import("../analysis/import_usage.zig");
 const ExportsObject = @import("unused_exports.zig").ExportsObject;
+const strict_output = @import("strict_output.zig");
 const LinkingMetadata = @import("../linking/linker.zig").LinkingMetadata;
 const RenameTable = @import("../symbol/symbol.zig").RenameTable;
 
@@ -371,6 +372,8 @@ pub fn emitEsmWrappedModule(
         if (ni.isNone()) continue;
         const stmt_node = esm_ast.nodes.items[raw_idx];
         if (esm_ast.isTypeOnlyStatement(stmt_node)) continue;
+        // The wrapper says so for the module.
+        if (stmt_node.tag == .directive and strict_output.isDirective(esm_ast.getText(stmt_node.span))) continue;
         if (in_prologue and stmt_node.tag == .directive) {
             try directive_stmts.append(allocator, raw_idx);
             continue;
@@ -1385,7 +1388,13 @@ pub fn emitEsmWrappedModule(
     }
 
     var directive_codegen = Codegen.initWithOptions(arena_alloc, esm_ast, .{ .compiler_literal_overrides = options.compiler_literal_overrides, .quote_style = options.codegenQuotes(), .minify_whitespace = options.minify_whitespace });
-    const directive_code = try directive_codegen.generateStatements(root, directive_stmts.items);
+    const own_directives = try directive_codegen.generateStatements(root, directive_stmts.items);
+    const needs_directive = options.format != .esm and !options.strict_scope and strict_output.isStrict(module) == true;
+    const own_directive = if (options.quotes == .single) "'use strict';\n" else strict_output.DIRECTIVE;
+    const directive_code = if (needs_directive)
+        try std.mem.concat(arena_alloc, u8, &.{ own_directive[0 .. own_directive.len - @intFromBool(options.minify_whitespace)], own_directives })
+    else
+        own_directives;
 
     // 6. __esm 래핑 — preamble(의존 모듈 init 호출)을 body 맨 앞에 삽입하여
     //    호이스팅된 함수가 호출되기 전에 의존 모듈이 초기화되도록 보장한다.

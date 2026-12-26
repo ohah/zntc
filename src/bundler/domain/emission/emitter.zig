@@ -420,6 +420,8 @@ pub const EmitOptions = struct {
     /// 가드 없이 `defineProperty` 호출 → throw → 부팅 실패. mechanism 은 OS/엔진
     /// 무관이라 모든 module factory throw 케이스 커버. RN 플랫폼 default 활성 권장.
     entry_error_guard: bool = false,
+    /// The code around the modules is strict already.
+    strict_scope: bool = false,
     /// Prologue 에 `console.error` setter intercept 주입 — 각 RegExp source string 이
     /// match 하는 console.error 호출을 silent swallow. 비어있으면 intercept 자체 emit X.
     /// `entry_error_guard` 와 직교 — consumer 가 환경 (e.g. expo) 감지 후 패턴 주입.
@@ -1107,6 +1109,7 @@ pub fn emitWithTreeShaking(
     defer if (selected_options.browser_worker_base) |name| allocator.free(name);
     var single_module_options = options.*;
     single_module_options.native_module_publication = native_publication;
+    single_module_options.strict_scope = strictness == .whole;
     if (options.defer_async_entry_exports == null and options.format != .esm) {
         for (sorted.items) |m| {
             if (!m.is_entry_point or m.export_bindings.len == 0) continue;
@@ -1182,7 +1185,7 @@ pub fn emitWithTreeShaking(
         const base_hash = cache_mod.computeOptionsHash(options);
         const seed_hash = if (holders_only) holder_reservations.emissionFingerprint() else holder_reservations.initialFingerprint();
         const publication_hash: u64 = if (native_publication) |plan| plan.fingerprint() else 0;
-        const inputs = [_]u64{ base_hash, seed_hash, @intFromBool(native_async), publication_hash };
+        const inputs = [_]u64{ base_hash, seed_hash, @intFromBool(native_async), publication_hash, @intFromBool(per_module_options.strict_scope) };
         break :blk std.hash.Wyhash.hash(0x4e53434143484531, std.mem.asBytes(&inputs));
     } else 0;
 
