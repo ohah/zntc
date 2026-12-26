@@ -1,0 +1,7 @@
+.button {
+  border: 0;
+  border-radius: 6px;
+  padding: 0.5rem 1rem;
+  background: rgb(20, 120, 60);
+  color: white;
+}

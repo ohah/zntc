@@ -1,0 +1,5 @@
+{
+  "name": "bench-library",
+  "private": true,
+  "type": "module"
+}

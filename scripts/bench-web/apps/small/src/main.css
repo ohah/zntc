@@ -1,0 +1,28 @@
+:root {
+  --accent: rgb(10, 90, 200);
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+}
+
+.shell {
+  display: grid;
+  gap: 1rem;
+  padding: 1rem;
+
+  & header {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+  }
+
+  & h1 {
+    color: var(--accent);
+  }
+}
+
+nav a + a {
+  margin-inline-start: 0.5rem;
+}

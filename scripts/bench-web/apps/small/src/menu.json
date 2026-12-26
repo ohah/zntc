@@ -1,0 +1,8 @@
+{
+  "items": [
+    { "id": "home", "label": "Home" },
+    { "id": "orders", "label": "Orders" },
+    { "id": "people", "label": "People" },
+    { "id": "settings", "label": "Settings" }
+  ]
+}
