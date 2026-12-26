@@ -422,6 +422,16 @@ pub fn ES2015Generator(comptime Transformer: type) type {
             defer tdz_plan.deinit(self.allocator);
             try consumeStateMachineBindingPlan(self, &tdz_plan);
             try es2015_block_scoping.ES2015BlockScoping(Transformer).prepareStateMachineDeclarations(self, body.data.list);
+            // The functions of the body come first and may read a class that gets another name.
+            var renamed_classes: std.ArrayList(NodeIndex) = .empty;
+            defer renamed_classes.deinit(self.allocator);
+            for (0..body.data.list.len) |i| {
+                const statement: NodeIndex = @fromBackingInt(self.ast.extra_data.items[body.data.list.start + i]);
+                if (!root_classes.contains(statement) or rootClassKeepsOrdinaryStorage(self, statement, wrapper_scope)) continue;
+                try collectLexicalBindingsInList(self, .{ .start = body.data.list.start + @as(u32, @intCast(i)), .len = 1 }, &renamed_classes);
+            }
+            var class_names = try prepareStateMachineBindingPlan(self, renamed_classes.items, false);
+            defer class_names.deinit(self.allocator);
             const initialized_body = try @import("lexical_tdz.zig").prependState(self, body_idx, body.data.list, tdz_plan.entries.items, wrapper_scope, wrapper_scope);
             const body_list = try rewriteUsingForStateMachine(self, initialized_body);
             const stmts_start = body_list.statements.start;

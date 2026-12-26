@@ -465,6 +465,21 @@ const cases: Record<string, string> = {
     R(listed(new Sub()), Object.keys(Sub.prototype), shape(Sub), shape(Bare), listed(Bare.make()), other.constructor, new Sub().constructor === Sub,
       Object.getPrototypeOf(Bare) === Function.prototype, Object.getPrototypeOf(Bare.prototype), 'toString' in Bare.make());
   `,
+  'a class in a paused loop body that only a function reads': `
+    const kept = [], seen = [];
+    async function each(list) {
+      for (const item of list) {
+        await item;
+        function read() { return Kept.name + new Kept().get(); }
+        class Kept { get() { return item; } }
+        kept.push(read);
+      }
+      for (let round = 0; round < 2; round++) { await 0; const make = () => new Other(); class Other { round = round; } kept.push(() => make().round); }
+    }
+    function* steps() { for (;;) { yield 1; function read() { return Last; } class Last {} kept.push(() => typeof read()); return; } }
+    await each([1, 2]); seen.push([...steps()].length);
+    R(seen, kept.map((read) => read()));
+  `,
   'functions inside async functions keep their parameter defaults': `
     const outer = async (r) => {
       function plain(x) { const pick = (a = 1) => a; const same = (b) => b; return [pick(), pick(x), same(x)]; }
