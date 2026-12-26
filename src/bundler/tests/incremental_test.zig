@@ -3448,7 +3448,10 @@ test "PR-B: emit fast-path(compiled_cache+보존) unchanged 모듈 peek → byte
     defer preserved.deinit(std.testing.allocator);
     try std.testing.expect(!preserved.hasErrors());
 
-    var fresh = try freshFull(entry);
+    // Like the build before: only one with module codes has the line that tells updates about import.meta.url.
+    var other = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .dev_mode = true, .collect_module_codes = true });
+    defer other.deinit();
+    var fresh = try other.bundle(std.testing.io);
     defer fresh.deinit(std.testing.allocator);
 
     // 보존 hit(fallback 아님) + unchanged util 이 fast-path peek 으로 cache hit + 출력 byte-identical.
