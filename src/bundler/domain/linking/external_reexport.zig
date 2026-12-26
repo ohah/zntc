@@ -202,8 +202,8 @@ pub fn namespaceNeedsCopies(linker: *const Linker, binding: ImportBinding, targe
     // Another preserved ES module is read as it is. It can pass on the names of an external module.
     if (!behind_commonjs and linker.graph.preserve_modules and linker.format != .cjs) return false;
     // A member can be read from the external module itself (`readAssumed`).
-    if (linker.format == .esm and binding.namespace_used_properties != null and !behind_commonjs) return false;
-    for (binding.namespace_used_properties orelse return true) |name| {
+    if (linker.format == .esm and binding.usedNames() != null and !behind_commonjs) return false;
+    for (binding.usedNames() orelse return true) |name| {
         if (linker.resolveExportChain(target, name, 0)) |symbol| {
             const provider = linker.graph.getModule(symbol.module_index) orelse continue;
             if (behind_commonjs and provider.wrap_kind == .cjs) return true;
@@ -252,7 +252,7 @@ pub fn namespaceReads(a: std.mem.Allocator, linker: *const Linker, module: *cons
     for (module.import_bindings) |binding| {
         if (binding.kind != .namespace or binding.callsite_target != null or binding.import_record_index >= module.import_records.len) continue;
         const target = module.import_records[binding.import_record_index].resolved;
-        const names = if (try namespaceNeedsCopies(linker, binding, target)) null else binding.namespace_used_properties;
+        const names = if (try namespaceNeedsCopies(linker, binding, target)) null else binding.usedNames();
         const used = names orelse {
             try addAll(a, linker, target, specifiers);
             continue;

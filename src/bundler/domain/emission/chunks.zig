@@ -7134,7 +7134,7 @@ fn areAllReExportNsConsumersPrecise(
     while (it.next()) |consumer| {
         for (consumer.import_bindings) |ib| {
             if (!Linker.isReExportNsConsumer(consumer, ib, reexporter_idx, reexport_name)) continue;
-            if (ib.namespace_used_properties == null) return false;
+            if (ib.usedNames() == null) return false;
         }
     }
     // 소비자 0명이면 기본 true — 아무도 안 쓰는 re-export이므로 markAll 불필요.

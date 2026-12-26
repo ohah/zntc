@@ -278,7 +278,7 @@ pub fn registerNamespaceRewrites(
     importer_mod_idx: u32,
     symbol_id: u32,
     target_mod_idx: u32,
-    _: []const u8,
+    binding: @import("../symbol/binding_scanner.zig").ImportBinding,
 ) WrapperNameError!?[]const u8 {
     var scope = profile.begin(.metadata_register_ns_rewrites);
     defer scope.end();
@@ -417,6 +417,7 @@ pub fn registerNamespaceRewrites(
 
     if (!from_object) for (cached_exports) |exp| {
         const is_shadow = blk: {
+            if (binding.needsReceiver(exp.exported)) break :blk true;
             if (ns_rewrite) break :blk false;
             const nb = nested_bindings_cache.* orelse break :blk false;
             break :blk nb.contains(exp.exported);

@@ -20,7 +20,7 @@ pub fn needsInterop(linker: *const Linker, record: *const types.ImportRecord) bo
 pub fn importNeedsInterop(linker: *const Linker, binding: ImportBinding, record: *const types.ImportRecord) bool {
     if (binding.is_helper or linker.format != .cjs or !record.is_external) return false;
     if (binding.kind != .namespace) return binding.importsDefault() and needsInterop(linker, record);
-    for (binding.namespace_used_properties orelse return true) |name| if (isDefaultExportName(name)) return true;
+    for (binding.usedNames() orelse return true) |name| if (isDefaultExportName(name)) return true;
     return false;
 }
 
@@ -33,7 +33,7 @@ pub fn fileNeedsInterop(linker: *const Linker, module: *const Module) !bool {
         const record = if (direct) |*value| &value.record else &module.import_records[binding.import_record_index];
         if (importNeedsInterop(linker, if (direct) |value| value.binding else binding, record)) return true;
         if (binding.kind == .namespace and !record.is_external and
-            try external_reexport.passesDefault(linker, record.resolved, binding.namespace_used_properties)) return true;
+            try external_reexport.passesDefault(linker, record.resolved, binding.usedNames())) return true;
     }
     for (module.export_bindings) |binding| switch (binding.kind) {
         .re_export, .re_export_namespace, .re_export_star => return external_reexport.passesDefault(linker, module.index, null),

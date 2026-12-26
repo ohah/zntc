@@ -1637,11 +1637,11 @@ pub fn buildMetadataForAstWithHolderReservations(
                     holder_reservations,
                     force_inline,
                     false,
-                    if (is_read) ib.namespace_used_properties else &.{},
+                    if (is_read) ib.usedNames() else &.{},
                     module_index,
                     ns_sym_id,
                     @intCast(canonical_mod),
-                    local_name,
+                    ib,
                 );
                 if (inline_name) |name| {
                     try putOwnedRename(self, &renames, &owned_nested_renames, ns_sym_id, name);
@@ -1762,11 +1762,11 @@ pub fn buildMetadataForAstWithHolderReservations(
                                                 holder_reservations,
                                                 nsForceInline(self, ast, override_symbol_ids orelse sem.symbol_ids, @intCast(import_sym_id), module_index, ib.local_name, @backingInt(src)),
                                                 true,
-                                                if (outputReadsNamespace(self, module_index, @intCast(import_sym_id), ib.local_name)) ib.namespace_used_properties else &.{},
+                                                if (outputReadsNamespace(self, module_index, @intCast(import_sym_id), ib.local_name)) ib.usedNames() else &.{},
                                                 module_index,
                                                 @intCast(import_sym_id),
                                                 @backingInt(src),
-                                                ib.local_name,
+                                                ib,
                                             );
                                             ns_inline_target_name = inline_name;
                                             break :blk inline_name orelse ib.local_name;
@@ -1799,11 +1799,11 @@ pub fn buildMetadataForAstWithHolderReservations(
                                     holder_reservations,
                                     nsForceInline(self, ast, override_symbol_ids orelse sem.symbol_ids, @intCast(imp_sym), module_index, ib.local_name, @intCast(ns_target_mod)),
                                     true,
-                                    if (outputReadsNamespace(self, module_index, @intCast(imp_sym), ib.local_name)) ib.namespace_used_properties else &.{},
+                                    if (outputReadsNamespace(self, module_index, @intCast(imp_sym), ib.local_name)) ib.usedNames() else &.{},
                                     module_index,
                                     @intCast(imp_sym),
                                     @intCast(ns_target_mod),
-                                    ib.local_name,
+                                    ib,
                                 );
                                 ns_inline_target_name = inline_name;
                                 break :blk inline_name orelse ib.local_name;

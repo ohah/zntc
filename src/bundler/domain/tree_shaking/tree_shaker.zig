@@ -655,6 +655,7 @@ pub const TreeShaker = struct {
                 infos.* = m.prebuilt_stmt_info orelse continue;
                 prebuilt_mask.set(i);
             }
+            self.findCommonJsReceivers();
         }
 
         // --- Unified fixpoint (#1558 Step 3+4) ---
@@ -1545,7 +1546,7 @@ pub const TreeShaker = struct {
                 try self.markAndSeedAllStmts(@intCast(target), queue, module_stmt_infos, reachable_stmts);
                 return;
             }
-            if (ib.namespace_used_properties) |props| {
+            if (if (ib.passesNamespace(dispatch_stmt)) null else ib.namespace_used_properties) |props| {
                 for (props, 0..) |prop_name, pi| {
                     // per-prop stmt 정보와 dispatch_stmt가 모두 있을 때만 gating 적용.
                     // 어느 한쪽이라도 없으면 기존 전체 seed로 fallback.
@@ -1565,6 +1566,7 @@ pub const TreeShaker = struct {
         }
 
         if (target_module_for_import.wrap_kind == .cjs and ib.kind == .default) {
+            if (ib.passesNamespace(dispatch_stmt)) return self.markAndSeedAllStmts(@intCast(target), queue, module_stmt_infos, reachable_stmts);
             if (!target_module_for_import.has_esmodule_marker and ib.namespace_used_properties != null) {
                 const props = ib.namespace_used_properties.?;
                 if (props.len > 0) {
@@ -1593,6 +1595,23 @@ pub const TreeShaker = struct {
         try self.seedExport(target, ib.imported_name, queue, module_stmt_infos, reachable_stmts);
     }
 
+    /// Which calls `x.f()` hand the exports object `x` of a CommonJS file to a function that can read it. The
+    /// linker finds the same for namespaces.
+    fn findCommonJsReceivers(self: *TreeShaker) void {
+        const ofExport = @import("../graph/export_reads_this.zig").ofCommonJsExport;
+        for (0..self.graph.moduleCount()) |i| {
+            const importer = self.getModule(@intCast(i)) orelse continue;
+            for (importer.import_bindings) |ib| {
+                if (ib.kind != .default or std.mem.indexOfScalar(bool, ib.namespace_called, true) == null) continue;
+                const source = self.graph.getModule(resolvedRecord(importer, ib.import_record_index) orelse continue) orelse continue;
+                if (source.wrap_kind != .cjs) continue;
+                const infos = if (self.module_stmt_infos[source.index.toU32()]) |*value| value else continue;
+                for (ib.namespace_used_properties orelse continue, ib.namespace_called, ib.namespace_receivers) |name, called, *receives|
+                    receives.* = called and ofExport(self.graph, source, infos, name) == .yes;
+            }
+        }
+    }
+
     /// `import { ns } from "./a.js"` 의 ns 를 다른 파일이 이름공간으로 내보내고(`export * as ns`, `import * as ns;
     /// export { ns }`) 여기서 멤버만 읽으면, 읽는 멤버만 시드한다. 그런 import 가 아니면 false.
     fn seedNamespaceMembers(
@@ -1604,7 +1623,7 @@ pub const TreeShaker = struct {
         reachable_stmts: []?std.DynamicBitSet,
     ) std.mem.Allocator.Error!bool {
         if (ib.kind == .namespace) return false;
-        const members = ib.namespace_used_properties orelse return false;
+        const members = ib.usedNames() orelse return false;
         const canonical = self.links.resolveExportChain(@fromBackingInt(target), ib.imported_name, 0) orelse return false;
         const source = @import("../chunk/chunk.zig").nsReExportTarget(self.graph, canonical.module_index, canonical.export_name) orelse return false;
         self.included.set(source.toU32());
@@ -2180,7 +2199,7 @@ pub const TreeShaker = struct {
                 if (ib.kind == .namespace) {
                     try self.markAndSeedAllStmts(@intCast(target), queue, module_stmt_infos, reachable_stmts);
                 } else if (ib.kind == .default) {
-                    if (!target_module.has_esmodule_marker and ib.namespace_used_properties != null) {
+                    if (!target_module.has_esmodule_marker and ib.usedNames() != null) {
                         const props = ib.namespace_used_properties.?;
                         if (props.len > 0) {
                             for (props) |prop_name| {
@@ -2199,7 +2218,7 @@ pub const TreeShaker = struct {
             }
 
             if (ib.kind == .namespace) {
-                if (ib.namespace_used_properties) |props| {
+                if (ib.usedNames()) |props| {
                     for (props) |p| try self.seedExport(target, p, queue, module_stmt_infos, reachable_stmts);
                 } else {
                     try self.markAllExportsUsed(@intCast(target));
@@ -2661,14 +2680,14 @@ pub const TreeShaker = struct {
 
                 switch (ib.kind) {
                     .named => {
-                        const props = ib.namespace_used_properties orelse {
+                        const props = ib.usedNames() orelse {
                             try usage.markOpaque(self.allocator, ib.imported_name);
                             continue;
                         };
                         try usage.addProps(self.allocator, ib.imported_name, props);
                     },
                     .namespace => {
-                        const props = ib.namespace_used_properties orelse {
+                        const props = ib.usedNames() orelse {
                             usage.opaque_all = true;
                             continue;
                         };
@@ -2819,7 +2838,7 @@ pub const TreeShaker = struct {
 
             if (target_module.wrap_kind == .cjs) {
                 if (ib.kind == .default) {
-                    if (!target_module.has_esmodule_marker and ib.namespace_used_properties != null) {
+                    if (!target_module.has_esmodule_marker and ib.usedNames() != null) {
                         const props = ib.namespace_used_properties.?;
                         if (props.len > 0) {
                             for (props) |prop_name| {

@@ -27729,13 +27729,13 @@ fn resyncModuleGraphMetadata(
         // `namespace_used_properties=&.{}` (length=0) 로 reset → tree-shake 가 그 module 의
         // export reachable seed 안 함 → namespace getter dangling (effect-ts 의
         // `counter$4 is not defined`). 1차 가 잡은 props 를 2차 결과와 union 으로 keep.
-        var prev_props_map = std.StringHashMapUnmanaged([]const []const u8){};
+        var prev_props_map = std.StringHashMapUnmanaged(ImportBinding){};
         defer prev_props_map.deinit(arena_alloc);
         for (module.import_bindings) |ib_prev| {
             if (ib_prev.kind != .namespace) continue;
             if (ib_prev.namespace_used_properties) |props| {
                 if (props.len > 0) {
-                    prev_props_map.put(arena_alloc, ib_prev.local_name, props) catch continue;
+                    prev_props_map.put(arena_alloc, ib_prev.local_name, ib_prev) catch continue;
                 }
             }
         }
@@ -27778,9 +27778,12 @@ fn resyncModuleGraphMetadata(
         for (module.import_bindings) |*ib_new| {
             if (ib_new.kind != .namespace) continue;
             const new_props = ib_new.namespace_used_properties orelse continue;
-            const prev_props = prev_props_map.get(ib_new.local_name) orelse continue;
+            const previous = prev_props_map.get(ib_new.local_name) orelse continue;
+            const prev_props = previous.namespace_used_properties.?;
             if (new_props.len == 0) {
                 ib_new.namespace_used_properties = prev_props;
+                ib_new.namespace_called = previous.namespace_called;
+                ib_new.namespace_receivers = previous.namespace_receivers;
                 continue;
             }
             // 둘 다 non-empty — union.
@@ -27791,7 +27794,13 @@ fn resyncModuleGraphMetadata(
             for (prev_props) |p| {
                 if (!seen.contains(p)) added += 1;
             }
-            if (added == 0) continue;
+            var called: std.StringHashMapUnmanaged(void) = .empty;
+            defer called.deinit(arena_alloc);
+            for (prev_props, previous.namespace_called) |p, is_called| if (is_called) try called.put(arena_alloc, p, {});
+            if (added == 0) {
+                if (called.count() != 0) try ib_new.setUsedNames(arena_alloc, new_props, &called);
+                continue;
+            }
             const merged = arena_alloc.alloc([]const u8, new_props.len + added) catch continue;
             @memcpy(merged[0..new_props.len], new_props);
             var mi: usize = new_props.len;
@@ -27801,7 +27810,7 @@ fn resyncModuleGraphMetadata(
                     mi += 1;
                 }
             }
-            ib_new.namespace_used_properties = merged;
+            try ib_new.setUsedNames(arena_alloc, merged, &called);
         }
     }
 

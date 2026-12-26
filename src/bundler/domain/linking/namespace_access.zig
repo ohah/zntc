@@ -70,6 +70,8 @@ pub const NamespaceAccess = struct {
     /// property → 해당 `ns.prop` 접근이 발생한 top-level stmt 인덱스 목록.
     /// stmt_spans가 전달된 경우에만 채워지며, 없으면 빈 리스트.
     members: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(u32)) = .empty,
+    /// `ns.f()` 처럼 namespace 를 `this` 로 넘기며 부르는 멤버.
+    called: std.StringHashMapUnmanaged(void) = .empty,
 
     pub const Kind = enum { member_only, @"opaque" };
 
@@ -77,6 +79,7 @@ pub const NamespaceAccess = struct {
         var it = self.members.valueIterator();
         while (it.next()) |list| list.deinit(allocator);
         self.members.deinit(allocator);
+        self.called.deinit(allocator);
     }
 };
 
@@ -88,6 +91,8 @@ pub const NamespaceAccessIndex = struct {
     /// `jsx_member_expression`. **key/value 노드가 `identifier_reference` 라고 가정하지 말 것** —
     /// JSX 항목은 `jsx_identifier` 이고 symbol_id 가 안 붙어 있을 수 있다.
     prop_by_obj: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// `obj.prop()` 와 `obj.prop\`\`` 의 obj_node_idx.
+    called_objects: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// import declaration span 범위 — 이 안의 identifier_reference 는 선언이므로 skip.
     decl_ranges: std.ArrayListUnmanaged(DeclRange) = .empty,
     /// text-fallback 색인 (#3680 옵션 A): obj 가 identifier_reference 인 member access 를
@@ -113,6 +118,7 @@ pub const NamespaceAccessIndex = struct {
     pub const DeclRange = struct { start: u32, end: u32 };
 
     pub const IdentAccess = struct {
+        obj_node_idx: u32,
         prop_node_idx: u32,
         obj_span_start: u32,
     };
@@ -199,6 +205,7 @@ pub const NamespaceAccessIndex = struct {
                 const gop = try self.accesses_by_obj_text.getOrPut(allocator, obj_text);
                 if (!gop.found_existing) gop.value_ptr.* = .empty;
                 try gop.value_ptr.append(allocator, .{
+                    .obj_node_idx = obj_idx,
                     .prop_node_idx = prop_idx,
                     .obj_span_start = obj_node.span.start,
                 });
@@ -230,6 +237,7 @@ pub const NamespaceAccessIndex = struct {
                 const gop = try self.accesses_by_obj_text.getOrPut(allocator, obj_text);
                 if (!gop.found_existing) gop.value_ptr.* = .empty;
                 try gop.value_ptr.append(allocator, .{
+                    .obj_node_idx = obj_idx,
                     .prop_node_idx = prop_idx,
                     .obj_span_start = obj_node.span.start,
                 });
@@ -291,6 +299,12 @@ pub const NamespaceAccessIndex = struct {
                     .node_idx = node_i,
                     .span_start = node.span.start,
                 });
+            } else if (node.tag == .call_expression or node.tag == .tagged_template_expression) {
+                const callee = @import("../../../transformer/es_helpers.zig").unwrapTransparentWrappersAst(ast, ast.readExtraNode(node.data.extra, 0));
+                if (callee.isNone() or @backingInt(callee) >= node_count) continue;
+                const member = ast.nodes.items[@backingInt(callee)];
+                if (member.tag != .static_member_expression or !ast.hasExtra(member.data.extra, 0)) continue;
+                try self.called_objects.put(allocator, ast.readExtra(member.data.extra, 0), {});
             } else if (node.tag == .import_declaration) {
                 try self.decl_ranges.append(allocator, .{ .start = node.span.start, .end = node.span.end });
             }
@@ -300,6 +314,7 @@ pub const NamespaceAccessIndex = struct {
 
     pub fn deinit(self: *NamespaceAccessIndex, allocator: std.mem.Allocator) void {
         self.prop_by_obj.deinit(allocator);
+        self.called_objects.deinit(allocator);
         self.decl_ranges.deinit(allocator);
         var it = self.accesses_by_obj_text.valueIterator();
         while (it.next()) |list| list.deinit(allocator);
@@ -383,8 +398,7 @@ pub fn analyzeNamespaceAccessWithIndex(
         if (sid != ns_sym_id) continue;
         if (node_i >= node_count) {
             access.deinit(allocator);
-            access.members = .{};
-            access.kind = .@"opaque";
+            access = .{ .kind = .@"opaque" };
             return access;
         }
 
@@ -398,10 +412,10 @@ pub fn analyzeNamespaceAccessWithIndex(
         symbol_matched += 1;
         if (index.prop_by_obj.get(@intCast(node_i))) |prop_node_idx| {
             try recordAccessInStmt(allocator, &access, ast, prop_node_idx, node.span.start, stmt_spans, stmt_by_node.get(@intCast(node_i)));
+            if (index.called_objects.contains(@intCast(node_i))) try access.called.put(allocator, ast.getText(ast.nodes.items[prop_node_idx].span), {});
         } else {
             access.deinit(allocator);
-            access.members = .{};
-            access.kind = .@"opaque";
+            access = .{ .kind = .@"opaque" };
             return access;
         }
     }
@@ -422,8 +436,7 @@ pub fn analyzeNamespaceAccessWithIndex(
                         if (!index.prop_by_obj.contains(ir.node_idx)) {
                             // escape detected — over-prune 방지 위해 opaque.
                             access.deinit(allocator);
-                            access.members = .{};
-                            access.kind = .@"opaque";
+                            access = .{ .kind = .@"opaque" };
                             return access;
                         }
                     }
@@ -433,7 +446,7 @@ pub fn analyzeNamespaceAccessWithIndex(
                     for (list.items) |ia| {
                         // decl range 의 identifier (import specifier 자체) 는 skip.
                         if (isInDecl(ia.obj_span_start, ia.obj_span_start + 1, index.decl_ranges.items)) continue;
-                        try recordAccess(allocator, &access, ast, ia.prop_node_idx, ia.obj_span_start, stmt_spans);
+                        try recordAccess(allocator, &access, ast, index, ia, stmt_spans);
                     }
                 }
             }
@@ -475,8 +488,7 @@ pub fn analyzeNamespaceAccessTextOnly(
         for (list.items) |co| {
             if (isInDecl(co.obj_text_span_start, co.obj_text_span_start + 1, index.decl_ranges.items)) continue;
             access.deinit(allocator);
-            access.members = .{};
-            access.kind = .@"opaque";
+            access = .{ .kind = .@"opaque" };
             return access;
         }
     }
@@ -487,8 +499,7 @@ pub fn analyzeNamespaceAccessTextOnly(
             if (isInDecl(ir.span_start, ir.span_start + 1, index.decl_ranges.items)) continue;
             if (!index.prop_by_obj.contains(ir.node_idx)) {
                 access.deinit(allocator);
-                access.members = .{};
-                access.kind = .@"opaque";
+                access = .{ .kind = .@"opaque" };
                 return access;
             }
         }
@@ -498,7 +509,7 @@ pub fn analyzeNamespaceAccessTextOnly(
     if (index.accesses_by_obj_text.get(ns_local_name)) |list| {
         for (list.items) |ia| {
             if (isInDecl(ia.obj_span_start, ia.obj_span_start + 1, index.decl_ranges.items)) continue;
-            try recordAccess(allocator, &access, ast, ia.prop_node_idx, ia.obj_span_start, stmt_spans);
+            try recordAccess(allocator, &access, ast, index, ia, stmt_spans);
         }
     }
 
@@ -509,11 +520,12 @@ fn recordAccess(
     allocator: std.mem.Allocator,
     access: *NamespaceAccess,
     ast: *const Ast,
-    prop_node_idx: u32,
-    obj_span_start: u32,
+    index: *const NamespaceAccessIndex,
+    found: NamespaceAccessIndex.IdentAccess,
     stmt_spans: ?[]const Span,
 ) std.mem.Allocator.Error!void {
-    return recordAccessInStmt(allocator, access, ast, prop_node_idx, obj_span_start, stmt_spans, null);
+    try recordAccessInStmt(allocator, access, ast, found.prop_node_idx, found.obj_span_start, stmt_spans, null);
+    if (index.called_objects.contains(found.obj_node_idx)) try access.called.put(allocator, ast.getText(ast.nodes.items[found.prop_node_idx].span), {});
 }
 
 /// `known_stmt` 가 있으면(분석기 참조로 찾은 문장) 그것을, 없으면 span 으로 찾은 문장을 기록한다.

@@ -1868,7 +1868,7 @@ fn linkReadMembers(
     target: ModuleIndex,
 ) !bool {
     if (!knowsAllReaders(chunk_graph, lnk.graph) or !hasKnownExports(lnk.graph, target, 0)) return false;
-    for (binding.namespace_used_properties orelse return true) |name|
+    for (binding.usedNames() orelse return true) |name|
         try linkReExportName(allocator, chunk_graph, chunk, seen_static, lnk, target, name, lnk.graph.moduleCount());
     return true;
 }
@@ -1988,14 +1988,14 @@ fn shareNamespaceObjects(
                 const target = if (binding.kind != .namespace)
                     lnk.exportedNamespace(source.index, binding.imported_name) orelse continue
                 else if (source.wrap_kind != .cjs) source.index else continue;
-                const whole = binding.namespace_used_properties == null or for (module.export_bindings) |exported| {
+                const whole = binding.usedNames() == null or for (module.export_bindings) |exported| {
                     if (exported.symbol.isValid() and exported.symbol.eql(binding.local_symbol)) break true;
                 } else false;
                 if (whole and own_objects and !lnk.exportsAreNamespace(target.toU32()))
                     try readInnerNamespaces(allocator, chunk_graph, graph, chunk, &seen_static, lnk, target)
                 else if (whole)
                     try readNamespaceObject(allocator, chunk_graph, chunk, &seen_static, lnk, target);
-                const used = binding.namespace_used_properties orelse continue;
+                const used = binding.usedNames() orelse continue;
                 // `ns.inner.x` 에서 `ns` 의 멤버는 풀리지만 `inner` 는 그 객체를 읽는다.
                 for (used) |name| if (lnk.exportedNamespace(target, name)) |inner|
                     try readNamespaceObject(allocator, chunk_graph, chunk, &seen_static, lnk, inner);

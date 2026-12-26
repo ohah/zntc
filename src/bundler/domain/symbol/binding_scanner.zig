@@ -64,6 +64,10 @@ pub const ImportBinding = struct {
     /// `module.prebuilt_stmt_info.stmts` 인덱스 기준. 길이는 `namespace_used_properties`와 같다.
     /// null = 정보 없음 (fallback: 전체 seed). BFS가 dead-scope access를 걸러내는 근거.
     namespace_used_property_stmts: ?[]const []const u32 = null,
+    /// For each of `namespace_used_properties`: is it called with the namespace as `this`, as in `ns.f()`?
+    namespace_called: []const bool = &.{},
+    /// For each of them: can the function behind such a call read `this`, and so every name? Set by each link.
+    namespace_receivers: []bool = &.{},
     /// #1328 Phase 2: source 모듈의 export 심볼 참조. invalid = 미해결.
     /// Phase 3에서 linker가 cross-module resolve로 채움. 문자열 이름 기반
     /// resolve 경로(`findExportBinding(imported_name)`)는 re-export 등을 위해
@@ -103,6 +107,45 @@ pub const ImportBinding = struct {
         named,
         namespace,
     };
+
+    /// The names that the file reads of the namespace. null: possibly all of them.
+    pub fn usedNames(self: *const ImportBinding) ?[]const []const u8 {
+        return if (self.passesNamespace(null)) null else self.namespace_used_properties;
+    }
+
+    /// Whether a call `ns.f()`, in `statement` if one is given, hands the namespace to a function that can read it.
+    pub fn passesNamespace(self: *const ImportBinding, statement: ?u32) bool {
+        for (self.namespace_receivers, 0..) |reads, i| {
+            if (!reads) continue;
+            const wanted = statement orelse return true;
+            const statements = self.namespace_used_property_stmts orelse return true;
+            if (i >= statements.len or std.mem.indexOfScalar(u32, statements[i], wanted) != null) return true;
+        }
+        return false;
+    }
+
+    /// Whether `ns.name()` has to be called on the namespace.
+    pub fn needsReceiver(self: *const ImportBinding, name: []const u8) bool {
+        const names = self.namespace_used_properties orelse return false;
+        for (self.namespace_receivers, 0..) |reads, i| if (reads and std.mem.eql(u8, names[i], name)) return true;
+        return false;
+    }
+
+    /// Sets the names, and which of them `called` or the earlier value of this binding calls.
+    pub fn setUsedNames(self: *ImportBinding, allocator: std.mem.Allocator, names: []const []const u8, called: *const std.StringHashMapUnmanaged(void)) std.mem.Allocator.Error!void {
+        const calls = try allocator.alloc(bool, names.len);
+        for (names, calls) |name, *is_called| {
+            is_called.* = called.contains(name);
+            if (self.namespace_used_properties) |earlier| for (earlier, 0..) |other, i| {
+                if (i < self.namespace_called.len and self.namespace_called[i] and std.mem.eql(u8, name, other)) is_called.* = true;
+            };
+        }
+        const receivers = try allocator.alloc(bool, names.len);
+        @memset(receivers, false);
+        self.namespace_used_properties = names;
+        self.namespace_called = calls;
+        self.namespace_receivers = receivers;
+    }
 
     /// `import x from './m'` (kind=.default) 또는 `import { default as X }`
     /// (kind=.named, imported_name="default") 어느 쪽이든 source의 default를
@@ -908,7 +951,7 @@ pub fn collectNamespaceAccessesAndBuildIndex(
                 return std.mem.lessThan(u8, a, b);
             }
         }.lessThan);
-        ib.namespace_used_properties = props;
+        try ib.setUsedNames(allocator, props, &access.called);
     }
     return index;
 }

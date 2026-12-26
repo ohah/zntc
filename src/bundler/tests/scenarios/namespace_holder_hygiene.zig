@@ -149,7 +149,7 @@ test "namespace holder hygiene preserves ordinary call and existing reflection c
         .{ .name = "detached-namespace-member", .entry = "import*as ns from './dep.mjs';console.log((0,ns.read)()===undefined);", .dep = "export function read(){return this}", .expected = "true\n" },
         .{ .name = "value-alias-existing-member-call", .entry = "import*as ns from './dep.mjs';const alias=ns;console.log(alias.read());", .dep = "export const value=7;export function read(){return this.value}", .expected = "7\n" },
         .{ .name = "namespace-direct-independent-call", .entry = "import*as ns from './dep.mjs';console.log(ns.read());", .dep = "export function read(){return 7}", .expected = "7\n" },
-        .{ .name = "existing-sealed-extensible-match", .entry = "import*as ns from './dep.mjs';console.log(JSON.stringify(ns.read()));", .dep = "export function read(){return[Object.isExtensible(this),Object.isSealed(this)]}", .expected = "[false,true]\n" },
+        .{ .name = "member-call-receives-namespace", .entry = "import*as ns from './dep.mjs';console.log(JSON.stringify(ns.read()));", .dep = "export const value=7;export function read(){return[this.value,Object.keys(this)]}", .expected = "[7,[\"read\",\"value\"]]\n" },
         .{ .name = "opaque-eval-independent-call", .entry = "import*as ns from './dep.mjs';function check(){let marker=3;return[ns.read(),eval('marker')]}console.log(JSON.stringify(check()));", .dep = "export function read(){return 7}", .expected = "[7,3]\n" },
     };
     for (controls) |case| for (profiles) |profile| try run(case, profile);

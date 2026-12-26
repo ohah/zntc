@@ -775,6 +775,22 @@ pub const Linker = struct {
         return false;
     }
 
+    /// Which calls `ns.f()` hand the namespace to a function that can read it. That depends on other files, so
+    /// it is asked again in each link.
+    fn findNamespaceReceivers(self: *Linker) void {
+        const reads = @import("../graph/export_reads_this.zig");
+        for (0..self.graph.moduleCount()) |i| {
+            const importer = self.moduleAtMut(@intCast(i)) orelse continue;
+            for (importer.import_bindings) |ib| {
+                if (std.mem.indexOfScalar(bool, ib.namespace_called, true) == null) continue;
+                const source = self.importedModule(importer, ib.import_record_index) orelse continue;
+                const target = if (ib.kind == .namespace) source.index else self.exportedNamespace(source.index, ib.imported_name) orelse continue;
+                for (ib.namespace_used_properties orelse continue, ib.namespace_called, ib.namespace_receivers) |name, called, *receives|
+                    receives.* = called and reads.ofExport(self.graph, target, name) == .yes;
+            }
+        }
+    }
+
     /// The module whose namespace the export `name` of `module` is: `export * as ns` or
     /// `import * as ns; export { ns }`, also behind other files.
     pub fn exportedNamespace(self: *const Linker, module: ModuleIndex, name: []const u8) ?ModuleIndex {
@@ -5631,7 +5647,7 @@ pub const Linker = struct {
                         // null(동적 접근/탈출) 은 보수적 전체 export — `export *` 뒤의 것까지.
                         if (ib.import_record_index >= m.import_records.len) continue;
                         const tgt = m.import_records[ib.import_record_index].resolved;
-                        if (ib.namespace_used_properties) |props| {
+                        if (ib.usedNames()) |props| {
                             for (props) |p| try members.export_(tgt, p);
                         } else try members.all(tgt);
                         continue;
@@ -7697,7 +7713,7 @@ pub const Linker = struct {
                         ps[prop_i] = dst;
                     }
                 }
-                ib.namespace_used_properties = props;
+                ib.setUsedNames(arena, props, &access.called) catch continue;
                 ib.namespace_used_property_stmts = if (prop_stmts) |ps| ps else null;
             }
         }
@@ -8393,6 +8409,7 @@ pub const Linker = struct {
         self.populateReExportAliases();
         self.populateImportSymbols();
         if (opts.populate_namespace_accesses) self.populateNamespaceAccesses();
+        self.findNamespaceReceivers();
         // ref_count(populateSymbolRefCounts)는 mangle candidate 우선순위(collectUnifiedInput)에서
         // 소비된다 — 전역 computeMangling 뿐 아니라 code-splitting 의 per-chunk computeChunkMangling
         // (computeRenamesForModules)도 소비하므로 `compute_renames=false` 라고 무조건 skip 하면
