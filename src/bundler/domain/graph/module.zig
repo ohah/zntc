@@ -1817,6 +1817,9 @@ pub const Module = struct {
     /// source SymbolIds and the independent codegen output owner stay intact.
     pub fn relocateStoredSourceBindingRefs(self: *Module, target: ModuleIndex) error{InvalidStoredBindingOwner}!void {
         if (target.isNone() or self.index.isNone()) return error.InvalidStoredBindingOwner;
+        // The linker finds the exports in other files again. These are numbered as in the graph
+        // before, which may have had more modules.
+        for (self.import_bindings) |*binding| binding.symbol = .invalid;
         if (target == self.index) return;
         for (self.export_bindings) |binding| {
             if (!binding.symbol.isValid()) continue;
@@ -1837,8 +1840,7 @@ pub const Module = struct {
             const actual = self.checkedSourceImportLocalSymbol(binding) catch return error.InvalidStoredBindingOwner;
             if (!actual.eql(binding.local_symbol)) return error.InvalidStoredBindingOwner;
         }
-        // All checks are complete. Foreign import targets are derived by the
-        // linker and deliberately do not participate in this local move.
+        // All checks are complete.
         for (self.export_bindings) |*binding| if (binding.symbol.isValid()) {
             switch (binding.symbol) {
                 .semantic => |*known| known.module = target,
