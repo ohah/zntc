@@ -672,6 +672,8 @@ pub const Transformer = struct {
     parameter_inferred_names: std.AutoHashMapUnmanaged(u32, Span) = .empty,
     /// Classes without effects, see `pure_classes.zig`.
     pure_classes: @import("pure_classes.zig").Set = .empty,
+    /// Nodes that a define must not replace, see `define.zig`. Collected at the first match.
+    define_names: ?std.DynamicBitSet = null,
     /// Anonymous source class NodeIndex -> the name its NamedEvaluation would
     /// give it ("" without a naming context). Class lowering that binds the
     /// class to a generated name (`_a`, `_Class`) restores it (#5519).

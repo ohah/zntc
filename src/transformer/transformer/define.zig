@@ -97,6 +97,46 @@ pub fn isGraphSafePrimitiveDefineValue(value: []const u8) bool {
         std.mem.eql(u8, value, "undefined");
 }
 
+/// `globalThis.__DEV__ = 1`, `delete process.env.X` and the `__DEV__` of `other.__DEV__` have the
+/// text of a define and do not read it. Nothing can be written to its value.
+fn readsValue(self: *Transformer, index: NodeIndex) Error!bool {
+    if (self.define_names == null) self.define_names = try collectDefineNames(self);
+    const names = &self.define_names.?;
+    return @backingInt(index) >= names.capacity() or !names.isSet(@backingInt(index));
+}
+
+fn collectDefineNames(self: *Transformer) Error!std.DynamicBitSet {
+    const ast = self.ast;
+    const count = self.parser_node_count;
+    var names = try std.DynamicBitSet.initEmpty(self.allocator, count);
+    errdefer names.deinit();
+    for (ast.nodes.items[0..count]) |node| switch (node.tag) {
+        .static_member_expression => markName(self, &names, ast.readExtraNode(node.data.extra, 1)),
+        .assignment_expression, .assignment_target_with_default => markName(self, &names, node.data.binary.left),
+        .update_expression => markName(self, &names, ast.readExtraNode(node.data.extra, 0)),
+        .unary_expression => if (@as(Kind, @fromBackingInt(@intCast(ast.readExtra(node.data.extra, 1) & 0xff))) == .kw_delete)
+            markName(self, &names, ast.readExtraNode(node.data.extra, 0)),
+        .for_in_statement, .for_of_statement, .for_await_of_statement => markName(self, &names, node.data.ternary.a),
+        .array_assignment_target, .object_assignment_target => {
+            var items = ast.iterateExtraList(node.data.list);
+            while (items.next()) |item| markName(self, &names, item);
+        },
+        .assignment_target_rest => markName(self, &names, node.data.unary.operand),
+        .assignment_target_property_property => {
+            markName(self, &names, node.data.binary.left);
+            markName(self, &names, node.data.binary.right);
+        },
+        else => {},
+    };
+    return names;
+}
+
+fn markName(self: *Transformer, names: *std.DynamicBitSet, target: NodeIndex) void {
+    if (target.isNone()) return;
+    const inner = es_helpers.unwrapTransparentWrappers(self, target);
+    if (!inner.isNone() and @backingInt(inner) < names.capacity()) names.set(@backingInt(inner));
+}
+
 pub fn astUsesDefine(ast: *const Ast, defines: []const DefineEntry) bool {
     if (defines.len == 0) return false;
     var scratch_arena = std.heap.ArenaAllocator.init(ast.allocator);
@@ -1003,8 +1043,9 @@ fn containsDynamicDefineLookup(self: *Transformer, value: []const u8) Error!bool
 ///     방어적 접근 패턴(`globalThis.process?.env?.NODE_ENV`)까지 커버.
 ///   - `globalThis.` / `window.` / `self.` 접두어는 번들 맥락에서 의미 없는
 ///     global root이므로 벗기고 define key와 비교.
-pub fn tryDefineReplace(self: *Transformer, node: Node) ?Error!NodeIndex {
+pub fn tryDefineReplace(self: *Transformer, index: NodeIndex, node: Node) ?Error!NodeIndex {
     const value = matchedDefineValue(self.ast, node, self.options.define) orelse return null;
+    if (!(readsValue(self, index) catch |err| return err)) return null;
     if (std.mem.eql(u8, value, "true")) return es_helpers.makeBoolLiteral(self, true);
     if (std.mem.eql(u8, value, "false")) return es_helpers.makeBoolLiteral(self, false);
     if (std.mem.eql(u8, value, "null")) return es_helpers.makeNullLiteral(self);
