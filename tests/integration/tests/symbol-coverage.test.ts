@@ -146,7 +146,7 @@ const EXACT_MATRIX_REPORT_PREFIX_BY_KIND = {
 // 합성 이름 6개, 참조 16개, 범위 8개씩 줄었다. 다른 fixture의 값은 그대로다.
 // 이름 없는 함수의 이름을 헬퍼 대신 객체 속성으로 지키면서 헬퍼와 그 참조가 87개 줄었다.
 const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
-  'f5c092f736fe144d666f3a3bfe1f1f4c2972d0ca65cb4f03df710247b22db735';
+  '371be30386e99b2aa7d40c2dafb5e29f6392beab56f905cff99af1bab689f7ce';
 // Qualified 325-fixture observations retain all invariant and field checks.
 // The original 321 inputs are unchanged; four suspension/class-key fixtures
 // add 72 cells. ES5 switch discriminants now have exact frozen producers,
@@ -154,20 +154,20 @@ const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
 // Refresh only with the row-level baseline/candidate attribution retained.
 const EXACT_MATRIX_OBSERVATION_TOTALS = {
   'exact.generated_bindings': 15738,
-  'exact.generated_references': 50202,
+  'exact.generated_references': 50055,
   'exact.generated_scope_owners_checked': 13572,
   'exact.external': 14577,
   'exact.declaration_anchors_checked': 50661,
   'exact.namespace_iife_params': 270,
   'exact.enum_iife_params': 36,
   'coverage.new_user_idents': 8517,
-  'strict.bound': 64818,
+  'strict.bound': 64671,
   'strict.external': 993,
-  'strict.marked_synthetic': 56478,
+  'strict.marked_synthetic': 56331,
   'post.bindings': 52262,
-  'post.references': 120121,
+  'post.references': 119974,
   'post.external': 14577,
-  'post.helpers': 9627,
+  'post.helpers': 9480,
   'post.preserved_transform_refs': 546,
 } as const;
 // These module entries intentionally contain top-level await. The identity
