@@ -174,6 +174,7 @@
 ### D033: `--keep-names` (함수/클래스 이름 보존)
 - **결정**: Phase 6 미니파이어와 함께
 - **이유**: 미니파이 시 Function.name 보존. React DevTools, 에러 스택트레이스에 필요. Object.defineProperty로 원래 이름 복원
+- **이 옵션이 없으면 이름을 약속하지 않는다** (2026-12-26): 어느 타겟에서나 `Function.name`은 출력에 적힌 이름을 따른다. 예를 들어 `export default function () {}`의 이름은 `es2015` 이상의 번들에서 `_default`다. ES5 출력은 헬퍼 없이 적을 수 있을 때(`{ "default": function () {} }["default"]`) 원래 이름을 주지만, 기대할 수 있는 동작은 아니다.
 
 ---
 

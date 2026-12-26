@@ -761,10 +761,6 @@ test "spread helper source aliases preserve external export names and ESM live v
             // CJS rows compare public keys and reflection names; ESM also
             // verifies a live exported value after an importer calls advance.
             if (format == .cjs and index == sources.len - 1) continue;
-            // TODO: the class gets another name next to the global Object, and with keep_names a
-            // static field reads this.name before the old one is back. Classes that are lowered
-            // and those of a bundle are right.
-            if (format == .cjs and (index == 5 or index == 7) and minify and (target == .esnext or target == .es2022)) continue;
             const result = try @import("../transpile.zig").transpile(a, source, "lib.mjs", .{ .unsupported = TransformOptions.compat.fromESTarget(target), .minify_identifiers = minify, .minify_syntax = minify, .minify_whitespace = minify, .keep_names = minify, .module_format = format });
             try helpers.writeFile(tmp.dir, if (format == .esm) "lib.mjs" else "lib.cjs", result.code);
             const default_cjs = format == .cjs and index == 0;

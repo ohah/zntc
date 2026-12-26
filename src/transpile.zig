@@ -6060,6 +6060,7 @@ fn transpileConfigured(
         .minify_whitespace = options.minify_whitespace,
         .minify_syntax = options.minify_syntax,
         .keep_names = options.keep_names,
+        .keep_names_static_block = !options.unsupported.class_static_block,
         .keep_names_helper_name = keep_names_helper_name,
         .sourcemap = options.sourcemap,
         .lower_unicode_brace = options.unsupported.unicode_brace_escape,

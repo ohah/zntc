@@ -124,11 +124,15 @@ pub fn convertsToAssignment(self: anytype, node: ast_mod.Node) bool {
         self.indent_level == 0 and self.namespace_body_depth == 0;
 }
 
-/// A static `name` member defines the class's own `name` (esbuild skips
-/// these too); restoring the inferred name would overwrite it.
+/// A static `name` member defines the class's own `name`; restoring the
+/// inferred name would overwrite it. A field does so only when it runs: in a
+/// static block the inferred name comes first, for the static elements that
+/// stand before the field.
 pub fn classHasStaticName(self: anytype, body: NodeIndex) bool {
     if (body.isNone()) return false;
     const list = self.ast.getNode(body).data.list;
+    var by_field = false;
+    var runs_before = false;
     for (self.ast.extra_data.items[list.start .. list.start + list.len]) |raw| {
         const member = self.ast.getNode(@fromBackingInt(@intCast(raw)));
         const key, const is_static = switch (member.tag) {
@@ -140,14 +144,23 @@ pub fn classHasStaticName(self: anytype, body: NodeIndex) bool {
                 self.ast.readExtraNode(member.data.extra, ast_mod.PropertyExtra.key),
                 self.ast.readExtra(member.data.extra, ast_mod.PropertyExtra.flags) & ast_mod.PropertyFlags.is_static != 0,
             },
+            .static_block => {
+                if (!by_field) runs_before = true;
+                continue;
+            },
             else => continue,
         };
         if (!is_static) continue;
-        const name = self.ast.staticKeyName(self.allocator, key) catch return true;
-        defer if (name) |n| self.allocator.free(n);
-        if (name) |n| if (std.mem.eql(u8, n, "name")) return true;
+        const text = self.ast.staticKeyName(self.allocator, key) catch return true;
+        defer if (text) |n| self.allocator.free(n);
+        const is_name = if (text) |n| std.mem.eql(u8, n, "name") else false;
+        if (member.tag != .property_definition) {
+            if (is_name) return true;
+        } else if (is_name) {
+            by_field = true;
+        } else if (!by_field) runs_before = true;
     }
-    return false;
+    return by_field and !(self.options.keep_names_static_block and runs_before);
 }
 
 /// `__name(<target>, "original");`

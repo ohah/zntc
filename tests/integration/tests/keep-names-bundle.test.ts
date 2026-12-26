@@ -145,3 +145,33 @@ describe('--keep-names in bundles (#5512)', () => {
     }
   }
 });
+
+describe('--keep-names in one file', () => {
+  // A class that is called like a global of the output gets another name, and so does one in a function.
+  const source = `export class Object { static seen = this.name; static read = () => this.name; static { this.block = this.name; } }
+const make = () => { class Inner { static seen = this.name; } return Inner; };
+const list = [class { static seen = this.name; }, class Named { static seen = Named.name; }];
+const own = () => { class Own { static seen = this.name; static name = 'field'; } class Method { static seen = typeof this.name; static name() {} } return [Own.seen, Own.name, Method.seen]; };
+export const all = () => [Object.seen, Object.block, Object.name, Object.read(), make().seen, make().name, list[0].seen, list[1].seen, ...own()];
+`;
+  for (const format of ['cjs', 'esm']) {
+    for (const target of ['esnext', 'es2022', 'es2021', 'es5']) {
+      test(`static fields see the name: ${format} ${target}`, async () => {
+        const { dir, cleanup } = await createFixture({ 'entry.mjs': source });
+        try {
+          const out = join(dir, format === 'cjs' ? 'out.cjs' : 'out.mjs');
+          const flags = [`--format=${format}`, `--target=${target}`, '--minify', '--keep-names'];
+          const built = await runZntc([join(dir, 'entry.mjs'), ...flags, '-o', out]);
+          expect(built.exitCode, built.stderr).toBe(0);
+          const show = `import(process.argv[1]).then((m) => console.log(m.all().join()))`;
+          const run = spawnSync('node', ['-e', show, out], { encoding: 'utf8' });
+          expect(run.stdout.trim(), run.stderr).toBe(
+            'Object,Object,Object,Object,Inner,Inner,,Named,Own,field,function',
+          );
+        } finally {
+          await cleanup();
+        }
+      });
+    }
+  }
+});
