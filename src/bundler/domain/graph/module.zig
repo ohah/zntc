@@ -1898,6 +1898,7 @@ pub const Module = struct {
             .is_node_esm = self.def_format.isNodeEsm(),
             .is_commonjs = self.exports_kind == .commonjs,
             .is_runtime = @import("../../../runtime_helper_modules.zig").isVirtualId(self.path),
+            .is_entry = self.is_entry_point,
         });
     }
 

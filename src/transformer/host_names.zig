@@ -26,12 +26,26 @@ pub const HostNames = struct {
     needs_helper: bool = false,
     /// Only for the options of a whole build: React Native gives `require` to ES modules, too.
     to_every_file: bool = false,
+    /// What `require.main === module` asks, for the options of a build in an entry.
+    main: Main = .unknown,
+
+    /// `module` is the object of the wrapper, so the comparison is never true as it stands.
+    pub const Main = enum {
+        unknown,
+        /// Node never starts a file that others load.
+        never,
+        /// The output is a CommonJS file for Node.
+        commonjs,
+        /// The output is an ES module for Node.
+        esm,
+    };
 
     pub const File = struct {
         /// Node runs it as an ES module, which has none of the names.
         is_node_esm: bool,
         is_commonjs: bool,
         is_runtime: bool,
+        is_entry: bool,
     };
 
     pub fn ofFile(build: HostNames, file: File) HostNames {
@@ -41,6 +55,7 @@ pub const HostNames = struct {
             .require = has_require,
             .module = file.is_commonjs,
             .needs_helper = has_require and build.needs_helper,
+            .main = if (!file.is_commonjs) .unknown else if (file.is_entry) build.main else .never,
         };
     }
 
@@ -66,6 +81,25 @@ fn typeofOperand(ast: *const Ast, node: Node) ?NodeIndex {
     if (node.tag != .unary_expression or !ast.hasExtra(node.data.extra, 1)) return null;
     if (@as(Kind, @fromBackingInt(@intCast(ast.readExtra(node.data.extra, 1) & 0xff))) != .kw_typeof) return null;
     return es_helpers.unwrapTransparentWrappersAst(ast, ast.readExtraNode(node.data.extra, 0));
+}
+
+const MainTest = struct { require: NodeIndex, module: NodeIndex, is_equal: bool };
+
+fn mainTest(ast: *const Ast, node: Node) ?MainTest {
+    if (node.tag != .binary_expression) return null;
+    const is_equal = switch (@as(Kind, @fromBackingInt(@intCast(node.data.binary.flags)))) {
+        .eq2, .eq3 => true,
+        .neq, .neq2 => false,
+        else => return null,
+    };
+    const left = es_helpers.unwrapTransparentWrappersAst(ast, node.data.binary.left);
+    const right = es_helpers.unwrapTransparentWrappersAst(ast, node.data.binary.right);
+    const member, const module = if (nameOf(ast, right) == .module) .{ left, right } else .{ right, left };
+    if (nameOf(ast, module) != .module or member.isNone() or ast.getNode(member).tag != .static_member_expression) return null;
+    const extra = ast.getNode(member).data.extra;
+    if (!std.mem.eql(u8, ast.getText(ast.getNode(ast.readExtraNode(extra, 1)).span), "main")) return null;
+    const require = ast.readExtraNode(extra, 0);
+    return if (nameOf(ast, require) == .require) .{ .require = require, .module = module, .is_equal = is_equal } else null;
 }
 
 /// `require("./x")` and `require.context(…)` are imports, not reads of a function.
@@ -96,6 +130,7 @@ pub fn isUsed(ast: *const Ast, host: HostNames, free_names: *const std.StringHas
     var imports: usize = 0;
     for (ast.nodes.items, 0..) |node, raw| {
         if (typeofOperand(ast, node)) |operand| if (nameOf(ast, operand)) |name| if (asked.contains(name)) return true;
+        if (host.main != .unknown and mainTest(ast, node) != null) return true;
         if (!host.needs_helper) continue;
         if (nameOf(ast, @fromBackingInt(@intCast(raw))) == .require) reads += 1;
         if (importCallee(ast, node) != null) imports += 1;
@@ -178,8 +213,35 @@ pub fn replace(self: *Transformer, index: NodeIndex, node: Node) Error!?NodeInde
         const span = try self.ast.addString(text);
         return try self.ast.addNode(.{ .tag = .string_literal, .span = span, .data = .{ .string_ref = span } });
     }
+    if (self.options.host_names.main != .unknown) if (mainTest(self.ast, node)) |test_| return replaceMainTest(self, node, test_);
     if (node.tag != .identifier_reference or !try readsRequire(self, index)) return null;
     try self.removeSemanticReference(index);
     self.runtime_helpers.runtime_require = true;
     return try es_helpers.makeRuntimeHelperRef(self, HELPER);
+}
+
+fn replaceMainTest(self: *Transformer, node: Node, asked: MainTest) Error!?NodeIndex {
+    if (!try isHostName(self, asked.require, .require) or !try isHostName(self, asked.module, .module)) return null;
+    const main = self.options.host_names.main;
+    if (main == .commonjs) {
+        // The wrapper hides the `module` of the output, but Node keeps it under the name of the file.
+        const require = try es_helpers.makeGlobalRef(self, "require");
+        const cache = try es_helpers.makeStaticMember(self, require, try es_helpers.makePropertyName(self, "cache"), node.span);
+        const own = try es_helpers.makeComputedMember(self, cache, try es_helpers.makeGlobalRef(self, "__filename"), node.span);
+        try self.removeSemanticReference(asked.module);
+        const left = es_helpers.unwrapTransparentWrappersAst(self.ast, node.data.binary.left);
+        const member = if (left == asked.module) node.data.binary.right else node.data.binary.left;
+        return try self.ast.addNode(.{ .tag = .binary_expression, .span = node.span, .data = .{ .binary = .{
+            .left = try self.visitNode(member),
+            .right = own,
+            .flags = node.data.binary.flags,
+        } } });
+    }
+    try self.removeSemanticReference(asked.require);
+    try self.removeSemanticReference(asked.module);
+    if (main == .never) return try es_helpers.makeBoolLiteral(self, !asked.is_equal);
+    const text = try self.ast.addString("import.meta");
+    const meta = try self.ast.addNode(.{ .tag = .meta_property, .span = text, .data = .{ .none = 0 } });
+    const is_main = try es_helpers.makeStaticMember(self, meta, try es_helpers.makePropertyName(self, "main"), node.span);
+    return if (asked.is_equal) is_main else try es_helpers.makeUnaryNot(self, is_main, node.span);
 }

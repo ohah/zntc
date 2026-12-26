@@ -1437,6 +1437,12 @@ pub fn Build(comptime Host: type) type {
                         // The writer of ES modules for Node declares a `require` of its own.
                         .needs_helper = format != .cjs and !(format == .esm and self.options.platform == .node),
                         .to_every_file = self.options.platform == .react_native,
+                        // A preserved entry only opens the file with its code. That one is never the main file.
+                        .main = if (self.options.platform != .node or self.options.preserve_modules) .unknown else switch (format) {
+                            .cjs => .commonjs,
+                            .esm => .esm,
+                            else => .unknown,
+                        },
                     },
                     .experimental_decorators = self.options.experimental_decorators,
                     .emit_decorator_metadata = self.options.emit_decorator_metadata,
