@@ -1392,7 +1392,10 @@ pub fn nameByRuntimeKeyWithProducerId(
             try es_helpers.trackKnownHoistedTempRefFromProducerReference(self, temp, hoisted, scope, .{ .read = true });
         if (tracked_by_producer_id or tracked_from_reference) {
             if (self.semantic_edit_enabled and !self.syntheticTempOutputScopeIsDeferred(scope)) {
-                const hoisted_symbol_id = self.getSymbolIdAt(hoisted) orelse
+                // A temp whose declaration has no scope yet binds its reads when it gets one.
+                const hoisted_symbol_id = self.getSymbolIdAt(hoisted) orelse if (try self.pendingTempProducerIdForReference(hoisted) != null)
+                    break :blk hoisted
+                else
                     return giveUp(self, "runtime computed-key name reference has no producer SymbolId", .{});
                 if (temp_producer_id) |producer_id| {
                     if (self.temp_symbols_by_producer_id.get(producer_id)) |expected_raw_id| {
