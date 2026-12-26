@@ -10,6 +10,10 @@ describe('a local name does not hide a member of a namespace', () => {
     'a parameter': {
       'lib.js': `import * as space from './two.js'; export const read = (w = 'own') => w + space.named();`,
     },
+    'a parameter with the name of the member': {
+      'two.js': "export const named = () => 'right'; export const spare = () => 'spare';",
+      'lib.js': `import * as space from './two.js'; export const read = (named = 'own') => named + space.named();`,
+    },
     'a variable of a block': {
       'lib.js': `import * as space from './two.js'; export const read = () => { for (const w of ['own']) return w + space.named(); };`,
     },
@@ -23,6 +27,11 @@ describe('a local name does not hide a member of a namespace', () => {
     'a namespace that a file exports': {
       'between.js': "import * as space from './two.js'; export { space };",
       'lib.js': `import { space } from './between.js'; export const read = (w = 'own') => w + space.named();`,
+    },
+    'a namespace that a file exports as its default': {
+      'two.js': "export const named = () => 'right'; export const spare = () => 'spare';",
+      'between.js': "import * as space from './two.js'; export default space;",
+      'lib.js': `import space from './between.js'; export const read = (named = 'own') => named + space.named();`,
     },
     'a namespace inside of a namespace': {
       'between.js': "export * as inner from './two.js';",
@@ -75,6 +84,9 @@ describe('a local name does not hide a member of a namespace', () => {
       await Bun.write(join(out, 'package.json'), `{ "type": "${type}" }`);
       const { stdout } = await runNode(join(out, 'b.js'));
       expect(stdout.split('\n'), form.join(' ')).toEqual(['ownright', 'ownright']);
+      // The object of the namespace is only there for those who use it as a value.
+      if (form.length === 0 && !/used as a value|evaluates code/.test(title))
+        expect(await Bun.file(join(out, 'b.js')).text()).not.toContain('get named');
     }
   });
 

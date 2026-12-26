@@ -12,7 +12,13 @@ fn bundleEntry(backing: std.mem.Allocator, tmp: *std.testing.TmpDir, entry_name:
     return helpers.bundleEntry(backing, tmp, entry_name, .{});
 }
 
-test "ns shadow: importer 의 nested binding 과 충돌하는 member access 는 ns 객체로 emit" {
+/// 이름이 겹치면 둘 중 하나가 다른 이름을 받는다. 그래서 겹쳐도 객체 없이 멤버를 바로 읽는다.
+fn expectReadsMembers(code: []const u8, shown: []const u8) !void {
+    try helpers.expectOutputRuntime(code, shown);
+    try testing.expect(std.mem.indexOf(u8, code, "_ns") == null);
+}
+
+test "ns shadow: importer 의 nested binding 과 이름이 같은 member" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "data.js",
@@ -27,17 +33,12 @@ test "ns shadow: importer 의 nested binding 과 충돌하는 member access 는 
     );
     try writeFile(tmp.dir, "entry.js",
         \\import { Container } from './container.js';
-        \\globalThis.__out = Container({ idx: 7 });
+        \\console.log(Container({ idx: 7 }));
     );
 
     var r = try bundleEntry(testing.allocator, &tmp, "entry.js");
     defer r.deinit();
-    const code = r.code();
-
-    // self-shadow regression: 같은 줄에 const setSelectedLog 정의 + setSelectedLog(i) 호출이
-    // 함께 있으면 안 됨. inline 결과는 namespace 객체 access (something.setSelectedLog) 여야 함.
-    try testing.expect(std.mem.indexOf(u8, code, "return setSelectedLog(i)") == null);
-    try testing.expect(std.mem.indexOf(u8, code, ".setSelectedLog(i)") != null);
+    try expectReadsMembers(r.code(), "real:7\n");
 }
 
 test "ns shadow: 충돌 없는 member 는 그대로 inline 유지 (불필요한 ns 객체 access 회피)" {
@@ -83,16 +84,12 @@ test "ns shadow: nested function 안의 binding 도 충돌로 인식" {
     );
     try writeFile(tmp.dir, "entry.js",
         \\import { outer } from './deep.js';
-        \\globalThis.__out = outer();
+        \\console.log(outer());
     );
 
     var r = try bundleEntry(testing.allocator, &tmp, "entry.js");
     defer r.deinit();
-    const code = r.code();
-
-    // inner 안의 const helper 는 nested binding → Mod.helper 는 inline 되면 안 됨
-    try testing.expect(std.mem.indexOf(u8, code, "(x) => helper(x)") == null);
-    try testing.expect(std.mem.indexOf(u8, code, ".helper(x)") != null);
+    try expectReadsMembers(r.code(), "data:1\n");
 }
 
 test "ZZ-DIAG materialized ns + missing member access" {
@@ -113,9 +110,7 @@ test "ZZ-DIAG materialized ns + missing member access" {
     std.debug.print("has get a(): {}\n", .{std.mem.indexOf(u8, code, "get a()") != null});
 }
 
-// 한 namespace 의 일부 export 만 충돌하면 그것만 fallback, 나머지는 inline 유지.
-// 구분 가능한 이름 (`shadowed` vs `safe_*`) 으로 두 path 가 모두 활성화되는지 검증.
-test "ns shadow: 부분 충돌 — shadowed member 는 fallback, 나머지는 inline" {
+test "ns shadow: 일부 member 만 이름이 같다" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "data.js",
@@ -132,21 +127,12 @@ test "ns shadow: 부분 충돌 — shadowed member 는 fallback, 나머지는 in
     );
     try writeFile(tmp.dir, "entry.js",
         \\import { go } from './user.js';
-        \\globalThis.__out = go();
+        \\console.log(go());
     );
 
     var r = try bundleEntry(testing.allocator, &tmp, "entry.js");
     defer r.deinit();
-    const code = r.code();
-
-    // shadowed: 충돌 → ns 객체 access
-    try testing.expect(std.mem.indexOf(u8, code, "(i) => shadowed(i)") == null);
-    try testing.expect(std.mem.indexOf(u8, code, ".shadowed(i)") != null);
-    // safeOne / safeTwo: 비충돌 → inline 유지 (M_ns.safeOne 형태로 가지 않음)
-    try testing.expect(std.mem.indexOf(u8, code, "safeOne(2)") != null);
-    try testing.expect(std.mem.indexOf(u8, code, "safeTwo(3)") != null);
-    try testing.expect(std.mem.indexOf(u8, code, ".safeOne(2)") == null);
-    try testing.expect(std.mem.indexOf(u8, code, ".safeTwo(3)") == null);
+    try expectReadsMembers(r.code(), "shadow:1one:2two:3\n");
 }
 
 // nested binding 외에도 함수 매개변수 / catch 매개변수 같은 다른 binding kind 도
@@ -165,21 +151,15 @@ test "ns shadow: 함수 매개변수 binding 도 충돌로 인식" {
     );
     try writeFile(tmp.dir, "entry.js",
         \\import { wrap } from './user.js';
-        \\globalThis.__out = wrap(() => "param");
+        \\console.log(wrap(() => "param"));
     );
 
     var r = try bundleEntry(testing.allocator, &tmp, "entry.js");
     defer r.deinit();
-    const code = r.code();
-
-    // wrap 의 매개변수 clear 와 충돌 → Data.clear(0) 는 ns 객체 access 로 emit
-    try testing.expect(std.mem.indexOf(u8, code, ".clear(0)") != null);
-    // 매개변수 호출 clear() 는 그대로
-    try testing.expect(std.mem.indexOf(u8, code, "clear()") != null);
+    try expectReadsMembers(r.code(), "paramdata:0\n");
 }
 
-// 여러 namespace import 가 같은 local binding 과 충돌하면 둘 다 fallback 처리.
-// 한 importer 모듈 안에서 namespace 별 독립적으로 shadow detection 이 작동하는지 검증.
+// 여러 namespace import 의 member 가 같은 local binding 과 겹친다.
 test "ns shadow: 여러 namespace import 가 같은 이름과 충돌해도 각각 처리" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -199,23 +179,12 @@ test "ns shadow: 여러 namespace import 가 같은 이름과 충돌해도 각�
     );
     try writeFile(tmp.dir, "entry.js",
         \\import { go } from './user.js';
-        \\globalThis.__out = go();
+        \\console.log(go());
     );
 
     var r = try bundleEntry(testing.allocator, &tmp, "entry.js");
     defer r.deinit();
-    const code = r.code();
-
-    // 두 namespace 모두 ns 객체로 emit — `(i) => foo(i)` 자기 호출 패턴이 있으면 안 됨
-    try testing.expect(std.mem.indexOf(u8, code, "(i) => foo(i)") == null);
-    // 두 access 모두 .foo(i) 형태 — 최소 2번 등장해야 함
-    var count: usize = 0;
-    var search_start: usize = 0;
-    while (std.mem.indexOfPos(u8, code, search_start, ".foo(i)")) |idx| {
-        count += 1;
-        search_start = idx + 1;
-    }
-    try testing.expect(count >= 2);
+    try expectReadsMembers(r.code(), "a:1b:1\n");
 }
 
 // ============================================================
@@ -475,14 +444,10 @@ test "ns shadow: export * 체인 통한 export 도 shadowing 으로 인식" {
     );
     try writeFile(tmp.dir, "entry.js",
         \\import { go } from './user.js';
-        \\globalThis.__out = go();
+        \\console.log(go());
     );
 
     var r = try bundleEntry(testing.allocator, &tmp, "entry.js");
     defer r.deinit();
-    const code = r.code();
-
-    // chained 이 self-reference 로 가면 안 됨
-    try testing.expect(std.mem.indexOf(u8, code, "(i) => chained(i)") == null);
-    try testing.expect(std.mem.indexOf(u8, code, ".chained(i)") != null);
+    try expectReadsMembers(r.code(), "inner:1\n");
 }

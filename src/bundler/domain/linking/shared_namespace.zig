@@ -417,12 +417,12 @@ pub fn registerNamespaceRewrites(
     // 강제 비활성(kill-switch) — 안전 경로에서도 끌 수만 있고 켤 수는 없다.
     const ns_rewrite = !self.graph.runtime.flags.ns_rewrite_disabled and self.nsMemberRewriteSafe();
 
-    // PR #3741 (C7) + #3742 (F3 follow-up): caller-owned nested bindings cache.
-    // 같은 importer 의 N 개 ns import → cache 1회 build, 이후 fetch (per-importer 1회).
-    // ns_rewrite=true 면 cache 빌드 자체 skip — `nested_bindings_cache.*` 가 null 유지.
+    // A name inside of a function that would hide a member has another name by now
+    // (`resolveNestedShadowConflicts`), but not where `eval` or `with` can see the names. There the
+    // member is read from the object. The caller keeps the names for the other namespaces of the file.
     if (!ns_rewrite and nested_bindings_cache.* == null) {
         if (self.getModule(importer_mod_idx)) |importer_mod| {
-            if (importer_mod.semantic) |sem| {
+            if (importer_mod.semantic) |sem| if (sem.scopes.len > 0 and sem.scopes[0].blocksMangling()) {
                 var nb: std.StringHashMapUnmanaged(void) = .empty;
                 errdefer nb.deinit(self.allocator);
                 // F2: capacity hint — non-module-scope 의 entry 합 추정.
@@ -440,7 +440,7 @@ pub fn registerNamespaceRewrites(
                     }
                 }
                 nested_bindings_cache.* = nb;
-            }
+            };
         }
     }
 
