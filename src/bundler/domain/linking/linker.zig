@@ -975,7 +975,7 @@ pub const Linker = struct {
     /// of the printer.
     pub fn forEachHoistedBlockOwner(
         self: *const Linker,
-        m: Module,
+        m: *const Module,
         comptime Ctx: type,
         ctx: Ctx,
         comptime cb: fn (Ctx, []const u8, u32) anyerror!void,
@@ -1033,7 +1033,7 @@ pub const Linker = struct {
 
     fn forEachTopLevelOwnerName(
         self: *Linker,
-        m: Module,
+        m: *const Module,
         comptime Ctx: type,
         ctx: Ctx,
         comptime cb: fn (Ctx, []const u8, TopLevelOwnerIdentity) anyerror!void,
@@ -1137,12 +1137,12 @@ pub const Linker = struct {
                     // index 경로: local_name → 첫 binding O(1) 조회 (대형 fan-out).
                     if (name_index) |*idx| {
                         const bi = idx.get(sym_name) orelse break :blk m.wrap_kind == .esm;
-                        break :blk self.importBindingGeneratesTopLevelVar(&m, m.import_bindings[bi]);
+                        break :blk self.importBindingGeneratesTopLevelVar(m, m.import_bindings[bi]);
                     }
                     // linear 경로: local_name 으로 첫 매칭 binding 검색 (작은 모듈).
                     for (m.import_bindings) |ib| {
                         if (!std.mem.eql(u8, ib.local_name, sym_name)) continue;
-                        break :blk self.importBindingGeneratesTopLevelVar(&m, ib);
+                        break :blk self.importBindingGeneratesTopLevelVar(m, ib);
                     }
                     // import_bindings에 매칭 없음: __esm은 기본 호이스팅, 그 외는 미생성
                     break :blk m.wrap_kind == .esm;
@@ -1194,7 +1194,7 @@ pub const Linker = struct {
                 const facade_name = if (std.mem.eql(u8, facade.synthetic_name, "_default"))
                     "_default"
                 else
-                    materializedDefaultFacadeName(&m, eb, @intCast(symbol_index)) orelse return error.InvalidDefaultExportFacadeSymbol;
+                    materializedDefaultFacadeName(m, eb, @intCast(symbol_index)) orelse return error.InvalidDefaultExportFacadeSymbol;
                 if (facade.scope_id.isNone() or facade.scope_id.toIndex() >= sem.scopes.len)
                     return error.MissingDefaultExportFacadeOwnerScope;
                 if (facade.scope_id.toIndex() != 0)
@@ -1221,7 +1221,7 @@ pub const Linker = struct {
     /// disagree. Synthetic rows use their output spelling when no source span exists.
     fn validateTopLevelOwnerSpelling(
         self: *const Linker,
-        m: Module,
+        m: *const Module,
         sem: *const ModuleSemanticData,
         name: []const u8,
         symbol_index: usize,
@@ -1265,7 +1265,7 @@ pub const Linker = struct {
     /// target. Maps are useful indexes, not independent ownership witnesses.
     fn validateScopeMapOwnerIdentity(
         self: *const Linker,
-        m: Module,
+        m: *const Module,
         sem: *const ModuleSemanticData,
         name: []const u8,
         scope_index: usize,
@@ -1281,7 +1281,7 @@ pub const Linker = struct {
 
     fn topLevelOwnerIdentity(
         self: *const Linker,
-        m: Module,
+        m: *const Module,
         sem: *const ModuleSemanticData,
         name: []const u8,
         symbol_index: usize,
@@ -1316,7 +1316,7 @@ pub const Linker = struct {
     /// generated wrapper symbols.
     fn isCjsWrapperSourceRootOwner(
         self: *const Linker,
-        m: Module,
+        m: *const Module,
         sem: *const ModuleSemanticData,
         name: []const u8,
         symbol_index: usize,
@@ -1343,7 +1343,7 @@ pub const Linker = struct {
             return false;
         self.validateTopLevelOwnerSpelling(m, sem, name, symbol_index) catch return false;
         if (sem.scope_maps[0].get(name) != symbol_index or
-            cjsWrapperParameterConflictsWithRoot(&m, symbol_index, name))
+            cjsWrapperParameterConflictsWithRoot(m, symbol_index, name))
             return false;
 
         var wrapper_rows = sem.scope_maps[wrapper_scope.toIndex()].iterator();
@@ -1355,7 +1355,7 @@ pub const Linker = struct {
 
     fn validateManglerRootMapOwner(
         self: *const Linker,
-        m: Module,
+        m: *const Module,
         sem: *const ModuleSemanticData,
         name: []const u8,
         symbol_index: usize,
@@ -1371,7 +1371,7 @@ pub const Linker = struct {
     /// the mangler; nested rows must belong to the exact map scope.
     pub fn validateMetadataScopeMapOwnerIdentity(
         self: *const Linker,
-        m: Module,
+        m: *const Module,
         sem: *const ModuleSemanticData,
         name: []const u8,
         scope_index: usize,
@@ -1668,7 +1668,7 @@ pub const Linker = struct {
     /// consulted here because this path handles a poisoned map row.
     fn exactLocalExportOwnerForName(
         self: *const Linker,
-        m: Module,
+        m: *const Module,
         sem: *const ModuleSemanticData,
         name: []const u8,
     ) !?bundler_symbol.SymbolID {
@@ -1699,7 +1699,7 @@ pub const Linker = struct {
     /// import binding은 다른 모듈의 심볼을 참조하므로 건너뛴다.
     fn collectModuleNames(
         self: *Linker,
-        m: Module,
+        m: *const Module,
         module_index: u32,
         name_to_owners: *NameToOwnersMap,
     ) !void {
@@ -3927,7 +3927,7 @@ pub const Linker = struct {
 
         for (0..self.graph.moduleCount()) |i| {
             const m = self.getModule(@intCast(i)) orelse continue;
-            try self.collectModuleNames(m.*, @intCast(i), &name_to_owners);
+            try self.collectModuleNames(m, @intCast(i), &name_to_owners);
         }
         try self.addCjsRuntimeNameOwner(&name_to_owners);
 
@@ -4200,7 +4200,7 @@ pub const Linker = struct {
             if (sidx < min_scope) continue;
             if (sidx != 0 and !nested) break;
             const sym_idx = scope_map.get(name) orelse continue;
-            try self.validateScopeMapOwnerIdentity(c.*, csem, name, sidx, sym_idx);
+            try self.validateScopeMapOwnerIdentity(c, csem, name, sidx, sym_idx);
             const sid = bundler_symbol.SymbolID.make(@as(ModuleIndex, @fromBackingInt(@intCast(ci))), sym_idx);
             if (self.rename_table.get(sid) != null) continue;
             const cand = try self.pickConsumerShadowName(name, ci, c, name_to_owners);
@@ -4388,7 +4388,7 @@ pub const Linker = struct {
                     continue;
                 }
             };
-            fps[i] = try self.moduleFingerprint(m.*);
+            fps[i] = try self.moduleFingerprint(m);
             fps[i].identity_hash = try self.moduleIdentityHash(m);
         }
         snap.fingerprint = fps;
@@ -4441,7 +4441,7 @@ pub const Linker = struct {
                 const i = @backingInt(idx);
                 if (i >= mc) return false;
                 const m = self.getModule(@intCast(i)) orelse return false;
-                if (!self.fingerprintMatches(m.*, snap.fingerprint[i])) return false;
+                if (!self.fingerprintMatches(m, snap.fingerprint[i])) return false;
             }
             return true;
         }
@@ -4449,14 +4449,14 @@ pub const Linker = struct {
         // carrier=null(fallback / 비보존): 전량 비교(종전).
         for (0..mc) |i| {
             const m = self.getModule(@intCast(i)) orelse return false;
-            if (!self.fingerprintMatches(m.*, snap.fingerprint[i])) return false;
+            if (!self.fingerprintMatches(m, snap.fingerprint[i])) return false;
         }
         return true;
     }
 
     /// 모듈의 현재 fingerprint(G1 path/exec + G2 toplevel + G4 unresolved + G5 nested +
     /// G6 import-locals/wrap)가 snapshot 의 `old` 와 전부 일치하는지. OOM 은 fail-safe(false).
-    fn fingerprintMatches(self: *Linker, m: Module, old: PreservedRenames.ModuleFingerprint) bool {
+    fn fingerprintMatches(self: *Linker, m: *const Module, old: PreservedRenames.ModuleFingerprint) bool {
         const cur = self.moduleFingerprint(m) catch return false;
         return cur.path_hash == old.path_hash and
             cur.exec_index == old.exec_index and
@@ -4616,7 +4616,7 @@ pub const Linker = struct {
     /// 모듈의 fingerprint 계산. order-independent 해시(sum)로 이름집합/unresolved 비교 —
     /// scope_maps iteration 순서(비결정)에 무관해야 가드가 안정적이다.
     /// pub: linker_test.zig 가 per-field 게이트 동작을 직접 대조 (which-gate 검증).
-    pub fn moduleFingerprint(self: *Linker, m: Module) !PreservedRenames.ModuleFingerprint {
+    pub fn moduleFingerprint(self: *Linker, m: *const Module) !PreservedRenames.ModuleFingerprint {
         var fp: PreservedRenames.ModuleFingerprint = .{
             .owner_token = if (m.semantic) |sem| sem.owner_token else null,
             .path_hash = modulePathHash(m.path),
@@ -4667,7 +4667,7 @@ pub const Linker = struct {
         //   (relocation miscompile). seed 를 나누면 이동도 변화로 잡힌다.
         // ⚠️ 소비자가 **wrapped 모듈을 import 할 때만** 접는다 — 안 그러면 wrapped import 가 없어
         //   scope-0 shadow 가 애초에 불가능한 CJS 모듈까지 매 scope-0 편집마다 reuse 를 잃는다(perf).
-        if (m.wrap_kind == .cjs and try self.moduleImportsWrapped(&m)) {
+        if (m.wrap_kind == .cjs and try self.moduleImportsWrapped(m)) {
             if (m.semantic) |sem| {
                 if (sem.scope_maps.len > 0) {
                     var s0 = sem.scope_maps[0].keyIterator();
@@ -4868,7 +4868,7 @@ pub const Linker = struct {
                 if (binding) |symbol_index| {
                     if (symbol_index >= semantic.symbols.items.len)
                         return error.InvalidExplicitGlobalBinding;
-                    self.validateScopeMapOwnerIdentity(module.*, semantic, name, scope_index, symbol_index) catch
+                    self.validateScopeMapOwnerIdentity(module, semantic, name, scope_index, symbol_index) catch
                         return error.InvalidExplicitGlobalBinding;
                     const symbol_raw: u32 = @intCast(symbol_index);
                     const symbol_id = bundler_symbol.SymbolID.make(
@@ -4937,7 +4937,7 @@ pub const Linker = struct {
                 if (hops >= sem.scopes.len or scope.toIndex() >= sem.scopes.len or scope.toIndex() >= sem.scope_maps.len) return error.InvalidCallsiteReference;
                 if (sem.scopes[scope.toIndex()].blocksMangling()) break;
                 if (sem.scope_maps[scope.toIndex()].get(name)) |shadow| {
-                    self.validateScopeMapOwnerIdentity(module.*, sem, name, scope.toIndex(), shadow) catch
+                    self.validateScopeMapOwnerIdentity(module, sem, name, scope.toIndex(), shadow) catch
                         return error.InvalidCallsiteReference;
                     if (shadow != local_sid) {
                         const identity = bundler_symbol.SymbolID.make(module.index, shadow);
@@ -5067,7 +5067,7 @@ pub const Linker = struct {
             for (sem.symbols.items, 0..) |symbol, raw| {
                 if (symbol.scope_id.isNone() or symbol.scope_id.toIndex() != 0) continue;
                 if (local) |local_id| if (@as(usize, local_id) == raw and symbol.kind == .import_binding) continue;
-                self.validateTopLevelOwnerSpelling(m.*, sem, name, raw) catch continue;
+                self.validateTopLevelOwnerSpelling(m, sem, name, raw) catch continue;
                 return true;
             }
             return false;
@@ -5076,7 +5076,7 @@ pub const Linker = struct {
         // This is a classification gate, not a rename sink. If a present row
         // cannot prove the exact factory-local owner, treat it as a possible
         // shadow so the helper receives a collision-free provider alias.
-        self.validateScopeMapOwnerIdentity(m.*, sem, name, 0, id) catch return true;
+        self.validateScopeMapOwnerIdentity(m, sem, name, 0, id) catch return true;
         if (sem.symbols.items[id].kind == .import_binding)
             if (local) |local_id| if (id == local_id) return false;
         return true;
@@ -5346,7 +5346,7 @@ pub const Linker = struct {
                         // mangler. Prove that the row spelling and semantic
                         // owner agree before using it as a candidate or bitset
                         // index; stale aliases must fail closed.
-                        try self.validateManglerRootMapOwner(m.*, &sem, sym_name, sym_idx_usize);
+                        try self.validateManglerRootMapOwner(m, &sem, sym_name, sym_idx_usize);
                         if (sym_idx_usize >= sym_count) continue;
                         const sym_idx: u32 = @intCast(sym_idx_usize);
 
@@ -5425,7 +5425,7 @@ pub const Linker = struct {
                 };
                 var hoisted: std.ArrayListUnmanaged(u32) = .empty;
                 defer hoisted.deinit(self.allocator);
-                try self.forEachHoistedBlockOwner(m.*, HoistedCtx, .{ .list = &hoisted, .allocator = self.allocator }, HoistedCtx.add);
+                try self.forEachHoistedBlockOwner(m, HoistedCtx, .{ .list = &hoisted, .allocator = self.allocator }, HoistedCtx.add);
                 for (hoisted.items) |sym_idx| {
                     // Phase B would name them like locals of the module.
                     bitsets[mi].set(sym_idx);
@@ -6144,7 +6144,7 @@ pub const Linker = struct {
     /// shadow 대상). 즉 CJS 모듈에선 G5 fingerprint 가 이 함수 출력의 **상위집합**이다 — 이건
     /// 의도된 것이지 드리프트가 아니다(scope-0 은 별도 seed 라 상쇄 안 됨).
     fn forEachNestedBindingName(
-        m: Module,
+        m: *const Module,
         comptime Ctx: type,
         ctx: Ctx,
         comptime cb: fn (Ctx, []const u8) anyerror!void,
@@ -6882,7 +6882,7 @@ pub const Linker = struct {
                 // requested root spelling and exact semantic scope, the export
                 // inventory is uncertain; suppress a potentially false missing
                 // export diagnostic instead of trusting a decoy's flag.
-                _ = self.topLevelOwnerIdentity(m.*, sem, name, sym_idx) catch return true;
+                _ = self.topLevelOwnerIdentity(m, sem, name, sym_idx) catch return true;
                 if (sem.symbols.items[sym_idx].decl_flags.is_exported) return true;
             }
         }
@@ -7480,7 +7480,7 @@ pub const Linker = struct {
     /// tree_shaker / emitter/chunks에서 "이 re-export를 통해 import한 .named 바인딩"을
     /// 찾는 순회에 공통 사용.
     pub fn isReExportNsConsumer(
-        consumer: Module,
+        consumer: *const Module,
         ib: ImportBinding,
         reexporter_idx: u32,
         reexport_name: []const u8,
@@ -8716,7 +8716,7 @@ pub const Linker = struct {
 
         for (module_indices) |mod_idx| {
             const m = self.graph.getModule(mod_idx) orelse continue;
-            try self.collectModuleNames(m.*, mod_idx.toU32(), &name_to_owners);
+            try self.collectModuleNames(m, mod_idx.toU32(), &name_to_owners);
         }
         try self.addCjsRuntimeNameOwner(&name_to_owners);
 
@@ -8998,8 +8998,8 @@ test "ES5 hoisted-block owner keeps its exact SID in a cross-module collision" {
         while (owners_it.next()) |owners| owners.deinit(std.testing.allocator);
         name_to_owners.deinit(std.testing.allocator);
     }
-    try linker.collectModuleNames(entry.*, entry_index.toU32(), &name_to_owners);
-    try linker.collectModuleNames(provider.*, provider.index.toU32(), &name_to_owners);
+    try linker.collectModuleNames(entry, entry_index.toU32(), &name_to_owners);
+    try linker.collectModuleNames(provider, provider.index.toU32(), &name_to_owners);
     const owners = (name_to_owners.get("collision") orelse return error.MissingCollisionOwners).items;
     try std.testing.expectEqual(@as(usize, 2), owners.len);
     var saw_block_owner = false;
@@ -9256,7 +9256,7 @@ test "default-export compatibility owner rejects a missing SID beside a same-nam
             // through findSymbolIdx's synthetic-name fallback, with or without a map row.
             try std.testing.expectError(
                 error.MissingDefaultExportCompatibilityOwnerSymbolId,
-                linker.collectModuleNames(module.*, 0, &name_to_owners),
+                linker.collectModuleNames(module, 0, &name_to_owners),
             );
             try std.testing.expect(name_to_owners.get("foo") == null);
             try std.testing.expect(linker.rename_table.count() == 0);

@@ -7137,7 +7137,7 @@ fn areAllReExportNsConsumersPrecise(
     var it = graph.modulesIterator();
     while (it.next()) |consumer| {
         for (consumer.import_bindings) |ib| {
-            if (!Linker.isReExportNsConsumer(consumer.*, ib, reexporter_idx, reexport_name)) continue;
+            if (!Linker.isReExportNsConsumer(consumer, ib, reexporter_idx, reexport_name)) continue;
             if (ib.namespace_used_properties == null) return false;
         }
     }

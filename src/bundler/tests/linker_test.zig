@@ -1365,12 +1365,12 @@ test "reuse: default facade SymbolId participates in the top-level fingerprint" 
     const export_index = default_export_index orelse return error.MissingDefaultExportFacade;
     const original_ref = dep.export_bindings[export_index].symbol;
     const original_id = bundler_symbol.SymbolID.fromRef(original_ref) orelse return error.MissingDefaultExportFacadeSymbolId;
-    const before = try r.linker.moduleFingerprint(dep.*);
+    const before = try r.linker.moduleFingerprint(dep);
     const original_symbol_count = sem.symbols.items.len;
     const duplicate_index: u32 = @intCast(original_symbol_count);
     try sem.symbols.append(dep.parse_arena.?.allocator(), sem.symbols.items[@backingInt(original_id.inner)]);
     dep.export_bindings[export_index].symbol = bundler_symbol.SymbolRef.makeSemantic(dep_index, duplicate_index);
-    const after = try r.linker.moduleFingerprint(dep.*);
+    const after = try r.linker.moduleFingerprint(dep);
 
     dep.export_bindings[export_index].symbol = original_ref;
     sem.symbols.items.len = original_symbol_count;
@@ -3700,7 +3700,7 @@ test "linker exact export owners survive nested and out-of-range scope-map corru
         const export_symbol = provider.findLocalExportSemanticIndex("publicValue") orelse return error.MissingCanonicalExportSymbol;
         try std.testing.expectEqual(provider_index, provider.export_bindings[0].symbol.moduleIndex());
         try std.testing.expectEqual(export_symbol, provider.export_bindings[0].symbol.semanticIndex().?);
-        const before = try r.linker.moduleFingerprint(provider.*);
+        const before = try r.linker.moduleFingerprint(provider);
         const mutable_root = @constCast(&semantic.scope_maps[0]);
         const collision_owner = mutable_root.getPtr("collision") orelse return error.MissingRenameOwnerSymbol;
         var nested_symbol: ?usize = null;
@@ -3718,7 +3718,7 @@ test "linker exact export owners survive nested and out-of-range scope-map corru
             .out_of_range => collision_owner.* = semantic.symbols.items.len,
         }
 
-        const after = try r.linker.moduleFingerprint(provider.*);
+        const after = try r.linker.moduleFingerprint(provider);
         try std.testing.expect(std.meta.eql(before, after));
         try r.linker.computeRenames();
         if (nested_symbol) |symbol_index| {
@@ -6988,7 +6988,7 @@ test "reuse: nested shadow 추가 시 guard=false (toplevel 불변이라 G2 가 
     // toplevel/import-local 은 일치, nested 만 불일치여야 한다.
     const a_idx = findModuleIdx(rB.graph, "a.ts").?;
     const ai: usize = @backingInt(a_idx);
-    const cur = try rB.linker.moduleFingerprint(rB.graph.getModule(a_idx).?.*);
+    const cur = try rB.linker.moduleFingerprint(rB.graph.getModule(a_idx).?);
     const old = snap.fingerprint[ai];
     try std.testing.expectEqual(old.path_hash, cur.path_hash); // 같은 파일
     try std.testing.expectEqual(old.toplevel_name_set_hash, cur.toplevel_name_set_hash); // G2 놓침
@@ -7031,7 +7031,7 @@ test "reuse: wrap_kind flip (ESM→CJS) 시 guard=false" {
 
     // wrap_kind 가 import_locals_wrap_hash 의 seed 라 b 의 fingerprint 가 달라진다.
     const bi: usize = @backingInt(b_idx);
-    const cur = try rB.linker.moduleFingerprint(rB.graph.getModule(b_idx).?.*);
+    const cur = try rB.linker.moduleFingerprint(rB.graph.getModule(b_idx).?);
     try std.testing.expect(snap.fingerprint[bi].import_locals_wrap_hash != cur.import_locals_wrap_hash);
 
     // 가드 fallback(false).

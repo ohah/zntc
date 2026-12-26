@@ -33,7 +33,7 @@ fn allocator(context: *anyopaque) std.mem.Allocator {
     return owner(context).allocator;
 }
 fn validScope(context: *anyopaque, module: *const Module, semantic: *const Semantic, name: []const u8, scope: usize, symbol: usize) bool {
-    owner(context).validateMetadataScopeMapOwnerIdentity(module.*, semantic, name, scope, symbol) catch return false;
+    owner(context).validateMetadataScopeMapOwnerIdentity(module, semantic, name, scope, symbol) catch return false;
     return true;
 }
 fn resolve(context: *anyopaque, index: ModuleIndex, name: []const u8, depth: u32) ?port.SymbolRef {

@@ -684,7 +684,7 @@ pub const TreeShaker = struct {
             for (0..mod_count) |i| {
                 if (!self.included.isSet(i)) continue;
                 const m = self.getModule(@intCast(i)) orelse continue;
-                if (try self.processModuleImportsInner(m.*, @intCast(i))) changed = true;
+                if (try self.processModuleImportsInner(m, @intCast(i))) changed = true;
             }
 
             if (self.used_exports.count() != used_count_before) changed = true;
@@ -1001,7 +1001,7 @@ pub const TreeShaker = struct {
         if (module.ast != null) return null;
         if (semantic.scope_maps.len == 0) return null;
         const index = semantic.scope_maps[0].get(binding.local_name) orelse return null;
-        self.links.validateMetadataScopeMapOwnerIdentity(module.*, semantic, binding.local_name, 0, index) catch return null;
+        self.links.validateMetadataScopeMapOwnerIdentity(module, semantic, binding.local_name, 0, index) catch return null;
         if (!usage.importBindingHasExpectedKind(binding, semantic, index)) return null;
         return @intCast(index);
     }
@@ -1661,7 +1661,7 @@ pub const TreeShaker = struct {
                     try self.markAndSeedAllStmts(target_u32, queue, module_stmt_infos, reachable_stmts);
                     return true;
                 };
-                self.links.validateMetadataScopeMapOwnerIdentity(target_module.*, &target_sem, local_name, 0, mapped_sym) catch {
+                self.links.validateMetadataScopeMapOwnerIdentity(target_module, &target_sem, local_name, 0, mapped_sym) catch {
                     try self.markAndSeedAllStmts(target_u32, queue, module_stmt_infos, reachable_stmts);
                     return true;
                 };
@@ -1703,7 +1703,7 @@ pub const TreeShaker = struct {
         }
         if (semantic.scope_maps.len == 0) return null;
         const mapped_index = semantic.scope_maps[0].get(local_name) orelse return null;
-        self.links.validateMetadataScopeMapOwnerIdentity(module.*, semantic, local_name, 0, mapped_index) catch return null;
+        self.links.validateMetadataScopeMapOwnerIdentity(module, semantic, local_name, 0, mapped_index) catch return null;
         return @intCast(mapped_index);
     }
 
@@ -1871,7 +1871,7 @@ pub const TreeShaker = struct {
             if (self.nextEvaluatedExport(@intCast(target_mod), imported_name, .{ .module = canon_mod, .name = canonical.export_name })) |step|
                 try self.seedExport(step.module, step.name, queue, module_stmt_infos, reachable_stmts);
             // 중간 모듈의 export 선언 statement도 reachable로 마킹
-            const mid_module = self.getModule(@intCast(target_mod)).?.*;
+            const mid_module = self.getModule(@intCast(target_mod)).?;
             if (mid_module.semantic) |mid_sem| {
                 if (mid_sem.scope_maps.len > 0) {
                     const mid_local = self.links.getExportLocalName(@intCast(target_mod), imported_name) orelse imported_name;
@@ -2792,7 +2792,7 @@ pub const TreeShaker = struct {
 
     /// import binding → export 마킹 + canonical 모듈 포함.
     /// live_mod_idx가 non-null이면 StmtInfo 도달성 기반 추가 필터링 적용.
-    fn processModuleImportsInner(self: *TreeShaker, m: Module, live_mod_idx: ?u32) !bool {
+    fn processModuleImportsInner(self: *TreeShaker, m: *const Module, live_mod_idx: ?u32) !bool {
         var scope = profile.begin(.shake_fixpoint_process_imports);
         defer scope.end();
 
@@ -2815,7 +2815,7 @@ pub const TreeShaker = struct {
                 // 돌려야 한다. Helper 주입 자체가 필요성을 증명하므로 여기서도 명시적으로 유지.
                 const is_runtime_helper = runtime_helper_modules.isVirtualId(target_module.path) and !isReadHelper(target_module);
                 if (!is_runtime_helper and !self.isImportBindingLive(idx, ib)) continue;
-            } else if (self.isUnusedHelper(&m, ib)) continue;
+            } else if (self.isUnusedHelper(m, ib)) continue;
 
             if (target_module.wrap_kind == .cjs) {
                 if (ib.kind == .default) {

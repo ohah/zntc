@@ -219,7 +219,7 @@ fn importBindingLocalSemanticIndex(
     }
     if (module.ast != null) return null;
     const scope_index = module_scope.get(ib.local_name) orelse return null;
-    self.validateMetadataScopeMapOwnerIdentity(module.*, semantic, ib.local_name, 0, scope_index) catch return null;
+    self.validateMetadataScopeMapOwnerIdentity(module, semantic, ib.local_name, 0, scope_index) catch return null;
     if (!importBindingHasExpectedKind(ib, semantic, scope_index)) return null;
     return @intCast(scope_index);
 }
@@ -265,7 +265,7 @@ fn metadataRootScopeMapOwner(
         if (index == ambiguous_import_binding_index or index >= module.import_bindings.len) return null;
         const binding = module.import_bindings[index];
         const mapped_row_is_owner = blk: {
-            self.validateMetadataScopeMapOwnerIdentity(module.*, semantic, name, 0, mapped_index) catch break :blk false;
+            self.validateMetadataScopeMapOwnerIdentity(module, semantic, name, 0, mapped_index) catch break :blk false;
             break :blk true;
         };
         if (mapped_row_is_owner) {
@@ -283,7 +283,7 @@ fn metadataRootScopeMapOwner(
         }
         return null;
     }
-    try self.validateMetadataScopeMapOwnerIdentity(module.*, semantic, name, 0, mapped_index);
+    try self.validateMetadataScopeMapOwnerIdentity(module, semantic, name, 0, mapped_index);
     return mapped_index;
 }
 
@@ -756,7 +756,7 @@ pub fn buildMetadataForAstWithHolderReservations(
         };
     }
 
-    const m = m_opt.?.*;
+    const m = m_opt.?;
     // A registered foreign proof cannot disappear by changing its binding role.
     if (self.graph.self_namespace_holders.get(m.index.toU32())) |plan| {
         if (plan.foreign_target != null) try @import("../emission/runtime/self_namespace_ast.zig").validate(self.graph, m_opt.?);
@@ -793,14 +793,14 @@ pub fn buildMetadataForAstWithHolderReservations(
         const node_count = ast.nodes.items.len;
         var skip_nodes = try std.DynamicBitSet.initEmpty(self.allocator, node_count);
         errdefer skip_nodes.deinit();
-        try markReactNativeWrappedBindingImports(self, ast, &m, &skip_nodes);
+        try markReactNativeWrappedBindingImports(self, ast, m, &skip_nodes);
         return .{
             .skip_nodes = skip_nodes,
             .renames = .empty,
             .final_exports = null,
             .symbol_ids = &.{},
             .cjs_import_preamble = null,
-            .require_rewrites = try self.buildRequireRewrites(&m, format),
+            .require_rewrites = try self.buildRequireRewrites(m, format),
             .allocator = self.allocator,
         };
     }
@@ -940,7 +940,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                 continue;
             }
             for (self.mf_remotes) |kv| if (federation.matchesRemoteSpec(rec.specifier, kv.key)) continue :next;
-            try reportUnreachableExternal(self, &m, rec, &iife_diag_seen, &pending_diags);
+            try reportUnreachableExternal(self, m, rec, &iife_diag_seen, &pending_diags);
         }
     }
 
@@ -994,7 +994,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     rec.kind == .static_import and
                     !isMetroNonInlinedRequireSpecifier(rec.specifier) and
                     canDeferStaticImportForInlineRequires(
-                        &m,
+                        m,
                         @intCast(rec_index),
                         target_mod,
                         &exported_locals,
@@ -1013,7 +1013,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                             const started = self.graph.getModule(start).?;
                             if (start == m.index or (self.tree_shaker_active and !started.is_included)) continue;
                             if ((try esm_init_set.getOrPut(self.allocator, start.toU32())).found_existing) continue;
-                            try appendEsmInitCall(self, &preamble, started, &m);
+                            try appendEsmInitCall(self, &preamble, started, m);
                         }
                     },
                     .cjs => {
@@ -1027,7 +1027,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     .esm => {
                         if (esm_init_set.contains(target_idx)) continue;
                         try esm_init_set.put(self.allocator, target_idx, {});
-                        try appendEsmInitCall(self, &preamble, target_mod, &m);
+                        try appendEsmInitCall(self, &preamble, target_mod, m);
                     },
                 }
             }
@@ -1105,13 +1105,13 @@ pub fn buildMetadataForAstWithHolderReservations(
             if (rec.callsite_lowered) continue;
             // The variable belongs to the import statement of this file, wherever the value comes from.
             const statement = ib;
-            if (self.externalImport(&m, ib)) |direct| {
+            if (self.externalImport(m, ib)) |direct| {
                 if (direct.several) |hub| {
-                    if (!self.verbatim_module_syntax and isImportElided(&m, &sem, statement)) continue;
+                    if (!self.verbatim_module_syntax and isImportElided(m, &sem, statement)) continue;
                     const value = try @import("external_reexport.zig").readSeveral(self, hub, direct.binding.imported_name);
                     defer self.allocator.free(value);
                     if (m.wrap_kind != .esm) try preamble.write("var ");
-                    try preamble.write(try importBindingNameFromMetadataIdentity(self, module_index, statement, &m, &sem, &module_scope));
+                    try preamble.write(try importBindingNameFromMetadataIdentity(self, module_index, statement, m, &sem, &module_scope));
                     try preamble.write(" = ");
                     try preamble.write(value);
                     try preamble.write(";\n");
@@ -1123,7 +1123,7 @@ pub fn buildMetadataForAstWithHolderReservations(
 
             // Phase D elision: transformer 가 AST 에서 specifier 를 drop 하는 것과 대칭으로
             // linker 도 preamble 생성을 건너뛴다. verbatim_module_syntax=true 면 양쪽 모두 보존.
-            if (!self.verbatim_module_syntax and isImportElided(&m, &sem, statement)) continue;
+            if (!self.verbatim_module_syntax and isImportElided(m, &sem, statement)) continue;
 
             // resolve 미완료: external 또는 resolve 실패.
             if (rec.resolved.isNone()) {
@@ -1142,7 +1142,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         anchored_binding.local_symbol = source_ref;
                         const fallback = m.checkedImportBindingLocalName(anchored_binding) catch ib.local_name;
                         break :blk importBindingName(self, module_index, anchored_binding, fallback);
-                    } else importBindingNameFromMetadataIdentity(self, module_index, statement, &m, &sem, &module_scope) catch {
+                    } else importBindingNameFromMetadataIdentity(self, module_index, statement, m, &sem, &module_scope) catch {
                         // The other imports stay as they are, but the output would read a variable
                         // that nothing declares.
                         const msg = try std.fmt.allocPrint(self.allocator, "internal error: the import \"{s}\" from \"{s}\" was lost", .{ ib.local_name, rec.specifier });
@@ -1159,7 +1159,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         continue;
                     };
                     // A wrapped module declares the variable outside of its factory (esm_wrap).
-                    const assigned = @import("wrapped_external.zig").isAssigned(&m, rec, format);
+                    const assigned = @import("wrapped_external.zig").isAssigned(m, rec, format);
                     const declare: []const u8 = if (assigned) "" else "var ";
                     const Mapped = struct { name: []const u8, remote: bool };
                     const mapped: ?Mapped = blk: {
@@ -1240,7 +1240,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         // #1824: --globals 로 매핑된 external 은 위 `is_iife_mapped` 브랜치에서 처리됨.
                         // build-time 에러로 pending_diagnostics 에 쌓고 emitter 가 flush.
                         // specifier 단위로 dedupe — 같은 spec 의 binding 여러 개에 대해 한 번만.
-                        try reportUnreachableExternal(self, &m, rec, &iife_diag_seen, &pending_diags);
+                        try reportUnreachableExternal(self, m, rec, &iife_diag_seen, &pending_diags);
                     } else if (format == .esm and rec.is_external) {
                         // #1962 ESM external: chunk top 의 ESM `import` 구문이 binding 을
                         // 제공하므로 모듈 preamble 에 require() 를 두지 않는다.
@@ -1249,10 +1249,10 @@ pub fn buildMetadataForAstWithHolderReservations(
                         // - canonical rename 은 emitter 측에서 동일 ImportBinding 을 보고 적용.
                     } else {
                         // CJS / 그 외: require() preamble 생성.
-                        const interop = if (@import("external_default.zig").importNeedsInterop(self, ib, &rec)) cjsInteropMode(self, &m) else null;
+                        const interop = if (@import("external_default.zig").importNeedsInterop(self, ib, &rec)) cjsInteropMode(self, m) else null;
                         // Every use reads the module, whose values can change (`import_pkg.name`).
                         if (format == .cjs and rec.is_external and !ib.is_helper and ib.kind != .namespace and (interop != null or !ib.importsDefault())) {
-                            const symbol = importBindingLocalSemanticIndex(self, statement, &m, &sem, &module_scope, module_index) orelse return error.InvalidImportLocalSymbol;
+                            const symbol = importBindingLocalSemanticIndex(self, statement, m, &sem, &module_scope, module_index) orelse return error.InvalidImportLocalSymbol;
                             // The variable of a default import holds the module, and so do those of a wrapped file.
                             const own = interop != null or assigned;
                             const variable = if (own) preamble_name else self.externalNamespace(rec.externalName()) orelse return error.InvalidImportLocalSymbol;
@@ -1322,14 +1322,14 @@ pub fn buildMetadataForAstWithHolderReservations(
             // default/named 와 완전히 동일. ESM ns 는 여기 해당 없음(별도 ns 합성 경로).
             if (!is_helper_binding) {
                 const canon_opt = if (ib.kind == .namespace)
-                    self.cjsNamespaceCanonical(&m, ib)
+                    self.cjsNamespaceCanonical(m, ib)
                 else
-                    self.cjsCanonicalForBinding(module_index, &m, ib);
+                    self.cjsCanonicalForBinding(module_index, m, ib);
                 if (canon_opt) |canon| {
                     const canon_mi = @backingInt(canon.module_index);
                     if (self.isCrossChunkConsumer(module_index, canon_mi)) {
                         if (self.getCrossChunkGlobalName(canon_mi, canon.export_name)) |g| {
-                            if (importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index)) |sym_idx| {
+                            if (importBindingLocalSemanticIndex(self, ib, m, &sem, &module_scope, module_index)) |sym_idx| {
                                 try putOwnedRename(self, &renames, &owned_nested_renames, sym_idx, g);
                             }
                             continue;
@@ -1344,7 +1344,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     !std.mem.eql(u8, ib.imported_name, "default") and
                     !isMetroNonInlinedRequireSpecifier(rec.specifier))
                 {
-                    if (importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index)) |sym_idx| {
+                    if (importBindingLocalSemanticIndex(self, ib, m, &sem, &module_scope, module_index)) |sym_idx| {
                         // (#4510) 비-식별자 멤버명(`import { 'foo-bar' as x }`)은 점 접근이
                         // 문법 오류 → `require_x()["foo-bar"]` computed 접근. 두 형태 모두
                         // `isImportExpressionRename` 이 인식해야 codegen 이 import 선언을 skip 한다.
@@ -1356,12 +1356,12 @@ pub fn buildMetadataForAstWithHolderReservations(
                         try renames.put(self.allocator, sym_idx, direct_access);
                     }
                 } else {
-                    const interop_mode = cjsInteropMode(self, &m);
+                    const interop_mode = cjsInteropMode(self, m);
                     const preamble_name = try importBindingNameFromMetadataIdentity(
                         self,
                         module_index,
                         ib,
-                        &m,
+                        m,
                         &sem,
                         &module_scope,
                     );
@@ -1374,7 +1374,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         try preamble.writeCjsImportAssignOnly(preamble_name, ib.imported_name, req_var, ib.kind == .namespace, interop_mode);
                     }
 
-                    if (importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index)) |sym_idx| {
+                    if (importBindingLocalSemanticIndex(self, ib, m, &sem, &module_scope, module_index)) |sym_idx| {
                         try putOwnedRename(self, &renames, &owned_nested_renames, sym_idx, preamble_name);
                     }
                 }
@@ -1394,12 +1394,12 @@ pub fn buildMetadataForAstWithHolderReservations(
                     self,
                     module_index,
                     ib,
-                    &m,
+                    m,
                     &sem,
                     &module_scope,
                 );
                 const req_var = try getOrCreateCjsRequireRef(self, &cjs_var_cache, @intCast(canonical_mod));
-                if (!self.isInteropImportLive(&m, ib)) {
+                if (!self.isInteropImportLive(m, ib)) {
                     // The source's evaluation remains observable even though
                     // its namespace/default value is unused.
                     if (!cjs_static_init_set.contains(@intCast(canonical_mod))) {
@@ -1410,8 +1410,8 @@ pub fn buildMetadataForAstWithHolderReservations(
                     }
                     continue;
                 }
-                if (self.shared_cjs_imports.isReader(&m, ib)) continue;
-                const interop_mode = cjsInteropMode(self, &m);
+                if (self.shared_cjs_imports.isReader(m, ib)) continue;
+                const interop_mode = cjsInteropMode(self, m);
                 // ESM-wrapped + helper binding: top-level 에 이미 var 선언됨 (esm_wrap) → 할당만
                 if (is_helper_binding and m.wrap_kind == .esm) {
                     if (ib.importsDefault() and m.canUseDirectCjsDefaultImport(canonical_m_opt.?)) {
@@ -1483,17 +1483,17 @@ pub fn buildMetadataForAstWithHolderReservations(
                     (m.checkedImportBindingIdentity(ib) catch return error.InvalidImportLocalSymbol).name
                 else
                     ib.local_name;
-                lazy_esm_import = classicLazyEligible(self, &m, ib, rec, target_mod, value_init_mod, import_is_namespace_export, is_synthetic_binding, exported_locals.contains(import_local_name));
+                lazy_esm_import = classicLazyEligible(self, m, ib, rec, target_mod, value_init_mod, import_is_namespace_export, is_synthetic_binding, exported_locals.contains(import_local_name));
                 if (lazy_esm_import) {
                     lazy_esm_import_mod = value_init_mod;
                 }
                 if (!lazy_esm_import and !ib.guarded_eager_init_lowered and !esm_init_set.contains(@intCast(canonical_mod))) {
                     try esm_init_set.put(self.allocator, @intCast(canonical_mod), {});
-                    try appendEsmInitCall(self, &preamble, target_mod, &m);
+                    try appendEsmInitCall(self, &preamble, target_mod, m);
                 }
                 if (!lazy_esm_import and !ib.guarded_eager_init_lowered and value_init_mod_idx != canonical_mod and !esm_init_set.contains(@intCast(value_init_mod_idx))) {
                     try esm_init_set.put(self.allocator, @intCast(value_init_mod_idx), {});
-                    try appendEsmInitCall(self, &preamble, value_init_mod, &m);
+                    try appendEsmInitCall(self, &preamble, value_init_mod, m);
                 }
                 // import binding은 아래의 rename 경로로 처리 (continue하지 않음)
             }
@@ -1516,7 +1516,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                                 !esm_init_set.contains(rb_idx))
                             {
                                 try esm_init_set.put(self.allocator, rb_idx, {});
-                                try appendEsmInitCall(self, &preamble, rw, &m);
+                                try appendEsmInitCall(self, &preamble, rw, m);
                             }
                         }
                     }
@@ -1529,12 +1529,12 @@ pub fn buildMetadataForAstWithHolderReservations(
             // __esm 타겟도 동일: rolldown 방식으로 변수가 래퍼 밖에 호이스팅되므로
             // canonical name으로 직접 치환 가능. exports_xxx rename은 변수 덮어쓰기 버그 유발.
             if (ib.kind == .namespace) {
-                const ns_sym_id = importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index) orelse continue;
+                const ns_sym_id = importBindingLocalSemanticIndex(self, ib, m, &sem, &module_scope, module_index) orelse continue;
                 const local_name = if (ib.local_symbol.isValid())
                     m.importBindingLocalName(ib)
                 else
                     m.symbolName(@fromBackingInt(ns_sym_id)) orelse continue;
-                if (try @import("../symbol/binding_scanner.zig").eagerNamespaceSymbol(self.graph, &m, ib)) |namespace| {
+                if (try @import("../symbol/binding_scanner.zig").eagerNamespaceSymbol(self.graph, m, ib)) |namespace| {
                     const owner = self.graph.getModule(namespace.module) orelse return error.MissingWrapperSymbol;
                     const value = owner.getExportsName(null) orelse return error.MissingWrapperSymbol;
                     try putOwnedRename(self, &renames, &owned_nested_renames, ns_sym_id, value);
@@ -1660,7 +1660,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     self,
                     module_index,
                     ib,
-                    &m,
+                    m,
                     &sem,
                     &module_scope,
                 );
@@ -1681,12 +1681,12 @@ pub fn buildMetadataForAstWithHolderReservations(
                 const cjs_mod: u32 = @intCast(@backingInt(rb.canonical.module_index));
                 const cjs_mod_opt = self.graph.getModule(rb.canonical.module_index);
                 if (cjs_mod_opt != null and cjs_mod_opt.?.wrap_kind == .cjs) {
-                    if (self.shared_cjs_imports.isReader(&m, ib)) continue;
+                    if (self.shared_cjs_imports.isReader(m, ib)) continue;
                     const preamble_name = try importBindingNameFromMetadataIdentity(
                         self,
                         module_index,
                         ib,
-                        &m,
+                        m,
                         &sem,
                         &module_scope,
                     );
@@ -1703,7 +1703,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     const interop_mode2: types.Interop = if (self.reexportCjsInteropIsNode(
                         cjs_mod_opt.?,
                         cjs_mod,
-                        &m,
+                        m,
                         chain_start orelse @as(ModuleIndex, @fromBackingInt(@intCast(module_index))),
                         ib.imported_name,
                     )) .node else .babel;
@@ -1714,7 +1714,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         const hoisted_name = try self.allocator.dupe(u8, preamble_name);
                         errdefer self.allocator.free(hoisted_name);
                         try ns_var_list.append(self.allocator, hoisted_name);
-                        if (importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index)) |sym_idx| {
+                        if (importBindingLocalSemanticIndex(self, ib, m, &sem, &module_scope, module_index)) |sym_idx| {
                             try putOwnedRename(self, &renames, &owned_nested_renames, sym_idx, preamble_name);
                         }
                     }
@@ -1752,7 +1752,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                                     if (rec_idx < cmod_ptr.import_records.len) {
                                         const src = cmod_ptr.import_records[rec_idx].resolved;
                                         if (!src.isNone()) {
-                                            const import_sym_id = importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index) orelse break :blk ib.imported_name;
+                                            const import_sym_id = importBindingLocalSemanticIndex(self, ib, m, &sem, &module_scope, module_index) orelse break :blk ib.imported_name;
                                             const inline_name = try self.registerNamespaceRewrites(
                                                 &ns_rewrite_list,
                                                 &ns_inline_list,
@@ -1783,7 +1783,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         for (cmod2_ptr.import_bindings) |cib| {
                             if (cib.kind == .namespace and std.mem.eql(u8, cib.local_name, export_local)) {
                                 // namespace import → 인라인 객체로 처리
-                                const imp_sym = importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index) orelse break;
+                                const imp_sym = importBindingLocalSemanticIndex(self, ib, m, &sem, &module_scope, module_index) orelse break;
                                 if (cib.import_record_index >= cmod2_ptr.import_records.len) break;
                                 // The namespace of a package outside the bundle is the provider's
                                 // own import; there are no exports to build an object from.
@@ -1884,7 +1884,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                 .namespace_member_expression => effective_target.len > 0 and std.unicode.utf8ValidateSlice(effective_target),
             };
             if (valid_target) {
-                if (importBindingLocalSemanticIndex(self, ib, &m, &sem, &module_scope, module_index)) |sym_idx| {
+                if (importBindingLocalSemanticIndex(self, ib, m, &sem, &module_scope, module_index)) |sym_idx| {
                     // #3664 P2: synthetic_named_exports → canonical(default/target) export 의 member
                     // access 로 rename(`{target_name}.{member}`). 정적으로 export 안 된 named import 를
                     // default export 객체의 member 참조로 치환. owned(allocPrint)라 lazy 와 같은
@@ -2066,7 +2066,7 @@ pub fn buildMetadataForAstWithHolderReservations(
         var sit = module_scope.iterator();
         while (sit.next()) |scope_entry| {
             const sym_name = scope_entry.key_ptr.*;
-            const owner_index = (try metadataRootScopeMapOwner(self, &m, &sem, &import_binding_name_index, sym_name, scope_entry.value_ptr.*)) orelse continue;
+            const owner_index = (try metadataRootScopeMapOwner(self, m, &sem, &import_binding_name_index, sym_name, scope_entry.value_ptr.*)) orelse continue;
             const sym_idx: u32 = @intCast(owner_index);
             const symbol_id = bundler_symbol.SymbolID.make(m.index, sym_idx);
             if (self.rename_table.get(symbol_id)) |renamed| {
@@ -2135,7 +2135,7 @@ pub fn buildMetadataForAstWithHolderReservations(
             .{ .id = m.cjs_wrapper_module_parameter_symbol, .name = "module", .kind = .cjs_wrapper_module_parameter },
         }) |parameter| {
             const id = parameter.id orelse continue;
-            const selected = try @import("../emission/emitter.zig").cjsWrapperParamOutputName(&m, id, parameter.name, parameter.kind, parameter.name, self);
+            const selected = try @import("../emission/emitter.zig").cjsWrapperParamOutputName(m, id, parameter.name, parameter.kind, parameter.name, self);
             try putOwnedRename(self, &renames, &owned_nested_renames, @backingInt(id), selected);
         }
     }
@@ -2235,7 +2235,7 @@ pub fn buildMetadataForAstWithHolderReservations(
             if (target_mod.wrap_kind != .esm or (self.tree_shaker_active and !target_mod.is_included) or
                 esm_init_set.contains(rec.resolved.toU32())) continue;
             try esm_init_set.put(self.allocator, rec.resolved.toU32(), {});
-            try appendEsmInitCall(self, &preamble, target_mod, &m);
+            try appendEsmInitCall(self, &preamble, target_mod, m);
         };
         for (bare_targets.keys(), bare_targets.values()) |target_index, runs| {
             if (!runs) continue;
@@ -2402,7 +2402,7 @@ pub fn buildMetadataForAstWithHolderReservations(
     const require_rewrites = blk: {
         var rr_scope = profile.begin(.metadata_require_rewrites);
         defer rr_scope.end();
-        break :blk try self.buildRequireRewrites(&m, format);
+        break :blk try self.buildRequireRewrites(m, format);
     };
 
     // ns_var_list → dev_ns_vars: backing slice 소유권 이전 (복사 없음)
@@ -3038,7 +3038,7 @@ pub fn buildDevMetadataForAst(
         };
     }
 
-    const m = m_opt.?.*;
+    const m = m_opt.?;
     try self.prepareEsmInteropRuntimeNamesIfNeeded();
     try @constCast(self).ensureHmrRuntimeInternalNames();
 
@@ -3278,7 +3278,7 @@ pub fn buildMetadata(self: *const Linker, module_index: u32, is_entry: bool) !Li
         };
     }
 
-    const m = m_opt.?.*;
+    const m = m_opt.?;
     const ast = m.ast orelse {
         return .{
             .skip_nodes = try std.DynamicBitSet.initEmpty(self.allocator, 0),
@@ -3363,7 +3363,7 @@ pub fn buildMetadata(self: *const Linker, module_index: u32, is_entry: bool) !Li
             const sym_idx = importBindingLocalSemanticIndex(
                 self,
                 ib,
-                &m,
+                m,
                 &sem,
                 &sem.scope_maps[0],
                 module_index,
@@ -3383,7 +3383,7 @@ pub fn buildMetadata(self: *const Linker, module_index: u32, is_entry: bool) !Li
         const module_scope = sem.scope_maps[0];
         var sit = module_scope.iterator();
         while (sit.next()) |scope_entry| {
-            const owner_index = (try metadataRootScopeMapOwner(self, &m, &sem, &import_binding_name_index, scope_entry.key_ptr.*, scope_entry.value_ptr.*)) orelse continue;
+            const owner_index = (try metadataRootScopeMapOwner(self, m, &sem, &import_binding_name_index, scope_entry.key_ptr.*, scope_entry.value_ptr.*)) orelse continue;
             const sym_idx = owner_index;
             const symbol_id = bundler_symbol.SymbolID.make(m.index, sym_idx);
             if (self.rename_table.get(symbol_id)) |renamed| {

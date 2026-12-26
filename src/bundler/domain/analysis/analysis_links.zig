@@ -54,8 +54,8 @@ pub const Links = struct {
     pub fn allocator(self: Links) std.mem.Allocator {
         return self.ops.allocator(self.context);
     }
-    pub fn validateMetadataScopeMapOwnerIdentity(self: Links, module: Module, semantic: *const Semantic, name: []const u8, scope: usize, symbol: usize) !void {
-        if (!self.ops.valid_scope(self.context, &module, semantic, name, scope, symbol)) return error.InvalidTopLevelOwnerSymbolIdentity;
+    pub fn validateMetadataScopeMapOwnerIdentity(self: Links, module: *const Module, semantic: *const Semantic, name: []const u8, scope: usize, symbol: usize) !void {
+        if (!self.ops.valid_scope(self.context, module, semantic, name, scope, symbol)) return error.InvalidTopLevelOwnerSymbolIdentity;
     }
     pub fn resolveExportChain(self: Links, index: ModuleIndex, name: []const u8, depth: u32) ?SymbolRef {
         return self.ops.resolve(self.context, index, name, depth);
