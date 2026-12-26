@@ -73,7 +73,7 @@ const graphs: Record<string, { modes: string[][]; files: Files[] }> = {
             : "const {x}=require('./user.mjs');console.log(x,log.join());\n",
         'user.mjs': "import 'pkg';import 'pkg';export const x=1;log.push('user');\n",
         'node_modules/pkg/package.json':
-          '{"name":"pkg","type":"module","main":"index.js","sideEffects":["*.fx.js"]}',
+          '{"name":"pkg","type":"module","main":"index.js","sideEffects":["*.fx.js","again.js","index.js"]}',
         'node_modules/pkg/index.js': "import './again.js';export * from './b.js';\n",
         'node_modules/pkg/again.js': "import './a.fx.js';import './index.js';\n",
         'node_modules/pkg/a.fx.js': setup,
