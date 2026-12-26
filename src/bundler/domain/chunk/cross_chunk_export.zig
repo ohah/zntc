@@ -616,7 +616,7 @@ fn declarationContains(a: std.mem.Allocator, ast: *const Ast, declaration: NodeI
         .function_declaration, .class_declaration => return ast.hasExtra(node.data.extra, 1) and ast.readExtraNode(node.data.extra, 0) == anchor,
         .ts_module_declaration => return node.data.binary.left == anchor,
         .variable_declaration => {
-            if (!ast.hasExtra(node.data.extra, 3)) return false;
+            if (!ast.hasExtra(node.data.extra, 2)) return false;
             const start = ast.extra_data.items[node.data.extra + 1];
             const len = ast.extra_data.items[node.data.extra + 2];
             if (start > ast.extra_data.items.len or len > ast.extra_data.items.len - start) return false;
