@@ -95,7 +95,10 @@ pub const Builder = struct {
         const foreign_sem = if (foreign.semantic) |*value| value else return error.InvalidCallsiteTarget;
         if (@backingInt(target.inner) >= foreign_sem.symbols.items.len) return error.InvalidCallsiteTarget;
         const owner = foreign_sem.captureOwnerToken();
-        return self.importedWithOwner(target, role, owner, "__exact_target", true);
+        // Each chunk starts with a copy of these helpers. An edge would put their file into one as well,
+        // and there it gets other names.
+        const is_copied = if (self.graph.interop_ast_provider) |provider| self.graph.code_splitting and provider.module_index == target.module else false;
+        return self.importedWithOwner(target, role, owner, "__exact_target", !is_copied);
     }
 
     /// Build an exact callsite against a candidate provider owner. The caller

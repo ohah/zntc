@@ -339,6 +339,32 @@ describe('code-splitting 런타임 스모크', () => {
     });
   }
 
+  // require() 와 import() 가 같이 있으면 파일이 함수로 감싸이고, 그 이름은 청크 사이에서 다르게 읽힌다.
+  const wrapped: Record<string, [Files, string]> = {
+    'import() 로도 열리는 CJS 파일의 이름공간': [
+      {
+        'old.cjs': "exports.x = () => 'x';",
+        'named.js':
+          "import * as old from './old.cjs'; export const y = async () => { const again = await import('./old.cjs'); return old.x() + again.x(); };",
+        'reads.cjs': "exports.read = () => require('./named.js').y();",
+        'other.js': "import old from './old.cjs'; export const z = () => old.x();",
+        'entry.js':
+          "import * as named from './named.js'; Promise.all([import('./reads.cjs'), import('./other.js')]).then(async (all) => console.log(await named.y(), await all[0].default.read(), all[1].z()));",
+      },
+      'xx xx x',
+    ],
+  };
+  for (const [title, [files, shown]] of Object.entries(wrapped)) {
+    test(`cjs 청크: ${title}`, async () => {
+      for (const minify of [false, true]) {
+        const stdout = await buildAndRun(files, { minify, format: 'cjs' });
+        expect(stdout.trim(), `minify ${minify}`).toBe(shown);
+        await cleanup?.();
+        cleanup = undefined;
+      }
+    });
+  }
+
   test('#4522 code-split 된 동적 CJS import 도 named 멤버를 노출한다 (인라인과 같은 값)', async () => {
     // CJS 는 정적 export 가 없어 named 멤버를 ESM `export` 문법으로 표현할 수 없다. 그래서
     // 동적 CJS entry 청크는 **namespace 통째**를 `default` 슬롯에 실어 보내고, 소비자가
