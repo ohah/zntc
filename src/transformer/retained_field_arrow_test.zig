@@ -86,7 +86,7 @@ test "retained field arrow owns creation site receiver across seventy three cont
         try std.testing.expectEqual(@as(u8, 0), native.term.exited);
         for ([_]bool{true}) |define| for ([_]bool{ false, true }) |minify| {
             std.debug.print("field capture running {s} define={any} minify={any}\n", .{ case.name, define, minify });
-            var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true });
+            var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84);
             if (case.native_generator) unsupported.generator = false;
             if (case.native_block_scoping) unsupported.block_scoping = false;
             const result = try @import("../transpile.zig").transpile(a, case.source, "input.cjs", .{
@@ -122,7 +122,7 @@ test "retained field arrow has exact factory bindings and references before fina
         const source_symbol_count = analyzer.symbols.items.len;
         const source_node_count = parser.ast.nodes.items.len;
         var t = try @import("transformer.zig").Transformer.init(a, &parser.ast, .{
-            .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true }),
+            .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84),
             .use_define_for_class_fields = true,
         });
         try t.initSymbolIds(analyzer.symbol_ids.items);
@@ -240,7 +240,7 @@ test "retained field arrow low-level graphless receiver and loop output stays ex
         var parser = @import("../parser/parser.zig").Parser.init(a, &scanner);
         _ = try parser.parse();
         var t = try @import("transformer.zig").Transformer.init(a, &parser.ast, .{
-            .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true }),
+            .unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84),
             .use_define_for_class_fields = true,
         });
         const root = try t.transform();
@@ -279,7 +279,7 @@ test "retained loop key cells retain exact owners before final output walk" {
         var parser = @import("../parser/parser.zig").Parser.init(a, &scanner);
         parser.configureFromExtension(".cjs");
         const root = try parser.parse();
-        var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true });
+        var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84);
         if (profile == 2 or profile == 3 or profile == 6) unsupported.generator = false;
         if (profile >= 5) unsupported.block_scoping = false;
         var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
@@ -388,7 +388,7 @@ test "retained native fields initialize constructor this before callback use" {
         const a = arena.allocator();
         const native = try std.process.run(a, std.testing.io, .{ .argv = &.{ "node", "-e", case.source }, .stdout_limit = .limited(16384), .stderr_limit = .limited(16384) });
         try std.testing.expect(native.term == .exited and native.term.exited == 0);
-        var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true });
+        var unsupported = @import("transformer.zig").TransformOptions.compat.fromReactNativeVersion(0, 84);
         if (case.native_parameters) unsupported.default_params = false;
         const result = try @import("../transpile.zig").transpile(a, case.source, "input.cjs", .{
             .unsupported = unsupported,

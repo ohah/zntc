@@ -272,7 +272,7 @@ fn checkNativeParameterNewTargetSymbols(source: []const u8, expected_name: []con
     try std.testing.expectEqual(@as(usize, 0), analyzer.errors.items.len);
 
     const original_symbols = analyzer.symbols.items.len;
-    const unsupported = TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true });
+    const unsupported = TransformOptions.compat.fromReactNativeVersion(0, 84);
     // Match the RN 0.80 matrix: native default parameters/classes, but arrows
     // and new.target are lowered. This audits generated symbols before bundler
     // reanalysis can repair them.
@@ -937,7 +937,7 @@ fn checkNativeArrowReferenceBirth(source: []const u8, expected_captures: usize) 
     try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
     var analyzer = SemanticAnalyzer.init(allocator, &parser.ast);
     try analyzer.analyze();
-    var transformer = try Transformer.init(allocator, &parser.ast, .{ .unsupported = TransformOptions.compat.fromReactNativeVersion(0, 84).merge(.{ .arrow = true, .generator = true }) });
+    var transformer = try Transformer.init(allocator, &parser.ast, .{ .unsupported = TransformOptions.compat.fromReactNativeVersion(0, 84) });
     try transformer.initSymbolIds(analyzer.symbol_ids.items);
     transformer.symbols = analyzer.symbols.items;
     transformer.references = analyzer.references.items;

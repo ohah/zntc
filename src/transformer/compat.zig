@@ -794,11 +794,12 @@ pub fn fromHermesPreset() UnsupportedFeatures {
     // NOTE: regex_duplicate_named_groups 비트는 별도 set 안 함 — 아래
     // regex_named_groups=true 가 strip 경로를 superset 으로 커버 (#4199).
     return .{
-        // hermesc 가 0.83 까지 거부한다.
+        // 호환 마진 다운레벨링 (closure 의미 / state machine 종속 / Hermes runtime 버그 회피)
+        .arrow = true, // #1299: object property arrow ternary 뒤 prop 누락
         .class = true,
-        .async_await = true,
-        // 어느 버전도 명세대로 실행하지 않는다 (DECISIONS D113).
         .block_scoping = true,
+        .generator = true,
+        .async_await = true,
         .async_generator = true,
         .decorator_auto_accessor = true,
         .new_target = true,
@@ -826,7 +827,14 @@ pub fn fromHermesPreset() UnsupportedFeatures {
 // 기능(lookbehind/dup-named/modifiers)은 문서에 없어 blunt 보다 더 많이 다운레벨할 수 있다
 // (= fromHermesPreset 의 부분집합이 아니다).
 //
-// 반대로 문서에 있어도 엔진이 명세와 다르게 실행하는 문법은 다운레벨한다 (block_scoping).
+// 추가로 알려진 Hermes 런타임 버그 안전망(RN_SAFETY_NET)을 항상 merge 한다. 이 둘은 Hermes
+// 가 *문법*은 지원하지만 런타임 평가 버그가 있어 다운레벨이 필요(semantic-preserving 절대원칙):
+//   - arrow: object-literal 의 arrow-ternary 평가 뒤 후속 prop 누락 (#1299)
+//   - block_scoping: `for (let …)` 가 object literal 평가를 깨뜨려 후속 prop 누락 (#1299)
+
+/// #1299 — Hermes 런타임 버그 회피용 항상-다운레벨 집합. RN 버전과 무관하게 merge.
+/// (특정 RN/Hermes 버전에서 수정 확인되면 버전 게이트로 완화 가능 — 현재는 증거 없어 전 버전 유지.)
+const RN_SAFETY_NET = UnsupportedFeatures{ .arrow = true, .block_scoping = true };
 
 /// padding 비트(`_`)를 제외한, 정의된 feature 비트만 남기는 마스크.
 /// feature 개수를 손으로 적으면 feature 를 추가할 때 반드시 어긋난다(그 순간
@@ -836,10 +844,7 @@ const ALL_FEATURES_MASK: Bits = (@as(Bits, 1) << feature_names.len) - 1;
 /// RN 문서(reactnative.dev/docs/<ver>/javascript-environment)의 "Syntax Transformers"
 /// 목록에 있는 = "지원"(네이티브 유지, 다운레벨 안 함) 기능. set=지원.
 /// 목록에 *없는* 기능은 다운레벨한다 (Hermes 가 실제로 지원해도 문서 기준을 따름 — 사용자 결정).
-/// 예외 둘은 0.72 ~ 0.89 의 엔진 열 개에서 실행해 확인했다 (DECISIONS D113).
-///   - generator: 문서에 없지만 모든 버전이 명세대로 실행한다.
-///   - block_scoping: 문서에 있지만 어느 버전도 명세대로 실행하지 않는다.
-///   - new_target / logical_assignment: 문서 미기재 → 다운레벨.
+///   - generator / new_target / logical_assignment: 문서 미기재 → 다운레벨.
 ///   - regex_lookbehind: 문서 미기재 → unsupported 유지(query-only). Hermes lookbehind 지원이
 ///     미검증이라 lookbehind 기반 m-modifier 재작성을 *비활성*하는 게 안전(broken regex 방지).
 ///   - hashbang: JS 문법 기능이 아니라 문서에 없음 → 여기서 "supported"로 표시해 strip 하지 않음
@@ -847,7 +852,7 @@ const ALL_FEATURES_MASK: Bits = (@as(Bits, 1) << feature_names.len) - 1;
 /// 문서 확인(2026-06-15): 0.70 ~ 0.85 + latest 의 목록이 전부 byte 동일.
 const RN_DOC_SUPPORTED = UnsupportedFeatures{
     .arrow = true, // ES2015 Arrow functions
-    .generator = true, // ES2015 Generators
+    .block_scoping = true, // ES2015 Block scoping / Constants
     .spread = true, // ES2015 Call spread / Rest Params
     .class = true, // ES2015 Classes
     .class_field = true, // ES2022 public Class Fields — RN 문서가 "Classes" 항목에 포함
@@ -901,11 +906,11 @@ fn rnSupportedFor(major: u16, minor: u16) UnsupportedFeatures {
 }
 
 /// RN 버전(major.minor) → UnsupportedFeatures.
-/// = 지원 기능의 여집합.
+/// = (지원 기능의 여집합) + #1299 안전망(arrow/block_scoping 강제 다운레벨).
 pub fn fromReactNativeVersion(major: u16, minor: u16) UnsupportedFeatures {
     const supported = @as(Bits, @bitCast(rnSupportedFor(major, minor)));
     const unsupported = (~supported) & ALL_FEATURES_MASK;
-    return @bitCast(unsupported);
+    return (@as(UnsupportedFeatures, @bitCast(unsupported))).merge(RN_SAFETY_NET);
 }
 
 /// `major.minor[.patch]` 파싱 (patch 무시). digit/dot 외 문자가 있으면 null.
@@ -999,9 +1004,9 @@ pub fn unsupportedFeatures(targets: []const EngineVersion) UnsupportedFeatures {
 
 // ─── 테스트 ───
 
-test "fromHermesPreset lowers async generators and async functions to generators" {
+test "fromHermesPreset lowers async generators with async and generator state machines" {
     const features = fromHermesPreset();
-    try std.testing.expect(!features.generator);
+    try std.testing.expect(features.generator);
     try std.testing.expect(features.async_await);
     try std.testing.expect(features.async_generator);
 }
@@ -1444,7 +1449,7 @@ test "regex_lookbehind — safari 16.4 경계 + es2018 (#4210 m-anchor 게이트
 // `--rn-version` 을 함께 주면 RN 버전별 정밀 매트릭스(`fromReactNativeVersion`)가 적용된다:
 //   - @react-native/babel-preset (hermes-stable profile) 패리티 = Hermes 네이티브 지원
 //     기능은 그대로 두고 실제 갭만 다운레벨.
-//   - block_scoping 은 어느 버전도 명세대로 실행하지 않아 항상 다운레벨.
+//   - + 알려진 Hermes 런타임 버그 안전망 {arrow, block_scoping} (#1299) 은 항상 유지.
 // 연산자 의미(안전 우선): `>=`/`>`/`==`/bare → 그 버전 floor, `<=`/`<` → 가장 보수적(테이블 최저).
 
 test "RN spec — bare / >= / == 는 동일 floor 로 해석" {
@@ -1470,13 +1475,12 @@ test "RN spec — 공백/연산자 변형 + 잘못된 입력" {
     try std.testing.expectEqual(@as(?UnsupportedFeatures, null), fromReactNativeVersionSpec("0."));
 }
 
-test "React Native keeps arrow functions and generators, and lowers block scoping, in every version" {
+test "RN target — arrow/block_scoping 안전망은 모든 버전에서 항상 유지 (#1299)" {
     inline for (.{ "0.70", "0.74", "0.80", "0.84", "0.99" }) |v| {
         const f = fromReactNativeVersionSpec(v).?;
-        try std.testing.expect(!f.arrow and !f.generator and f.block_scoping);
+        try std.testing.expect(f.arrow); // Hermes object-literal arrow-ternary 버그 회피
+        try std.testing.expect(f.block_scoping); // Hermes for-let 평가 버그 회피
     }
-    const preset = fromHermesPreset();
-    try std.testing.expect(!preset.arrow and !preset.generator and preset.block_scoping);
 }
 
 test "RN target — using / top_level_await 는 모든 RN 버전에서 미지원" {
