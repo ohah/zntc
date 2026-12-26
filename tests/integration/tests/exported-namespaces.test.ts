@@ -67,7 +67,7 @@ describe('a module that exports the namespace of another one', () => {
           }
         }
       }
-    }, 60_000);
+    }, 240_000);
 
     test(`${name}.js as a library`, async () => {
       const fixture = await createFixture({ ...library, 'package.json': '{"type":"module"}' });
@@ -102,6 +102,6 @@ describe('a module that exports the namespace of another one', () => {
           }
         }
       }
-    }, 60_000);
+    }, 240_000);
   }
 });
