@@ -274,25 +274,6 @@ pub fn visitMethodDefinition(self: *Transformer, source_owner: NodeIndex, node: 
                 params_have_dynamic_lookup or body_has_dynamic_lookup;
         }
     }
-    const param_capture_use_start = self.lexical_capture_uses.items.len;
-    var pp = blk: {
-        const saved_parameter_scope = self.current_scope;
-        defer self.current_scope = saved_parameter_scope;
-        if (!params_idx_old.isNone()) {
-            if (self.outputOwnedScope(params_idx_old)) |parameter_scope| self.current_scope = parameter_scope;
-        }
-        break :blk try self.visitParamsCollectProperties(params_list_old);
-    };
-    defer pp.prop_names.deinit(self.allocator);
-    // Native parameter initializers cannot see the body's `var`s: temps they
-    // allocate stay with the enclosing function, as an arrow's do (#5552).
-    const body_temp_start = if (!self.options.unsupported.default_params or self.native_parameter_list_retained_for_dynamic_lookup)
-        self.temp_var_counter
-    else
-        saved_temp_counter;
-    const param_needs_this = self.needs_this_var;
-    const param_needs_arguments = self.needs_arguments_var;
-    const param_needs_new_target = self.hasLexicalCaptureSince(param_capture_use_start, capture_frame.active_frame, .new_target_value);
     // V7 fix: object literal method 의 super 는 home object [[Prototype]]=Object.prototype
     // 기준이라 outer class super 와 무관. 이 method 가 object literal 의 일부이면
     // (in_object_literal_depth>0) super context 5종을 reset 한다. class method 면 no-op.
@@ -313,6 +294,25 @@ pub fn visitMethodDefinition(self: *Transformer, source_owner: NodeIndex, node: 
     defer self.current_super_is_static = saved_super_is_static_v7;
     defer self.current_super_static_receiver = saved_super_static_receiver_v7;
     defer self.current_super_in_extracted_fn = saved_super_in_extracted_fn_v7;
+    const param_capture_use_start = self.lexical_capture_uses.items.len;
+    var pp = blk: {
+        const saved_parameter_scope = self.current_scope;
+        defer self.current_scope = saved_parameter_scope;
+        if (!params_idx_old.isNone()) {
+            if (self.outputOwnedScope(params_idx_old)) |parameter_scope| self.current_scope = parameter_scope;
+        }
+        break :blk try self.visitParamsCollectProperties(params_list_old);
+    };
+    defer pp.prop_names.deinit(self.allocator);
+    // Native parameter initializers cannot see the body's `var`s: temps they
+    // allocate stay with the enclosing function, as an arrow's do (#5552).
+    const body_temp_start = if (!self.options.unsupported.default_params or self.native_parameter_list_retained_for_dynamic_lookup)
+        self.temp_var_counter
+    else
+        saved_temp_counter;
+    const param_needs_this = self.needs_this_var;
+    const param_needs_arguments = self.needs_arguments_var;
+    const param_needs_new_target = self.hasLexicalCaptureSince(param_capture_use_start, capture_frame.active_frame, .new_target_value);
 
     var derived_capture: @import("../transformer.zig").NativeFieldCapturePlan = .{};
     const saved_native_capture = self.native_field_capture_plan;
