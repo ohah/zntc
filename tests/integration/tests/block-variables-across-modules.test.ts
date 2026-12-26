@@ -52,6 +52,16 @@ const FILES = {
     require('./globals.js'); globalThis.reads.push(['exports', a.read() + b.read()]); ${SHOW}`,
 };
 
+// The top-level name of the second file has to change, and must not get the new name of the
+// variable that is in a block of its function.
+const INNER = {
+  'package.json': '{"type":"module"}',
+  'static.js': `import { read } from './first.js'; import { mix } from './second.js'; console.log(read(), mix());`,
+  'first.js': "const state = 'first'; export const read = () => state;",
+  'second.js': `const state = (text) => 'second ' + text;
+    export const mix = () => { const outer = state; { const state = 'inner'; return outer(state); } };`,
+};
+
 const FORMS: Array<[string, string, string[]]> = [
   ['one scope', 'static.js', ['--target=es5', '--format=iife']],
   ['one scope, ES module', 'static.js', ['--target=es5', '--format=esm']],
@@ -64,10 +74,15 @@ const FORMS: Array<[string, string, string[]]> = [
 ];
 
 describe('block variables of different modules stay apart', () => {
-  for (const [name, entry, args] of FORMS)
+  for (const [name, entry, args, files = FILES] of [
+    ...FORMS,
+    ...FORMS.filter(([, entry]) => entry === 'static.js').map(
+      ([name, entry, args]) => [`${name}, in a function`, entry, args, INNER] as const,
+    ),
+  ])
     for (const minify of [false, true])
       test(`${name}${minify ? ', minified' : ''}`, async () => {
-        const fixture = await createFixture(FILES);
+        const fixture = await createFixture(files);
         try {
           const execute = (file: string) => {
             const child = spawnSync('node', [file], { cwd: fixture.dir, encoding: 'utf8' });

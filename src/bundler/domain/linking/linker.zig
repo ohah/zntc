@@ -328,7 +328,7 @@ pub const Linker = struct {
     /// 바인딩 이름 union set`. `hasNestedBinding` 이 후보(`name$N`)마다 모듈의 모든 scope_maps 를
     /// 재스캔하던 것(rename당 O(scopes), cold lRen 의 ~83%)을 O(1) 멤버십으로 바꾼다. 키는 borrow
     /// (scope_maps 소유, semantic 수명 = graph > Linker). 빌드는 단일스레드 computeRenames 에서만,
-    /// 조회는 const(레이스 없음). 캐시 미존재(per-chunk/빌드 전) 는 원본 스캔 fallback → byte-identical.
+    /// 조회는 const(레이스 없음). 캐시 미존재(per-chunk/빌드 전) 는 소스 이름만 스캔한다.
     nested_binding_cache: std.AutoHashMapUnmanaged(u32, std.StringHashMapUnmanaged(void)) = .empty,
 
     /// computeRenames 동안만 사는 메모이즈: 그래프 전체의 소스 이름. 런타임 헬퍼는 어떤 스코프의
@@ -4222,20 +4222,31 @@ pub const Linker = struct {
                 const gop = try self.nested_binding_cache.getOrPut(self.allocator, owner.module_index);
                 if (gop.found_existing) continue; // 같은 모듈 중복 빌드 방지
                 gop.value_ptr.* = .empty;
-                const m = self.getModule(owner.module_index) orelse continue; // 빈 set = nested 없음(스캔과 동일)
-                const sem = m.semantic orelse continue;
-                for (sem.scope_maps, 0..) |scope_map, scope_idx| {
-                    if (scope_idx == 0) continue; // top-level 제외(hasNestedBinding 스캔과 동일)
-                    var it = scope_map.iterator();
-                    while (it.next()) |e| {
-                        gop.value_ptr.put(self.allocator, e.key_ptr.*, {}) catch |err| {
-                            gop.value_ptr.deinit(self.allocator);
-                            _ = self.nested_binding_cache.remove(owner.module_index);
-                            return err;
-                        };
-                    }
-                }
+                self.addNestedNames(owner.module_index, self.allocator, gop.value_ptr) catch |err| {
+                    gop.value_ptr.deinit(self.allocator);
+                    _ = self.nested_binding_cache.remove(owner.module_index);
+                    return err;
+                };
             }
+        }
+    }
+
+    /// The names inside of the functions and blocks of a module. ES5 output calls some of them
+    /// `name$1`: the scopes keep the name of the source, so these come from the tree.
+    pub fn addNestedNames(self: *const Linker, module_index: u32, allocator: std.mem.Allocator, names: *std.StringHashMapUnmanaged(void)) !void {
+        const m = self.getModule(module_index) orelse return;
+        const sem = if (m.semantic) |*value| value else return;
+        for (sem.scope_maps, 0..) |scope_map, scope_idx| {
+            if (scope_idx == 0) continue; // top-level 제외(hasNestedBinding 스캔과 동일)
+            var it = scope_map.keyIterator();
+            while (it.next()) |name| try names.put(allocator, name.*, {});
+        }
+        const ast = if (m.ast) |*tree| tree else return;
+        for (ast.nodes.items, 0..) |node, i| {
+            if (node.tag != .binding_identifier or node.data.string_ref.start & ast_mod.Ast.STRING_TABLE_BIT == 0) continue;
+            const symbol = if (i < sem.symbol_ids.len) sem.symbol_ids[i] orelse continue else break;
+            const scope = if (symbol < sem.symbols.items.len) sem.symbols.items[symbol].scope_id else continue;
+            if (!scope.isNone() and scope.toIndex() != 0) try names.put(allocator, ast.getText(node.data.string_ref), {});
         }
     }
 
