@@ -1347,19 +1347,19 @@ pub const Transformer = struct {
             std.debug.assert(self.generated_class_copy_depth > 0);
             self.generated_class_copy_depth -= 1;
         };
-        const owner_scope = if (self.scope_owner_removed.contains(raw_idx)) null else self.transformed_scope_owner_map.get(raw_idx) orelse
-            self.scope_owner_map.get(raw_idx) orelse
-            if (self.semantic_editor) |*editor| editor.scope_owner_map.get(raw_idx) else null;
-        if (owner_scope) |scope_id| self.current_scope = @fromBackingInt(@intCast(scope_id));
+        const tag = self.ast.getNode(idx).tag;
+        const owner_scope = if (ownsNoScope(tag) or self.scope_owner_removed.contains(raw_idx)) null else self.outputOwnedScope(idx);
+        if (std.debug.runtime_safety and ownsNoScope(tag)) std.debug.assert(self.outputOwnedScope(idx) == null);
+        if (owner_scope) |scope_id| self.current_scope = scope_id;
         defer self.current_scope = saved_scope;
         const new_idx = try self.visitNodeInner(idx);
-        if (self.ast.getNode(idx).tag == .program) {
+        if (tag == .program) {
             try @import("class_initializer_publication.zig").publish(self, new_idx);
             try @import("native_constructor_timing.zig").projectCoordinates(self, new_idx);
             try @import("native_arguments.zig").publish(self, new_idx);
         }
         if (owner_scope != null) try self.remapCopiedScopeOwner(idx, new_idx);
-        if (self.ast.getNode(idx).tag == .program)
+        if (tag == .program)
             try @import("worklet_class_clone.zig").publish(self, new_idx);
         // A later visit may copy a generated capture declaration while
         // building an outer async/generator state machine. Pass 2 must see
@@ -1379,6 +1379,52 @@ pub const Transformer = struct {
         try @import("native_noop_graph.zig").record(self, idx, final_result);
         try @import("sideeffect_entry_graph.zig").recordVisit(self, idx, final_result);
         return final_result;
+    }
+
+    /// Most nodes are of a kind that has no scope, and each question about an owner looks into
+    /// three maps. A kind that is not listed here is only slower.
+    fn ownsNoScope(tag: Node.Tag) bool {
+        return switch (tag) {
+            .identifier_reference,
+            .binding_identifier,
+            .private_identifier,
+            .assignment_target_identifier,
+            .this_expression,
+            .boolean_literal,
+            .null_literal,
+            .numeric_literal,
+            .string_literal,
+            .bigint_literal,
+            .regexp_literal,
+            .template_literal,
+            .template_element,
+            .array_expression,
+            .object_expression,
+            .object_property,
+            .unary_expression,
+            .update_expression,
+            .binary_expression,
+            .logical_expression,
+            .static_member_expression,
+            .computed_member_expression,
+            .call_expression,
+            .new_expression,
+            .conditional_expression,
+            .assignment_expression,
+            .sequence_expression,
+            .spread_element,
+            .parenthesized_expression,
+            .expression_statement,
+            .if_statement,
+            .return_statement,
+            .throw_statement,
+            .break_statement,
+            .continue_statement,
+            .variable_declaration,
+            .variable_declarator,
+            => true,
+            else => false,
+        };
     }
 
     const node_dispatch_mod = @import("transformer/node_dispatch.zig");
