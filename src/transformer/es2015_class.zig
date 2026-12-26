@@ -645,7 +645,10 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 try emitInstanceInits(self, &cm, span);
                 const field_temp_end = self.temp_var_counter;
                 self.current_scope = saved_scope;
+                const fields_len = cm.instance_fields.items.len;
                 try emitPrivateMethodArtifacts(self, cm.private_methods.items, &cm.instance_fields, &post_private_method_initializers, span, name_span, ctor_scope);
+                // An object has its private methods before its first field, wherever they stand.
+                std.mem.rotate(NodeIndex, cm.instance_fields.items, fields_len);
                 self.current_scope = ctor_scope;
 
                 func_node = if (cm.constructor_idx) |ctor_idx|

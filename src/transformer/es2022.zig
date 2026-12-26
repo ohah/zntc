@@ -678,6 +678,9 @@ pub fn ES2022(comptime Transformer: type) type {
             // ctor 주입은 Pass 2 종료 후 수행: constructor가 method/field 선언보다 앞에 있으면
             // constructor 방문 시점엔 ctor_init_stmts가 아직 비어 있기 때문.
             var ctor_pos: ?usize = null;
+            // An object has its private methods before its first field, wherever they stand.
+            var brands: std.ArrayList(NodeIndex) = .empty;
+            defer brands.deinit(self.allocator);
             // 매핑 배열은 body 순서대로 수집됐으므로 단조 증가 인덱스로 O(N) 매칭.
             var method_mapping_idx: usize = 0;
             var field_mapping_idx: usize = 0;
@@ -702,7 +705,7 @@ pub fn ES2022(comptime Transformer: type) type {
                             defer self.current_scope = saved_scope;
                             break :blk try es_helpers.buildPrivateMethodInit(self, m.weakset_name, m.weakset_symbol_id, span);
                         };
-                        try ctor_init_stmts.append(self.allocator, init_stmt);
+                        try brands.append(self.allocator, init_stmt);
                     }
                     continue;
                 }
@@ -828,6 +831,7 @@ pub fn ES2022(comptime Transformer: type) type {
             }
 
             // ctor 주입: 기존 constructor에 prepend, 없으면 새로 생성.
+            try ctor_init_stmts.insertSlice(self.allocator, 0, brands.items);
             if (ctor_init_stmts.items.len > 0) {
                 if (!self.options.unsupported.class)
                     try @import("native_constructor_timing.zig").registerPlacementOwner(self, constructor_scope);
