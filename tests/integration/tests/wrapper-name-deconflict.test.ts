@@ -971,8 +971,8 @@ describe('#4819: CJS wrapper parameter identity', () => {
 
         if ('assertAliases' in testCase && testCase.assertAliases) {
           // Per-chunk rename 초기화 뒤에도 exact callback SID의 alias를 다시 배정해야 한다.
-          expect(emitted).toMatch(/["']first\.cts["']\(\$e,\s*module\)\s*\{/);
-          expect(emitted).toMatch(/["']second\.cts["']\(exports,\s*\$m\)\s*\{/);
+          expect(emitted).toMatch(/var require_first = __commonJS\(\(\$e, module\) => \{/);
+          expect(emitted).toMatch(/var require_second = __commonJS\(\(exports, \$m\) => \{/);
         }
 
         if ('assertGraph' in testCase && testCase.assertGraph) {
