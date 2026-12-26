@@ -2058,10 +2058,34 @@ pub const Parser = struct {
         return false;
     }
 
+    /// Whether an arrow stands behind the parentheses that begin here.
+    fn arrowFollowsParentheses(self: *Parser) !bool {
+        const saved = self.saveState();
+        defer self.restoreState(saved);
+        try self.advance(); // skip (
+        try self.skipDefaultValueToCommaOrRParen();
+        while (self.current() == .comma) {
+            try self.advance();
+            try self.skipDefaultValueToCommaOrRParen();
+        }
+        // The parentheses do not match: whatever this is, it is wrong.
+        if (self.current() != .r_paren) return true;
+        try self.advance();
+        return switch (self.current()) {
+            .arrow => true,
+            .colon => !self.ends_before_colon,
+            else => false,
+        };
+    }
+
     /// TS typed arrow function을 직접 파싱: `(a: Type, b?: Type): ReturnType => body`
     /// save/restore로 실패 시 원래 위치로 복원할 수 있도록 호출부에서 관리.
     /// TS typed arrow function 파싱 시도. 성공하면 arrow 노드, 실패하면 null (호출부가 폴백).
     pub fn parseTypedArrowParams(self: *Parser, start: u32, is_async: bool) ParseError2!?NodeIndex {
+        return parseTypedArrow(self, start, is_async, false);
+    }
+
+    fn parseTypedArrow(self: *Parser, start: u32, is_async: bool, is_arrow: bool) ParseError2!?NodeIndex {
         const saved = self.saveState();
         const errors_before = self.errors.items.len;
 
@@ -2105,6 +2129,15 @@ pub const Parser = struct {
             self.rollbackErrors(errors_before);
             self.restoreState(saved);
             return null;
+        }
+
+        // `({ ...o, k: (p = 1) => 1 })` is an object. Read as parameters it has errors, and the
+        // arrow of the property looks like one behind them.
+        if (!is_arrow and self.errors.items.len > errors_before) {
+            self.restoreScratch(scratch_top);
+            self.rollbackErrors(errors_before);
+            self.restoreState(saved);
+            return if (try self.arrowFollowsParentheses()) parseTypedArrow(self, start, is_async, true) else null;
         }
 
         // arrow function은 항상 UniqueFormalParameters — 중복 파라미터 이름 금지.

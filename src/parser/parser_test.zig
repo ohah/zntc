@@ -766,6 +766,25 @@ test "Parser: a statement in parentheses after a default function" {
     }
 }
 
+test "Parser: an object in parentheses whose property is an arrow with a default" {
+    for ([_][]const u8{
+        "x = ({ ...o, k: (p = 1) => 1 });",
+        "x = () => ({ ...o, k: (p = 1) => 1, l: ({ q = 1 } = {}) => q });",
+        "x = y ? ({ ...o, k: (p = 1) => 1 }) : 2;",
+        "x = f(({ ...o, k: ((p = 1, [q] = [2]) => p)() }), (r = 3) => r);",
+        "x = async ({ a = 1, ...o }, [b] = []) => ({ ...o, k: (p = 1) => a });",
+        "x = ({ ...o, a }) => 1;",
+    }, 0..) |source, index| {
+        var scanner = try Scanner.init(std.testing.allocator, source);
+        defer scanner.deinit();
+        var parser = Parser.init(std.testing.allocator, &scanner);
+        defer parser.deinit();
+        _ = try parser.parse();
+        // A rest property has to be the last one of a parameter.
+        try std.testing.expectEqual(index < 5, parser.errors.items.len == 0);
+    }
+}
+
 test "Parser: dynamic import expression" {
     var scanner = try Scanner.init(std.testing.allocator, "const m = import('module');");
     defer scanner.deinit();
