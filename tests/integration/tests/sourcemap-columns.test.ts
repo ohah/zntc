@@ -13,6 +13,8 @@ import { second } from './second';
 import cjs from './one.cjs';
 import * as other from './two.cjs';
 import './asset';
+import './flow-comment.js';
+import './tag-comment.jsx';
 
 console.log('mark-entry', first('mark-first-argument'), second(), cjs.one(), other.two);
 import('./lazy').then((lazy) => console.log('mark-after-lazy', lazy.value));
@@ -63,6 +65,25 @@ export function inner() {
 export const value = shared('mark-lazy', inner() + cjs.one());
 `,
   'late.cjs': `module.exports = 'mark-late';
+`,
+  // The lines of these comments count as well for what stands behind them.
+  'flow-comment.js': `// @flow
+/*::
+type Name = {
+  first: string,
+};
+*/
+console.log('mark-after-flow-comment');
+`,
+  'tag-comment.jsx': `/** @jsx tag */
+const tag = (name, props) => props.title;
+console.log(
+  <a
+    /* one
+       two */
+    title={'mark-after-tag-comment'}
+  />,
+);
 `,
 };
 

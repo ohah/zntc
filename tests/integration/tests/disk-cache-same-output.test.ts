@@ -10,14 +10,33 @@ import { join } from 'node:path';
 import { type BuildOptions, build } from '@zntc/core';
 import { createFixture, runNode } from './helpers';
 
-/** The code of a build without the cache, of the build that fills it and of the one that reads it. */
+/** A source map with a line for each line of the code, so that a difference can be read. */
+function mapAsComment(text: string) {
+  const { mappings, ...rest } = JSON.parse(text);
+  return [JSON.stringify(rest), ...mappings.split(';')].map((line) => `// ${line}`).join('\n');
+}
+
+/** The code and the map of a build without the cache, of the one that fills it and of the one that reads it. */
 async function buildThreeTimes(dir: string, options: BuildOptions) {
   const cacheDir = join(dir, 'cache');
   const codes: string[] = [];
   for (const cache of [{}, { diskCache: true, cacheDir }, { diskCache: true, cacheDir }]) {
-    const result = await build({ ...options, ...cache, write: false, logLevel: 'silent' });
+    const result = await build({
+      sourcemap: true,
+      sourcemapMode: 'external',
+      ...options,
+      ...cache,
+      write: false,
+      logLevel: 'silent',
+    });
     expect(result.errors).toEqual([]);
-    codes.push(result.outputFiles!.map((file) => `// ${file.path}\n${file.text}`).join('\n'));
+    codes.push(
+      result
+        .outputFiles!.map(
+          ({ path, text }) => `// ${path}\n${path.endsWith('.map') ? mapAsComment(text) : text}`,
+        )
+        .join('\n'),
+    );
   }
   const written = await readdir(cacheDir, { recursive: true }).catch(() => []);
   expect(written.length, 'nothing in the cache: build the program from a commit').toBeGreaterThan(
@@ -100,6 +119,26 @@ test('React Native: a namespace does not make a script a module', async () => {
     expect(without).not.toContain('__toESM');
     await Bun.write(join(fixture.dir, 'out.js'), without);
     expect((await runNode(join(fixture.dir, 'out.js'))).stdout.trim()).toBe('5');
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+// The parser did not count the lines of these comments, and the source map was wrong without the cache.
+test('comments over several lines', async () => {
+  const fixture = await createFixture({
+    'entry.jsx':
+      "// @flow\n/*::\ntype A = 1;\n*/\nconst h = () => 5;\nconsole.log(\n  <a\n    /* 1\n       2 */\n    b='3'\n  />,\n);\n",
+  });
+  try {
+    const [without, cold, warm] = await buildThreeTimes(fixture.dir, {
+      entryPoints: [join(fixture.dir, 'entry.jsx')],
+      platform: 'node',
+      jsx: 'classic',
+      jsxFactory: 'h',
+    });
+    expect(cold).toBe(without);
+    expect(warm).toBe(without);
   } finally {
     await fixture.cleanup();
   }

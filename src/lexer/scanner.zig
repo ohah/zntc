@@ -685,14 +685,7 @@ pub const Scanner = struct {
                 } else if (self.source[self.current + 1] == '*') {
                     // block comment: */ 까지 스킵
                     self.current += 2;
-                    while (self.current + 1 < self.source.len) {
-                        if (self.source[self.current] == '*' and self.source[self.current + 1] == '/') {
-                            self.current += 2;
-                            break;
-                        }
-                        if (self.source[self.current] == '\n') self.token.has_newline_before = true;
-                        self.current += 1;
-                    }
+                    _ = try self.skipToCommentEnd();
                     continue;
                 }
             }
@@ -1058,14 +1051,7 @@ pub const Scanner = struct {
             if (self.current + 1 < self.source.len and self.source[self.current + 1] == ':') {
                 // /*:: — 블록 flow comment. 내용은 전부 type-only 선언이므로
                 // 스트리핑 대상 → 파싱하지 않고 */ 까지 통째로 스킵.
-                while (self.current + 1 < self.source.len) {
-                    if (self.source[self.current] == '*' and self.source[self.current + 1] == '/') {
-                        self.current += 2; // skip */
-                        break;
-                    }
-                    self.current += 1;
-                }
-                return false;
+                return !try self.skipToCommentEnd();
             }
             // /*: — 인라인 flow comment (: Type */). colon부터 코드로 파싱.
             self.in_flow_comment = true;
@@ -1073,7 +1059,23 @@ pub const Scanner = struct {
         }
 
         const comment_start = self.current;
+        if (!try self.skipToCommentEnd()) return true;
+        const comment_text = self.source[comment_start .. self.current - 2];
+        self.checkPureComment(comment_text);
 
+        // 주석을 기록한다 (start = 첫 번째 '/' 위치, end = '*/' 직후)
+        try self.comments.append(self.allocator, .{
+            .start = self.start,
+            .end = self.current,
+            .is_multiline = true,
+            .is_legal = isLegalComment(comment_text),
+        });
+        return false;
+    }
+
+    /// 다음 `*/` 뒤로 옮기고, 지나온 줄을 모두 기록한다. 닫히지 않은 주석이면 false.
+    /// 주석을 건너뛰는 곳은 모두 이 함수를 쓴다. 줄을 빠뜨리면 그 뒤의 소스맵과 오류 위치가 밀린다.
+    fn skipToCommentEnd(self: *Scanner) !bool {
         while (!self.isAtEnd()) {
             // SIMD fast path: 종료 '*' / 줄바꿈(\n·\r·0xE2[U+2028·2029 선두]) 전까지 16바이트씩
             // 스킵. '*' 는 뒤 '/' 여부, 0xE2 는 LS/PS 여부를 scalar 가 재확인 → newline 추적
@@ -1082,19 +1084,8 @@ pub const Scanner = struct {
             if (self.isAtEnd()) break;
             const c = self.peek();
             if (c == '*' and self.peekAt(1) == '/') {
-                const comment_text = self.source[comment_start..self.current];
-                self.current += 2; // skip */
-                self.checkPureComment(comment_text);
-
-                // 주석을 기록한다 (start = 첫 번째 '/' 위치, end = '*/' 직후)
-                try self.comments.append(self.allocator, .{
-                    .start = self.start,
-                    .end = self.current,
-                    .is_multiline = true,
-                    .is_legal = isLegalComment(comment_text),
-                });
-
-                return false; // 정상 종료
+                self.current += 2;
+                return true;
             }
             // 줄바꿈 추적 (소스맵 정확성)
             if (isNewlineStart(c)) {
@@ -1107,8 +1098,7 @@ pub const Scanner = struct {
                 self.current += 1;
             }
         }
-        // EOF까지 닫히지 않은 주석
-        return true;
+        return false;
     }
 
     /// legal comment 감지 (D022): @license, @preserve, `/*!`, `//!`.

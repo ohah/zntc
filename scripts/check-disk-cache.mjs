@@ -1,5 +1,5 @@
 // Builds apps without the disk cache, with an empty one and with a full one. All three have to give
-// the same bundle. See "디스크 캐시 비교" in docs/TESTING.md.
+// the same bundle and source map. See "디스크 캐시 비교" in docs/TESTING.md.
 //
 //   node scripts/check-disk-cache.mjs [--app <React Native app> ...] [--packages <folder with node_modules>]
 //     [--addon <zntc.node>]
@@ -98,6 +98,7 @@ if (names.length) {
           platform: 'node',
           write: false,
           logLevel: 'silent',
+          sourcemap: true,
           ...more,
           ...cache,
         }),

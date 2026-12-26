@@ -1581,6 +1581,30 @@ test "computeLineOffsets: scanner line_offsets 와 byte-identical (#4438)" {
     }
 }
 
+test "Scanner: comments that are skipped still count their lines" {
+    const allocator = std.testing.allocator;
+    // The comment around types in Flow, and a comment between the attributes of a tag.
+    const flow = "// @flow\n/*::\ntype A = 1;\r\n\xE2\x80\xA8*/ a";
+    var block = try Scanner.init(allocator, flow);
+    defer block.deinit();
+    try block.next();
+    try std.testing.expectEqualStrings("a", block.tokenText());
+    try std.testing.expect(block.token.has_newline_before);
+    try expectAllLines(&block);
+
+    var tag = try Scanner.init(allocator, "/* 1\n * 2\r\n */ // 3\n b");
+    defer tag.deinit();
+    try tag.nextInsideJSXElement();
+    try std.testing.expectEqualStrings("b", tag.tokenText());
+    try expectAllLines(&tag);
+}
+
+fn expectAllLines(scanner: *const Scanner) !void {
+    const lines = try Scanner.computeLineOffsets(std.testing.allocator, scanner.source);
+    defer std.testing.allocator.free(lines);
+    try std.testing.expectEqualSlices(u32, lines, scanner.line_offsets.items);
+}
+
 test "Scanner: ASCII identifier StringValue comparison resolves Unicode escapes" {
     var scratch: [8]u8 = undefined;
     try std.testing.expect(Scanner.identifierTextEqualsAscii("\\u0024e", "$e", &scratch));
