@@ -56,6 +56,7 @@ test {
     _ = server;
     _ = app;
     _ = transpile;
+    _ = bench;
     _ = @import("transformer/cooked_name.zig");
     _ = @import("transformer/qualified_type_name.zig");
     _ = @import("test_arena.zig");
