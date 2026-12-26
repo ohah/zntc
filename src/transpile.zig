@@ -6104,6 +6104,16 @@ fn transpileConfigured(
         cg.options.module_format = .esm;
         cg.options.replace_import_meta = true;
     }
+    if (options.module_format == .cjs and (options.platform == .browser or options.platform == .neutral) and
+        @import("codegen/calls.zig").readsImportMetaUrl(transformer.ast))
+    {
+        var name: []const u8 = "__zntcFileUrl";
+        while (std.mem.indexOf(u8, transformer.ast.source, name) != null) name = try std.mem.concat(arena_alloc, u8, &.{ name, "_" });
+        const declaration = @import("bundler/domain/emission/runtime/browser_worker_base.zig").declare(arena_alloc, name, true, options.minify_whitespace) catch return error.CodegenError;
+        program_preamble = try std.mem.concat(arena_alloc, u8, &.{ program_preamble, declaration });
+        cg.options.program_preamble = program_preamble;
+        cg.options.browser_worker_base = name;
+    }
     cg.comments = scanner.comments.items;
     if (options.sourcemap) {
         cg.addSourceFile(file_path) catch {};

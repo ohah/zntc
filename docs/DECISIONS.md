@@ -121,6 +121,7 @@
 ### D021: import.meta CJS 변환
 - **결정**: 지원 (Phase 3)
 - **이유**: ESM→CJS 변환 시 `import.meta.url` → `require('url').pathToFileURL(__filename).href` 등 변환 필요. esbuild 방식 참고
+- **`--platform=node`가 아닐 때**: ES 모듈이 아닌 출력은 시작할 때 자기 주소를 변수에 담고 `import.meta.url`은 그 변수를 읽는다. 주소는 스크립트(`document.currentScript`) → 페이지 → worker 순서로 찾고, CommonJS와 UMD는 Node에서도 불러올 수 있으므로 마지막으로 `__filename`을 쓴다. `require('url')`은 쓰지 않는다. 이 출력을 브라우저용으로 다시 묶는 번들러가 찾지 못해 빌드가 실패한다. 주소를 읽지 않는 파일에는 넣지 않는다. React Native에는 주소가 없어 빈 문자열이다.
 
 ### D022: Legal 코멘트 처리
 - **결정**: 지원 (Phase 4)

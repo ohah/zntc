@@ -1112,7 +1112,7 @@ pub fn emitWithTreeShaking(
     selected_options.browser_worker_base = null;
     if (worker_base.needed(options, sorted.items)) {
         if (linker) |l| try holder_reservations.seed(l);
-        selected_options.browser_worker_base = try worker_base.emit(allocator, &output, &holder_reservations, options.minify_whitespace);
+        selected_options.browser_worker_base = try worker_base.emit(allocator, &output, &holder_reservations, options);
     }
     defer if (selected_options.browser_worker_base) |name| allocator.free(name);
     var single_module_options = options.*;
@@ -2202,10 +2202,15 @@ pub fn hotCall(allocator: std.mem.Allocator, options: *const EmitOptions, linker
     return out.written();
 }
 
+/// Whether updates are evaluated on their own.
+pub fn hasDevUrl(options: *const EmitOptions) bool {
+    return options.dev_mode and options.collect_module_codes and !options.code_splitting and options.platform == .browser;
+}
+
 /// What `import.meta.url` becomes where updates are evaluated on their own: the runtime keeps the
 /// address. A split chunk refers to its files from its own folder, so it needs its own address.
 pub fn devUrl(allocator: std.mem.Allocator, options: *const EmitOptions, hmr_names: rt_names.HmrRuntimeInternalNames) !?[]const u8 {
-    if (!options.dev_mode or !options.collect_module_codes or options.code_splitting or options.platform != .browser) return null;
+    if (!hasDevUrl(options)) return null;
     return try std.fmt.allocPrint(allocator, "{s}.__zntc_url", .{hmr_names.global});
 }
 

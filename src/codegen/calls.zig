@@ -464,7 +464,8 @@ fn identifierRenameContainsCall(self: anytype, idx: NodeIndex) bool {
 /// import.meta.url 의 출력 형태를 한 곳에서 결정 (drift 방지).
 /// - ESM 출력: `import.meta.url` 그대로
 /// - CJS/replace_import_meta + node: `require("url").pathToFileURL(__filename).href`
-/// - CJS/replace_import_meta + browser/neutral: `""`
+/// - CJS/replace_import_meta + browser/neutral: `browser_worker_base` (출력 파일의 주소를 담은 변수)
+/// - React Native 에는 주소가 없다: `""`
 /// emitMember 의 import.meta.url 분기 + emitNew 의 worker URL 두 번째 인자가 공유.
 pub fn shouldReplaceImportMeta(self: anytype) bool {
     return !self.options.native_module_import_meta and (self.options.module_format == .cjs or self.options.replace_import_meta);
@@ -481,10 +482,32 @@ fn writeImportMetaUrlWithMode(self: anytype, replace: bool) !void {
             try self.write(IMPORT_META_URL_NODE);
             return;
         }
-        try self.write("\"\"");
+        try self.write(self.options.browser_worker_base orelse "\"\"");
         return;
     }
     try self.write("import.meta.url");
+}
+
+/// 파일이 자기 주소를 읽는지. `import.meta.env` 처럼 다른 이름만 읽으면 아니다.
+pub fn readsImportMetaUrl(ast: *const Ast) bool {
+    if (std.mem.indexOf(u8, ast.source, "import.meta") == null) return false;
+    var all: usize = 0;
+    var others: usize = 0;
+    for (ast.nodes.items) |node| switch (node.tag) {
+        .meta_property => all += @intFromBool(node.data.none == 0),
+        .static_member_expression => {
+            if (!ast.hasExtra(node.data.extra, 2)) continue;
+            const object = ast.readExtraNode(node.data.extra, 0);
+            const property = ast.readExtraNode(node.data.extra, 1);
+            if (object.isNone() or property.isNone()) continue;
+            const meta = ast.getNode(object);
+            if (meta.tag != .meta_property or meta.data.none != 0) continue;
+            if (std.mem.eql(u8, ast.getText(ast.getNode(property).span), "url")) return true;
+            others += 1;
+        },
+        else => {},
+    };
+    return all > others;
 }
 
 /// 노드가 `import.meta.url` 인지 (scan.zig 의 worker 패턴 인식과 같은 판정).
@@ -580,7 +603,7 @@ pub fn emitNew(self: anytype, node: Node, level: Level, flags: ExprFlags) !void 
 /// import.meta → 플랫폼별 polyfill.
 /// - ESM 출력: 그대로 유지
 /// - CJS/번들 non-ESM + node: {url:require("url").pathToFileURL(__filename).href,dirname:__dirname,filename:__filename}
-/// - CJS/번들 non-ESM + browser/neutral: {}
+/// - CJS/번들 non-ESM + browser/neutral: {url:<browser_worker_base>}, 주소를 읽지 않는 번들은 {}
 /// Node.js는 import.meta를 보면 ESM으로 재파싱하므로 제거 필요
 /// import.meta.X 접근인지 확인하고 프로퍼티 이름을 반환. 아니면 null.
 pub fn resolveImportMetaProp(self: anytype, object: NodeIndex, property: NodeIndex) ?[]const u8 {
@@ -617,7 +640,13 @@ pub fn emitMetaProperty(self: anytype, index: NodeIndex, node: Node) !void {
             // An object at the start of a statement or an arrow body would be a block.
             const wrap = self.atStmtOrArrowStart();
             if (wrap) try self.writeByte('(');
-            try self.write(if (self.options.platform == .node) IMPORT_META_NODE_OBJECT else "{}");
+            if (self.options.platform == .node) {
+                try self.write(IMPORT_META_NODE_OBJECT);
+            } else if (self.options.browser_worker_base) |url| {
+                try self.write("{url:");
+                try self.write(url);
+                try self.writeByte('}');
+            } else try self.write("{}");
             if (wrap) try self.writeByte(')');
             return;
         }

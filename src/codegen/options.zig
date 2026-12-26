@@ -169,7 +169,7 @@ pub const CodegenOptions = struct {
     /// 타겟 플랫폼. import.meta polyfill 방식을 결정한다.
     /// - node: import.meta.url -> require("url").pathToFileURL(__filename).href,
     ///         import.meta.dirname -> __dirname, import.meta.filename -> __filename
-    /// - browser/neutral: import.meta.url -> "", import.meta.dirname -> "", import.meta.filename -> ""
+    /// - browser/neutral: import.meta.url -> browser_worker_base, import.meta.dirname -> "", import.meta.filename -> ""
     platform: Platform = .browser,
     /// --keep-names: restore `.name` of renamed functions/classes (keep_names.zig).
     keep_names: bool = false,
@@ -230,7 +230,8 @@ pub const CodegenOptions = struct {
     /// Metro x_facebook_sources function map emit 활성화.
     /// --platform=react-native 시 자동 활성화 (PR#3).
     sourcemap_function_map: bool = false,
-    /// Selected by the classic browser output before module printers run.
+    /// The variable with the address of an output that is not an ES module. Selected before module
+    /// printers run, and null when no module needs it.
     browser_worker_base: ?[]const u8 = null,
     /// `new Worker(new URL("./worker.ts", import.meta.url))` 의 specifier->worker chunk filename
     /// 매핑 (per-module). emitNew 가 이 맵을 보고 매칭되면 filename + import.meta.url polyfill

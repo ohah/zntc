@@ -399,7 +399,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
     if (worker_base.needed(options, &.{module})) {
         try holders.seed(l);
         for (occupied.items) |name| try holders.reserve(name);
-        module_options.browser_worker_base = try worker_base.emit(a, &output, &holders, options.minify_whitespace);
+        module_options.browser_worker_base = try worker_base.emit(a, &output, &holders, options);
     }
     var interop_emitted = false;
     try emitChunkRuntimeHelpers(&output, a, chunk, graph, l, options, null, &interop_emitted);
@@ -3670,7 +3670,7 @@ fn emitChunksWithoutFacades(
                 options.minify_whitespace,
             );
             if (worker_base.needed(options, chunk_mods.items)) {
-                browser_worker_base = try worker_base.emit(allocator, &imports_output, &holder_reservations, options.minify_whitespace);
+                browser_worker_base = try worker_base.emit(allocator, &imports_output, &holder_reservations, options);
             }
             if (imports_output.items.len > 0) {
                 try chunk_output.insertSlice(allocator, external_imports_pos, imports_output.items);
