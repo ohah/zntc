@@ -165,6 +165,11 @@ pub fn classHasStaticName(self: anytype, body: NodeIndex) bool {
 
 /// `__name(<target>, "original");`
 pub fn emitNameStatement(self: anytype, target: NodeIndex, original: []const u8) !void {
+    try emitNameCall(self, target, original);
+    try self.writeByte(';');
+}
+
+pub fn emitNameCall(self: anytype, target: NodeIndex, original: []const u8) !void {
     try self.write(helperName(self));
     try self.writeByte('(');
     try self.emitNode(target);
@@ -174,8 +179,7 @@ pub fn emitNameStatement(self: anytype, target: NodeIndex, original: []const u8)
     // reflected string (in particular ES5 brace escapes).
     try self.writeByte('"');
     try self.writeIdentifierText(original);
-    try self.writeByte('"');
-    try self.write(");");
+    try self.write("\")");
     self.keep_names_used = true;
 }
 

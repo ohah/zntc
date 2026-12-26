@@ -443,14 +443,20 @@ fn isLowerableBlockFunction(self: anytype, idx: NodeIndex) bool {
 
 /// `function f() {}` -> `let f = function() {};` (name inferred from the binding).
 fn emitLoweredBlockFunction(self: anytype, idx: NodeIndex) !void {
-    const node = self.ast.getNode(idx);
-    const name: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[node.data.extra]));
     try self.write("let ");
-    try self.emitNode(name);
+    try emitLoweredFunctionValue(self, idx);
+    try self.writeByte(';');
+}
+
+fn emitLoweredFunctionValue(self: anytype, idx: NodeIndex) !void {
+    try self.emitNode(functionName(self, idx));
     try self.write(if (self.options.minify_whitespace) "=" else " = ");
     self.suppress_next_function_name = true;
     try self.emitNode(idx);
-    try self.writeByte(';');
+}
+
+fn functionName(self: anytype, idx: NodeIndex) NodeIndex {
+    return self.ast.readExtraNode(self.ast.getNode(idx).data.extra, ast_mod.FunctionExtra.name);
 }
 
 /// --keep-names: function declarations exist from the start of their
@@ -1444,8 +1450,13 @@ pub fn emitSwitch(self: anytype, node: Node) !void {
     // call them). Lower them to `let` bindings in a block wrapping the switch,
     // so sloppy output cannot Annex-B-hoist them. esbuild lowers them in place,
     // which leaves a TDZ when a jump skips the declaring case.
-    const lower_functions = self.options.lower_strict_block_functions and
-        switchHasLowerableFunction(self, case_indices);
+    var functions: std.ArrayListUnmanaged(NodeIndex) = .empty;
+    defer functions.deinit(self.allocator);
+    if (self.options.lower_strict_block_functions) try collectLowerableSwitchFunctions(self, case_indices, &functions);
+    const lower_functions = functions.items.len != 0;
+    // Functions that use what else the cases declare get their value inside of the switch, by a
+    // case that comes first and never matches: its `{}` equals nothing.
+    const assign_in_switch = lower_functions and try functionsUseSwitchDeclarations(self, case_indices, functions.items);
     // The wrapper `let` bindings would shadow an outer name the discriminant
     // reads, so evaluate the discriminant into a temp outside them first:
     // `{ let t = d; { let f = function() {}; switch (t) { ... } } }`.
@@ -1470,19 +1481,23 @@ pub fn emitSwitch(self: anytype, node: Node) !void {
             try self.writeByte('{');
             self.indent_level += 1;
         }
-        for (case_indices) |raw_case| {
-            for (switchCaseStatements(self, @fromBackingInt(@intCast(raw_case)))) |raw| {
-                const idx: NodeIndex = @fromBackingInt(@intCast(raw));
-                if (!isLowerableBlockFunction(self, idx) or isElidedStmt(self, idx)) continue;
+        if (assign_in_switch) {
+            try writeNewline(self);
+            try writeIndent(self);
+            try self.write("let ");
+            for (functions.items, 0..) |idx, i| {
+                if (i > 0) try self.write(if (self.options.minify_whitespace) "," else ", ");
+                try self.emitNode(functionName(self, idx));
+            }
+            try self.writeByte(';');
+        } else {
+            for (functions.items) |idx| {
                 try writeNewline(self);
                 try writeIndent(self);
                 try emitLoweredBlockFunction(self, idx);
             }
-        }
-        for (case_indices) |raw_case| {
-            for (switchCaseStatements(self, @fromBackingInt(@intCast(raw_case)))) |raw| {
-                if (!isLowerableBlockFunction(self, @fromBackingInt(@intCast(raw))) or isElidedStmt(self, @fromBackingInt(@intCast(raw)))) continue;
-                const target = keep_names.hoistedFunctionName(self, raw) orelse continue;
+            for (functions.items) |idx| {
+                const target = keep_names.hoistedFunctionName(self, @backingInt(idx)) orelse continue;
                 try writeNewline(self);
                 try writeIndent(self);
                 try keep_names.emitNameStatement(self, target.name, target.original);
@@ -1516,6 +1531,22 @@ pub fn emitSwitch(self: anytype, node: Node) !void {
     try self.writeByte('{');
     if (cases_len > 0) {
         self.indent_level += 1;
+        if (assign_in_switch) {
+            const separator = if (self.options.minify_whitespace) "," else ", ";
+            try writeNewline(self);
+            try writeIndent(self);
+            try self.write("case ");
+            for (functions.items) |idx| {
+                try emitLoweredFunctionValue(self, idx);
+                try self.write(separator);
+            }
+            for (functions.items) |idx| {
+                const target = keep_names.hoistedFunctionName(self, @backingInt(idx)) orelse continue;
+                try keep_names.emitNameCall(self, target.name, target.original);
+                try self.write(separator);
+            }
+            try self.write("{}:");
+        }
         for (case_indices) |raw_idx| {
             try writeNewline(self);
             try writeIndent(self);
@@ -1542,13 +1573,69 @@ fn switchCaseStatements(self: anytype, case_idx: NodeIndex) []const u32 {
     return self.ast.extra_data.items[extras[1] .. extras[1] + extras[2]];
 }
 
-fn switchHasLowerableFunction(self: anytype, case_indices: []const u32) bool {
+fn collectLowerableSwitchFunctions(self: anytype, case_indices: []const u32, functions: *std.ArrayListUnmanaged(NodeIndex)) !void {
     for (case_indices) |raw_case| {
         for (switchCaseStatements(self, @fromBackingInt(@intCast(raw_case)))) |raw| {
-            if (isLowerableBlockFunction(self, @fromBackingInt(@intCast(raw)))) return true;
+            const idx: NodeIndex = @fromBackingInt(@intCast(raw));
+            if (isLowerableBlockFunction(self, idx) and !isElidedStmt(self, idx)) try functions.append(self.allocator, idx);
         }
     }
+}
+
+/// Whether one of the functions uses a variable, a class or an async or generator function that a
+/// case declares. Those stay in the block of the switch.
+fn functionsUseSwitchDeclarations(self: anytype, case_indices: []const u32, functions: []const NodeIndex) !bool {
+    var declared: std.ArrayListUnmanaged(NodeIndex) = .empty;
+    defer declared.deinit(self.allocator);
+    for (case_indices) |raw_case| {
+        for (switchCaseStatements(self, @fromBackingInt(@intCast(raw_case)))) |raw| {
+            const idx: NodeIndex = @fromBackingInt(@intCast(raw));
+            const node = self.ast.getNode(idx);
+            switch (node.tag) {
+                .class_declaration => try declared.append(self.allocator, self.ast.readExtraNode(node.data.extra, ast_mod.ClassExtra.name)),
+                .function_declaration => if (!isLowerableBlockFunction(self, idx)) try declared.append(self.allocator, functionName(self, idx)),
+                .variable_declaration => if (self.ast.variableDeclarationKind(node).isLexical()) {
+                    const start = self.ast.readExtra(node.data.extra, 1);
+                    for (0..self.ast.readExtra(node.data.extra, 2)) |offset| {
+                        const declarator = self.ast.getNode(self.ast.readExtraNode(start, @intCast(offset)));
+                        var bindings = try ast_walk.bindingIdentifiers(self.allocator, self.ast, self.ast.readExtraNode(declarator.data.extra, 0), .{});
+                        defer bindings.deinit();
+                        while (try bindings.next()) |binding| try declared.append(self.allocator, binding);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+    if (declared.items.len == 0) return false;
+    const Search = struct {
+        printer: @TypeOf(self),
+        declared: []const NodeIndex,
+        found: bool = false,
+
+        fn visit(search: *@This(), idx: NodeIndex, node: Node) ast_walk.WalkAction {
+            if (@import("../transformer/static_class_capture.zig").isDirectEvalCall(search.printer, node)) search.found = true;
+            if (node.tag == .identifier_reference or node.tag == .assignment_target_identifier) {
+                for (search.declared) |binding| if (!binding.isNone() and isUseOf(search.printer, idx, binding)) {
+                    search.found = true;
+                };
+            }
+            return if (search.found) .stop else .descend;
+        }
+    };
+    var search: Search = .{ .printer = self, .declared = declared.items };
+    for (functions) |function| {
+        try ast_walk.walkPreorderIterative(self.allocator, self.ast, function, &search, Search.visit);
+        if (search.found) return true;
+    }
     return false;
+}
+
+fn isUseOf(self: anytype, use: NodeIndex, binding: NodeIndex) bool {
+    const id = self.sourceSymbolId(use);
+    const declared = self.sourceSymbolId(binding);
+    if (id != null and declared != null) return id == declared;
+    return std.mem.eql(u8, self.ast.getText(self.ast.getNode(use).data.string_ref), self.ast.getText(self.ast.getNode(binding).data.string_ref));
 }
 
 fn discriminantReadsLoweredName(self: anytype, discriminant: NodeIndex, case_indices: []const u32) bool {
