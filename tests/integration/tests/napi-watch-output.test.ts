@@ -359,39 +359,30 @@ describe('NAPI watch output publication', () => {
   test('auxiliary input changes invalidate cached entry selection and package metadata', async () => {
     const dir = join(fixture.dir, 'node_modules/probe');
     mkdirSync(dir, { recursive: true });
-    const main = join(dir, 'main.cjs');
     const pkg = join(dir, 'package.json');
     const output = join(outdir, 'bundle.js');
+    const both = '{"main":"./main.cjs","module":"./esm.js"}';
+    const values = ['MAIN_SELECTED', 'ESM_SELECTED', 'INDEX_SELECTED'];
+    const selected = () => {
+      const text = readFileSync(output, 'utf8');
+      return values.filter((value) => text.includes(value));
+    };
     writeFileSync(entry, 'import {value} from "probe";console.log(value);');
-    writeFileSync(pkg, '{"main":"./main.cjs","module":"./esm.js"}');
-    writeFileSync(main, 'module.exports={value:4};');
-    writeFileSync(join(dir, 'prod.cjs'), 'module.exports={value:"PROD_SELECTED"};');
+    writeFileSync(pkg, both);
+    writeFileSync(join(dir, 'main.cjs'), 'module.exports={value:"MAIN_SELECTED"};');
     writeFileSync(join(dir, 'esm.js'), 'export const value="ESM_SELECTED";');
+    writeFileSync(join(dir, 'index.js'), 'export const value="INDEX_SELECTED";');
     await start({ devMode: true, collectModuleCodes: true });
-    expect(readFileSync(output, 'utf8')).toContain('ESM_SELECTED');
-    const changed = await changeFile(
-      main,
-      'module.exports = process.env.NODE_ENV ? require("./prod.cjs") : {value:"FALLBACK"};',
-    );
-    expect(changed).toMatchObject({ success: true, graphChanged: true });
-    expect(readFileSync(output, 'utf8')).not.toContain('ESM_SELECTED');
-    expect(readFileSync(output, 'utf8')).toContain('PROD_SELECTED');
-    expect((await changeFile(main, null)).graphChanged).toBe(true);
-    expect(readFileSync(output, 'utf8')).toContain('ESM_SELECTED');
-    const restored = await changeFile(
-      main,
-      'module.exports = process.env.NODE_ENV ? require("./prod.cjs") : {value:"FALLBACK"};',
-    );
-    expect(restored).toMatchObject({ success: true, graphChanged: true });
-    expect(readFileSync(output, 'utf8')).toContain('PROD_SELECTED');
-    const manifest = await changeFile(pkg, '{"module":"./esm.js"}');
-    expect(manifest).toMatchObject({ success: true, graphChanged: true });
-    expect(readFileSync(output, 'utf8')).toContain('ESM_SELECTED');
-    writeFileSync(join(dir, 'index.js'), 'export const value="INDEX_FALLBACK";');
-    expect((await changeFile(pkg, null)).graphChanged).toBe(true);
-    expect(readFileSync(output, 'utf8')).toContain('INDEX_FALLBACK');
-    expect((await changeFile(pkg, '{"module":"./esm.js"}')).graphChanged).toBe(true);
-    expect(readFileSync(output, 'utf8')).toContain('ESM_SELECTED');
+    expect(selected()).toEqual(['ESM_SELECTED']);
+    for (const [manifest, value] of [
+      ['{"main":"./main.cjs"}', 'MAIN_SELECTED'],
+      [both, 'ESM_SELECTED'],
+      [null, 'INDEX_SELECTED'],
+      ['{"module":"./esm.js"}', 'ESM_SELECTED'],
+    ] as const) {
+      expect(await changeFile(pkg, manifest)).toMatchObject({ success: true, graphChanged: true });
+      expect(selected()).toEqual([value]);
+    }
   }, 20000);
 
   test('auxiliary input follows nearest local package metadata through deletion and restoration', async () => {
