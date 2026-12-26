@@ -112,38 +112,50 @@ describe('globals of React Native', () => {
     expect(reported).toEqual(['reported', 'thrown by the entry']);
   });
 
-  test('are untouched by more variables than Hermes takes in one function', async () => {
-    const list = Array.from({ length: 400 }, (_, i) => i);
-    const names = (file: number) => Array.from({ length: 300 }, (_, i) => `v${file}_${i}`);
-    const many = list.map((file) => [
-      `many/${file}.js`,
-      `export let ${names(file).join(' = 1, ')} = 1; export const more = () => ++v${file}_7;`,
-    ]);
-    fixture = await createFixture({
-      ...files,
-      ...Object.fromEntries(many),
-      'version.js': `${list.map((file) => `import * as m${file} from './many/${file}';`).join('\n')}
-        const all = [${list.map((file) => `m${file}`).join()}];
-        let sum = 0;
-        for (const one of all) { one.more(); for (const name in one) if (name !== 'more') sum += one[name]; }
-        export const version = sum;`,
-    });
-    const { outputFiles } = await build({ ...input(), write: false });
-    const code = outputFiles[0]!.text;
-    // What does not fit into the innermost function is declared in the functions around it.
-    const line = code.split('\n').find((text) => text.startsWith('(function() {var '))!;
-    const sizes = line.split('(function() {').map((declared) => declared.split(',').length);
-    for (const size of sizes) expect(size).toBeLessThan(65_536);
-    const outside = sizes.reduce((all, size) => all + size);
-    expect(outside).toBeGreaterThan(400 * 300 - 65_536);
-    const inside = code.matchAll(/^var ([\w$, ]+);$/gm);
-    expect(
-      Array.from(inside, ([, list]) => list)
+  test.each([
+    ['release', {}],
+    ['minified', { minify: true }],
+  ] as const)(
+    'are untouched by more variables than Hermes takes in one function (%s)',
+    async (_, options) => {
+      const list = Array.from({ length: 400 }, (_, i) => i);
+      const names = (file: number) => Array.from({ length: 300 }, (_, i) => `v${file}_${i}`);
+      const many = list.map((file) => [
+        `many/${file}.js`,
+        `export let ${names(file).join(' = 1, ')} = 1; export const more = () => ++v${file}_7;
+          export const all = () => [${names(file)}];`,
+      ]);
+      fixture = await createFixture({
+        ...files,
+        ...Object.fromEntries(many),
+        // Only every other file has an exports object that somebody reads.
+        'version.js': `${list
+          .map((file) =>
+            file % 2
+              ? `import * as m${file} from './many/${file}';`
+              : `import { more as more${file}, all as all${file} } from './many/${file}';`,
+          )
+          .join('\n')}
+          const files = [${list.map((file) => (file % 2 ? `m${file}` : `{ more: more${file}, all: all${file} }`))}];
+          let sum = 0;
+          for (const file of files) { file.more(); for (const value of file.all()) sum += value; }
+          export const version = sum;`,
+      });
+      const { outputFiles } = await build({ ...input(), ...options, write: false });
+      const code = outputFiles[0]!.text;
+      // What does not fit into the innermost function is declared in the functions around it.
+      const line = code.split('\n').find((text) => text.startsWith('(function() {var '))!;
+      const sizes = line.split('(function() {').map((declared) => declared.split(',').length);
+      for (const size of sizes) expect(size).toBeLessThan(65_536);
+      const outside = sizes.reduce((all, size) => all + size);
+      const inside = Array.from(code.matchAll(/(?<=^|;)var ([\w$, ]+);/gm), ([, list]) => list)
         .join()
-        .split(',').length,
-    ).toBeLessThan(65_536);
-    expect(start(code).app.show()).toBe(shown(`${400 * 301}`));
-  });
+        .split(',').length;
+      expect(inside).toBeLessThan(65_536);
+      expect(outside + inside).toBeGreaterThan(400 * 300);
+      expect(start(code).app.show()).toBe(shown(`${400 * 301}`));
+    },
+  );
 
   // Its strict function moves into a variable in front of the export, and both are needed.
   test('a default function of a file in a cycle stays in a release', async () => {

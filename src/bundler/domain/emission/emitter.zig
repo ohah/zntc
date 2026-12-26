@@ -35,8 +35,8 @@ const Transformer = @import("../../../transformer/transformer.zig").Transformer;
 const RuntimeHelpers = @import("../../../transformer/runtime_helper_bits.zig").RuntimeHelpers;
 const CompiledModule = @import("../cache/compiled_module.zig").CompiledModule;
 const cache_mod = @import("../cache/compiled_cache.zig");
-const OuterScopes = @import("outer_scopes.zig").OuterScopes;
-const blankDeclaration = @import("outer_scopes.zig").blankDeclaration;
+const outer_scope = @import("outer_scopes.zig");
+const OuterScopes = outer_scope.OuterScopes;
 const passed_exports = @import("passed_exports.zig");
 pub const CompiledOutputCache = cache_mod.CompiledOutputCache;
 const Codegen = @import("../../../codegen/codegen.zig").Codegen;
@@ -1570,7 +1570,7 @@ pub fn emitWithTreeShaking(
                 else
                     0;
                 const exports = if (joins_declaration) null else m.getExportsName(if (linker) |l| &l.rename_table else null);
-                try outer_scopes.visit(module_output.items[code_at..], exports, names);
+                try outer_scopes.visit(if (m.wrap_kind == .esm) module_output.items[code_at..] else &.{}, exports, names);
             }
             // #4598: 래핑되지 않은(scope-hoist) TLA 모듈은 `lowerProgram` 이 만든
             // `var <temp> = (async () => {…})();` 를 **아무도 기다리지 않는다** → export 값이
@@ -2133,10 +2133,10 @@ fn closeScope(
     const wrapper = (if (module.wrap_kind == .cjs) module.getRequireName(names) else module.getInitName(names)) orelse
         return error.MissingWrapperSymbol;
     if (!in_function) {
-        if (!is_called) blankDeclaration(output.items[at..], wrapper, " = ");
+        if (!is_called) outer_scope.blankAssignment(output.items[at..], wrapper);
         return;
     }
-    if (module.getExportsName(names)) |name| blankDeclaration(output.items[at..], name, " = {};\n");
+    if (module.getExportsName(names)) |name| outer_scope.blankObject(output.items[at..], name);
     if (output.items[output.items.len - 1] != '\n') try output.append(allocator, '\n');
     try output.appendSlice(allocator, "});\n");
     if (is_called) try output.print(allocator, "var {s} = {s}[\"{s}\"].fn;\n", .{ wrapper, linker.currentHmrRuntimeInternalNames().modules, module.dev_id });
