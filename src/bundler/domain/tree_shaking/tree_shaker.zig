@@ -1126,7 +1126,6 @@ pub const TreeShaker = struct {
                 // entry는 번들 진입점이지만 pure local declaration은 실행 의미가 없다.
                 // side-effect statement와 entry export seed만 살리고, local-only pure statement는
                 // BFS dependency로 필요할 때만 도달시킨다.
-                // side_effects=true (user_defined) 모듈은 모든 stmt 시드.
                 // 그 외 included 모듈은 side-effect stmt 만 시드 — sideEffects:false 라도
                 // ESM 의미상 included module 의 top-level body 는 실행되어야 하므로
                 // 관찰 가능한 mutation (예: `lodash.uniq = uniq;`) 은 보존돼야 한다.
@@ -1144,10 +1143,6 @@ pub const TreeShaker = struct {
                         if (!prune_pure_entry_locals or stmt.has_side_effects) {
                             try self.enqueue(@intCast(i), @intCast(si), reachable_stmts, &queue);
                         }
-                    }
-                } else if (m.side_effects and m.side_effects_user_defined) {
-                    for (infos.stmts, 0..) |_, si| {
-                        try self.enqueue(@intCast(i), @intCast(si), reachable_stmts, &queue);
                     }
                 } else if (m.side_effects) {
                     for (infos.stmts, 0..) |stmt, si| {

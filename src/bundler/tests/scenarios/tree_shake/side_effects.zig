@@ -268,14 +268,23 @@ test "sideEffects: UserDefined lock — auto-purity does not flip package.json t
     const entry = try absPath(&tmp, "entry.ts");
     defer std.testing.allocator.free(entry);
 
-    var b = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry} });
+    const options: @import("../../../composition.zig").BundleOptions = .{ .entry_points = &.{entry} };
+    var cache = Bundler.initResolveCacheFromOptions(std.testing.allocator, options);
+    defer cache.deinit();
+    var graph = @import("../../../domain/graph/graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+    defer graph.deinit();
+    var b = Bundler.initWithGraph(std.testing.allocator, options, &cache, &graph);
     defer b.deinit();
     const result = try b.bundle(std.testing.io);
     defer result.deinit(std.testing.allocator);
 
     try std.testing.expect(!result.hasErrors());
-    // sideEffects:true로 명시된 순수 module도 포함되어야 함
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "42") != null);
+    // 파일은 실행되는 것으로 남고, 아무 일도 하지 않는 문장은 빠진다.
+    const preserved = try absPath(&tmp, "node_modules/preserve/index.js");
+    defer std.testing.allocator.free(preserved);
+    const module = graph.getModule(graph.path_to_module.get(preserved).?).?;
+    try std.testing.expect(module.side_effects and module.is_included);
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "42") == null);
 }
 
 test "sideEffects: UserDefined lock — pattern matched file preserved even in node_modules with other pure modules" {
