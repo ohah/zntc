@@ -9,7 +9,8 @@ const FILES: Record<string, string> = {
   'node_modules/lib/package.json': '{"name":"lib","main":"index.js"}',
   'node_modules/lib/index.js': `
     console.log('lib runs');
-    exports.state = (x) => 'state ' + x; exports.effect = (x) => 'effect ' + x; exports.text = 'text';`,
+    exports.state = (x) => 'state ' + x; exports.effect = (x) => 'effect ' + x; exports.text = 'text';
+    exports.short = (x) => 'short ' + x;`,
   'node_modules/react/package.json': '{"name":"react","main":"index.js"}',
   'node_modules/react/index.js': 'exports.version = 1;',
   'node_modules/react/jsx-runtime.js': `
@@ -37,16 +38,22 @@ const FILES: Record<string, string> = {
   'f.jsx': `
     import { state, own } from './passes.js';
     export const F = (effect) => <f>{state(effect)}{own}</f>;`,
+  // The first file that imports a member names the variable, here with one letter.
+  'g.jsx': "import { short as S } from 'lib'; export const G = () => S('g');",
+  'h.jsx': `
+    import { short as given } from 'lib';
+    export const H = () => { const S = 'own'; const e = 'e'; return given(S + e) };`,
   'entry.js': `
     import { A } from './a.jsx'; import { B } from './b.jsx'; import { C } from './c.jsx';
     import { D } from './d.jsx'; import { E } from './e.jsx'; import { F } from './f.jsx';
-    console.log([A(), B(), C('s', 1, 2, 3, 4), D(), E('1 + 1'), F('f')].join(' | '));
+    import { G } from './g.jsx'; import { H } from './h.jsx';
+    console.log([A(), B(), C('s', 1, 2, 3, 4), D(), E('1 + 1'), F('f'), G(), H()].join(' | '));
     import('./later.jsx').then((m) => console.log(m.later()));`,
   'later.jsx': "import { state } from 'lib'; export const later = () => <l>{state('later')}</l>;",
 };
 const EXPECTED = [
   'lib runs',
-  'a[state a,text] | b[state b,effect b] | c[state s,1,2,3,4,text,effect object] | d(state inner) | e[2,state direct] | f[state f,state own]',
+  'a[state a,text] | b[state b,effect b] | c[state s,1,2,3,4,text,effect object] | d(state inner) | e[2,state direct] | f[state f,state own] | short g | short owne',
   'l(state later)',
 ].join('\n');
 
@@ -73,7 +80,7 @@ describe('members of CommonJS modules that several files import', () => {
           .join('\n');
         // Neither the names of the members nor the spaces around them are left.
         if (args[0]?.startsWith('--minify'))
-          return expect(text).not.toMatch(/var (text|effect|_jsx)(\$\d+)? ?=/);
+          return expect(text).not.toMatch(/var (text|effect|_jsx|S)(\$\d+)? ?=/);
         // One variable for each member in a file. `c.jsx` and `d.jsx` have a `state` inside of
         // a function, `passes.js` exports it, and `eval` could read it.
         const read = (member: string) => text.split(new RegExp(`\\)\\.${member};`)).length - 1;

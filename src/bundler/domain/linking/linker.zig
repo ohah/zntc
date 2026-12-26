@@ -5369,7 +5369,12 @@ pub const Linker = struct {
                             .module_index = @intCast(mi),
                             .symbol_id = sym_idx,
                         });
-                        if (sym_name.len <= 1 and !is_jsx_component) {
+                        // Many files read the variable for a member of a CommonJS module. A local
+                        // of the same letter in one of them would hide it, and locals of one letter
+                        // keep their name.
+                        const import_id = bundler_symbol.SymbolID.make(m.index, sym_idx);
+                        const gets_name = is_jsx_component or self.shared_cjs_imports.declared.contains(import_id);
+                        if (sym_name.len <= 1 and !gets_name) {
                             // candidate skip 한 1-char binding 도 reserved 에 등록 (#2965).
                             // entry deepEntry 의 \`const e = ...\` 같은 짧은 식별자는
                             // mangle 안 되고 source 그대로 emit 되므로 internal binding 의
@@ -5383,7 +5388,6 @@ pub const Linker = struct {
 
                         const sym = &sem.symbols.items[sym_idx];
                         // The variable for a member of a CommonJS module is an import that is written.
-                        const import_id = bundler_symbol.SymbolID.make(m.index, sym_idx);
                         if (sym.kind == .import_binding and (sym.synthetic_kind != null or !self.shared_cjs_imports.declared.contains(import_id))) continue;
                         // synthetic default 는 아래 별도 루프가 처리 —
                         // 같은 symbol 을 candidates 에 중복 추가하면
@@ -5393,7 +5397,7 @@ pub const Linker = struct {
 
                         // RFC #3940 L.4c: dedup key 를 build-scope rename_table 경유 (parity 로 동치).
                         const key = self.rename_table.get(bundler_symbol.SymbolID.make(@as(ModuleIndex, @fromBackingInt(@intCast(mi))), sym_idx)) orelse sym_name;
-                        if (key.len <= 1 and !is_jsx_component) {
+                        if (key.len <= 1 and !gets_name) {
                             // canonical_name 이 sym_name 과 다른 1-char 케이스도 reserve
                             // (위 sym_name 분기와 대칭 — #2965).
                             try reserved.put(self.allocator, key, {});
