@@ -142,6 +142,10 @@ const ALLOWLIST = {
     class: 'one_level',
     note: 'flat direct-child edge scan over live from the iterative reachable-node collector',
   },
+  'src/bundler/domain/tree_shaking/cjs_patterns.zig::checkedProxyBlock': {
+    class: 'iterative_safe',
+    note: 'explicit 128-node stack with a visit limit. Decline forwarding on overflow or a repeated assignment',
+  },
   'src/bundler/domain/tree_shaking/cjs_patterns.zig::nodeBufferCapabilityValuesAreStable': {
     class: 'iterative_safe',
     note: 'explicit pending/stack heap worklist enqueues children without recursive descent',

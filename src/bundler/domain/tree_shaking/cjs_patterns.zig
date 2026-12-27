@@ -2380,8 +2380,8 @@ fn checkedProxyBlock(m: *const Module, ast: *const Ast, idx: NodeIndex) ?Span {
             continue;
         }
         const node = ast.getNode(current);
-        if (node.tag == .this_expression) return null;
-        if (node.tag == .identifier_reference or node.tag == .binding_identifier) {
+        if (node.tag == .this_expression or node.tag == .with_statement) return null;
+        if (node.tag == .identifier_reference or node.tag == .binding_identifier or node.tag == .assignment_target_identifier) {
             const name = ast.identifierNameText(node);
             for ([_][]const u8{ "module", "require", "exports", "arguments", "eval" }) |reserved| {
                 if (@import("../../../lexer/scanner.zig").Scanner.identifierValueEquals(name, reserved)) return null;
