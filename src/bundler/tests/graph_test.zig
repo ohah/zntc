@@ -1646,8 +1646,15 @@ test "renumber authenticates installed helper headers before moving any cache ow
         try std.testing.expect(std.meta.eql(before, receipt.*));
         receipt.* = saved;
     }
+    // Reversing just the two source entries leaves the helper in its
+    // original slot. Exercise both that case and an actual owner move.
     try renumber_mod.renumberModulesDeterministically(&warm, reverse);
+    const fixed = warm.moduleAtMut(warm.path_to_module.get(path).?).?;
+    try std.testing.expectEqual(original_address, @intFromPtr(fixed));
+    try std.testing.expect(fixed.runtime_helper_cache_source.?.module_domain == fixed);
+    try renumber_mod.renumberModulesDeterministically(&warm, &.{ path, two, one });
     const moved = warm.moduleAtMut(warm.path_to_module.get(path).?).?;
+    try std.testing.expectEqual(0, moved.index.toUsize());
     try std.testing.expect(@intFromPtr(moved) != original_address);
     const actual = moved.runtime_helper_cache_source orelse return error.MissingActualDiskSourceReceipt;
     try std.testing.expect(actual.module_domain == moved);
@@ -3027,4 +3034,34 @@ test "quoted ordinary export origin survives deterministic module header relocat
     var foreign = moved.export_bindings[0];
     foreign.public_key_origin.?.ast = &foreign_ast;
     try std.testing.expectError(error.InvalidQuotedExportOrigin, moved.ordinaryQuotedExportLiteral(foreign));
+}
+
+test "renumber rotates disjoint cycles across shelves and preserves the appended suffix" {
+    const a = std.testing.allocator;
+    var cache = resolve_cache_mod.ResolveCache.init(a, .{ .inputs = @import("test_helpers.zig").inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    const paths = [_][]const u8{ "b", "c", "a", "e", "d", "f", "z", "0" };
+    const order = [_]usize{ 2, 0, 1, 4, 3, 5, 6, 7 };
+    for (paths, 0..) |path, i| {
+        const id = ModuleIndex.fromUsize(i);
+        try graph.modules.append(a, Module.init(id, path));
+        try graph.path_to_module.put(a, path, id);
+        try graph.modules.at(i).dependencies.append(a, ModuleIndex.fromUsize((i + 1) % paths.len));
+    }
+    graph.keeps_appended_modules = true;
+    graph.numbered_modules = 6;
+    const original_shelves = graph.modules.shelves;
+    for (0..2) |_| {
+        try renumber_mod.renumberModulesDeterministically(&graph, &.{});
+        try std.testing.expectEqualSlices(?[*]Module, &original_shelves, &graph.modules.shelves);
+        for (order, 0..) |old, new| {
+            const m = graph.modules.at(new);
+            try std.testing.expectEqualStrings(paths[old], m.path);
+            try std.testing.expectEqual(ModuleIndex.fromUsize(new), m.index);
+            try std.testing.expectEqual(m.index, graph.path_to_module.get(m.path).?);
+            try std.testing.expectEqualStrings(paths[(old + 1) % paths.len], graph.modules.at(m.dependencies.items[0].toUsize()).path);
+        }
+    }
 }

@@ -4,10 +4,9 @@
 //!   - discovery 워커 모두 join 완료 (linkExecutionRoots 직후) — 외부 *Module 보유자 없음
 //!   - linker init 전 — linker.export_map 등 idx-키 자료구조 미존재
 //!
-//! 메모리 안전성:
-//!   - 새 ModuleList 에 Module struct 얕은 복사 — ArrayList ptr / parse_arena 동일 ref 공유
-//!   - 기존 ModuleList 는 `deinit` 으로 shelf 만 free (Module.deinit 우회) — 새 list ref 보존
-//!   - 후속 graph.deinit() 시 새 list 의 Module.deinit 이 backing 정상 해제
+//! After validating every owner and allocating the remap tables, rotate
+//! module headers in place. Each cycle needs a single saved module.
+//! All backing storage stays with its original module.
 
 const std = @import("std");
 const types = @import("../types.zig");
@@ -53,11 +52,6 @@ pub fn renumberModulesDeterministically(
 
     const allocator = self.allocator;
 
-    var old_to_new = try allocator.alloc(u32, old_count);
-    defer allocator.free(old_to_new);
-    var new_to_old = try allocator.alloc(u32, old_count);
-    defer allocator.free(new_to_old);
-
     var visited = try std.DynamicBitSet.initEmpty(allocator, old_count);
     defer visited.deinit();
 
@@ -66,13 +60,10 @@ pub fn renumberModulesDeterministically(
     // every module behind them while lowered code still refers to the old numbers.
     const appended_from = if (self.keeps_appended_modules) @min(self.numbered_modules, old_count) else old_count;
     for (appended_from..old_count) |appended| visited.set(appended);
-    defer self.numbered_modules = appended_from;
 
     var queue: std.ArrayList(u32) = .empty;
     defer queue.deinit(allocator);
-    try queue.ensureTotalCapacity(allocator, old_count);
-
-    var new_idx: u32 = 0;
+    try queue.ensureTotalCapacityPrecise(allocator, old_count);
 
     // seed 순서 = build_flow 의 add 순서 (inject → run-before-main → entry) 로 cold/incremental 동등.
     try seedFromPaths(self, self.inject_files, &visited, &queue);
@@ -82,10 +73,6 @@ pub fn renumberModulesDeterministically(
     var head: usize = 0;
     while (head < queue.items.len) : (head += 1) {
         const old_u32 = queue.items[head];
-        old_to_new[old_u32] = new_idx;
-        new_to_old[new_idx] = old_u32;
-        new_idx += 1;
-
         const m = self.modules.at(old_u32);
         for (m.import_records) |rec| {
             if (rec.added_by_linker) continue;
@@ -96,41 +83,28 @@ pub fn renumberModulesDeterministically(
         }
     }
 
-    var orphans: std.ArrayList(u32) = .empty;
-    defer orphans.deinit(allocator);
-    var i: u32 = 0;
-    while (i < old_count) : (i += 1) {
-        if (!visited.isSet(i)) try orphans.append(allocator, i);
+    // The BFS queue already maps new positions to old slots. Sort only the
+    // unvisited suffix and keep runtime providers in their original slots.
+    const orphan_start = queue.items.len;
+    for (0..appended_from) |i| {
+        if (!visited.isSet(i)) queue.appendAssumeCapacity(@intCast(i));
     }
-    std.mem.sort(u32, orphans.items, self, lessThanByPath);
-    for (orphans.items) |old_u32| {
-        old_to_new[old_u32] = new_idx;
-        new_to_old[new_idx] = old_u32;
-        new_idx += 1;
-    }
-    for (appended_from..old_count) |appended| {
-        old_to_new[appended] = new_idx;
-        new_to_old[new_idx] = @intCast(appended);
-        new_idx += 1;
-    }
-    if (new_idx != old_count) return error.RenumberIncomplete;
-
-    // identity fast-path (#4175): BFS 순서가 현재 배치와 동일(new_to_old[i]==i ∀i)이면 이후
-    // 단계가 전부 no-op 다 — old_to_new[x]==x 라 ModuleList 재할당/field remap/path_to_module·
-    // requested_exports·worker_entries remap 모두 자기 자신으로 매핑. 즉 self.modules 등 현 상태가
-    // 그대로 정답. 위상 보존-hit(HMR reuse-hit)에서 발생. **byte-identical 보장(가정 아님)**:
-    // 순서를 실제 BFS 로 계산해 identity 일 때만 건너뛴다(cold/worker-race 비-identity 는 전체 수행).
-    // 절감 = 재할당 + 2개 HashMap 재구축 + 전 모듈 field remap(renumber 비용의 대부분).
+    std.mem.sort(u32, queue.items[orphan_start..], self, lessThanByPath);
+    for (appended_from..old_count) |i| queue.appendAssumeCapacity(@intCast(i));
+    if (queue.items.len != old_count) return error.RenumberIncomplete;
+    const new_to_old = queue.items;
     if (!self.runtime.flags.renumber_identity_fastpath_disabled) {
-        var identity = true;
-        for (new_to_old, 0..) |old_u32, new_i| {
-            if (old_u32 != @as(u32, @intCast(new_i))) {
-                identity = false;
-                break;
-            }
+        for (new_to_old, 0..) |old, new| {
+            if (old != new) break;
+        } else {
+            self.numbered_modules = appended_from;
+            return;
         }
-        if (identity) return;
     }
+
+    const old_to_new = try allocator.alloc(u32, old_count);
+    defer allocator.free(old_to_new);
+    for (new_to_old, 0..) |old, new| old_to_new[old] = @intCast(new);
 
     // A full renumber moves embedded AST headers even when their backing
     // allocations and all Source node identities stay unchanged. Authenticate
@@ -148,15 +122,6 @@ pub fn renumberModulesDeterministically(
         }
     }
 
-    var new_list: ModuleList = .{};
-    errdefer new_list.deinit(allocator);
-    for (0..old_count) |new_i| {
-        const old_u32 = new_to_old[new_i];
-        var m = self.modules.at(old_u32).*;
-        m.index = ModuleIndex.fromUsize(new_i);
-        try new_list.append(allocator, m);
-    }
-
     // Finish allocations before changing any shared module backing or source
     // origin carrier. Publication below is a no-fail ownership handoff.
     var new_req: std.AutoHashMapUnmanaged(u32, RequestedExports) = .empty;
@@ -167,8 +132,23 @@ pub fn renumberModulesDeterministically(
         try new_req.put(allocator, old_to_new[entry.key_ptr.*], entry.value_ptr.*);
     }
 
-    var nlit = new_list.iterator(0);
-    while (nlit.next()) |m| {
+    rotateModules(&self.modules, new_to_old);
+    self.numbered_modules = appended_from;
+    var nlit = self.modules.iterator(0);
+    var new_index: usize = 0;
+    while (nlit.next()) |m| : (new_index += 1) {
+        m.index = ModuleIndex.fromUsize(new_index);
+        // Owners were authenticated in their original slots above. Rebind
+        // embedded headers before any consumer can observe the permutation.
+        if (m.runtime_helper_cache_source) |*receipt| {
+            receipt.module_domain = m;
+            receipt.ast_domain = &m.ast.?;
+            receipt.semantic_domain = &m.semantic.?;
+        }
+        if (m.self_namespace_source_receipt) |receipt| {
+            receipt.module = m;
+            receipt.index = m.index;
+        }
         remapList(&m.dependencies, old_to_new);
         remapList(&m.importers, old_to_new);
         remapList(&m.dynamic_imports, old_to_new);
@@ -190,6 +170,7 @@ pub fn renumberModulesDeterministically(
         }
         for (m.export_bindings) |*eb| {
             eb.symbol = remapSymbolRef(eb.symbol, old_to_new);
+            if (eb.public_key_origin) |*origin| origin.ast = &m.ast.?;
         }
     }
 
@@ -204,35 +185,26 @@ pub fn renumberModulesDeterministically(
     for (self.worker_entries.items) |*we| {
         we.source_module = @fromBackingInt(@intCast(old_to_new[we.source_module.toU32()]));
     }
+}
 
-    // Only the exact previously authenticated old->new header move may
-    // relocate an origin. Node/SID values and backing allocations are shared
-    // unchanged; this does not manufacture a new Source AST identity.
-    for (0..old_count) |new_i| {
-        const old_module = self.modules.at(new_to_old[new_i]);
-        const moved = new_list.at(new_i);
-        if (moved.runtime_helper_cache_source) |*receipt| {
-            receipt.module_domain = moved;
-            receipt.ast_domain = &moved.ast.?;
-            receipt.semantic_domain = &moved.semantic.?;
-        }
-        if (moved.self_namespace_source_receipt) |receipt| {
-            receipt.module = moved;
-            receipt.index = moved.index;
-        }
-        if (moved.ast) |*new_ast| {
-            const old_ast = &old_module.ast.?;
-            for (moved.export_bindings) |*binding| if (binding.public_key_origin) |*origin| {
-                std.debug.assert(origin.ast == old_ast);
-                origin.ast = new_ast;
-            };
+/// Consume a permutation built by discovery. Mark each visited slot fixed in
+/// the same array. No move duplicates or drops the resources a module owns.
+fn rotateModules(modules: *ModuleList, new_to_old: []u32) void {
+    for (0..new_to_old.len) |start| {
+        if (new_to_old[start] == start) continue;
+        const saved = modules.at(start).*;
+        var dest = start;
+        while (true) {
+            const src = new_to_old[dest];
+            new_to_old[dest] = @intCast(dest);
+            if (src == start) {
+                modules.at(dest).* = saved;
+                break;
+            }
+            modules.at(dest).* = modules.at(src).*;
+            dest = src;
         }
     }
-
-    // StableSegmentedList.deinit 은 Module.deinit 을 호출하지 않으므로 새 list 의 얕은 복사
-    // ref 가 보존된다 — 이 invariant 가 깨지면 dangling 발생.
-    self.modules.deinit(allocator);
-    self.modules = new_list;
 }
 
 fn seedFromPaths(
