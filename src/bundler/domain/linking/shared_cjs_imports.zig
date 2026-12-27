@@ -64,6 +64,10 @@ pub fn collect(l: *Linker, modules: []const ModuleIndex) !void {
     for (modules) |index| {
         const module = l.graph.getModule(index) orelse continue;
         if (module.wrap_kind != .none or (l.tree_shaker_active and !module.is_included)) continue;
+        // A side-effect-free barrel without a reachable statement can
+        // disappear entirely (emitter.writesNothing). Its imports cannot
+        // supply a variable for a reader in another module.
+        if (!module.side_effects and !module.has_own_code and module.export_bindings.len != 0) continue;
         const semantic = module.semantic orelse continue;
         // `eval` could read the name of the file.
         if (semantic.scopes.len == 0 or semantic.scopes[0].blocksMangling()) continue;

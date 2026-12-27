@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { buildAndRunEntries, createFixture, OUTPUT_LAYOUTS } from './helpers';
+import { buildAndRunEntries, createFixture, OUTPUT_LAYOUTS, runNode, runZntc } from './helpers';
 
 const FILES: Record<string, string> = {
   'package.json': '{"type":"module"}',
@@ -62,6 +62,40 @@ describe('members of CommonJS modules that several files import', () => {
   afterEach(async () => {
     await cleanup?.();
     cleanup = undefined;
+  });
+
+  test('a side-effect-free re-export cannot own the shared variable of a split bundle', async () => {
+    const created = await createFixture({
+      'package.json': '{"type":"module","sideEffects":false}',
+      'react.cjs': "exports.useId = function() {return 'react-id';};",
+      'use-id.js': "import {useId as r} from './react.cjs';export {r as useId}",
+      'menu.js': "import {useId as B} from './use-id.js'; export function menu() {return B()}",
+      'button.js':
+        "import {useId as token} from './use-id.js'; export function button() {return token()}",
+      'index.mjs':
+        "import {menu as c} from './menu.js';import {button} from './button.js';console.log(c(), button())",
+    });
+    cleanup = created.cleanup;
+    const entry = join(created.dir, 'index.mjs');
+    const expected = (await runNode(entry)).stdout;
+    expect(expected).toBe('react-id react-id');
+    for (const minify of [false, true]) {
+      const out = join(created.dir, minify ? 'minified' : 'plain');
+      const built = await runZntc([
+        entry,
+        '--bundle',
+        '--format=esm',
+        '--platform=browser',
+        '--splitting',
+        '--outdir',
+        out,
+        ...(minify ? ['--minify'] : []),
+      ]);
+      expect(built.exitCode, built.stderr).toBe(0);
+      const file = join(out, 'index.js');
+      expect((await runNode(file)).stdout).toBe(expected);
+      expect(readFileSync(file, 'utf8').match(/\)\.useId\b/g)).toHaveLength(1);
+    }
   });
 
   for (const layout of OUTPUT_LAYOUTS) {
