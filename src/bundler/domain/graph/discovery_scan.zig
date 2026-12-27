@@ -69,7 +69,7 @@ pub fn applyScanResult(self: *ModuleGraph, io: std.Io, result: ScanResult) !void
 
     const mod_idx = @backingInt(result.module_idx);
     const mod_ptr = self.modules.at(mod_idx);
-    self.applySideEffectsFromPackageJson(io, mod_ptr);
+    // scanWithScratch에서 resolve 전에 package.json을 반영했다. 여기서는 그래프만 갱신한다.
     mod_ptr.state = .ready;
     mod_ptr.is_scanned = true;
 

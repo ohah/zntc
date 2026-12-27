@@ -3065,3 +3065,34 @@ test "renumber rotates disjoint cycles across shelves and preserves the appended
         }
     }
 }
+
+test "pkg_info_cache: type and sideEffects share a nearest directory until rebuild" {
+    const package_info = @import("../domain/graph/package_info.zig");
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "package.json", "{\"type\":\"module\",\"sideEffects\":[\"./src/plugin.js\"]}");
+    try writeFile(tmp.dir, "src/plugin.js", "");
+    try writeFile(tmp.dir, "src/unused.js", "");
+    const plugin = try tmp.dir.realPathFileAlloc(io, "src/plugin.js", allocator);
+    defer allocator.free(plugin);
+    const unused = try tmp.dir.realPathFileAlloc(io, "src/unused.js", allocator);
+    defer allocator.free(unused);
+    var gc = makeGraph();
+    defer freeGraph(&gc.graph, gc.cache);
+    try std.testing.expect(package_info.isPackageTypeModule(&gc.graph, io, plugin));
+    var a = Module.init(.fromUsize(0), plugin);
+    var b = Module.init(.fromUsize(1), unused);
+    gc.graph.applySideEffectsFromPackageJson(io, &a);
+    gc.graph.applySideEffectsFromPackageJson(io, &b);
+    try std.testing.expect(a.side_effects_user_defined and a.side_effects);
+    try std.testing.expect(b.side_effects_user_defined and !b.side_effects);
+    try std.testing.expectEqual(1, gc.graph.nearest_packages.count());
+
+    try writeFile(tmp.dir, "src/package.json", "{\"sideEffects\":false}");
+    gc.graph.prepareForPreservedRebuild();
+    gc.graph.applySideEffectsFromPackageJson(io, &a);
+    try std.testing.expect(!a.side_effects);
+    try std.testing.expect(!package_info.isPackageTypeModule(&gc.graph, io, unused));
+}

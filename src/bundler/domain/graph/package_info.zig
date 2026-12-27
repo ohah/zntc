@@ -57,41 +57,43 @@ pub fn lookupPkgInfo(self: *ModuleGraph, io: std.Io, pkg_dir_path: []const u8) P
     return info;
 }
 
-/// node_modules 패키지의 package.json sideEffects 필드를 module.side_effects에 반영.
 pub fn applySideEffectsFromPackageJson(self: *ModuleGraph, io: std.Io, module: *Module) void {
     if (self.ignore_annotations) return;
-    // node_modules 밖(프로젝트·모노레포 패키지 코드)은 가장 가까운 package.json 을 쓴다 —
-    // esbuild·rolldown·webpack 도 사용자 코드에 `sideEffects` 를 적용한다 (#5634).
-    const pkg_dir_path = findPackageDirPath(module.path) orelse
-        nearestPackageDirPath(self, io, module.path) orelse return;
-    const info = self.lookupPkgInfo(io, pkg_dir_path);
-    graph_package_side_effects.applyCached(module, pkg_dir_path, info.side_effects);
+    const pkg = modulePackage(self, io, module.path) orelse return;
+    graph_package_side_effects.applyCached(module, pkg.dir, pkg.info.side_effects);
 }
 
-/// node_modules 밖에서 가장 가까운 package.json 이 있는 디렉토리. 처음 만난 package.json 에서
-/// 멈춘다. Every thread asks this for every file, so the answer is kept for the folder of the file:
-/// looking at each folder above it again means waiting for the lock each time.
-fn nearestPackageDirPath(self: *ModuleGraph, io: std.Io, module_path: []const u8) ?[]const u8 {
+// 두 캐시는 함께 무효화된다. 패턴은 pkg_info_cache 소유이며 조회한 빌드 동안 유효하다.
+const ModulePackage = struct { dir: []const u8, info: PkgInfo };
+
+fn modulePackage(self: *ModuleGraph, io: std.Io, module_path: []const u8) ?ModulePackage {
+    if (findPackageDirPath(module_path)) |dir| {
+        return .{ .dir = dir, .info = self.lookupPkgInfo(io, dir) };
+    }
     const folder = std.fs.path.dirname(module_path) orelse return null;
     {
         self.pkg_info_cache_mutex.lockShared();
         defer self.pkg_info_cache_mutex.unlockShared();
-        if (self.nearest_packages.get(folder)) |known| return known;
+        if (self.nearest_packages.get(folder)) |known| {
+            const dir = known orelse return null;
+            if (self.pkg_info_cache.get(dir)) |info| return .{ .dir = dir, .info = info };
+            // 이전 조회에서 캐시 삽입에 실패한 경우 잠금을 풀고 다시 찾는다.
+        }
     }
-    const found = findNearestPackageDirPath(self, io, folder);
+    const found = findNearestPackage(self, io, folder);
     self.pkg_info_cache_mutex.lock();
     defer self.pkg_info_cache_mutex.unlock();
-    // Without memory for it the next file of the folder looks again.
-    self.nearest_packages.put(self.allocator, folder, found) catch {};
+    self.nearest_packages.put(self.allocator, folder, if (found) |pkg| pkg.dir else null) catch {};
     return found;
 }
 
-fn findNearestPackageDirPath(self: *ModuleGraph, io: std.Io, folder: []const u8) ?[]const u8 {
+fn findNearestPackage(self: *ModuleGraph, io: std.Io, folder: []const u8) ?ModulePackage {
     // 경로 깊이 상한 — 심볼릭 루프나 비정상 경로에서 무한 순회 방지.
     const max_hops = 64;
     var dir = folder;
     for (0..max_hops) |_| {
-        if (self.lookupPkgInfo(io, dir).found) return dir;
+        const info = self.lookupPkgInfo(io, dir);
+        if (info.found) return .{ .dir = dir, .info = info };
         const parent = std.fs.path.dirname(dir) orelse return null;
         // 루트(`/`)에서 dirname 이 자기 자신을 돌려주면 전진이 멈춘다 — 그때 종료.
         if (std.mem.eql(u8, parent, dir)) return null;
@@ -116,17 +118,8 @@ fn findNearestPackageDirPath(self: *ModuleGraph, io: std.Io, folder: []const u8)
 pub fn isPackageTypeModule(self: *ModuleGraph, io: std.Io, module_path: []const u8) bool {
     var scope = profile.begin(.graph_discover_pm_is_pkg_type);
     defer scope.end();
-    if (findPackageDirPath(module_path)) |pkg_dir_path| {
-        return self.lookupPkgInfo(io, pkg_dir_path).is_module;
-    }
-    return nearestPackageTypeIsModule(self, io, module_path);
-}
-
-/// node_modules 밖에서 가장 가까운 package.json 을 위로 찾아 `"type"` 을 본다.
-/// **처음 만난 package.json 에서 멈춘다** — 있으면 그 답이 최종이다(Node 규칙).
-fn nearestPackageTypeIsModule(self: *ModuleGraph, io: std.Io, module_path: []const u8) bool {
-    const dir = nearestPackageDirPath(self, io, module_path) orelse return false;
-    return self.lookupPkgInfo(io, dir).is_module;
+    const pkg = modulePackage(self, io, module_path) orelse return false;
+    return pkg.info.is_module;
 }
 
 /// 모듈의 `def_format` 을 파일 확장자 + package.json 에서 파생한다.
