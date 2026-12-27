@@ -740,6 +740,7 @@ fn tryDiskLoadHit(
     return true;
 }
 
+// This test calls the private reserveResultStorage helper directly.
 test "module result storage reuses reserved bytes and tolerates a failed reservation" {
     var backing: [8192]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&backing);
