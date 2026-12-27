@@ -5,7 +5,7 @@
 // The cache is off in a program that was built with uncommitted changes, so these tests need one that
 // was built from a commit.
 import { expect, test } from 'bun:test';
-import { readdir, symlink } from 'node:fs/promises';
+import { readdir, readFile, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { type BuildOptions, build } from '@zntc/core';
 import { createFixture, runNode } from './helpers';
@@ -249,3 +249,49 @@ for (const [name, code] of packages) {
     30_000,
   );
 }
+
+test('small module packs survive racing writers and recover only the damaged pack', async () => {
+  const files: Record<string, string> = {};
+  const imports = Array.from({ length: 260 }, (_, i) => {
+    files[`m${i}.js`] = `console.log("module ${i}");`;
+    return `import "./m${i}.js";`;
+  });
+  files['entry.js'] = imports.join('\n');
+  const fixture = await createFixture(files);
+  try {
+    const cacheDir = join(fixture.dir, 'cache');
+    async function compile(cache: boolean) {
+      const result = await build({
+        entryPoints: [join(fixture.dir, 'entry.js')],
+        ...(cache ? { diskCache: true, cacheDir } : {}),
+        sourcemap: true,
+        sourcemapMode: 'external',
+        write: false,
+        logLevel: 'silent',
+      });
+      expect(result.errors).toEqual([]);
+      return result.outputFiles!.map(({ path, text }) => [path, text]);
+    }
+    const reference = await compile(false);
+    expect(reference.length).toBeGreaterThan(1);
+    expect(await Promise.all([compile(true), compile(true)])).toEqual([reference, reference]);
+    expect(await compile(true)).toEqual(reference);
+    const packs = (await readdir(cacheDir, { recursive: true }))
+      .filter((name) => /modules-v1-[a-f0-9]{2}$/.test(name))
+      .map((name) => join(cacheDir, name));
+    expect(packs.length).toBeGreaterThan(1);
+    expect(packs.length).toBeLessThan(imports.length);
+    const damaged = packs[0]!;
+    const data = await readFile(damaged);
+    data[data.length - 1] ^= 1;
+    await writeFile(damaged, data);
+    // Set old timestamps explicitly so this also checks filesystems with coarse clocks.
+    for (const path of packs) await utimes(path, 10, 10);
+    expect(await compile(true)).toEqual(reference);
+    expect((await stat(damaged)).mtimeMs).toBeGreaterThan(10000);
+    expect(await compile(true)).toEqual(reference);
+    for (const path of packs.slice(1)) expect((await stat(path)).mtimeMs).toBe(10000);
+  } finally {
+    await fixture.cleanup();
+  }
+});
