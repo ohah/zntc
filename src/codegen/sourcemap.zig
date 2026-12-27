@@ -206,8 +206,9 @@ pub const SourceMapOptions = struct {
 pub const SourceMapBuilder = struct {
     mappings: std.ArrayList(Mapping),
     sources: std.ArrayList([]const u8),
-    /// 소스 파일 내용 (sourcesContent 배열용). addSourceContent()로 추가.
-    source_contents: std.ArrayList([]const u8),
+    /// Eager bundles can refer to graph text until serialization. A lazy
+    /// map or a traced plugin source needs to keep its own copy.
+    source_contents: std.ArrayList(SourceContent),
     buf: std.ArrayList(u8),
     allocator: std.mem.Allocator,
     /// sourceRoot 필드 값. 빈 문자열이면 ""로 출력.
@@ -237,6 +238,11 @@ pub const SourceMapBuilder = struct {
     /// 키는 builder allocator 로 dupe 된 문자열 (names 배열과 ownership 공유).
     name_index_map: std.StringHashMapUnmanaged(u32) = .empty,
 
+    const SourceContent = struct {
+        text: []const u8,
+        borrowed: bool,
+    };
+
     pub fn init(allocator: std.mem.Allocator) SourceMapBuilder {
         return .{
             .mappings = .empty,
@@ -249,7 +255,7 @@ pub const SourceMapBuilder = struct {
 
     pub fn deinit(self: *SourceMapBuilder) void {
         for (self.sources.items) |s| self.allocator.free(s);
-        for (self.source_contents.items) |c| self.allocator.free(c);
+        for (self.source_contents.items) |c| if (!c.borrowed) self.allocator.free(c.text);
         for (self.names.items) |n| self.allocator.free(n);
         self.mappings.deinit(self.allocator);
         self.sources.deinit(self.allocator);
@@ -315,7 +321,12 @@ pub const SourceMapBuilder = struct {
     pub fn addSourceContent(self: *SourceMapBuilder, content: []const u8) !void {
         const copy = try self.allocator.dupe(u8, content);
         errdefer self.allocator.free(copy);
-        try self.source_contents.append(self.allocator, copy);
+        try self.source_contents.append(self.allocator, .{ .text = copy, .borrowed = false });
+    }
+
+    /// The caller must keep the text alive and unmodified through serialization.
+    pub fn addBorrowedSourceContent(self: *SourceMapBuilder, content: []const u8) !void {
+        try self.source_contents.append(self.allocator, .{ .text = content, .borrowed = true });
     }
 
     /// names 배열에 식별자 추가 — 같은 이름은 첫 인덱스 반환 (dedup). 키는 builder
@@ -327,6 +338,7 @@ pub const SourceMapBuilder = struct {
         errdefer self.allocator.free(copy);
         const idx: u32 = @intCast(self.names.items.len);
         try self.names.append(self.allocator, copy);
+        errdefer _ = self.names.pop();
         try self.name_index_map.put(self.allocator, copy, idx);
         return idx;
     }
@@ -367,6 +379,20 @@ pub const SourceMapBuilder = struct {
 
     /// 소스맵 JSON을 생성한다.
     pub fn generateJSON(self: *SourceMapBuilder, output_file: []const u8) ![]const u8 {
+        return self.writeJSON(output_file, false);
+    }
+
+    /// Eager maps are serialized once. Drop their raw mappings after VLQ
+    /// encoding, before the buffer grows to hold all the original sources.
+    /// The caller owns the returned bytes. Only deinit is valid afterwards,
+    /// including on error. Lazy maps use generateJSON or generateJSONOwned.
+    pub fn finishJSON(self: *SourceMapBuilder, output_file: []const u8, source_fn_maps: ?[]const ?[]const u8) ![]const u8 {
+        _ = try self.writeJSON(output_file, true);
+        if (source_fn_maps) |maps| try self.appendPerSourceFunctionMaps(self.allocator, maps);
+        return self.buf.toOwnedSlice(self.allocator);
+    }
+
+    fn writeJSON(self: *SourceMapBuilder, output_file: []const u8, comptime consume: bool) ![]const u8 {
         self.buf.clearRetainingCapacity();
 
         // JSON 시작
@@ -404,6 +430,7 @@ pub const SourceMapBuilder = struct {
 
         // mappings 인코딩
         try self.encodeMappings();
+        if (consume) self.mappings.clearAndFree(self.allocator);
 
         try self.buf.append(self.allocator, '"');
 
@@ -413,7 +440,7 @@ pub const SourceMapBuilder = struct {
             for (self.source_contents.items, 0..) |content, i| {
                 if (i > 0) try self.buf.append(self.allocator, ',');
                 // JSON 문자열로 이스케이프
-                try self.appendJsonString(content);
+                try self.appendJsonString(content.text);
             }
             try self.buf.append(self.allocator, ']');
         }
@@ -473,7 +500,13 @@ pub const SourceMapBuilder = struct {
         output_file: []const u8,
         source_fn_maps: []const ?[]const u8,
     ) ![]const u8 {
-        const base = try self.generateJSON(output_file);
+        _ = try self.generateJSON(output_file);
+        try self.appendPerSourceFunctionMaps(allocator, source_fn_maps);
+        return self.buf.items;
+    }
+
+    fn appendPerSourceFunctionMaps(self: *SourceMapBuilder, allocator: std.mem.Allocator, source_fn_maps: []const ?[]const u8) !void {
+        const base = self.buf.items;
         std.debug.assert(base.len > 0 and base[base.len - 1] == '}');
         self.buf.shrinkRetainingCapacity(base.len - 1);
 
@@ -490,7 +523,6 @@ pub const SourceMapBuilder = struct {
         }
         try self.buf.append(allocator, ']');
         try self.buf.append(allocator, '}');
-        return self.buf.items;
     }
 
     /// 문자열을 JSON 이스케이프하여 buf에 추가한다.
@@ -714,4 +746,36 @@ test "encodeMappings — out-of-order insertions are sorted before VLQ encoding"
         semi += 1;
     };
     try std.testing.expectEqual(@as(usize, 5), semi);
+}
+
+test "eager JSON matches repeatable lazy maps and releases mappings even on allocation failure" {
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator, include_functions: bool) !void {
+            var builder = SourceMapBuilder.init(allocator);
+            defer builder.deinit();
+            _ = try builder.addSource("app.js");
+            try builder.addBorrowedSourceContent("console.log('한글');\n");
+            _ = try builder.addSource("lib.js");
+            try builder.addSourceContent("export const n = 7;");
+            try builder.addIgnoredSource(1);
+            try builder.addMapping(.{ .generated_line = 1, .generated_column = 1, .source_index = 1, .original_line = 0, .original_column = 0 });
+            try builder.addMapping(.{ .generated_line = 0, .generated_column = 0, .original_line = 0, .original_column = 1, .name_index = try builder.addName("console") });
+            const functions = [_]?[]const u8{ null, "{\"names\":[],\"mappings\":\"\"}" };
+            const lazy = if (include_functions)
+                try builder.generateJSONWithPerSourceFunctionMaps(allocator, "out.js", &functions)
+            else
+                try builder.generateJSON("out.js");
+            const expected = try allocator.dupe(u8, lazy);
+            defer allocator.free(expected);
+            builder.buf.clearAndFree(allocator);
+            const eager = try builder.finishJSON("out.js", if (include_functions) &functions else null);
+            defer allocator.free(eager);
+            try std.testing.expectEqualStrings(expected, eager);
+            try std.testing.expectEqual(0, builder.mappings.capacity);
+            try std.testing.expectEqual(0, builder.buf.capacity);
+        }
+    };
+    for ([_]bool{ false, true }) |functions| {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{functions});
+    }
 }

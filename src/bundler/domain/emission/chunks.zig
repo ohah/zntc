@@ -4181,6 +4181,7 @@ fn emitChunksWithoutFacades(
                         .sm = sm,
                         .module_id = parent.sourcemapSourcePath(m.path, options),
                         .source = m.ownSource(),
+                        .borrow_source = !options.dev_mode and !options.sourcemap.lazy,
                         .maps = moved_mappings.items,
                         .module_names = module_names,
                         .start = module_start,
@@ -6443,8 +6444,8 @@ fn limitLines(allocator: std.mem.Allocator, outputs: []OutputFile, limit: u32, r
 /// 함수에 단일화:
 /// - lazy + (linked|external): builder 그대로 sourcemap_builder 유지 (caller 가
 ///   호출 시점에 generateJSON)
-/// - eager + (linked|external): generateJSONOwned(out.path) → sourcemap, builder destroy
-/// - inline_: lazy 옵션 무시하고 항상 eager — generateJSONOwned(out.path) →
+/// - eager + (linked|external): finishJSON(out.path, null) → sourcemap, builder destroy
+/// - inline_: lazy 옵션 무시하고 항상 eager — finishJSON(out.path, null) →
 ///   base64 + contents 끝에 embed, sourcemap=null, builder destroy. base64 가
 ///   contents 안에 들어가야 하므로 emit 단계 JSON 이 필수.
 ///
@@ -6473,7 +6474,7 @@ fn finalizeChunkSourceMaps(
             continue;
         }
 
-        const json = try builder.generateJSONOwned(out.path);
+        const json = try builder.finishJSON(out.path, null);
         // builder 는 이제 사용 끝 — destroy.
         builder.destroy(allocator);
         out.sourcemap_builder = null;
@@ -6485,25 +6486,45 @@ fn finalizeChunkSourceMaps(
                 out.sourcemap = json;
             },
             .inline_ => {
-                // base64 embed → contents 끝에 sourceMappingURL=data: 주석 append.
-                // contents 는 owned slice 라 새 ArrayList 로 복사 후 helper 로
-                // base64 부착. helper 가 json 을 consume (free) — caller (이 함수)
-                // 의 free 책임 해제. slot 은 따로 추적 안 해도 됨 (json 변수
-                // 이후 미사용).
+                // The helper consumes the JSON on success. Keep the old
+                // contents valid until the new buffer has been detached.
+                var inline_json: ?[]const u8 = json;
+                errdefer if (inline_json) |bytes| allocator.free(bytes);
                 var buf: std.ArrayList(u8) = .empty;
                 errdefer buf.deinit(allocator);
                 try buf.appendSlice(allocator, out.contents);
                 try SourceMap.appendSourceMappingURLComment(&buf, allocator, .{
                     .mode = .inline_,
                     .inline_json = json,
-                }, null);
+                }, &inline_json);
+                const contents = try buf.toOwnedSlice(allocator);
                 allocator.free(out.contents);
-                out.contents = try buf.toOwnedSlice(allocator);
+                out.contents = contents;
                 out.sourcemap = null;
             },
         }
         if (sm_options.debug_ids) try appendDebugId(allocator, out, &debug_id);
     }
+}
+
+test "inline chunk map cleanup on allocation failure" {
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var files = [_]OutputFile{.{ .path = try allocator.dupe(u8, "chunk.js"), .contents = "" }};
+            defer files[0].deinit(allocator);
+            files[0].contents = try allocator.dupe(u8, "f();\n");
+            const builder = try allocator.create(SourceMap.SourceMapBuilder);
+            builder.* = SourceMap.SourceMapBuilder.init(allocator);
+            files[0].sourcemap_builder = builder;
+            _ = try builder.addSource("file.js");
+            try builder.addBorrowedSourceContent("f();");
+            try builder.addMapping(.{ .generated_line = 0, .generated_column = 0, .original_line = 0, .original_column = 0 });
+            try finalizeChunkSourceMaps(allocator, &files, .{ .enable = true, .mode = .inline_ });
+            try std.testing.expect(files[0].sourcemap_builder == null and files[0].sourcemap == null);
+            try std.testing.expect(std.mem.startsWith(u8, files[0].contents, "f();\n//# sourceMappingURL=data:application/json;base64,"));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 /// The comment comes after the one that names the map.

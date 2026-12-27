@@ -14,6 +14,8 @@ pub const ModuleMappingArgs = struct {
     sm: *SourceMap.SourceMapBuilder,
     module_id: []const u8,
     source: []const u8,
+    /// Only for source text kept alive by the graph until this map is written.
+    borrow_source: bool = false,
     /// Mappings of the module's code, from its start to its end.
     maps: []const SourceMap.Mapping,
     /// codegen builder 의 names 슬라이스. mapping.name_index 가 가리키는 식별자
@@ -64,13 +66,7 @@ pub const ModuleMappingArgs = struct {
 pub fn addModuleMappings(args: ModuleMappingArgs) !void {
     if (args.maps.len == 0) return;
 
-    var resolver = try MappingResolver.init(
-        args.sm,
-        args.module_id,
-        args.source,
-        args.plugin_source_maps,
-        args.sources_content,
-    );
+    var resolver = try MappingResolver.init(args);
     defer resolver.deinit();
 
     // 첫 mapping 으로 초기 source/orig 를 정해 pre_lines / 매핑 없는 line / post_lines 채움.
@@ -146,7 +142,7 @@ pub fn addModuleMappings(args: ModuleMappingArgs) !void {
 /// Reuse plugin-chain and name-index resolution without inventing gap mappings.
 pub fn addModuleMappingPoints(args: ModuleMappingArgs) !void {
     if (args.maps.len == 0) return;
-    var resolver = try MappingResolver.init(args.sm, args.module_id, args.source, args.plugin_source_maps, args.sources_content);
+    var resolver = try MappingResolver.init(args);
     defer resolver.deinit();
     for (args.maps) |mapping| _ = try emitResolvedMapping(args, &resolver, mapping);
 }
@@ -191,21 +187,19 @@ const MappingResolver = union(enum) {
     identity: u32,
     traced: TraceResolver,
 
-    fn init(
-        sm: *SourceMap.SourceMapBuilder,
-        module_id: []const u8,
-        source: []const u8,
-        plugin_source_maps: []const []const u8,
-        sources_content: bool,
-    ) !MappingResolver {
-        if (plugin_source_maps.len == 0) {
-            const idx = try sm.addSource(module_id);
-            if (sources_content and source.len > 0) {
-                try sm.addSourceContent(source);
+    fn init(args: ModuleMappingArgs) !MappingResolver {
+        if (args.plugin_source_maps.len == 0) {
+            const idx = try args.sm.addSource(args.module_id);
+            if (args.sources_content and args.source.len > 0) {
+                if (args.borrow_source)
+                    try args.sm.addBorrowedSourceContent(args.source)
+                else
+                    try args.sm.addSourceContent(args.source);
             }
             return .{ .identity = idx };
         }
-        return .{ .traced = try TraceResolver.init(sm, module_id, source, plugin_source_maps, sources_content) };
+        // Trace results can point into temporary parsed maps.
+        return .{ .traced = try TraceResolver.init(args.sm, args.module_id, args.source, args.plugin_source_maps, args.sources_content) };
     }
 
     fn deinit(self: *MappingResolver) void {
@@ -475,4 +469,54 @@ test "addModuleMappings: maps 가 비어있으면 아무 mapping 도 추가 안 
 
     // empty mapping 입력은 source 등록도 하지 않고 빠져나간다.
     try testing.expectEqual(@as(usize, 0), sm.mappings.items.len);
+}
+
+test "addModuleMappings borrows only stable graph sources and owns traced and deferred sources" {
+    var backing = testing.FailingAllocator.init(testing.allocator, .{});
+    var sm = SourceMap.SourceMapBuilder.init(backing.allocator());
+    const graph_text = try testing.allocator.alloc(u8, 128 * 1024);
+    defer testing.allocator.free(graph_text);
+    @memset(graph_text, 'a');
+    defer sm.deinit();
+
+    var args = ModuleMappingArgs{
+        .sm = &sm,
+        .module_id = "graph.js",
+        .source = graph_text,
+        .borrow_source = true,
+        .maps = &.{.{ .generated_line = 0, .generated_column = 0, .original_line = 0, .original_column = 0 }},
+        .start = .{},
+        .sources_content = true,
+        .pre_lines = 0,
+        .total_code_lines = 1,
+        .post_lines = 0,
+    };
+    try addModuleMappings(args);
+    try testing.expect(backing.allocated_bytes < graph_text.len);
+    try testing.expectEqual(graph_text.ptr, sm.source_contents.items[0].text.ptr);
+
+    args.start.line = 1;
+    args.module_id = "plugin.js";
+    args.plugin_source_maps = &.{
+        \\{"version":3,"sources":["original.ts"],"sourcesContent":["from plugin\\n"],"names":[],"mappings":"AAAA"}
+    };
+    try addModuleMappings(args);
+
+    var temporary = "temporary".*;
+    args.start.line = 2;
+    args.module_id = "later.js";
+    args.source = &temporary;
+    args.plugin_source_maps = &.{};
+    args.borrow_source = false;
+    try addModuleMappings(args);
+    @memset(&temporary, 'x');
+
+    const json = try sm.generateJSON("out.js");
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+    const contents = parsed.value.object.get("sourcesContent").?.array.items;
+    try testing.expectEqual(3, contents.len);
+    try testing.expectEqualStrings(graph_text, contents[0].string);
+    try testing.expectEqualStrings("from plugin\\n", contents[1].string);
+    try testing.expectEqualStrings("temporary", contents[2].string);
 }

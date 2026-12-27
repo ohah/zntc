@@ -1492,6 +1492,7 @@ pub fn emitWithTreeShaking(
         collected_helpers = @bitCast(@as(u64, @bitCast(collected_helpers)) | @as(u64, @bitCast(results[i].helpers)));
 
         const emitted_code = results[i].code orelse continue;
+        defer if (!options.dev_mode) results[i].releaseBody(allocator);
         const published_code = try allocPublishedTdz(allocator, linker, options, m, emitted_code);
         defer if (published_code) |text| allocator.free(text);
         const code = published_code orelse emitted_code;
@@ -1588,6 +1589,7 @@ pub fn emitWithTreeShaking(
                     .sm = sm,
                     .module_id = sourcemapSourcePath(m.path, options),
                     .source = m.ownSource(),
+                    .borrow_source = !options.dev_mode and !options.sourcemap.lazy,
                     .maps = moved_mappings.items,
                     .module_names = results[i].names,
                     .start = module_start,
@@ -1758,15 +1760,14 @@ pub fn emitWithTreeShaking(
     if (metafile) |file| file.prepend(prologue, if (joins_helpers) "var ".len else 0);
     if (joins_helpers) {
         try joinVarDeclaration(&output, allocator, module_output.items);
-    } else if (options.dev_mode and (module_output.capacity - module_output.items.len) >= output.items.len) {
-        // A dev server writes the entire file even for a one-module edit.
-        // Reuse the body allocation instead of retaining two bundle-sized
-        // buffers until the end of each emit.
+    } else if ((module_output.capacity - module_output.items.len) >= output.items.len) {
+        // When the prologue fits, keep the body allocation for the bundle.
         module_output.insertSliceAssumeCapacity(0, output.items);
         std.mem.swap(std.ArrayList(u8), &output, &module_output);
     } else {
         try output.appendSlice(allocator, module_output.items);
     }
+    module_output.clearAndFree(allocator);
 
     // Plugin: renderChunk 훅 — 단일 파일 모드에서도 적용
     if (options.plugins.len > 0) {
@@ -1883,6 +1884,7 @@ pub fn emitWithTreeShaking(
     // The map lies next to the bundle, wherever both of them go.
     const output_name = std.fs.path.basename(options.output_filename);
     var sourcemap_json: ?[]const u8 = null;
+    errdefer if (sourcemap_json) |json| allocator.free(json);
     if (bundle_sm) |*sm| {
         // 모듈 코드는 prologue 가 끝난 자리에서 시작한다.
         for (sm.mappings.items) |*mapping| {
@@ -1967,15 +1969,9 @@ pub fn emitWithTreeShaking(
                 while (per_source_fn_maps.items.len < sm.sources.items.len) {
                     try per_source_fn_maps.append(allocator, null);
                 }
-                const json = try sm.generateJSONWithPerSourceFunctionMaps(
-                    allocator,
-                    output_name,
-                    per_source_fn_maps.items,
-                );
-                sourcemap_json = try allocator.dupe(u8, json);
+                sourcemap_json = try sm.finishJSON(output_name, per_source_fn_maps.items);
             } else {
-                const json = try sm.generateJSON(output_name);
-                sourcemap_json = try allocator.dupe(u8, json);
+                sourcemap_json = try sm.finishJSON(output_name, null);
             }
         }
     }
