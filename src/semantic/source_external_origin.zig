@@ -691,7 +691,9 @@ test "static block external handoff preserves actual owners and rejects foreign 
         }
     };
     try Trial.runtime(source);
-    var baseline_alloc = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    // Whether an arena can grow in place depends on the backing allocation.
+    // Exercise each allocation window with the same growth policy on every run.
+    var baseline_alloc = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
     var baseline = try Trial.build(baseline_alloc.allocator(), source);
     try Trial.runtime(baseline.code);
     baseline.deinit(baseline_alloc.allocator());
@@ -701,7 +703,7 @@ test "static block external handoff preserves actual owners and rejects foreign 
     var oom_errors: usize = 0;
     var mapped_errors: usize = 0;
     for (0..windows) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
         if (Trial.build(failing.allocator(), source)) |built| {
             var result = built;
             defer result.deinit(failing.allocator());
