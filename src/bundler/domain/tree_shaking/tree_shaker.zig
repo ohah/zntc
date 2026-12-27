@@ -147,9 +147,8 @@ pub const TreeShaker = struct {
     /// 모듈별 import_record_index → top-level stmt_index 맵. eval dependency 판정과
     /// require scan 이 같은 span search 를 반복하지 않도록 lazy 구축한다.
     import_record_stmt_indices: []?[]?u32 = &.{},
-    /// BFS require scan 이 require 없는 모듈의 import_records 전체를 매번 훑지 않도록
-    /// analyze 시작 때 한 번 계산하는 모듈별 플래그.
-    module_has_require_records: []bool = &.{},
+    /// One byte per module, valid only while scanning the fixed graph.
+    fixpoint: []ModuleState = &.{},
     /// Files whose statements `runOnTheWay` has looked at.
     passed_files: ?std.DynamicBitSet = null,
     /// seedOpaqueModule 재진입 방지용 visited bitset. crossModuleBFS에서 초기화.
@@ -177,7 +176,7 @@ pub const TreeShaker = struct {
     /// followImport 가 named virtual namespace binding 마다 target.export_bindings 전체를
     /// 다시 훑지 않도록 module index -> exported namespace name -> source module index 를
     /// lazy 구축한다.
-    re_export_namespace_sources: []?std.StringHashMapUnmanaged(u32) = &.{},
+    re_export_namespace_sources: std.AutoHashMapUnmanaged(u32, std.StringHashMapUnmanaged(u32)) = .empty,
     /// seedExport(target module, exported name) 중복 처리 방지용 per-BFS scratch.
     /// 키 문자열은 모듈/바인딩 storage가 소유하므로 별도 복사하지 않는다.
     seeded_exports: std.HashMapUnmanaged(SeededExportKey, void, SeededExportKeyContext, 80) = .empty,
@@ -192,6 +191,17 @@ pub const TreeShaker = struct {
     /// numeric pre-shake / post-pass worklist 가 같은 모듈을 다시 방문하면 매번 bitset +
     /// reachable 빌드를 재사용. AST mutation 시 해당 모듈만 invalidate.
     materialize_scratch: ?const_materialize.Scratch = null,
+
+    const ModuleState = packed struct(u8) {
+        has_require: bool = false,
+        has_namespace_import: bool = false,
+        has_namespace_export: bool = false,
+        roots_seeded: bool = false,
+        effects_seeded: bool = false,
+        all_exports_used: bool = false,
+        evaluation_scanned: bool = false,
+        has_re_export: bool = false,
+    };
 
     const max_fixpoint_iterations: u32 = 100;
 
@@ -281,9 +291,6 @@ pub const TreeShaker = struct {
             }
             self.allocator.free(self.import_record_stmt_indices);
         }
-        if (self.module_has_require_records.len > 0) {
-            self.allocator.free(self.module_has_require_records);
-        }
         if (self.has_direct_used_export.len > 0) {
             self.allocator.free(self.has_direct_used_export);
         }
@@ -297,11 +304,9 @@ pub const TreeShaker = struct {
     /// The import-record index is still used by isImportRecordLive.
     fn releaseAnalysisScratch(self: *TreeShaker) void {
         self.re_export_modules.clearAndFree(self.allocator);
-        for (self.re_export_namespace_sources) |*maybe_map| {
-            if (maybe_map.*) |*map| map.deinit(self.allocator);
-        }
-        self.allocator.free(self.re_export_namespace_sources);
-        self.re_export_namespace_sources = &.{};
+        var maps = self.re_export_namespace_sources.valueIterator();
+        while (maps.next()) |map| map.deinit(self.allocator);
+        self.re_export_namespace_sources.clearAndFree(self.allocator);
         self.seeded_exports.clearAndFree(self.allocator);
         for (self.sym_to_ib) |mapping| {
             if (mapping) |indices| self.allocator.free(indices);
@@ -437,15 +442,9 @@ pub const TreeShaker = struct {
             errdefer re_star_targets.deinit();
             var re_export_modules: std.ArrayListUnmanaged(u32) = .empty;
             errdefer re_export_modules.deinit(self.allocator);
-            const require_flags = try self.allocator.alloc(bool, mod_count);
-            errdefer self.allocator.free(require_flags);
             for (0..mod_count) |i| {
-                const m = self.getModule(@intCast(i)) orelse {
-                    require_flags[i] = false;
-                    continue;
-                };
+                const m = self.getModule(@intCast(i)) orelse continue;
                 var has_re_export = false;
-                var has_require = false;
                 for (m.export_bindings) |eb| {
                     if (eb.kind.isAnyReExport()) has_re_export = true;
                     if (eb.kind != .re_export_star) continue;
@@ -455,13 +454,6 @@ pub const TreeShaker = struct {
                     if (src == .none) continue;
                     re_star_targets.set(@backingInt(src));
                 }
-                for (m.import_records) |rec| {
-                    if (rec.kind == .require) {
-                        has_require = true;
-                        break;
-                    }
-                }
-                require_flags[i] = has_require;
                 if (has_re_export) try re_export_modules.append(self.allocator, @intCast(i));
             }
             self.re_export_star_targets = re_star_targets;
@@ -469,7 +461,6 @@ pub const TreeShaker = struct {
             self.passed_files = null;
             self.passed_files = try std.DynamicBitSet.initEmpty(self.allocator, mod_count);
             self.re_export_modules = re_export_modules;
-            self.module_has_require_records = require_flags;
 
             // entry_set 먼저 계산 (자동 순수 판별에서 진입점 제외용).
             // `runBeforeMain` modules are not output entries, but they are
@@ -596,6 +587,19 @@ pub const TreeShaker = struct {
 
         // 첫 표시보다 먼저 만들어야 한다. 빠진 표시는 다시 기록되지 않고, 이름공간만 내보내는 파일이
         // 마지막에 쓰지 않는 파일로 지워진다.
+        const states = try self.allocator.alloc(ModuleState, mod_count);
+        defer {
+            self.allocator.free(states);
+            self.fixpoint = &.{};
+        }
+        @memset(states, .{});
+        self.fixpoint = states;
+        // A reused shaker may already have export marks before this run.
+        if (self.used_exports.count() != 0) {
+            for (self.fixpoint, 0..) |*state, i| {
+                state.all_exports_used = self.view().isExportUsed(@intCast(i), ALL_EXPORTS_SENTINEL);
+            }
+        }
         const has_due = try self.allocator.alloc(bool, mod_count);
         @memset(has_due, false);
         self.has_direct_used_export = has_due;
@@ -702,13 +706,13 @@ pub const TreeShaker = struct {
                 infos.* = m.prebuilt_stmt_info orelse continue;
                 prebuilt_mask.set(i);
             }
-            self.findCommonJsReceivers();
+            self.indexModuleEdges();
         }
 
         // --- Unified fixpoint (#1558 Step 3+4) ---
         // 매 iteration:
         //   (a) BFS: entry/"*" seed에서 statement reachability 전파, used_exports 마킹
-        //       enqueue에서 sym_to_ib lazy 구축 → 동일 iter 내 followImport 정상 동작
+        //       Build import indexes at the first statement that can read them.
         //   (b) processModuleImports(live_mod_idx): BFS-reachable statement 안 import만 마킹
         //   (c) re-export source include / side-effect 전파
         // used_exports 또는 included 변화 없으면 수렴. BFS만이 used_exports 진리 소스.
@@ -727,7 +731,6 @@ pub const TreeShaker = struct {
             const used_count_before = self.used_exports.count();
             const included_count_before = self.included.count();
 
-            try self.buildSymToIbMaps();
             try self.crossModuleBFS(module_stmt_infos, reachable_stmts);
 
             // Binding identities and the linker stay fixed in this loop. Only newly
@@ -750,8 +753,13 @@ pub const TreeShaker = struct {
                 defer eval_scope.end();
 
                 for (0..mod_count) |i| {
-                    if (!self.included.isSet(i)) continue;
+                    // During the fixpoint the evaluation edges of this module only
+                    // grow with its reachable statements and used exports. Set this
+                    // before following edges so even a self-require can invalidate it.
+                    if (!self.included.isSet(i) or self.fixpoint[i].evaluation_scanned) continue;
+                    self.fixpoint[i].evaluation_scanned = true;
                     const m = self.getModule(@intCast(i)) orelse continue;
+                    if (m.import_records.len == 0) continue;
                     const runs = self.moduleRuns(@intCast(i));
                     for (m.import_records, 0..) |rec, rec_i| {
                         if (rec.resolved.isNone()) continue;
@@ -768,11 +776,13 @@ pub const TreeShaker = struct {
                             if (!self.lazyRequireMatchedExportUsed(@intCast(i), rec.span)) continue;
                         }
 
-                        const preserve = try import_records.shouldPreserveImportRecordForEvaluation(self, m, @intCast(i), @intCast(rec_i), @intCast(i));
-                        const must_include = rec.kind == .require or
-                            ((rec.kind == .side_effect or rec.kind == .re_export) and preserve) or
-                            (module_effects.hasEvaluationEffect(tmod) and preserve);
-                        if (!must_include) continue;
+                        // Only require can add export marks to a target we already
+                        // included. Avoid scanning live bindings for a no-op edge.
+                        if (rec.kind != .require) {
+                            if (self.included.isSet(target)) continue;
+                            if (rec.kind != .side_effect and rec.kind != .re_export and !module_effects.hasEvaluationEffect(tmod)) continue;
+                            if (!try import_records.shouldPreserveImportRecordForEvaluation(self, m, @intCast(i), @intCast(rec_i), @intCast(i))) continue;
+                        }
                         if (!self.included.isSet(target)) {
                             self.included.set(target);
                             changed = true;
@@ -813,6 +823,10 @@ pub const TreeShaker = struct {
                 }
             }
         }
+
+        // A numerical post-pass can rewrite a module. From here on use the
+        // published export marks and current module edges directly.
+        self.fixpoint = &.{};
 
         // Numeric chain 축약은 번들 크기/그래프 성능에 직접 영향을 주므로 `--minify` 없이도
         // 실행한다. used_exports/reachability 판정이 끝난 뒤로 미루는 건 디버그용 tree-shaker
@@ -1001,6 +1015,8 @@ pub const TreeShaker = struct {
     }
 
     pub fn isExportUsed(self: *const TreeShaker, module_index: u32, export_name: []const u8) bool {
+        if (module_index < self.fixpoint.len and std.mem.eql(u8, export_name, ALL_EXPORTS_SENTINEL))
+            return self.fixpoint[module_index].all_exports_used;
         return self.view().isExportUsed(module_index, export_name);
     }
 
@@ -1078,40 +1094,45 @@ pub const TreeShaker = struct {
     // Internal
     // ============================================================
 
-    /// 한 모듈의 sym_to_ib 맵을 lazy 구축 (BFS가 included 확장 시 즉시 호출 가능).
-    /// self.sym_to_ib 배열 자체는 첫 호출에서 할당.
-    fn ensureSymToIbForModule(self: *TreeShaker, mod_idx: u32) !void {
+    /// Imports usually occupy just the first few symbol slots. A valid cached
+    /// SID bounds the slot but never authorizes the edge. sourceSemanticIndex
+    /// verifies its agreement with the declaration before the slot is filled.
+    /// An absent SID can still be recovered from an anchor or metadata.
+    fn importSlotCount(bindings: []const ImportBinding, symbol_count: usize) usize {
+        var len: usize = 0;
+        for (bindings) |binding| {
+            const local = binding.local_symbol;
+            if (!local.isValid()) return symbol_count;
+            const index = local.semanticIndex() orelse return symbol_count;
+            if (index < symbol_count) len = @max(len, @as(usize, index) + 1);
+        }
+        return len;
+    }
+
+    /// Only a live, non-import statement with references needs this lookup.
+    fn importSlots(self: *TreeShaker, mod_idx: u32, mod: *const Module) ![]const ?u32 {
+        if (mod.import_bindings.len == 0) return &.{};
         if (self.sym_to_ib.len == 0) {
             const maps = try self.allocator.alloc(?[]?u32, self.graph.moduleCount());
-            for (maps) |*m| m.* = null;
+            @memset(maps, null);
             self.sym_to_ib = maps;
         }
-        if (mod_idx >= self.sym_to_ib.len) return;
-        if (self.sym_to_ib[mod_idx] != null) return;
-        const mod = self.getModule(mod_idx) orelse return;
-        const sem = mod.semantic orelse return;
-        if (sem.scope_maps.len == 0 or mod.import_bindings.len == 0) return;
-        const arr = try self.allocator.alloc(?u32, sem.symbols.items.len);
-        for (arr) |*a| a.* = null;
+        if (self.sym_to_ib[mod_idx]) |slots| return slots;
+        const sem = if (mod.semantic) |*semantic| semantic else return &.{};
+        if (sem.scope_maps.len == 0) return &.{};
+        var scope = profile.begin(.shake_fixpoint_sym_to_ib);
+        defer scope.end();
+        const slots = try self.allocator.alloc(?u32, importSlotCount(mod.import_bindings, sem.symbols.items.len));
+        @memset(slots, null);
         for (mod.import_bindings, 0..) |ib, ib_idx| {
             // The retained namespace metadata is for linker compatibility;
             // its real tree-shaker edge is the typed exact provider callsite.
-            if (self.canSkipCompletedForeignNamespace(mod_idx, ib_idx)) continue;
-            const sym_idx = self.importBindingSemanticIndex(mod, &sem, ib) orelse continue;
-            if (sym_idx < arr.len) arr[sym_idx] = @intCast(ib_idx);
+            if (ib.kind == .namespace and self.canSkipCompletedForeignNamespace(mod_idx, ib_idx)) continue;
+            const sym_idx = self.importBindingSemanticIndex(mod, sem, ib) orelse continue;
+            if (sym_idx < slots.len) slots[sym_idx] = @intCast(ib_idx);
         }
-        self.sym_to_ib[mod_idx] = arr;
-    }
-
-    /// 모든 included 모듈의 sym_to_ib 맵 구축/확장.
-    fn buildSymToIbMaps(self: *TreeShaker) !void {
-        var scope = profile.begin(.shake_fixpoint_sym_to_ib);
-        defer scope.end();
-
-        for (0..self.graph.moduleCount()) |i| {
-            if (!self.included.isSet(i)) continue;
-            try self.ensureSymToIbForModule(@intCast(i));
-        }
+        self.sym_to_ib[mod_idx] = slots;
+        return slots;
     }
 
     const BfsItem = struct { mod: u32, stmt: u32 };
@@ -1152,6 +1173,12 @@ pub const TreeShaker = struct {
                 };
                 if (!self.included.isSet(i)) continue;
 
+                // Root scope and top-level evaluation are stable. Another pass may
+                // still introduce a namespace or a newly read CommonJS property.
+                const state = &self.fixpoint[i];
+                if (state.roots_seeded and !state.all_exports_used and m.wrap_kind != .cjs and
+                    !self.graph.preserve_modules and !self.entry_set.isSet(i)) continue;
+                state.roots_seeded = true;
                 // reachable bitset 초기화
                 if (reachable_stmts[i] == null) {
                     reachable_stmts[i] = try std.DynamicBitSet.initEmpty(self.allocator, infos.stmts.len);
@@ -1208,13 +1235,8 @@ pub const TreeShaker = struct {
                             try self.enqueue(@intCast(i), @intCast(si), reachable_stmts, &queue);
                         }
                     }
-                } else if (m.side_effects) {
-                    for (infos.stmts, 0..) |stmt, si| {
-                        if (stmt.has_side_effects) {
-                            try self.enqueue(@intCast(i), @intCast(si), reachable_stmts, &queue);
-                        }
-                    }
-                } else if (graph_requested_exports.isWrapperBarrel(self.graph, m)) {
+                    state.effects_seeded = true;
+                } else if (m.side_effects or graph_requested_exports.isWrapperBarrel(self.graph, m)) {
                     // wrapper-barrel pattern (`import x; export default x;` + body mutate)
                     // 은 body 의 mutation 이 보존돼야 BFS 가 reference 따라 imports 까지
                     // 도달 가능. 일반 lazy barrel / user_def=false 모듈은 isWrapperBarrel
@@ -1225,6 +1247,7 @@ pub const TreeShaker = struct {
                             try self.enqueue(@intCast(i), @intCast(si), reachable_stmts, &queue);
                         }
                     }
+                    state.effects_seeded = true;
                 }
 
                 // used export 선언 statement 시드. 시드 대상:
@@ -1281,9 +1304,14 @@ pub const TreeShaker = struct {
 
                 // item 단위 invariant — referenced_symbols 루프 밖으로 한 번만 계산.
                 const owner = self.getModule(item.mod);
-                const skip_import_followup = if (owner) |o| @import("../analysis/import_usage.zig").isImportDeclarationStmt(o, infos, item.stmt) else true;
+                const references = infos.stmts[item.stmt].referenced_symbols;
+                const slots: []const ?u32 = if (references.len > 0 and owner != null and
+                    !@import("../analysis/import_usage.zig").isImportDeclarationStmt(owner.?, infos, item.stmt))
+                    try self.importSlots(item.mod, owner.?)
+                else
+                    &.{};
 
-                for (infos.stmts[item.stmt].referenced_symbols) |ref_sym| {
+                for (references) |ref_sym| {
                     // (1) 로컬 심볼: 같은 모듈의 종속 statement
                     if (infos.declaredStmtBySymbol(ref_sym)) |dep_stmt| {
                         try self.enqueue(item.mod, dep_stmt, reachable_stmts, &queue);
@@ -1298,21 +1326,14 @@ pub const TreeShaker = struct {
                     };
 
                     // (2) import binding: 타겟 모듈로 점프
-                    if (skip_import_followup) continue;
-                    if (item.mod < self.sym_to_ib.len) {
-                        if (self.sym_to_ib[item.mod]) |sym_map| {
-                            if (ref_sym < sym_map.len) {
-                                if (sym_map[ref_sym]) |ib_idx| {
-                                    try self.followImport(item.mod, ib_idx, item.stmt, &queue, module_stmt_infos, reachable_stmts);
-                                }
-                            }
+                    if (ref_sym < slots.len) {
+                        if (slots[ref_sym]) |ib_idx| {
+                            try self.followImport(item.mod, ib_idx, item.stmt, &queue, module_stmt_infos, reachable_stmts);
                         }
                     }
                 }
 
-                const has_require_records = item.mod < self.module_has_require_records.len and
-                    self.module_has_require_records[item.mod];
-                if (has_require_records) {
+                if (self.fixpoint[item.mod].has_require) {
                     if (owner) |o| {
                         var require_scope = profile.begin(.shake_fixpoint_bfs_require_scan);
                         defer require_scope.end();
@@ -1385,6 +1406,7 @@ pub const TreeShaker = struct {
         if (reachable[mod].?.isSet(stmt)) return false;
         reachable[mod].?.set(stmt);
         self.pending_statements.set(mod);
+        self.fixpoint[mod].evaluation_scanned = false;
         return true;
     }
 
@@ -1393,12 +1415,6 @@ pub const TreeShaker = struct {
         if (reachable[mod] == null) return;
         if (!self.markStatementReachable(mod, stmt, reachable)) return;
         try queue.append(self.allocator, .{ .mod = mod, .stmt = stmt });
-
-        // BFS가 새로 방문하는 모듈의 sym_to_ib 맵 lazy 구축(#1558).
-        // 기존엔 fixpoint 수렴 후 buildSymToIbMaps가 일괄 구축했지만, fixpoint 내부에서
-        // BFS가 seedExport로 새 모듈을 include 시킬 때 해당 모듈의 sym_to_ib가 없으면
-        // dequeue 시 followImport 불가 → 모듈-내 참조가 reachable 되지 않는 회귀 발생.
-        try self.ensureSymToIbForModule(mod);
 
         // 새 심볼이 reachable이 되면, 같은 모듈의 side-effect statement 중
         // 해당 심볼을 참조하는 것을 lazy 시드.
@@ -1464,32 +1480,23 @@ pub const TreeShaker = struct {
         self: *TreeShaker,
         mod_idx: u32,
     ) std.mem.Allocator.Error!?*std.StringHashMapUnmanaged(u32) {
-        if (mod_idx >= self.graph.moduleCount()) return null;
-        if (self.re_export_namespace_sources.len == 0) {
-            const maps = try self.allocator.alloc(?std.StringHashMapUnmanaged(u32), self.graph.moduleCount());
-            for (maps) |*map| map.* = null;
-            self.re_export_namespace_sources = maps;
+        if (mod_idx >= self.fixpoint.len or !self.fixpoint[mod_idx].has_namespace_export) return null;
+        // Only modules with a live namespace re-export need a table.
+        const entry = try self.re_export_namespace_sources.getOrPut(self.allocator, mod_idx);
+        if (entry.found_existing) return entry.value_ptr;
+        const map = entry.value_ptr;
+        map.* = .empty;
+        const target_module = self.getModule(mod_idx) orelse return map;
+        for (target_module.export_bindings) |eb| {
+            if (eb.kind != .re_export_namespace) continue;
+            const rec_idx = eb.import_record_index orelse continue;
+            if (rec_idx >= target_module.import_records.len) continue;
+            const resolved = target_module.import_records[rec_idx].resolved;
+            if (self.graph.getModule(resolved) == null) continue;
+            const source = try map.getOrPut(self.allocator, eb.exported_name);
+            if (!source.found_existing) source.value_ptr.* = @backingInt(resolved);
         }
-        if (mod_idx >= self.re_export_namespace_sources.len) return null;
-        if (self.re_export_namespace_sources[mod_idx] == null) {
-            var map: std.StringHashMapUnmanaged(u32) = .empty;
-            errdefer map.deinit(self.allocator);
-            const target_module = self.getModule(mod_idx) orelse {
-                self.re_export_namespace_sources[mod_idx] = map;
-                return &self.re_export_namespace_sources[mod_idx].?;
-            };
-            for (target_module.export_bindings) |eb| {
-                if (eb.kind != .re_export_namespace) continue;
-                const rec_idx = eb.import_record_index orelse continue;
-                if (rec_idx >= target_module.import_records.len) continue;
-                const resolved = target_module.import_records[rec_idx].resolved;
-                if (self.graph.getModule(resolved) == null) continue;
-                const entry = try map.getOrPut(self.allocator, eb.exported_name);
-                if (!entry.found_existing) entry.value_ptr.* = @backingInt(resolved);
-            }
-            self.re_export_namespace_sources[mod_idx] = map;
-        }
-        return &self.re_export_namespace_sources[mod_idx].?;
+        return map;
     }
 
     /// Skip the retained namespace import only while a graph-local completion
@@ -1621,8 +1628,10 @@ pub const TreeShaker = struct {
         const target = @backingInt(rec.resolved);
         const target_module_for_import = self.graph.getModule(rec.resolved) orelse return;
 
-        if (try self.seedExactLexicalInitialization(mod_idx, @intCast(ib_idx), queue, module_stmt_infos, reachable_stmts)) return;
-        if (try self.seedExactNamespaceExportValue(mod_idx, @intCast(ib_idx), queue, module_stmt_infos, reachable_stmts)) return;
+        if (ib.callsite_target != null) {
+            if (try self.seedExactLexicalInitialization(mod_idx, @intCast(ib_idx), queue, module_stmt_infos, reachable_stmts)) return;
+            if (try self.seedExactNamespaceExportValue(mod_idx, @intCast(ib_idx), queue, module_stmt_infos, reachable_stmts)) return;
+        }
 
         if (ib.kind == .namespace) {
             if (target_module_for_import.wrap_kind == .cjs) {
@@ -1678,13 +1687,27 @@ pub const TreeShaker = struct {
         try self.seedExport(target, ib.imported_name, queue, module_stmt_infos, reachable_stmts);
     }
 
-    /// Which calls `x.f()` hand the exports object `x` of a CommonJS file to a function that can read it. The
-    /// linker finds the same for namespaces.
-    fn findCommonJsReceivers(self: *TreeShaker) void {
+    /// Index the installed edges after constant folding. At the same time,
+    /// determine which calls pass the CommonJS exports object as a receiver.
+    fn indexModuleEdges(self: *TreeShaker) void {
         const ofExport = @import("../graph/export_reads_this.zig").ofCommonJsExport;
         for (0..self.graph.moduleCount()) |i| {
             const importer = self.getModule(@intCast(i)) orelse continue;
+            const state = &self.fixpoint[i];
+            for (importer.import_records) |record| {
+                if (record.kind != .require) continue;
+                state.has_require = true;
+                break;
+            }
+            for (importer.export_bindings) |binding| {
+                if (binding.kind.isAnyReExport()) state.has_re_export = true;
+                if (binding.kind == .re_export_namespace) {
+                    state.has_namespace_export = true;
+                    break;
+                }
+            }
             for (importer.import_bindings) |ib| {
+                if (ib.kind == .namespace) state.has_namespace_import = true;
                 if (ib.kind != .default or ib.namespace_called.len == 0) continue;
                 const source = self.graph.getModule(resolvedRecord(importer, ib.import_record_index) orelse continue) orelse continue;
                 if (source.wrap_kind != .cjs) continue;
@@ -1981,7 +2004,7 @@ pub const TreeShaker = struct {
         // namespace barrel re-export: canonical이 namespace import를 가리키면
         // 소스 모듈의 모든 export를 시드해야 함 (import * as z; export { z } 패턴)
         var cached_canon_local: ?[]const u8 = null;
-        if (canon_m.import_bindings.len > 0) {
+        if (self.fixpoint[canon_mod].has_namespace_import) {
             var namespace_scope = profile.begin(.shake_fixpoint_bfs_seed_export_namespace_scan);
             defer namespace_scope.end();
 
@@ -2321,7 +2344,7 @@ pub const TreeShaker = struct {
             if (mod_idx < self.reachable_stmts.len and self.reachable_stmts[mod_idx] != null) {
                 if (!self.isImportBindingLive(mod_idx, ib)) continue;
             } else if (self.isUnusedHelper(m, ib)) continue;
-            if (self.canSkipCompletedForeignNamespace(mod_idx, ib_idx)) continue;
+            if (ib.kind == .namespace and self.canSkipCompletedForeignNamespace(mod_idx, ib_idx)) continue;
             if (ib.import_record_index >= m.import_records.len) continue;
             const rec = m.import_records[ib.import_record_index];
             if (rec.resolved.isNone()) continue;
@@ -2487,6 +2510,10 @@ pub const TreeShaker = struct {
         reachable_stmts: []?std.DynamicBitSet,
     ) std.mem.Allocator.Error!void {
         self.included.set(mod_idx);
+        // Every live export used to rescan the same module. A request for the
+        // narrower set excluding export-all never replaces the full root scan.
+        if (self.fixpoint[mod_idx].effects_seeded) return;
+        self.fixpoint[mod_idx].effects_seeded = true;
         if (reachable_stmts[mod_idx] == null) {
             reachable_stmts[mod_idx] = try std.DynamicBitSet.initEmpty(self.allocator, infos.stmts.len);
         }
@@ -2916,8 +2943,12 @@ pub const TreeShaker = struct {
 
     /// Whether an export belongs to another file: `export ... from`, or `export { ns }` of `import * as ns`.
     fn passesOn(self: *const TreeShaker, m: *const Module, eb: @import("../symbol/binding_scanner.zig").ExportBinding) bool {
-        return eb.kind.isAnyReExport() or
-            @import("../chunk/chunk.zig").nsReExportTarget(self.graph, m.index, eb.exported_name) != null;
+        if (eb.kind.isAnyReExport()) return true;
+        if (m.index.toU32() < self.fixpoint.len) {
+            const state = self.fixpoint[m.index.toU32()];
+            if (!state.has_re_export and !state.has_namespace_import) return false;
+        }
+        return @import("../chunk/chunk.zig").nsReExportTarget(self.graph, m.index, eb.exported_name) != null;
     }
 
     /// Whether anything but `import` and `export ... from` is needed in a file.
@@ -2967,6 +2998,22 @@ pub const TreeShaker = struct {
         return helper.catalog == .tdz or helper.catalog == .keep_names;
     }
 
+    /// Reuse a validated import edge only for the exact row that populated its
+    /// slot in this fixpoint. Duplicates, missing SIDs, and omitted namespace
+    /// edges still go through the full liveness check.
+    fn isIndexedImportLive(self: *const TreeShaker, mod: u32, row: usize, binding: ImportBinding) bool {
+        if (mod < self.sym_to_ib.len) {
+            if (self.sym_to_ib[mod]) |slots| {
+                if (binding.local_symbol.semanticIndex()) |sid| {
+                    if (sid < slots.len and slots[sid] != null and slots[sid].? == row and
+                        binding.local_symbol.moduleIndex().toU32() == mod)
+                        return self.isImportSymbolLive(mod, binding.local_symbol);
+                }
+            }
+        }
+        return self.isImportBindingLive(mod, binding);
+    }
+
     /// import binding → export 마킹 + canonical 모듈 포함.
     /// live_mod_idx가 non-null이면 StmtInfo 도달성 기반 추가 필터링 적용.
     fn processModuleImportsInner(self: *TreeShaker, m: *const Module, live_mod_idx: ?u32) !bool {
@@ -2979,7 +3026,7 @@ pub const TreeShaker = struct {
             if (!self.moduleHasAnyReachableStmt(idx)) return false;
         }
         var newly_included = false;
-        for (m.import_bindings) |ib| {
+        for (m.import_bindings, 0..) |ib, row| {
             if (ib.import_record_index >= m.import_records.len) continue;
             const rec = m.import_records[ib.import_record_index];
             if (rec.resolved.isNone()) continue;
@@ -2991,7 +3038,7 @@ pub const TreeShaker = struct {
                 // Transformer 만 부르는 helper 는 다른 import 처럼 살아 있는 문장이 부를 때만 필요하다.
                 const is_runtime_helper = runtime_helper_modules.isVirtualId(target_module.path) and
                     !self.isOnlyCalledInTree(target_module);
-                if (!is_runtime_helper and !self.isImportBindingLive(idx, ib)) continue;
+                if (!is_runtime_helper and !self.isIndexedImportLive(idx, row, ib)) continue;
             } else if (self.isUnusedHelper(m, ib)) continue;
 
             if (target_module.wrap_kind == .cjs) {
@@ -3069,7 +3116,13 @@ pub const TreeShaker = struct {
         if (self.used_exports.contains(lookup_key)) return;
 
         const key = try types.makeModuleKey(self.allocator, module_index, export_name);
+        errdefer self.allocator.free(key);
         try self.used_exports.put(self.allocator, key, {});
+        if (module_index < self.fixpoint.len) {
+            const state = &self.fixpoint[module_index];
+            state.evaluation_scanned = false;
+            if (std.mem.eql(u8, export_name, ALL_EXPORTS_SENTINEL)) state.all_exports_used = true;
+        }
 
         // O(1) per-module used export 플래그 갱신
         if (module_index < self.has_direct_used_export.len) {
@@ -3266,6 +3319,8 @@ test "tree shaker reschedules a CommonJS property statement only on a new read" 
     const a = std.testing.allocator;
     var shaker: TreeShaker = undefined;
     shaker.allocator = a;
+    var states = [_]TreeShaker.ModuleState{.{}};
+    shaker.fixpoint = &states;
     shaker.pending_statements = try std.DynamicBitSet.initEmpty(a, 1);
     defer shaker.pending_statements.deinit();
     var reachable = [_]?std.DynamicBitSet{try std.DynamicBitSet.initEmpty(a, 2)};
@@ -3329,4 +3384,23 @@ test "markAstMutated invalidates cached import-record statement indexes" {
 
 test {
     _ = @import("buffer_fallback_semantic_test.zig");
+}
+
+test "tree shaker fixpoint bounds import slots only with complete local identities" {
+    var binding: ImportBinding = .{
+        .kind = .named,
+        .local_name = "read",
+        .imported_name = "read",
+        .local_span = .{ .start = 0, .end = 4 },
+        .import_record_index = 0,
+        .local_symbol = bundler_symbol.SymbolRef.makeSemantic(ModuleIndex.fromUsize(0), 1),
+    };
+    const first = binding;
+    binding.local_symbol = bundler_symbol.SymbolRef.makeSemantic(ModuleIndex.fromUsize(0), 3);
+    try std.testing.expectEqual(@as(usize, 4), TreeShaker.importSlotCount(&.{ binding, first }, 10000));
+    // The declaration anchor can supply a later slot than the invalid cached ID.
+    binding.local_symbol = bundler_symbol.SymbolRef.makeSemantic(.none, 2);
+    try std.testing.expectEqual(@as(usize, 10000), TreeShaker.importSlotCount(&.{ first, binding }, 10000));
+    binding.local_symbol = .invalid;
+    try std.testing.expectEqual(@as(usize, 10000), TreeShaker.importSlotCount(&.{binding}, 10000));
 }

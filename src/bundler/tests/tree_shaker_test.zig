@@ -2766,3 +2766,46 @@ test "retained numeric export folding refreshes exact constant facts across ten 
     }
     try std.testing.expectEqual(@as(usize, 0), mismatches);
 }
+
+test "tree shaker fixpoint revisits a named import when require observes the same module" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.mjs", "import {one} from './values.mjs'; import './later.cjs'; console.log(one());");
+    try writeFile(tmp.dir, "later.cjs", "module.exports = require('./values.mjs');");
+    try writeFile(tmp.dir, "values.mjs",
+        \\import {read} from './leaf.mjs';
+        \\export function one() { return 1; }
+        \\export function two() { return read(); }
+    );
+    try writeFile(tmp.dir, "leaf.mjs", "export function read(){ return globalThis.answer; }");
+    var r = try buildAndShake(std.testing.allocator, &tmp, "entry.mjs");
+    defer r.deinit();
+
+    const values = r.findModule("values.mjs") orelse return error.MissingModule;
+    const leaf = r.findModule("leaf.mjs") orelse return error.MissingModule;
+    try std.testing.expect(r.shaker.isExportUsed(values, ALL_EXPORTS_SENTINEL));
+    try std.testing.expect(r.shaker.isExportUsed(values, "two"));
+    try std.testing.expect(r.shaker.isIncluded(leaf));
+    try std.testing.expect(r.shaker.isExportUsed(leaf, "read"));
+}
+
+test "tree shaker fixpoint preserves namespace providers through both barrel forms" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.mjs", "import {direct, local} from './barrel.mjs'; console.log(direct, local);");
+    try writeFile(tmp.dir, "barrel.mjs",
+        \\export * as direct from './a.mjs';
+        \\import * as local from './b.mjs';
+        \\export {local};
+    );
+    try writeFile(tmp.dir, "a.mjs", "export function first() {}");
+    try writeFile(tmp.dir, "b.mjs", "export function second() {}");
+    var r = try buildAndShake(std.testing.allocator, &tmp, "entry.mjs");
+    defer r.deinit();
+
+    const first = r.findModule("a.mjs") orelse return error.MissingModule;
+    const second = r.findModule("b.mjs") orelse return error.MissingModule;
+    try std.testing.expect(r.shaker.isIncluded(first) and r.shaker.isIncluded(second));
+    try std.testing.expect(r.shaker.isExportUsed(first, "first"));
+    try std.testing.expect(r.shaker.isExportUsed(second, "second"));
+}
