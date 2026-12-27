@@ -951,6 +951,23 @@ fn registerCjsWrapperParameters(m: *Module) !void {
         if (original.scopes.len != 0 and staged.scopes.len != 0 and !staged.scopes[0].parent.isNone())
             try recorder.recordFrames(arena, actual_ast, original.scopes, staged.scopes, &original.scope_owner_map, @fromBackingInt(@as(u32, 0)), staged.scopes[0].parent, actor);
         staged.scope_history = try recorder.finish(arena);
+        // Retained semantic snapshots still need their source origins. Only
+        // detach the table if a newly bound leaf actually has one to clear.
+        var detached = false;
+        for (staged.symbol_ids, 0..) |maybe_sid, raw| {
+            const sid = maybe_sid orelse continue;
+            if (raw >= original.symbol_ids.len or original.symbol_ids[raw] != null) continue;
+            if (sid != @backingInt(candidate.cjs_wrapper_exports_parameter_symbol.?) and
+                sid != @backingInt(candidate.cjs_wrapper_module_parameter_symbol.?)) continue;
+            const node: NodeIndex = @fromBackingInt(@as(u32, @intCast(raw)));
+            const previous = original.node_scope_provenance.getPtr(node) orelse continue;
+            if (previous.source_external == null) continue;
+            if (!detached) {
+                staged.node_scope_provenance = try original.node_scope_provenance.clone(arena);
+                detached = true;
+            }
+            staged.node_scope_provenance.getPtr(node).?.source_external = null;
+        }
     }
     var changed_rows = original.symbols.items.len != candidate.semantic.?.symbols.items.len or original.references.len != candidate.semantic.?.references.len;
     if (!changed_rows) for (original.references, candidate.semantic.?.references) |before, after| {
@@ -961,21 +978,6 @@ fn registerCjsWrapperParameters(m: *Module) !void {
     };
     // No fallible work remains; source AST/header and all unrelated metadata
     // retain their installed domains. The candidate was never source proof.
-    // This module owns the provenance table. Staging only reads it. Commit
-    // the few affected leaves here, after the last possible allocation, so
-    // we never copy all unresolved origins into the same long-lived arena.
-    if (m.ast != null) {
-        const staged = &candidate.semantic.?;
-        // These exact formerly unresolved physical leaves have now acquired
-        // the actual registered callback parameter, not intrinsic authority.
-        for (staged.symbol_ids, 0..) |maybe_sid, raw| {
-            const sid = maybe_sid orelse continue;
-            if (raw >= original.symbol_ids.len or original.symbol_ids[raw] != null) continue;
-            if (sid != @backingInt(candidate.cjs_wrapper_exports_parameter_symbol.?) and
-                sid != @backingInt(candidate.cjs_wrapper_module_parameter_symbol.?)) continue;
-            if (staged.node_scope_provenance.getPtr(@fromBackingInt(@as(u32, @intCast(raw))))) |origin| origin.source_external = null;
-        }
-    }
     m.semantic = candidate.semantic;
     m.transform_cache = candidate.transform_cache;
     m.cjs_wrapper_exports_parameter_symbol = candidate.cjs_wrapper_exports_parameter_symbol;
@@ -2365,7 +2367,8 @@ test "Buffer CJS wrapper reference producer is idempotent and OOM atomic" {
         while (leaves.next()) |leaf| {
             const node = leaf.key_ptr.*;
             const value = first.node_scope_provenance.getPtr(node).?;
-            try std.testing.expectEqual(leaf.value_ptr, value);
+            try std.testing.expect(leaf.value_ptr != value);
+            try std.testing.expect(leaf.value_ptr.source_external != null);
             if (first.symbol_ids[@backingInt(node)]) |sid| {
                 try std.testing.expect(sid == @backingInt(module.cjs_wrapper_exports_parameter_symbol.?) or
                     sid == @backingInt(module.cjs_wrapper_module_parameter_symbol.?));
@@ -2405,6 +2408,11 @@ test "Buffer CJS wrapper reference producer is idempotent and OOM atomic" {
             for (first.references[0..index]) |earlier| try std.testing.expect(earlier.node_index != reference.node_index);
         }
         try registerCjsWrapperParameters(&module);
+        // The idempotent registration has no new origin to clear.
+        for (0..first.symbol_ids.len) |raw| {
+            const node: NodeIndex = @fromBackingInt(@as(u32, @intCast(raw)));
+            try std.testing.expectEqual(first.node_scope_provenance.getPtr(node), module.semantic.?.node_scope_provenance.getPtr(node));
+        }
         try std.testing.expectEqualSlices(?u32, ids, module.semantic.?.symbol_ids);
         try std.testing.expectEqualSlices(semantic_symbol.Reference, rows, module.semantic.?.references);
         try std.testing.expectEqualSlices(semantic_symbol.Symbol, symbols, module.semantic.?.symbols.items);
