@@ -11,6 +11,18 @@ const writeFile = test_helpers.writeFile;
 const absPath = test_helpers.absPath;
 const profile = @import("../../../profile.zig");
 
+fn savingsPercent(cold: u64, warm: u64) i128 {
+    if (cold == 0) return 0;
+    return 100 - @as(i128, @intCast(@as(u128, warm) * 100 / cold));
+}
+
+test "incremental bench: report a slower warm build as negative savings" {
+    try std.testing.expectEqual(-50, savingsPercent(10, 15));
+    try std.testing.expectEqual(100, savingsPercent(10, 0));
+    try std.testing.expectEqual(0, savingsPercent(0, 10));
+    try std.testing.expectEqual(0, savingsPercent(std.math.maxInt(u64), std.math.maxInt(u64)));
+}
+
 test "incremental bench: react-style 10 components, cache hit on no-change" {
     profile.resetForTest();
     profile.setLevel(.summary);
@@ -80,9 +92,9 @@ test "incremental bench: react-style 10 components, cache hit on no-change" {
     const warm_discover = profile.totalNs(.graph_discover);
     const warm_total = warm_parse + warm_semantic + warm_discover;
 
-    const parse_savings_pct = if (cold_parse == 0) @as(u64, 0) else 100 - (warm_parse * 100 / cold_parse);
-    const sem_savings_pct = if (cold_semantic == 0) @as(u64, 0) else 100 - (warm_semantic * 100 / cold_semantic);
-    const total_savings_pct = if (cold_total == 0) @as(u64, 0) else 100 - (warm_total * 100 / cold_total);
+    const parse_savings_pct = savingsPercent(cold_parse, warm_parse);
+    const sem_savings_pct = savingsPercent(cold_semantic, warm_semantic);
+    const total_savings_pct = savingsPercent(cold_total, warm_total);
 
     std.debug.print(
         \\
