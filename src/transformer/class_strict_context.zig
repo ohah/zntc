@@ -31,6 +31,16 @@ pub fn prependDirective(self: anytype, body_idx: NodeIndex) !void {
 /// function owner and the source class. Transplant that entire lexical root,
 /// keeping every existing ScopeId and its binding/reference identities.
 pub fn moveInitializerScopes(self: anytype, root: NodeIndex, source: ScopeId, previous_output: ScopeId, target: ScopeId) !void {
+    return moveLexicalRoots(self, root, source, previous_output, target, false);
+}
+
+/// A generated class wrapper in a key must follow that key. Source closures,
+/// however, can still read the class's inner name. Keep their source frame.
+pub fn moveGeneratedKeyScopes(self: anytype, root: NodeIndex, source: ScopeId, target: ScopeId) !void {
+    return moveLexicalRoots(self, root, source, source, target, true);
+}
+
+fn moveLexicalRoots(self: anytype, root: NodeIndex, source: ScopeId, previous_output: ScopeId, target: ScopeId, comptime generated_only: bool) !void {
     if (!self.semantic_edit_enabled) return;
     const editor = &self.semantic_editor.?;
     var stack: std.ArrayList(NodeIndex) = .empty;
@@ -46,7 +56,8 @@ pub fn moveInitializerScopes(self: anytype, root: NodeIndex, source: ScopeId, pr
                     const parent = editor.scopes.items[lexical_root.toIndex()].parent;
                     if (parent == target) break;
                     if (parent == source or parent == previous_output) {
-                        try self.reparentGeneratedScope(lexical_root, target);
+                        if (!generated_only or lexical_root.toIndex() >= self.scopes.len)
+                            try self.reparentGeneratedScope(lexical_root, target);
                         break;
                     }
                     lexical_root = parent;

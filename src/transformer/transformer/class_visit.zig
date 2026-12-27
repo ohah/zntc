@@ -64,7 +64,7 @@ pub fn visitClass(self: *Transformer, source_idx: NodeIndex, node: Node) Error!N
     const lower_public_fields = self.options.unsupported.class_field and
         classBodyHasPublicField(self, self.readNodeIdx(e, ast_mod.ClassExtra.body));
     if (self.options.use_define_for_class_fields and !self.options.experimental_decorators and
-        !lower_public_fields)
+        !lower_public_fields and !try @import("class_decorator.zig").keysNeedClassScope(self, source_idx, self.readNodeIdx(e, ast_mod.ClassExtra.body), as_expression))
     {
         const raw_name_idx = self.readNodeIdx(e, ast_mod.ClassExtra.name);
         var new_name = if (shouldDropClassExprName(self, source_idx, node.tag, raw_name_idx))

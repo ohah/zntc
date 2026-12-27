@@ -378,6 +378,25 @@ pub fn ES2015Class(comptime Transformer: type) type {
             return value;
         }
 
+        fn bindPrivateKeys(self: *Transformer, cm: *members_mod.ClassifiedMembers, scope: ScopeId, span: Span, source: NodeIndex) Transformer.Error!void {
+            const keys = self.class_private_keys orelse return;
+            if (keys.source != source) return giveUp(self, "class received the private keys of another class", .{});
+            const count = cm.accessor_key_memos.items.len;
+            try keys.emit(self, &cm.accessor_key_memos, scope, true);
+            std.mem.rotate(NodeIndex, cm.accessor_key_memos.items, count);
+            try bindComputedKeyTemps(self, cm, scope, span, source);
+        }
+
+        fn callClassWrapper(self: *Transformer, wrapper: NodeIndex, args: []const NodeIndex, span: Span) Transformer.Error!NodeIndex {
+            if (self.class_private_keys) |keys| if (keys.lexical_this) {
+                // Retained arrows capture the receiver of this function.
+                const call = try es_helpers.makeStaticMember(self, wrapper, try es_helpers.makePropertyName(self, "call"), span);
+                const receiver = try es_helpers.makeThisExpr(self, span);
+                return es_helpers.makeCallExpr(self, call, if (args.len == 0) &.{receiver} else &.{ receiver, args[0] }, span);
+            };
+            return es_helpers.makeCallExpr(self, wrapper, args, span);
+        }
+
         pub fn lowerClassDeclaration(self: *Transformer, source_idx: NodeIndex, node: Node) Transformer.Error!NodeIndex {
             const e = node.data.extra;
             const span = node.span;
@@ -554,7 +573,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                     return giveUp(self, "deferred super class lost its exact source owner", .{});
             }
             try es_helpers.reservePrivateMethodWeakSetSymbols(self, cm.private_methods.items, iife_scope, span);
-            try bindComputedKeyTemps(self, &cm, iife_scope, span, source_idx);
+            if (self.class_private_keys == null) try bindComputedKeyTemps(self, &cm, iife_scope, span, source_idx);
             const source_origin = self.scope_owner_origins.get(@backingInt(source_idx)) orelse @backingInt(source_idx);
             const inner = self.class_self_symbol_map.get(@backingInt(source_idx)) orelse
                 self.class_self_symbol_map.get(source_origin);
@@ -619,6 +638,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 &.{};
             try es_helpers.reservePrivateMethodFunctionSymbols(self, cm.private_methods.items, method_capture_fields, iife_scope, span);
             defer if (total_private > 0) self.allocator.free(self.current_private_fields);
+            try bindPrivateKeys(self, &cm, iife_scope, span, source_idx);
             try visitDeferredStaticBlocks(self, &cm, name_span, iife_scope, source_idx);
 
             // --- IIFE 패턴 ---
@@ -633,9 +653,8 @@ pub fn ES2015Class(comptime Transformer: type) type {
 
             // computed accessor key memoization — var _acc_key_N = <expr>; 를 먼저 emit 해야 WeakMap/WeakSet
             // 선언 및 후속 Object.defineProperty 호출 시 참조 가능 (#1511).
-            for (cm.accessor_key_memos.items) |memo| {
-                try self.scratch.append(self.allocator, memo);
-            }
+            if (self.class_private_keys == null)
+                try self.scratch.appendSlice(self.allocator, cm.accessor_key_memos.items);
             // instance private field → WeakMap 선언
             for (cm.private_fields.items) |pf| {
                 try self.scratch.append(self.allocator, try es_helpers.buildWeakCollectionDecl(self, "WeakMap", pf.name, span, pf.binding_node));
@@ -713,6 +732,8 @@ pub fn ES2015Class(comptime Transformer: type) type {
             if (has_self_alias) try self.addSyntheticRefInScope(alias_check_ref, alias_id, ctor_scope, .{ .read = true });
             try self.scratch.append(self.allocator, func_node);
             try self.scratch.appendSlice(self.allocator, post_private_method_initializers.items);
+            if (self.class_private_keys != null)
+                try self.scratch.appendSlice(self.allocator, cm.accessor_key_memos.items);
             if (write_binding) |binding|
                 try self.scratch.append(self.allocator, try emitClassSelfWriteTarget(self, binding, fresh_name, iife_scope, span));
             if (has_self_alias) {
@@ -835,8 +856,8 @@ pub fn ES2015Class(comptime Transformer: type) type {
                     super_expr_node // 표현식: 이미 visit된 AST 노드 (e.g. React.Component)
                 else
                     try self.makeIdentifierRefWithSymbol(super_span.?, super_idx); // 식별자
-                break :blk try es_helpers.makeCallExpr(self, wrapper_fn, &.{parent_arg}, span);
-            } else try es_helpers.makeCallExpr(self, wrapper_fn, &.{}, span);
+                break :blk try callClassWrapper(self, wrapper_fn, &.{parent_arg}, span);
+            } else try callClassWrapper(self, wrapper_fn, &.{}, span);
 
             _ = @import("pure_classes.zig").mark(self, source_idx, iife_call);
 
@@ -1016,7 +1037,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
 
             // Instance initializers execute in the constructor, whose lexical
             // scope must exist before their nested arrows are visited.
-            const has_extra = cm.methods.items.len > 0 or cm.static_elements.items.len > 0 or
+            const has_extra = self.class_private_keys != null or cm.methods.items.len > 0 or cm.static_elements.items.len > 0 or
                 cm.accessors.items.len > 0 or cm.private_fields.items.len > 0 or
                 cm.static_private_fields.items.len > 0 or cm.private_methods.items.len > 0 or
                 (has_super and super_span != null) or constructorKeepsParameters(self, cm.constructor_idx);
@@ -1060,7 +1081,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                 self.active_class_super_parameter = .{ .binding = expr_super_param_binding, .name_span = exact_name_span, .symbol_id = symbol_id };
             }
             if (has_extra or wrap_self_alias) try self.reparentGeneratedScope(source_class_scope, iife_scope);
-            try bindComputedKeyTemps(self, &cm, iife_scope, span, source_idx);
+            if (self.class_private_keys == null) try bindComputedKeyTemps(self, &cm, iife_scope, span, source_idx);
             const func_name = if (has_extra)
                 try self.makeUserBinding(name_span, .none)
             else
@@ -1084,6 +1105,7 @@ pub fn ES2015Class(comptime Transformer: type) type {
                         es_helpers.markStandaloneLateSyntheticSymbol(self, id, .anonymous_class_expression_binding);
                 }
             }
+            try bindPrivateKeys(self, &cm, iife_scope, span, source_idx);
             try visitDeferredStaticBlocks(self, &cm, name_span, iife_scope, source_idx);
 
             const previous_write_target = self.active_class_self_write_target;
@@ -1287,9 +1309,8 @@ pub fn ES2015Class(comptime Transformer: type) type {
 
             if (try @import("parameter_environment.zig").takeClassNameStatement(self, source_idx, func_name, func_node, iife_scope)) |name_statement|
                 try self.scratch.append(self.allocator, name_statement);
-            for (cm.accessor_key_memos.items) |memo| {
-                try self.scratch.append(self.allocator, memo);
-            }
+            if (self.class_private_keys == null)
+                try self.scratch.appendSlice(self.allocator, cm.accessor_key_memos.items);
             for (cm.private_fields.items) |pf| {
                 try self.scratch.append(self.allocator, try es_helpers.buildWeakCollectionDecl(self, "WeakMap", pf.name, span, pf.binding_node));
             }
@@ -1297,6 +1318,8 @@ pub fn ES2015Class(comptime Transformer: type) type {
 
             try self.scratch.append(self.allocator, func_node);
             try self.scratch.appendSlice(self.allocator, post_private_method_initializers.items);
+            if (self.class_private_keys != null)
+                try self.scratch.appendSlice(self.allocator, cm.accessor_key_memos.items);
             if (write_binding) |binding|
                 try self.scratch.append(self.allocator, try emitClassSelfWriteTarget(self, binding, func_name, iife_scope, span));
             if (iife_self_alias) {
@@ -1393,8 +1416,8 @@ pub fn ES2015Class(comptime Transformer: type) type {
                     expr_super_node
                 else
                     try self.makeIdentifierRefWithSymbol(super_span.?, super_idx);
-                break :blk try es_helpers.makeCallExpr(self, wrapper_fn, &.{parent_arg}, span);
-            } else try es_helpers.makeCallExpr(self, wrapper_fn, &.{}, span));
+                break :blk try callClassWrapper(self, wrapper_fn, &.{parent_arg}, span);
+            } else try callClassWrapper(self, wrapper_fn, &.{}, span));
         }
 
         // super() / super.property lowering — es2015_class/super_props.zig로 위임

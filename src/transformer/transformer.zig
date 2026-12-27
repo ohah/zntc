@@ -594,6 +594,7 @@ pub const Transformer = struct {
     /// Variables for literals whose methods read `super` that are declared before the literal is visited.
     declared_object_homes: std.AutoHashMapUnmanaged(u32, @import("object_super.zig").Home.Declared) = .empty,
     retained_loop_key_cells: std.AutoHashMapUnmanaged(u32, []@import("retained_class_keys.zig").Cell) = .empty,
+    class_private_keys: ?*const class_deco.PrivateKeys = null,
     retained_class_key_plan: ?*@import("retained_class_keys.zig").Plan = null,
     retained_field_name_cell: ?@import("retained_class_keys.zig").Cell = null,
     retained_field_initializer_frame: u32 = 0,

@@ -223,8 +223,10 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
     const has_super = !super_idx.isNone();
     const raw_name_idx = self.readNodeIdx(e, ast_mod.ClassExtra.name);
     var new_name = try self.visitNode(raw_name_idx);
+    const raw_body = self.readNodeIdx(e, ast_mod.ClassExtra.body);
+    const scoped_keys = try keysNeedClassScope(self, source_idx, raw_body, as_expression);
     const new_super = if (heritageMovesWithKeys(self, source_idx, super_idx) and
-        classBodyHasFieldAndComputedKey(self, self.readNodeIdx(e, ast_mod.ClassExtra.body)))
+        (scoped_keys or classBodyHasFieldAndComputedKey(self, raw_body)))
         try hoistHeritageBeforeKeys(self, source_idx, node.tag, super_idx, key_assigns)
     else
         try self.visitNode(super_idx);
@@ -369,9 +371,11 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
     //    파싱조차 안 되고, 필드 키만 빼면 키 평가 순서가 뒤바뀐다.
     // private 멤버 lowering 보다 먼저 한다 — 그 경로가 인스턴스 필드 키를 따로 빼면
     // static 키보다 늦게 평가된다 (#5669).
+    var deferred: PrivateKeys = .{ .source = source_idx };
+    defer deferred.items.deinit(self.allocator);
     var pre_hoisted_keys = false;
-    if (classBodyHasFieldAndComputedKey(self, body_idx)) {
-        body_idx = try hoistAllComputedKeys(self, source_idx, node.tag, body_idx, key_assigns);
+    if (scoped_keys or classBodyHasFieldAndComputedKey(self, body_idx)) {
+        body_idx = try hoistAllComputedKeys(self, source_idx, node.tag, body_idx, key_assigns, if (scoped_keys) &deferred else null);
         pre_hoisted_keys = true;
     }
     if (lower_pm or lower_pf) {
@@ -423,7 +427,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
         else
             null;
         if (self.semantic_edit_enabled and as_expression and !legacy_decorator_statement_class and
-            prepared_wrapper_scope.isNone() and classBodyHasLowerableMember(self, body_idx, lower_pm, lower_pf, false))
+            prepared_wrapper_scope.isNone() and (scoped_keys or classBodyHasLowerableMember(self, body_idx, lower_pm, lower_pf, false)))
         {
             prepared_wrapper_scope = try class_visit_mod.prepareClassExprWrapperScope(self, source_idx, new_name);
         }
@@ -457,6 +461,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
             pre_hoisted_keys,
         );
         if (had_any) body_idx = new_body_pl;
+        try deferred.emit(self, &priv_pre_stmts, private_helper_scope, false);
     }
 
     // 원본(또는 private 다운레벨된) class_body를 직접 순회
@@ -670,7 +675,7 @@ fn visitClassWithAssignSemanticsInner(self: *Transformer, source_idx: NodeIndex,
     // #1596: fast path (#1587) 와 동일 최적화를 non-fast-path 에도 적용.
     // class name 이 runtime 에 참조되는 경우 — static field (`Foo.x=...`),
     // static block 다운레벨 (`this` 치환), decorator 중 하나라도 있으면 보존.
-    if (shouldDropClassExprName(self, source_idx, node.tag, raw_name_idx)) {
+    if (!scoped_keys and shouldDropClassExprName(self, source_idx, node.tag, raw_name_idx)) {
         const has_static_extras = static_field_assignments.items.len > 0 or
             static_block_iifes.items.len > 0;
         if (!has_any_decorator and !has_static_extras) {
@@ -1327,7 +1332,89 @@ fn guardClassName(self: *Transformer, class: Node, key: NodeIndex) Error!void {
     if (!name.isNone()) try es_helpers.rewriteTDZReferences(self, key, &.{self.ast.getNode(name).data.string_ref});
 }
 
-fn hoistAllComputedKeys(self: *Transformer, source_idx: NodeIndex, tag: Node.Tag, body_idx: NodeIndex, key_assigns: *std.ArrayListUnmanaged(NodeIndex)) Error!NodeIndex {
+/// A closure in a computed key can use a private name declared later in
+/// the class. Its storage exists only in the class prelude. Reserve the
+/// reads now, then visit all the keys in order once those bindings exist.
+pub const PrivateKeys = struct {
+    source: NodeIndex,
+    lexical_this: bool = false,
+    items: std.ArrayList(Key) = .empty,
+
+    const Key = struct { assign: NodeIndex, field: bool, span: Span };
+
+    pub fn emit(plan: *const PrivateKeys, self: *Transformer, out: *std.ArrayList(NodeIndex), scope: ScopeId, es5: bool) Error!void {
+        // A class IIFE is a generated function, so a key keeps the enclosing
+        // arguments and (when arrows are lowered) the enclosing receiver.
+        const depth = self.arrow_this_depth;
+        const extracted = self.in_extracted_fn_body;
+        defer self.arrow_this_depth = depth;
+        defer self.in_extracted_fn_body = extracted;
+        if (es5) {
+            self.arrow_this_depth += 1;
+            self.in_extracted_fn_body = true;
+        }
+        for (plan.items.items) |key| {
+            const expr = self.ast.getNode(key.assign).data.binary.right;
+            const visited = try self.visitNode(expr);
+            const value = if (key.field) try es_helpers.makeToPropertyKey(self, visited, key.span) else visited;
+            self.ast.nodes.items[@backingInt(key.assign)].data.binary.right = value;
+            if (self.semantic_edit_enabled and !es5) {
+                const class_scope = self.outputOwnedScope(plan.source) orelse return giveUp(self, "private computed key lost its class", .{});
+                try @import("../class_strict_context.zig").moveGeneratedKeyScopes(self, key.assign, class_scope, scope);
+                try @import("../../semantic/class_key_evaluation.zig").apply(self, plan.source, key.assign, scope);
+            }
+            try out.append(self.allocator, try es_helpers.makeExprStmt(self, key.assign, key.span));
+        }
+    }
+};
+
+const KeyScan = struct {
+    transformer: *Transformer,
+    own: ?u32,
+    private: bool,
+    found: bool = false,
+
+    fn visit(scan: *KeyScan, idx: NodeIndex, node: Node) ast_walk.WalkAction {
+        if ((scan.private and node.tag == .private_identifier) or
+            (scan.own != null and node.tag == .identifier_reference and scan.transformer.getSymbolIdAt(idx) == scan.own))
+        {
+            scan.found = true;
+            return .stop;
+        }
+        return .descend;
+    }
+};
+
+/// Private storage and a class expression's inner name only exist inside
+/// its wrapper. A source await or yield, in turn, must stay in its function.
+pub fn keysNeedClassScope(self: *Transformer, class: NodeIndex, body_idx: NodeIndex, wrapper: bool) Error!bool {
+    const lower = self.options.unsupported.privateLoweringPlan();
+    if (!lower.methods and !lower.fields) return false;
+    const own = if (wrapper and classBodyHasFieldAndComputedKey(self, body_idx)) self.class_self_symbol_map.get(@backingInt(class)) else null;
+    const private = classBodyHasLowerableMember(self, body_idx, lower.methods, lower.fields, false);
+    if (own == null and !private) return false;
+    var scan: KeyScan = .{ .transformer = self, .own = own, .private = private };
+    var members = self.ast.iterateExtraList(self.ast.getNode(body_idx).data.list);
+    while (members.next()) |idx| {
+        const member = self.ast.getNode(idx);
+        switch (member.tag) {
+            .method_definition, .property_definition, .accessor_property => {},
+            else => continue,
+        }
+        const key = self.readNodeIdx(member.data.extra, 0);
+        if (key.isNone() or self.ast.getNode(key).tag != .computed_property_key) continue;
+        try ast_walk.walkPreorderIterative(self.allocator, self.ast, key, &scan, KeyScan.visit);
+        if (scan.found) break;
+    }
+    if (!scan.found) return false;
+    if (wrapper) {
+        const suspends = @import("../loop_await_driver.zig").hasSuspension;
+        if (try suspends(self, body_idx, .await_expression) or try suspends(self, body_idx, .yield_expression)) return false;
+    }
+    return true;
+}
+
+fn hoistAllComputedKeys(self: *Transformer, source_idx: NodeIndex, tag: Node.Tag, body_idx: NodeIndex, key_assigns: *std.ArrayListUnmanaged(NodeIndex), deferred: ?*PrivateKeys) Error!NodeIndex {
     const body = self.ast.getNode(body_idx);
     var members: std.ArrayListUnmanaged(NodeIndex) = .empty;
     defer members.deinit(self.allocator);
@@ -1352,25 +1439,27 @@ fn hoistAllComputedKeys(self: *Transformer, source_idx: NodeIndex, tag: Node.Tag
         const key_node = self.ast.getNode(key_idx);
         const evaluated_key = selectLiteralClassKeyBranch(self, key_node.data.unary.operand);
         try guardClassName(self, self.ast.getNode(source_idx), evaluated_key);
-        const visited_key = try self.visitNode(evaluated_key);
+        const visited_key = if (deferred != null) evaluated_key else try self.visitNode(evaluated_key);
         // Field keys move into the constructor or after the class (#5553).
-        const value = if (member.tag == .property_definition)
+        const value = if (deferred == null and member.tag == .property_definition)
             try es_helpers.makeToPropertyKey(self, visited_key, key_node.span)
         else
             visited_key;
         const captured = try captureHoistedClassComputedKey(self, value, key_node.span);
         const assign = captured.paren_assign;
-        if (self.semantic_edit_enabled) {
-            const class_scope = self.outputOwnedScope(source_idx) orelse return giveUp(self, "prehoisted class key has no source environment", .{});
-            // A function or class inside the key moves with it. Keep its own scopes,
-            // but parent their lexical root to the scope where the key now runs.
-            try @import("../class_strict_context.zig").moveInitializerScopes(self, assign, class_scope, class_scope, self.outputScopeParent(class_scope));
-            try @import("../../semantic/class_key_evaluation.zig").apply(self, source_idx, assign, self.outputScopeParent(class_scope));
-        }
-        if (tag == .class_expression) {
-            try key_assigns.append(self.allocator, assign);
+        if (deferred) |plan| {
+            try plan.items.append(self.allocator, .{ .assign = assign, .field = member.tag == .property_definition, .span = key_node.span });
         } else {
-            try self.pending_nodes.append(self.allocator, try es_helpers.makeExprStmt(self, assign, key_node.span));
+            if (self.semantic_edit_enabled) {
+                const class_scope = self.outputOwnedScope(source_idx) orelse return giveUp(self, "prehoisted class key has no source environment", .{});
+                try @import("../class_strict_context.zig").moveGeneratedKeyScopes(self, assign, class_scope, self.outputScopeParent(class_scope));
+                try @import("../../semantic/class_key_evaluation.zig").apply(self, source_idx, assign, self.outputScopeParent(class_scope));
+            }
+            if (tag == .class_expression) {
+                try key_assigns.append(self.allocator, assign);
+            } else {
+                try self.pending_nodes.append(self.allocator, try es_helpers.makeExprStmt(self, assign, key_node.span));
+            }
         }
         const new_key = try self.ast.addNode(.{
             .tag = .computed_property_key,
@@ -1402,7 +1491,11 @@ pub fn lowerClassWithPrehoistedKeys(
     comptime lower: fn (*Transformer, NodeIndex, Node) Error!NodeIndex,
 ) Error!NodeIndex {
     const body_idx = self.readNodeIdx(node.data.extra, ast_mod.ClassExtra.body);
-    if (!classBodyHasFieldAndComputedKey(self, body_idx) and !classKeysUseOuterContext(self, body_idx)) {
+    const previous = self.class_private_keys;
+    self.class_private_keys = null;
+    defer self.class_private_keys = previous;
+    const scoped_keys = try keysNeedClassScope(self, source_idx, body_idx, true);
+    if (!scoped_keys and !classBodyHasFieldAndComputedKey(self, body_idx) and !classKeysUseOuterContext(self, body_idx)) {
         if (!body_idx.isNone()) {
             var members = self.ast.iterateExtraList(self.ast.getNode(body_idx).data.list);
             while (members.next()) |member_idx| {
@@ -1422,7 +1515,13 @@ pub fn lowerClassWithPrehoistedKeys(
         try hoistHeritageBeforeKeys(self, source_idx, node.tag, super_idx, &key_assigns)
     else
         super_idx;
-    const new_body = try hoistAllComputedKeys(self, source_idx, node.tag, body_idx, &key_assigns);
+    var deferred: PrivateKeys = .{ .source = source_idx };
+    defer deferred.items.deinit(self.allocator);
+    const new_body = try hoistAllComputedKeys(self, source_idx, node.tag, body_idx, &key_assigns, if (scoped_keys) &deferred else null);
+    if (scoped_keys) {
+        deferred.lexical_this = !self.options.unsupported.arrow and classKeysUseOuterContext(self, body_idx);
+        self.class_private_keys = &deferred;
+    }
     // These expression fragments are emitted before the reconstructed class.
     // Their exact cloned reads now execute in the known enclosing scope.
     if (self.semantic_edit_enabled) {

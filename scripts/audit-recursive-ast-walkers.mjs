@@ -174,7 +174,7 @@ const ALLOWLIST = {
     class: 'one_level',
     note: 'flat direct-child edge scan over nodes from the iterative reachable-node collector',
   },
-  'src/transformer/class_strict_context.zig::moveInitializerScopes': {
+  'src/transformer/class_strict_context.zig::moveLexicalRoots': {
     class: 'iterative_safe',
     note: 'explicit stack heap worklist enqueues children without recursive descent',
   },
