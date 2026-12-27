@@ -355,9 +355,8 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
     module.state = .ready;
 }
 
-/// stat 없는 source read — dir-fd cache 경유 (path lookup 비용 절감) + EOF 까지
-/// dynamic grow read. mtime 이 필요한 caller (incremental rebuild) 가 없을 때만
-/// 사용 — 모듈당 fstat 1 syscall 절감.
+/// mtime 이 필요 없을 때 dir-fd cache 로 source 만 읽는다. File.Reader 는
+/// 버퍼 크기를 정하기 위해 자체적으로 파일 크기를 조회할 수 있다.
 fn readModuleSource(
     self: *ModuleGraph,
     io: std.Io,
@@ -390,8 +389,8 @@ pub fn readModuleSourceWithMtime(
     if (module.mtime != 0) return readModuleSource(self, io, module, alloc, max_bytes, step);
 
     // Fresh build (CLI / 첫 빌드): module_store / compiled_cache / changed_files 모두
-    // null 이므로 mtime 을 read 하는 caller 가 없다 — fstat 호출을 생략해 모듈당
-    // 1 syscall 절감. incremental rebuild 에서는 cache invalidation 이 mtime 에
+    // null 이므로 mtime 을 read 하는 caller 가 없다.
+    // incremental rebuild 에서는 cache invalidation 이 mtime 에
     // 의존하므로 stat 유지.
     if (!self.incremental_mode) {
         return readModuleSource(self, io, module, alloc, max_bytes, step);

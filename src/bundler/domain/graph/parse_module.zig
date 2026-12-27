@@ -213,6 +213,12 @@ fn addStepDiag(
 }
 
 pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
+    return parseModuleWithScratch(self, io, idx, null);
+}
+
+pub const Scratch = @import("parse_scratch.zig");
+
+pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*Scratch) void {
     const mod_idx = @backingInt(idx);
     if (mod_idx >= self.modules.count()) return;
 
@@ -303,8 +309,8 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
         module.state = .ready;
         return;
     };
-    step.* = .init(self.allocator);
-    defer step.deinit();
+    step.* = if (scratch) |s| s.take(self.allocator) else .init(self.allocator);
+    defer if (scratch) |s| s.release(step) else step.deinit();
     defer keepResult(module, step);
     const arena_alloc = step.allocator();
 
@@ -334,6 +340,9 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     // pre-parse 설정값으로 키를 조회하므로, store 경로도 같은 시점의 effective flags 를 써야 키가
     // 일치한다(post-parse 확정 is_module/is_strict 는 source 함수라 source_hash 에 반영됨).
     // source 는 plugin transform 까지 반영된 최종값. disk_cache 비활성이면 skip(출력·비용 0).
+    // A snapshot without the scanner data needed to restore this file would
+    // be serialized and rewritten on every build, but could never be used.
+    const cacheable = self.disk_cache != null and !loadUnsafeSource(module.source);
     if (self.disk_cache != null) {
         // compiler_build_id == 0 은 cache_key 의 컴파일러-버전 가드를 무력화한다(로직이 바뀐
         // rebuild 후에도 같은 키 → stale). production wiring 은 build_id.current()(0→1 매핑)로
@@ -350,7 +359,7 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
 
         // load hit: 캐시에서 AST+semantic 복원 → parse/semantic/legal_comments/store 를 스킵하고
         // 메타를 재구성한다. miss/손상/load 비활성이면 false → 아래 기존 parse 경로로 계속.
-        if (tryDiskLoadHit(self, io, module, arena_alloc, plugin_transform_applied)) {
+        if (cacheable and tryDiskLoadHit(self, io, module, arena_alloc, plugin_transform_applied)) {
             setup_scope.end();
             return;
         }
@@ -557,11 +566,12 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     // PR)는 이 산출물을 복원한 뒤 materialize/pre-pass 를 재실행하므로, store/load 가 같은 시점
     // (parse 직후) AST 여야 정합한다. best-effort: 쓰기 실패는 catch 로 흘려 캐시가 no-cache 보다
     // 빌드를 더 깨뜨리지 않게 한다(disk full 등). semantic 이 OOM 으로 null 이면 skip(부분 데이터
-    // 저장 방지). 키는 parse 직전 동일 게이트(self.disk_cache != null)에서 이미 캡처됐다.
+    // 저장 방지). 키는 parse 직전 동일 게이트에서 이미 캡처됐다.
     // load hit 은 위에서 이 parse-time AST+semantic 을 복원한 뒤 같은 transformer pre-pass 를
     // 다시 실행한다. store/load 가 모두 pre-pass 전 snapshot 을 사용해야 cold/warm 이 정합한다.
     // self.allocator 는 worker 동시 호출에 안전(release=mimalloc / debug=DebugAllocator).
-    if (self.disk_cache) |dc| {
+    if (cacheable) {
+        const dc = self.disk_cache.?;
         // #4438 ON==OFF: 진단을 낸 모듈은 store skip — load hit 이 parse 를 스킵해 그 진단을
         // 재발행 못 하므로, 캐시되면 다음 빌드에서 에러가 사라진다(cold≠load).
         if (!emitted_error_diag) {
@@ -607,21 +617,8 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     module.state = .parsed;
 }
 
-/// #4438 디스크 캐시 load hit — parse/semantic 을 스킵하고 캐시에서 복원+재구성한다. 키 캡처
-/// 직후·parse 전에 호출. hit 처리 시 true(caller 는 parse 스킵 후 return), miss/손상/비활성이면
-/// false(기존 parse 계속).
-///
-/// cold 경로(parse→semantic→materialize→pre-pass)와 **동일 최종 module 상태**에 도달:
-///  - `load`: AST(pre-transform) + semantic 복원
-///  - `line_offsets`: scanner 없이 source 에서 재계산(Scanner.computeLineOffsets)
-///  - `materializeFromCachedAst`: 복원 semantic graph를 유지하며 import_records/bindings/exports_kind 등 재구성
-///  - transformer pre-pass: cold(parse_module 286-301)와 동일 분기로 transform_cache + post-transform
-///    AST 재생성(pre-pass 가 끝에 resync 재호출해 materialize 결과를 덮어쓰는 것도 cold 동일)
-///
-/// `legal_comments`/`mtime`/`uses_top_level_await` 등은: legal=주석이 없는 모듈만 load,
-/// uses_tla=resync 가 재설정, mtime=source read 시 설정. (graph 통합 3 PR②)
-/// #4438 load hit 안전성 게이트 — load 가 cold parse 와 출력이 달라지는 두 패턴이 source 에 있으면
-/// 보수적으로 load OFF(cold parse 로 정확성 유지). 둘 다 load 가 scanner 산출물을 근사하지 못하는
+/// #4438 store/load 안전성 게이트 — load 가 cold parse 와 출력이 달라지는 두 패턴이 source 에 있으면
+/// 보수적으로 store/load OFF(cold parse 로 정확성 유지). 둘 다 load 가 scanner 산출물을 근사하지 못하는
 /// 데서 비롯한다:
 ///  1) **string/template 안 U+2028/U+2029** — scanner 는 토큰 내부의 이 문자를 line break 로
 ///     기록하지 않지만(content) `computeLineOffsets` 는 무조건 기록 → load 시 line_offsets 가
@@ -639,6 +636,19 @@ fn loadUnsafeSource(source: []const u8) bool {
         std.mem.indexOf(u8, source, "//!") != null;
 }
 
+/// #4438 디스크 캐시 load hit — parse/semantic 을 스킵하고 캐시에서 복원+재구성한다. 키 캡처
+/// 직후·parse 전에 호출. hit 처리 시 true(caller 는 parse 스킵 후 return), miss/손상/비활성이면
+/// false(기존 parse 계속).
+///
+/// cold 경로(parse→semantic→materialize→pre-pass)와 **동일 최종 module 상태**에 도달:
+///  - `load`: AST(pre-transform) + semantic 복원
+///  - `line_offsets`: scanner 없이 source 에서 재계산(Scanner.computeLineOffsets)
+///  - `materializeFromCachedAst`: 복원 semantic graph를 유지하며 import_records/bindings/exports_kind 등 재구성
+///  - transformer pre-pass: cold(parse_module 286-301)와 동일 분기로 transform_cache + post-transform
+///    AST 재생성(pre-pass 가 끝에 resync 재호출해 materialize 결과를 덮어쓰는 것도 cold 동일)
+///
+/// `legal_comments`/`mtime`/`uses_top_level_await` 등은: legal=주석이 없는 모듈만 load,
+/// uses_tla=resync 가 재설정, mtime=source read 시 설정. (graph 통합 3 PR②)
 fn tryDiskLoadHit(
     self: *ModuleGraph,
     io: std.Io,
@@ -647,7 +657,6 @@ fn tryDiskLoadHit(
     plugin_transform_applied: bool,
 ) bool {
     if (!self.disk_load_enabled) return false;
-    if (loadUnsafeSource(module.source)) return false;
     const dc = self.disk_cache orelse return false;
     var restored = (dc.load(io, self.allocator, arena_alloc, module.disk_cache_key) catch return false) orelse return false;
 

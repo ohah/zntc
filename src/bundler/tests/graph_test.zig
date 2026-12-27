@@ -77,6 +77,40 @@ test "graph: a module keeps the result of reading it and not the memory that thi
     try std.testing.expect(module.parse_arena.?.queryCapacity() < source.items.len * 100);
 }
 
+test "graph: a scan range keeps each module's own bindings after recycling parser memory" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try dirPath(&tmp);
+    defer a.free(dir);
+    var cache = resolve_cache_mod.ResolveCache.init(a, .{ .inputs = @import("test_helpers.zig").inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    graph.minify_identifiers = true;
+    const names = [_][]const u8{ "alpha", "bravo", "delta", "sigma" };
+    for (names) |name| {
+        const filename = try std.fmt.allocPrint(a, "{s}.ts", .{name});
+        defer a.free(filename);
+        const source = try std.fmt.allocPrint(a, "export const {s}: number = 42; export function run() {{ return {s}; }}", .{ name, name });
+        defer a.free(source);
+        try writeFile(tmp.dir, filename, source);
+        const path = try std.fs.path.join(a, &.{ dir, filename });
+        defer a.free(path);
+        _ = try graph.addModule(io, path);
+    }
+    const scan = @import("../domain/graph/discovery_scan.zig");
+    _ = try scan.scanModuleRangeSequential(&graph, io, 0, names.len);
+    for (names, 0..) |name, index| {
+        const module = graph.modules.at(index);
+        try std.testing.expect(module.transform_cache != null);
+        const scope = &module.semantic.?.scope_maps[0];
+        try std.testing.expect(scope.contains(name));
+        for (names) |other| if (!std.mem.eql(u8, name, other)) try std.testing.expect(!scope.contains(other));
+    }
+}
+
 test "graph: A imports B — correct exec order" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2538,12 +2572,11 @@ test "graph: verbatim TS import keeps output but records type-only evaluation" {
     try std.testing.expectEqual(@as(?bool, true), module.import_records[0].ts_all_bindings_type_only);
 }
 
-test "graph: load hit 게이트 — legal comment 모듈은 load OFF (#4438 통합3 PR2)" {
+test "graph: scanner-only information bars both storing and loading a module" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // @license 마커 → loadUnsafeSource 게이트 → 캐시가 있어도 load OFF(cold parse) → hit 0.
-    // (lazy-barrel elision 이 module.legal_comments 를 읽는데 load 는 빈 배열이라 banner 누락 방지.)
-    try writeFile(tmp.dir, "index.mjs", "/*! @license MIT */\nexport const x = 1;\n");
+    try writeFile(tmp.dir, "index.mjs", "/*! @license MIT */\nimport './lines.mjs';\nexport const x = 1;\n");
+    try writeFile(tmp.dir, "lines.mjs", "export const lines = 'a\u{2028}b\u{2029}c';\n");
 
     const dp = try dirPath(&tmp);
     defer std.testing.allocator.free(dp);
@@ -2552,7 +2585,7 @@ test "graph: load hit 게이트 — legal comment 모듈은 load OFF (#4438 통�
     const cache_root = try std.fs.path.resolve(std.testing.allocator, &.{ dp, "cache" });
     defer std.testing.allocator.free(cache_root);
 
-    // 1st build: store 진행(게이트는 load 만 막음).
+    // A store-only build must also leave these files out of the cache.
     {
         var s1 = try @import("../adapters/cache/disk_module_store.zig").DiskModuleStore.init(std.testing.allocator, cache_root);
         defer s1.deinit();
@@ -2564,11 +2597,19 @@ test "graph: load hit 게이트 — legal comment 모듈은 load OFF (#4438 통�
         defer g1.deinit();
         g1.bindModuleCache(&s1);
         g1.disk_compiler_build_id = 0xABCD;
-        g1.disk_load_enabled = true;
+        g1.disk_load_enabled = false;
         try g1.build(std.testing.io, &.{entry});
+        try std.testing.expectEqual(@as(usize, 2), g1.modules.count());
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        for (0..2) |i| {
+            const module = g1.modules.at(i);
+            try std.testing.expect(module.disk_cache_key != 0);
+            try std.testing.expect(try s1.load(std.testing.io, std.testing.allocator, arena.allocator(), module.disk_cache_key) == null);
+        }
     }
 
-    // 2nd build: 캐시 채워졌지만 legal comment 게이트로 load OFF → hit 0.
+    // Both modules still need scanner output on the following build.
     var s2 = try @import("../adapters/cache/disk_module_store.zig").DiskModuleStore.init(std.testing.allocator, cache_root);
     defer s2.deinit();
     var c2 = resolve_cache_mod.ResolveCache.init(std.testing.allocator, .{
@@ -2583,6 +2624,7 @@ test "graph: load hit 게이트 — legal comment 모듈은 load OFF (#4438 통�
     try g2.build(std.testing.io, &.{entry});
 
     try std.testing.expectEqual(@as(usize, 0), g2.disk_load_hits.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), g2.modules.at(0).legal_comments.len);
 }
 
 test "graph: a file from the disk cache keeps what the parser decided about its kind" {

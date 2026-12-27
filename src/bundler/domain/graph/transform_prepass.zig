@@ -131,15 +131,13 @@ pub fn shouldRun(
         var gate_scope = profile.begin(.graph_discover_pm_prepass_decision_module_gate);
         defer gate_scope.end();
         if (!module.module_type.isJavaScriptLike()) return false;
-        if (plugin_transform_applied) return true;
+        if (plugin_transform_applied or self.minify_identifiers) return true;
 
         // AST plugins run while transforming the module. Their generated
         // bindings and references must enter the graph before linker tree
         // shaking, even when no built-in syntax transform is otherwise needed.
         if (hasAstTransformPlugin(self.plugins, &module.ast.?)) return true;
 
-        // Check cheap single-byte flags before the heavier option predicate.
-        if (self.minify_identifiers) return true;
         // react_refresh / styled-components / emotion 은 emitter·`run` 과 마찬가지로 user
         // code 에만 적용된다 (`/node_modules/` 밖). node_modules 의 plain ESM/ES5 dep 까지
         // pre-pass 를 돌리던 게 가장 큰 낭비였다 — 그 모듈들은 helper import 도 안 만든다.
@@ -245,6 +243,8 @@ fn nativeModuleUsingDemand(ast: *const ast_mod.Ast) bool {
 }
 
 fn hasAstTransformPlugin(plugins: []const plugin_mod.Plugin, ast: *const ast_mod.Ast) bool {
+    // A resolver, loader or bundle hook cannot observe any of these nodes.
+    if (!hasAstTransformHooks(plugins)) return false;
     var has_function = false;
     var has_object = false;
     var has_call = false;
@@ -385,6 +385,9 @@ test "graph prepass admission tracks every dispatched AST plugin hook" {
         const plugin = plugin_mod.Plugin{ .name = "admission-visitor", .visitor = case.visitor };
         try std.testing.expectEqual(case.expected, try prepassDecisionForPluginTest(case.source, plugin));
     }
+
+    const empty_visitor = plugin_mod.Plugin{ .name = "empty-visitor", .visitor = .{} };
+    try std.testing.expect(!try prepassDecisionForPluginTest("function read() { worklet({}); }", empty_visitor));
 
     const function_plugin = plugin_mod.Plugin{ .name = "admission-function", .onFunction = prepassAdmissionTestFunction };
     try std.testing.expect(try prepassDecisionForPluginTest("function read() {}", function_plugin));

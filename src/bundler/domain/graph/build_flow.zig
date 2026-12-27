@@ -1357,7 +1357,10 @@ fn parseMissedModules(self: *ModuleGraph, io: std.Io, missed: []const MissedModu
 }
 
 fn parseMissedRange(self: *ModuleGraph, io: std.Io, missed: []const MissedModule) void {
-    for (missed) |miss| self.parseModule(io, miss.index);
+    const parse = @import("parse_module.zig");
+    var scratch: parse.Scratch = .{};
+    defer scratch.deinit(self.allocator);
+    for (missed) |miss| parse.parseModuleWithScratch(self, io, miss.index, &scratch);
 }
 
 pub const IncrementalBuildResult = struct {
