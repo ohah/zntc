@@ -1800,6 +1800,9 @@ fn nsReExportTargetDepth(
         if (ib.kind != .namespace or ib.local_role != .import_binding or ib.source_type_only == true) continue;
         if (m.semantic != null) {
             if (eb.kind != .local) continue;
+            // A present nonmatching ID cannot pass the exact source check as this export.
+            // Missing and matching IDs still have to prove their scanner-owned anchor.
+            if (ib.local_symbol.isValid() and !ib.local_symbol.eql(eb.symbol)) continue;
             const identity = m.checkedImportBindingIdentity(ib) catch {
                 // Preserve the strict failure for a cached ref that claims
                 // this export but disagrees with its source anchor. A missing
@@ -1980,10 +1983,11 @@ fn shareNamespaceObjects(
             for (module.import_bindings) |binding| {
                 if (binding.source_type_only == true or binding.is_helper or binding.import_record_index >= module.import_records.len) continue;
                 const source = graph.getModule(module.import_records[binding.import_record_index].resolved) orelse continue;
-                if (lnk.reachability) |view| if (!view.isImportBindingLive(module, binding)) continue;
                 const target = if (binding.kind != .namespace)
                     lnk.exportedNamespace(source.index, binding.imported_name) orelse continue
                 else if (source.wrap_kind != .cjs) source.index else continue;
+                // Checking liveness validates the source declaration. Only actual namespaces need it.
+                if (lnk.reachability) |view| if (!view.isImportBindingLive(module, binding)) continue;
                 const whole = binding.usedNames() == null or for (module.export_bindings) |exported| {
                     if (exported.symbol.isValid() and exported.symbol.eql(binding.local_symbol)) break true;
                 } else false;

@@ -208,9 +208,17 @@ const HMR_RUNTIME_INTERNAL_ROWS = @import("../graph/module.zig").HMR_RUNTIME_INT
 pub const Linker = struct {
     pub const analysisLinks = @import("shake_access.zig").bind;
 
+    pub fn moduleWorkerIo(self: *const Linker) ?std.Io {
+        if (self.graph.moduleCount() < 64 or self.graph.runtime.parallelism(self.graph.max_threads) < 2) return null;
+        return self.module_io;
+    }
+
     pub const ConsumerImportRole = enum { binding, namespace_member_expression };
     pub const ConsumerImportProducer = enum { pm_require_member, pm_require_default, split_require_member };
     pub const ConsumerImportTarget = struct { text: []const u8, role: ConsumerImportRole, producer: ?ConsumerImportProducer = null };
+
+    /// Borrowed from the current build. All module tasks join before the calling pass returns.
+    module_io: ?std.Io = null,
 
     allocator: std.mem.Allocator,
     /// Canonical receipt storage belongs to the initial Linker allocation
@@ -794,9 +802,7 @@ pub const Linker = struct {
         return src.wrap_kind != .cjs and src.default_export_named_local;
     }
 
-    /// `populateNamespaceAccesses` 의 analyze 대상 판별 — 4 kind 중 하나.
-    /// PR #3737 의 `has_candidate` / `interest_set` / `should_analyze_binding` 가
-    /// 동일한 판별을 사용하도록 helper 추출 (drift 방지).
+    /// A conservative set for the fallback namespace access index.
     fn isNamespaceAnalysisCandidate(self: *const Linker, importer: *const Module, ib: ImportBinding) bool {
         if (ib.kind == .namespace) return true;
         if ((ib.kind == .named or ib.kind == .default) and ib.namespace_used_properties == null) return true;
@@ -7486,6 +7492,15 @@ pub const Linker = struct {
         return physical_local_count + (self.semantic_import_fanout.get(bundler_symbol.SymbolID.make(module, symbol_index)) orelse 0);
     }
 
+    // The exact scanner anchors of a file depend only on its own AST and semantic tables.
+    // In particular, no worker follows a callsite to read another file's imports.
+    fn populateLocalImportSymbols(self: *const Linker, index: usize) void {
+        const importer = self.moduleAtMut(@intCast(index)) orelse return;
+        for (importer.import_bindings) |*ib| {
+            ib.local_symbol = importer.checkedSourceImportLocalSymbol(ib.*) catch bundler_symbol.SymbolRef.invalid;
+        }
+    }
+
     /// 모든 모듈의 ImportBinding 심볼 필드를 채운다:
     ///   - `symbol`: source 모듈의 export SymbolRef (cross-module redirect).
     ///     invalid 유지는 source 모듈이 해당 export를 갖지 않는 경우.
@@ -7504,15 +7519,16 @@ pub const Linker = struct {
         defer if (recompute) |*r| r.deinit(self.allocator);
 
         const count = self.graph.moduleCount();
+        const workers = if (recompute == null) self.moduleWorkerIo() else null;
+        if (workers) |io| {
+            @import("../graph/module_workers.zig").forEach(io, self.graph.runtime.parallelism(self.graph.max_threads), count, self, populateLocalImportSymbols);
+        }
         for (0..count) |i| {
             if (recompute) |r| if (!r.contains(@intCast(i))) continue;
             const importer = self.moduleAtMut(@intCast(i)) orelse continue;
 
             for (importer.import_bindings) |*ib| {
-                // Clear stale IDs before resolving this graph's exact anchor.
-                // Helper/user spelling collisions do not affect the node map.
-                ib.local_symbol = bundler_symbol.SymbolRef.invalid;
-                if (importer.semantic != null) {
+                if (workers == null) {
                     ib.local_symbol = importer.checkedSourceImportLocalSymbol(ib.*) catch bundler_symbol.SymbolRef.invalid;
                 }
 
@@ -7619,45 +7635,12 @@ pub const Linker = struct {
 
             if (sem.scope_maps.len == 0) continue;
 
-            // 분석 대상 (namespace, virtual-namespace named, 또는 CJS default) import 가 하나도 없으면
-            // index 구축 전에 outer skip — AST 전체 순회 비용 회피 (#1735).
-            // helper `isNamespaceAnalysisCandidate` 로 has_candidate / interest_set / 분석 loop 의
-            // predicate 통일 (PR #3737 drift 방지).
-            const has_candidate = blk: {
-                for (importer.import_bindings) |ib| {
-                    if (self.isNamespaceAnalysisCandidate(importer, ib)) break :blk true;
-                }
-                break :blk false;
-            };
-            if (!has_candidate) continue;
-
-            // PR #3738 (C6 perf): transform_prepass 가 build 한 index 를 share — build 1회 절약.
-            // cache 가 없으면 (legacy / 비-JS / transform_prepass 미실행) 자체 build.
-            // cache 의 interest_set 은 *모든 import local* (transform_prepass 시점 resolve 미완료
-            // 라 보수적 over-include) — linker 의 4 kind candidate 는 그 superset 의 subset.
+            // A named import can only need analysis if it actually resolves to a namespace.
+            // Defer both the AST index and statement spans until we have such a binding.
             var owned_ns_index: ?namespace_access.NamespaceAccessIndex = null;
             defer if (owned_ns_index) |*idx| idx.deinit(self.allocator);
-            const ns_index_ptr: *const namespace_access.NamespaceAccessIndex = blk: {
-                if (importer.namespace_access_index) |*cached| break :blk cached;
-                // Fallback: 4 kind candidate 의 local_name 만 색인.
-                var interest_set: std.StringHashMapUnmanaged(void) = .empty;
-                defer interest_set.deinit(self.allocator);
-                for (importer.import_bindings) |ib_pre| {
-                    if (!self.isNamespaceAnalysisCandidate(importer, ib_pre)) continue;
-                    if (ib_pre.local_name.len == 0) continue;
-                    interest_set.put(self.allocator, ib_pre.local_name, {}) catch {};
-                }
-                owned_ns_index = namespace_access.NamespaceAccessIndex.buildOpt(self.allocator, ast, false, &interest_set) catch continue;
-                break :blk &owned_ns_index.?;
-            };
-
-            // 모든 namespace import에 공통으로 쓰일 stmt span 배열을 importer당 1회 구축.
-            const stmt_spans_opt: ?[]const Span = if (importer.prebuilt_stmt_info) |*infos| spans_blk: {
-                spans.resize(self.allocator, infos.stmts.len) catch break :spans_blk null;
-                for (infos.stmts, spans.items) |stmt, *span| span.* = stmt.span;
-                break :spans_blk spans.items;
-            } else null;
-
+            var ns_index: ?*const namespace_access.NamespaceAccessIndex = null;
+            var stmt_spans_opt: ?[]const Span = null;
             var inner_names: ?std.StringHashMapUnmanaged(void) = null;
             defer if (inner_names) |*names| names.deinit(self.allocator);
             for (importer.import_bindings) |*ib| {
@@ -7679,7 +7662,10 @@ pub const Linker = struct {
                 // `.named` 경로는 다른 파일이 내보낸 namespace 일 때만 처리.
                 // `.namespace`/CJS default는 항상 scope-aware 재평가 대상 — member-only
                 // 사용 패턴을 export pruning으로 연결.
-                if (is_named_candidate and self.exportedNamespace(source.index, ib.imported_name) == null) continue;
+                const named_namespace = if (is_named_candidate)
+                    self.exportedNamespace(source.index, ib.imported_name) orelse continue
+                else
+                    null;
 
                 // A missing SymbolRef can still use its retained scanner-owned
                 // anchor. With neither exact identity carrier, clear the result
@@ -7690,6 +7676,27 @@ pub const Linker = struct {
                     continue;
                 };
 
+                if (ns_index == null) {
+                    if (importer.namespace_access_index) |*cached| {
+                        ns_index = cached;
+                    } else {
+                        var interest_set: std.StringHashMapUnmanaged(void) = .empty;
+                        defer interest_set.deinit(self.allocator);
+                        for (importer.import_bindings) |candidate| {
+                            if (!self.isNamespaceAnalysisCandidate(importer, candidate)) continue;
+                            if (candidate.local_name.len == 0) continue;
+                            interest_set.put(self.allocator, candidate.local_name, {}) catch {};
+                        }
+                        owned_ns_index = namespace_access.NamespaceAccessIndex.buildOpt(self.allocator, ast, false, &interest_set) catch break;
+                        ns_index = &owned_ns_index.?;
+                    }
+                    if (importer.prebuilt_stmt_info) |*infos| {
+                        if (spans.resize(self.allocator, infos.stmts.len)) {
+                            for (infos.stmts, spans.items) |stmt, *span| span.* = stmt.span;
+                            stmt_spans_opt = spans.items;
+                        } else |_| {}
+                    }
+                }
                 var plain: std.StringHashMapUnmanaged(void) = .empty;
                 defer plain.deinit(self.allocator);
                 // 분석은 linker.allocator에서 임시로 (내부 HashMap 용), 결과 슬라이스만 arena.
@@ -7700,12 +7707,12 @@ pub const Linker = struct {
                     sym_idx,
                     stmt_spans_opt,
                     sem.references,
-                    ns_index_ptr,
+                    ns_index.?,
                     ib.local_name,
                     // Development modules and preserved files read the objects of other files.
                     if (if (self.dev_mode or self.graph.dev_mode or self.graph.preserve_modules or is_cjs_default_candidate)
                         null
-                    else if (is_namespace) source.index else self.exportedNamespace(source.index, ib.imported_name)) |namespace|
+                    else if (is_namespace) source.index else named_namespace orelse self.exportedNamespace(source.index, ib.imported_name)) |namespace|
                         .{
                             .linker = self,
                             .target = namespace,
@@ -9819,4 +9826,72 @@ test "callsite shadow resolver rejects a scope map redirected to another valid S
     try linker.resolveCallsiteReadShadows(importer, binding, &name_to_owners);
     try std.testing.expect(linker.rename_table.get(bundler_symbol.SymbolID.make(importer.index, value_sid)) != null);
     try std.testing.expect(linker.rename_table.get(bundler_symbol.SymbolID.make(importer.index, wrong_sid)) == null);
+}
+
+test "parallel namespace preparation keeps import anchors, member usage and source collisions" {
+    const helpers = @import("../../tests/test_helpers.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "provider.mjs", "export const value = 3;");
+    try helpers.writeFile(tmp.dir, "barrel.mjs", "export * as ns from './provider.mjs'; export const ordinary = 2;");
+    var entries: [64][]const u8 = undefined;
+    var written: usize = 0;
+    defer for (entries[0..written]) |entry| a.free(entry);
+    for (&entries, 0..) |*path, i| {
+        var buf: [32]u8 = undefined;
+        const file = try std.fmt.bufPrint(&buf, "reader{d}.mjs", .{i});
+        try helpers.writeFile(tmp.dir, file,
+            \\import {ordinary, ns} from "./barrel.mjs";
+            \\function read(provider_ns) { return provider_ns + ordinary + ns.value; }
+            \\console.log(read(1));
+        );
+        path.* = try helpers.absPath(&tmp, file);
+        written += 1;
+    }
+
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = helpers.inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    graph.max_threads = 2;
+    try graph.build(std.testing.io, &entries);
+    var linker = Linker.init(a, &graph, .esm);
+    defer linker.deinit();
+    try linker.link();
+    try std.testing.expect(linker.moduleWorkerIo() == null);
+    linker.populateImportSymbols();
+    const reader = graph.findModuleByPath(entries[0]).?;
+    const first = reader.import_bindings[0].local_symbol;
+    const second = reader.import_bindings[1].local_symbol;
+    try std.testing.expect(first.isValid() and second.isValid() and !first.eql(second));
+    reader.import_bindings[0].local_symbol = second;
+    reader.import_bindings[1].local_symbol = bundler_symbol.SymbolRef.invalid;
+    linker.module_io = std.testing.io;
+    try std.testing.expect(linker.moduleWorkerIo() != null);
+    linker.populateImportSymbols();
+    try std.testing.expect(first.eql(reader.import_bindings[0].local_symbol));
+    try std.testing.expect(second.eql(reader.import_bindings[1].local_symbol));
+
+    linker.populateNamespaceAccesses();
+    for (entries) |entry| {
+        const file = graph.findModuleByPath(entry).?;
+        const properties = file.import_bindings[1].namespace_used_properties orelse return error.MissingProperties;
+        try std.testing.expectEqual(@as(usize, 1), properties.len);
+        try std.testing.expectEqualStrings("value", properties[0]);
+    }
+    const provider_path = try helpers.absPath(&tmp, "provider.mjs");
+    defer a.free(provider_path);
+    const provider = graph.findModuleByPath(provider_path).?;
+    const Reservations = @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations;
+    var occupied = Reservations.init(a);
+    defer occupied.deinit();
+    linker.ns_occupied_names = &occupied;
+    defer linker.ns_occupied_names = null;
+    const name = try linker.ensureSharedNsVar(provider.index);
+    try std.testing.expect(occupied.contains("provider_ns"));
+    try std.testing.expect(!std.mem.eql(u8, name, "provider_ns"));
+    try std.testing.expectEqualStrings(name, try linker.ensureSharedNsVar(provider.index));
+    graph.max_threads = 1;
+    try std.testing.expect(linker.moduleWorkerIo() == null);
 }

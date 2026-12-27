@@ -779,7 +779,20 @@ fn getOrCreateSharedNamespaceVar(
     var local_reservations = @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations.init(self.allocator);
     defer local_reservations.deinit();
     const holder_reservations = reservations orelse self.ns_occupied_names orelse &local_reservations;
-    if (reservations == null and !holder_reservations.is_seeded) try holder_reservations.seedCollisions(self);
+    if (reservations == null and !holder_reservations.is_seeded) {
+        // The first object can be requested while linking the chunks, before emission has
+        // populated the module caches. Only that serial pass owns ns_occupied_names.
+        const workers = if (self.ns_occupied_names != null and self.graph.native_async_module_members.count() == 0)
+            self.moduleWorkerIo()
+        else
+            null;
+        if (workers) |io| {
+            const ProgramNames = @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations.ProgramNames;
+            var program = try ProgramNames.init(self.allocator, io, self);
+            defer program.deinit();
+            try holder_reservations.seedChunk(self, &program);
+        } else try holder_reservations.seedCollisions(self);
+    }
 
     // Only the name is needed here. The object is written with the preamble, when the names of its
     // members are final, and it can hold other namespaces, which can hold this one again.
@@ -1232,24 +1245,17 @@ pub fn collectSharedNamespaceDecls(
     return decls.toOwnedSlice(allocator);
 }
 
-fn makeSharedNamespaceBaseName(self: *const Linker, target_mod_idx: u32) std.mem.Allocator.Error![]const u8 {
+fn makeSharedNamespaceBaseName(self: *const Linker, target_mod_idx: u32) std.mem.Allocator.Error![]u8 {
     const target = self.getModule(target_mod_idx) orelse return self.allocator.dupe(u8, "ns");
     const basename = std.fs.path.basename(target.path);
-    const without_ext = if (std.mem.lastIndexOf(u8, basename, ".")) |dot| basename[0..dot] else basename;
-
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(self.allocator);
-    if (without_ext.len == 0 or !(std.ascii.isAlphabetic(without_ext[0]) or without_ext[0] == '_' or without_ext[0] == '$')) {
-        try buf.append(self.allocator, '_');
+    const stem = if (std.mem.lastIndexOf(u8, basename, ".")) |dot| basename[0..dot] else basename;
+    const prefix: usize = @intFromBool(stem.len == 0 or !(std.ascii.isAlphabetic(stem[0]) or stem[0] == '_' or stem[0] == '$'));
+    const base = try self.allocator.alloc(u8, stem.len + prefix);
+    if (prefix != 0) base[0] = '_';
+    for (stem, base[prefix..]) |c, *out| {
+        out.* = if (std.ascii.isAlphanumeric(c) or c == '_' or c == '$') c else '_';
     }
-    for (without_ext) |c| {
-        if (std.ascii.isAlphanumeric(c) or c == '_' or c == '$') {
-            try buf.append(self.allocator, c);
-        } else {
-            try buf.append(self.allocator, '_');
-        }
-    }
-    return buf.toOwnedSlice(self.allocator);
+    return base;
 }
 
 /// (#3966) sanitized base 가 같은 모듈들의 결정적 rank 를 1회 계산해 캐싱.
@@ -1276,17 +1282,17 @@ pub fn ensureNsBaseRank(self: *Linker) std.mem.Allocator.Error!void {
     const n: u32 = @intCast(self.graph.moduleCount());
     var idx: u32 = 0;
     while (idx < n) : (idx += 1) {
-        const raw_base = try makeSharedNamespaceBaseName(self, idx);
-        defer self.allocator.free(raw_base);
-        // Rank the exact spelling the shared producer will emit. JSX preserve
-        // folds foo/Foo to the same component-safe base before adding `_ns`.
-        const base = try jsxSafeNsBase(self, raw_base);
-        defer if (base.ptr != raw_base.ptr) self.allocator.free(base);
-        const gop = try counts.getOrPut(self.allocator, base);
-        if (!gop.found_existing) {
-            // Until duplication succeeds, the key still borrows raw_base.
-            errdefer _ = counts.remove(base);
-            gop.key_ptr.* = try self.allocator.dupe(u8, base);
+        const base = try makeSharedNamespaceBaseName(self, idx);
+        // The rank table takes ownership of the first spelling in each group.
+        // JSX preserve folds foo/Foo to the same component-safe base.
+        if (self.graph.jsx_runtime == .preserve) base[0] = std.ascii.toUpper(base[0]);
+        const gop = counts.getOrPut(self.allocator, base) catch |err| {
+            self.allocator.free(base);
+            return err;
+        };
+        if (gop.found_existing) {
+            self.allocator.free(base);
+        } else {
             gop.value_ptr.* = 0;
         }
         const rank = gop.value_ptr.*;

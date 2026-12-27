@@ -207,6 +207,7 @@ const Naming = struct {
 };
 
 pub fn prepareNames(allocator: std.mem.Allocator, io: std.Io, l: *Linker, options: anytype, will_tree_shake: bool) !Naming {
+    l.module_io = io;
     const graph = l.graph;
     if (options.code_splitting and !options.preserve_modules and !options.dev_mode and options.entry_error_guard)
         try @import("../domain/emission/runtime/runtime_entry_guard_calls.zig").prepare(graph, io);
