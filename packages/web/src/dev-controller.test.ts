@@ -144,6 +144,22 @@ describe('prepareAppStyles', () => {
     }
   });
 
+  test('a new CSS module takes over the old names of a Sass module', async () => {
+    touch('card.module.scss', '.first { color: red }');
+    const { prepared } = (await prepare())!;
+    try {
+      const css = touch('card.module.css', '.second { color: blue }');
+      await prepare({ previous: prepared, dirtyPaths: [css] });
+      const read = (name: string) => prepared.read(join(dir, name))?.toString();
+      expect(read('card.module.css.js')).toContain('second');
+      expect(read('card.module.zntc.css')).toContain('blue');
+      expect(read('card.scss.module.css.js')).toContain('first');
+      expect(read('card.scss.module.zntc.css')).toContain('red');
+    } finally {
+      prepared.dispose();
+    }
+  });
+
   test('a failure leaves no folder behind', async () => {
     const left = () =>
       readdirSync(tmpdir()).filter((name) => name.startsWith('zntc-styles-broken'));

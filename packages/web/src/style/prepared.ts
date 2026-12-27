@@ -60,6 +60,7 @@ export class PreparedStyles {
   readonly #root: string;
   readonly #realRoot: string;
   readonly #names = new Map<string, readonly string[]>();
+  readonly #owner = new Map<string, string>();
 
   constructor(root: string, phase: string) {
     this.#root = resolve(root);
@@ -106,11 +107,18 @@ export class PreparedStyles {
 
   /** Replace what was made of `source` by `files`. */
   replace(source: string, files: ReadonlyMap<string, string>): void {
+    // A new card.module.css can already have written the names previously used by
+    // card.module.scss. Processing Sass second must leave the new results in place.
     for (const name of this.names(source)) {
-      if (!files.has(name)) rmSync(this.place(name), { force: true });
+      if (files.has(name) || this.#owner.get(name) !== source) continue;
+      rmSync(this.place(name), { force: true });
+      this.#owner.delete(name);
     }
     this.#names.set(source, [...files.keys()]);
-    for (const [name, contents] of files) this.write(name, contents);
+    for (const [name, contents] of files) {
+      this.write(name, contents);
+      this.#owner.set(name, source);
+    }
   }
 
   write(name: string, contents: string | Buffer): void {

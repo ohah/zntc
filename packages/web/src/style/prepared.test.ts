@@ -61,6 +61,18 @@ describe('prepared styles', () => {
     expect(styles.sources()).toEqual([join(app, 'b.scss')]);
   });
 
+  test('replacing a source leaves results another source took over', () => {
+    const sass = join(app, 'card.module.scss');
+    const css = join(app, 'card.module.css');
+    const script = `${css}.js`;
+    styles.replace(sass, files({ 'card.module.css.js': 'old' }));
+    styles.replace(css, files({ 'card.module.css.js': 'new' }));
+    styles.replace(sass, files({ 'card.scss.module.css.js': 'moved' }));
+    expect(styles.read(script)?.toString()).toBe('new');
+    styles.drop(css);
+    expect(styles.read(script)).toBeNull();
+  });
+
   test('the same contents are not written again, because the bundler watches the files', () => {
     const write = () => styles.replace(join(app, 'a.scss'), files({ 'a.css': 'same' }));
     write();
