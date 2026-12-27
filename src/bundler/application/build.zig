@@ -1798,6 +1798,7 @@ pub fn Build(comptime Host: type) type {
                 application.configureGraph(graph, &self.options, self.buildTransformOptionsBase(self.options.format), runtime);
                 // A cached AST does not know what `--inject` binds in it.
                 const selected_cache = if (self.options.inject.len == 0) self.cache_binding.select(self.allocator, io, &self.options) else null;
+                defer self.cache_binding.finish(io);
                 const previous_cache = graph.disk_cache;
                 const previous_hash = graph.disk_options_hash;
                 const previous_id = graph.disk_compiler_build_id;

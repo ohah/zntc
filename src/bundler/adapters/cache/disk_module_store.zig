@@ -27,6 +27,7 @@
 //!   막는다. `OutOfMemory` 만 전파.
 
 const std = @import("std");
+const Packs = @import("module_packs.zig");
 const DiskCache = @import("disk_cache.zig").DiskCache;
 const module_codec = @import("../../domain/cache/module_codec.zig");
 const Ast = @import("../../../parser/ast.zig").Ast;
@@ -41,6 +42,7 @@ pub const MAX_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 
 pub const DiskModuleStore = struct {
     disk: DiskCache,
+    packs: ?*Packs = null,
 
     pub fn init(allocator: std.mem.Allocator, root_dir: []const u8) std.mem.Allocator.Error!DiskModuleStore {
         return .{ .disk = try DiskCache.init(allocator, root_dir) };
@@ -52,7 +54,24 @@ pub const DiskModuleStore = struct {
         return .{ .disk = try DiskCache.initVersioned(allocator, io, root_dir, build_id) };
     }
 
+    pub fn beginBuild(self: *DiskModuleStore) void {
+        const a = self.disk.allocator;
+        const packs = a.create(Packs) catch return;
+        packs.* = .{ .allocator = a, .root = self.disk.root };
+        self.packs = packs;
+    }
+
+    pub fn endBuild(self: *DiskModuleStore, io: std.Io) void {
+        if (self.packs) |packs| {
+            packs.flush(io);
+            packs.deinit();
+            self.disk.allocator.destroy(packs);
+            self.packs = null;
+        }
+    }
+
     pub fn deinit(self: *DiskModuleStore) void {
+        std.debug.assert(self.packs == null);
         self.disk.deinit();
     }
 
@@ -69,6 +88,7 @@ pub const DiskModuleStore = struct {
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(alloc);
         try module_codec.serialize(ast, sem, &buf, alloc);
+        if (self.packs) |packs| if (try packs.put(io, key, buf.items)) return;
         try self.disk.put(io, key, buf.items);
     }
 
@@ -81,8 +101,9 @@ pub const DiskModuleStore = struct {
         arena: std.mem.Allocator,
         key: u64,
     ) !?module_codec.DeserializedModule {
-        const bytes = (try self.disk.get(io, alloc, key, MAX_ENTRY_BYTES)) orelse return null;
-        defer alloc.free(bytes);
+        const packed_bytes = if (self.packs) |packs| packs.get(io, key) else null;
+        const bytes = packed_bytes orelse (try self.disk.get(io, alloc, key, MAX_ENTRY_BYTES)) orelse return null;
+        defer if (packed_bytes == null) alloc.free(bytes);
         return module_codec.deserialize(bytes, arena) catch |err| switch (err) {
             error.OutOfMemory => err, // 자원 고갈은 캐시 문제 아님 → 전파
             else => null, // magic/checksum/truncated 손상 = miss → 재파싱(fail-safe)

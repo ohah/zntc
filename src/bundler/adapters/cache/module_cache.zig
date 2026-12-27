@@ -16,6 +16,10 @@ pub const Binding = struct {
         self.owned = null;
     }
 
+    pub fn finish(self: *Binding, io: std.Io) void {
+        if (self.owned) |*store| store.endBuild(io);
+    }
+
     pub fn select(self: *Binding, allocator: std.mem.Allocator, io: std.Io, options: anytype) ?ModuleCache {
         if (options.module_cache) |port| return port;
         if (options.disk_cache_dir) |dir| {
@@ -24,7 +28,10 @@ pub const Binding = struct {
             if (self.owned == null) {
                 self.owned = DiskStore.initVersioned(allocator, io, dir, build_id.current()) catch null;
             }
-            if (self.owned) |*store| return ModuleCache.init(store);
+            if (self.owned) |*store| {
+                store.beginBuild();
+                return ModuleCache.init(store);
+            }
         }
         return if (options.disk_module_cache) |store| ModuleCache.init(store) else null;
     }
