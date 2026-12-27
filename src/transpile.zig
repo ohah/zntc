@@ -5616,32 +5616,8 @@ fn transpileConfigured(
         };
         defer journal.freeApplicationReceipt(receipt);
         if (retirement) |plan| {
-            var selected: std.ArrayList(@import("parser/ast.zig").NodeIndex) = .empty;
-            var selected_nodes = try std.DynamicBitSet.initEmpty(arena_alloc, transformer.ast.nodes.items.len);
-            for (plan.functions) |known| {
-                const raw = @backingInt(known.owner);
-                if (live.contains(raw) or selected_nodes.isSet(raw)) continue;
-                const closure = try @import("parser/ast_walk.zig").collectReachableNodeIndicesFrom(arena_alloc, plan.source, known.owner);
-                var wholly_dead = true;
-                for (closure) |child| if (live.contains(child)) {
-                    wholly_dead = false;
-                    break;
-                };
-                if (!wholly_dead) continue;
-                var transferred = false;
-                for (receipt.owner_changes) |change| {
-                    for (closure) |child| if (@backingInt(change.source_owner) == child) {
-                        transferred = true;
-                        break;
-                    };
-                }
-                // A moved/elided function is consumed by phase 1, never again
-                // as a whole-function retirement from its former source edges.
-                if (transferred) continue;
-                try selected.append(arena_alloc, known.owner);
-                for (closure) |child| selected_nodes.set(child);
-            }
-            if (selected.items.len != 0 and !(editor.retireSelectedSourceOwnedFunctions(plan, selected.items, receipt) catch |err| switch (err) {
+            const selected = try plan.selectDead(arena_alloc, live, receipt);
+            if (selected.len != 0 and !(editor.retireSelectedSourceOwnedFunctions(plan, selected, receipt) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => break :minify_transaction,
             })) break :minify_transaction;

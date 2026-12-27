@@ -51,6 +51,29 @@ pub const SourceOwnedFunction = struct {
     graph: *const SemanticEditor,
     functions: []const KnownUnreachableFunction,
     subtree: []const u32,
+
+    /// Select from the original tree. A partially live or transferred parent
+    /// must not hide a nested candidate. Only accepted roots claim nodes.
+    pub fn selectDead(self: *const SourceOwnedFunction, allocator: std.mem.Allocator, live: *const @import("../parser/ast_walk.zig").NodeMap(void), receipt: @import("function_retirement_receipt.zig").ApplicationReceipt) ![]NodeIndex {
+        var selected: std.ArrayList(NodeIndex) = .empty;
+        errdefer selected.deinit(allocator);
+        var selected_nodes = try std.DynamicBitSet.initEmpty(allocator, self.source.nodes.items.len);
+        defer selected_nodes.deinit();
+        var walker: ?@import("../parser/ast_walk.zig").SubtreeWalker = null;
+        defer if (walker) |*w| w.deinit();
+        candidates: for (self.functions) |known| {
+            const raw = @backingInt(known.owner);
+            if (live.contains(raw) or selected_nodes.isSet(raw)) continue;
+            if (walker == null) walker = try @import("../parser/ast_walk.zig").SubtreeWalker.init(allocator, self.source);
+            const closure = try walker.?.walk(known.owner);
+            for (closure) |child| if (live.contains(child)) continue :candidates;
+            // Moved or elided owners have already been consumed by the journal.
+            for (receipt.owner_changes) |change| if (walker.?.contains(change.source_owner)) continue :candidates;
+            try selected.append(allocator, known.owner);
+            for (closure) |child| selected_nodes.set(child);
+        }
+        return selected.toOwnedSlice(allocator);
+    }
 };
 
 fn sameRetirementNodePayload(a: ast_mod.Node, b: ast_mod.Node) bool {
@@ -2202,6 +2225,8 @@ pub const SemanticEditor = struct {
         var selected: std.ArrayList(KnownUnreachableFunction) = .empty;
         var union_nodes: std.ArrayList(u32) = .empty;
         var membership = try std.DynamicBitSet.initEmpty(self.allocator, source.source.nodes.items.len);
+        var walker = try @import("../parser/ast_walk.zig").SubtreeWalker.init(self.allocator, source.source);
+        defer walker.deinit();
         for (selected_owners) |owner| {
             var found: ?KnownUnreachableFunction = null;
             for (source.functions) |known| if (known.owner == owner) {
@@ -2209,7 +2234,7 @@ pub const SemanticEditor = struct {
                 found = known;
             };
             const known = found orelse return false;
-            const nodes = try @import("../parser/ast_walk.zig").collectReachableNodeIndicesFrom(self.allocator, source.source, known.owner);
+            const nodes = try walker.walk(known.owner);
             for (nodes) |raw| {
                 if (membership.isSet(raw)) return false;
                 membership.set(raw);
