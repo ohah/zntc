@@ -795,12 +795,20 @@ fn appendCssLinkPrologue(
     allocator: std.mem.Allocator,
     buf: *std.ArrayList(u8),
     path: []const u8,
+    dev_mode: bool,
 ) !void {
     try buf.appendSlice(allocator, "if(typeof document!==\"undefined\"){var __zntc_css=document.createElement(\"link\");__zntc_css.rel=\"stylesheet\";__zntc_css.href=(globalThis.__zntc_public_path||\"\")+");
     const address = try url_path.encode(allocator, path, .script);
     defer allocator.free(address);
     try parent.appendJsStringLiteral(allocator, buf, address);
-    try buf.appendSlice(allocator, ";document.head.appendChild(__zntc_css);}\n");
+    try buf.append(allocator, ';');
+    if (dev_mode) {
+        // The dev server links the entry CSS in the HTML. Appending it again
+        // after a theme changes the cascade. Ignore the timestamp from a hot update.
+        try buf.appendSlice(allocator, "if(!document.querySelectorAll||![].some.call(document.querySelectorAll(\"link[rel=stylesheet][data-zntc-css]\")," ++
+            "function(link){return link.href.replace(/\\?t=\\d+$/,\"\")===__zntc_css.href}))");
+    }
+    try buf.appendSlice(allocator, "document.head.appendChild(__zntc_css);}\n");
 }
 
 /// 청크 앞에 `__zntc_css` 와 그 첫 호출을 넣는다(ESM). 필요 없으면 아무것도 넣지 않는다.
@@ -2734,7 +2742,7 @@ fn emitChunksWithoutFacades(
             if (options.format == .esm) {
                 try appendCssLoading(allocator, &chunk_output, graph, chunk_graph, chunk, options);
             } else if (ci < hrefs.len) {
-                if (hrefs[ci]) |path| try appendCssLinkPrologue(allocator, &chunk_output, path);
+                if (hrefs[ci]) |path| try appendCssLinkPrologue(allocator, &chunk_output, path, options.dev_mode);
             }
         }
 
@@ -7977,7 +7985,8 @@ test "extractLeadingDirectives: tab/space 들여쓰기된 디렉티브 (스펙�
 test "appendCssLinkPrologue: classic scripts cannot contain import.meta" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(std.testing.allocator);
-    try appendCssLinkPrologue(std.testing.allocator, &buf, "css/route#a.css");
+    try appendCssLinkPrologue(std.testing.allocator, &buf, "css/route#a.css", false);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "querySelectorAll") == null);
     try std.testing.expect(std.mem.startsWith(u8, buf.items, "if(typeof document!==\"undefined\"){"));
     try std.testing.expect(std.mem.indexOf(u8, buf.items, "(globalThis.__zntc_public_path||\"\")+\"css/route%23a.css\";") != null);
     try std.testing.expect(std.mem.indexOf(u8, buf.items, "import.meta") == null);
