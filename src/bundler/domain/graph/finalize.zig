@@ -922,25 +922,30 @@ fn registerCjsWrapperParameters(m: *Module) !void {
     var semantic = original;
     semantic.symbols = .empty;
     try semantic.symbols.appendSlice(arena, original.symbols.items);
-    semantic.scopes = try arena.dupe(Scope, original.scopes);
-    const maps = try arena.alloc(std.StringHashMapUnmanaged(usize), original.scope_maps.len);
-    // Only the maps of the program and of the wrapper around it get names. The others are the same
-    // in both, and so are the references: they are replaced as a whole.
-    const wrapper = if (original.scopes.len == 0 or original.scopes[0].parent.isNone()) 0 else original.scopes[0].parent.toIndex();
-    for (original.scope_maps, maps, 0..) |map, *target, scope|
-        target.* = if (scope == 0 or scope == wrapper) try map.clone(arena) else map;
-    semantic.scope_maps = maps;
-    semantic.symbol_ids = try arena.dupe(?u32, original.symbol_ids);
+    // A new wrapper needs one more scope. Let ensureCjsWrapperParameterScope
+    // copy the original rows directly into the larger arrays in that case.
+    if (m.ast == null or original.scopes.len == 0 or !original.scopes[0].parent.isNone()) {
+        semantic.scopes = try arena.dupe(Scope, original.scopes);
+        const maps = try arena.dupe(std.StringHashMapUnmanaged(usize), original.scope_maps);
+        if (maps.len != 0) maps[0] = try maps[0].clone(arena);
+        if (original.scopes.len != 0 and !original.scopes[0].parent.isNone()) {
+            const wrapper = original.scopes[0].parent.toIndex();
+            if (wrapper != 0 and wrapper < maps.len) maps[wrapper] = try maps[wrapper].clone(arena);
+        }
+        semantic.scope_maps = maps;
+    }
     semantic.unresolved_references = try original.unresolved_references.clone(arena);
     candidate.semantic = semantic;
-    if (candidate.transform_cache) |*cache| cache.symbol_ids = try arena.dupe(?u32, cache.symbol_ids);
     try registerCjsWrapperParametersInStaging(&candidate);
     if (m.ast) |*actual_ast| {
         const history = @import("../../../semantic/scope_frame_history.zig");
-        var recorder = if (original.scope_history.source_scopes.len == 0)
-            try history.Recorder.init(arena, actual_ast, original.scopes, &original.scope_owner_map)
+        // Birth and frame records only append events. Existing source owners,
+        // source edges and lowering proofs are immutable for this edit.
+        const has_history = original.scope_history.source_scopes.len != 0;
+        var recorder = if (has_history)
+            history.Recorder{ .enabled = true }
         else
-            try history.Recorder.fromHistory(arena, original.scope_history);
+            try history.Recorder.init(arena, actual_ast, original.scopes, &original.scope_owner_map);
         const staged = &candidate.semantic.?;
         const actor: history.Actor = .{ .role = .cjs_wrapper, .module_index = @backingInt(m.index) };
         if (staged.scopes.len > original.scopes.len) {
@@ -950,18 +955,27 @@ fn registerCjsWrapperParameters(m: *Module) !void {
         }
         if (original.scopes.len != 0 and staged.scopes.len != 0 and !staged.scopes[0].parent.isNone())
             try recorder.recordFrames(arena, actual_ast, original.scopes, staged.scopes, &original.scope_owner_map, @fromBackingInt(@as(u32, 0)), staged.scopes[0].parent, actor);
-        staged.scope_history = try recorder.finish(arena);
+        if (!has_history) {
+            staged.scope_history = try recorder.finish(arena);
+        } else if (recorder.events.items.len != 0) {
+            const prior = original.scope_history.events;
+            staged.scope_history.events = if (prior.len == 0)
+                recorder.events.items
+            else
+                try std.mem.concat(arena, history.Event, &.{ prior, recorder.events.items });
+        }
         // Retained semantic snapshots still need their source origins. Only
         // detach the table if a newly bound leaf actually has one to clear.
         var detached = false;
-        for (staged.symbol_ids, 0..) |maybe_sid, raw| {
-            const sid = maybe_sid orelse continue;
-            if (raw >= original.symbol_ids.len or original.symbol_ids[raw] != null) continue;
+        var origins = original.node_scope_provenance.iterator();
+        while (origins.next()) |entry| {
+            if (entry.value_ptr.source_external == null) continue;
+            const node = entry.key_ptr.*;
+            const raw = @backingInt(node);
+            if (raw >= original.symbol_ids.len or original.symbol_ids[raw] != null or raw >= staged.symbol_ids.len) continue;
+            const sid = staged.symbol_ids[raw] orelse continue;
             if (sid != @backingInt(candidate.cjs_wrapper_exports_parameter_symbol.?) and
                 sid != @backingInt(candidate.cjs_wrapper_module_parameter_symbol.?)) continue;
-            const node: NodeIndex = @fromBackingInt(@as(u32, @intCast(raw)));
-            const previous = original.node_scope_provenance.getPtr(node) orelse continue;
-            if (previous.source_external == null) continue;
             if (!detached) {
                 staged.node_scope_provenance = try original.node_scope_provenance.clone(arena);
                 detached = true;
@@ -1071,13 +1085,12 @@ fn registerCjsWrapperParametersInStaging(m: *Module) !void {
     };
     if (sem_ptr.scopes.len == 0 or sem_ptr.scope_maps.len != sem_ptr.scopes.len) return error.MissingSemantic;
 
-    // Allocate the entire reference publication before wrapper registration
-    // changes any graph state. An unproved structural context keeps the old
-    // binding path; optional same-graph optimizations then reject that graph.
-    // What it only works with is released right away. The arena of the module gives nothing back.
+    // Capture the original contexts before adding the wrapper scope. Keep
+    // the temporary lookup data out of the module arena. An unproved context
+    // uses the legacy binding path and cannot authorize graph optimizations.
     var scratch = std.heap.ArenaAllocator.init(m.parse_arena.?.child_allocator);
     defer scratch.deinit();
-    var reference_plan = try PreparedCjsReferences.init(arena, scratch.allocator(), ast_ptr, sem_ptr);
+    var reference_plan = try PreparedCjsReferences.init(scratch.allocator(), ast_ptr, sem_ptr);
     const wrapper_scope = try ensureCjsWrapperParameterScope(sem_ptr, arena);
     const wrapper_scope_raw: usize = @backingInt(wrapper_scope);
     const root_scope_ptr = @constCast(&sem_ptr.scopes[0]);
@@ -1172,7 +1185,7 @@ fn registerCjsWrapperParametersInStaging(m: *Module) !void {
     else
         module_symbol;
     const explicit_globals = if (m.transform_cache) |cache| cache.explicit_global_ref_nodes else &.{};
-    const cache_symbol_ids: ?[]?u32 = if (m.transform_cache) |cache| @constCast(cache.symbol_ids) else null;
+    const transform_cache = if (m.transform_cache) |*value| value else null;
     const export_assignment_references = if (m.transform_cache) |cache| cache.cjs_export_assignment_references else &.{};
     // Prepare the exact marker consumption before publishing any reference.
     var remaining_globals: std.ArrayList(u32) = .empty;
@@ -1189,9 +1202,11 @@ fn registerCjsWrapperParametersInStaging(m: *Module) !void {
     // only references that remain unresolved in the exact AST/SymbolId table;
     // nested source bindings and explicit globals therefore keep their IDs.
     const bound_refs = if (reference_plan) |*prepared|
-        try prepared.publish(ast_ptr, sem_ptr, cache_symbol_ids, explicit_globals, export_assignment_references, exports_symbol, module_symbol)
-    else
-        bindCjsWrapperReferences(ast_ptr, @constCast(sem_ptr.symbol_ids), cache_symbol_ids, &sem_ptr.symbols, explicit_globals, exports_reference_symbol, module_reference_symbol);
+        try prepared.publish(arena, ast_ptr, sem_ptr, transform_cache, explicit_globals, export_assignment_references, exports_symbol, module_symbol)
+    else blk: {
+        const ids = try CjsSymbolIds.detach(arena, sem_ptr, transform_cache);
+        break :blk bindCjsWrapperReferences(ast_ptr, ids.semantic, ids.cache, &sem_ptr.symbols, explicit_globals, exports_reference_symbol, module_reference_symbol);
+    };
     if (reference_plan != null) {
         if (m.transform_cache) |*cache| cache.explicit_global_ref_nodes = remaining_global_nodes;
     } else if (export_assignment_references.len != 0) return error.InvalidCjsWrapperReference;
@@ -1308,6 +1323,7 @@ fn ensureCjsWrapperParameterScope(sem: *ModuleSemanticData, allocator: std.mem.A
     };
     const maps = try allocator.alloc(std.StringHashMapUnmanaged(usize), new_len);
     @memcpy(maps[0..old_len], sem.scope_maps);
+    maps[0] = try maps[0].clone(allocator);
     maps[old_len] = .empty;
     sem.scopes = scopes;
     sem.scope_maps = maps;
@@ -1485,25 +1501,41 @@ const CjsWrapperBindings = struct {
 /// Source-known callback bindings have real AST reference leaves even though
 /// their declarations are emitted by the wrapper. Publish those rows once,
 /// without adding the legacy frequency a second time.
+// The cache can share the entire semantic ID table, or carry independent
+// IDs for transformed nodes. Preserve that distinction on the first write.
+const CjsSymbolIds = struct {
+    semantic: []?u32,
+    cache: ?[]?u32,
+
+    fn detach(arena: std.mem.Allocator, sem: *ModuleSemanticData, cache: ?*module_mod.TransformCache) !CjsSymbolIds {
+        const before = sem.symbol_ids;
+        const ids = try arena.dupe(?u32, before);
+        const mirror = if (cache) |c| blk: {
+            const shared = c.symbol_ids.ptr == before.ptr and c.symbol_ids.len == before.len;
+            const copy = if (shared) ids else try arena.dupe(?u32, c.symbol_ids);
+            c.symbol_ids = copy;
+            break :blk copy;
+        } else null;
+        sem.symbol_ids = ids;
+        return .{ .semantic = ids, .cache = mirror };
+    }
+};
+
 const PreparedCjsReferences = struct {
     contexts: []const @import("../../../semantic/output_runtime_witness.zig").ReferenceContext,
-    ids: []?u32,
-    references: []semantic_symbol.Reference,
+    ids_len: usize,
     references_len: usize,
-    changed: []bool,
     counts: []Counts,
     /// The row in `references` for the node of each context.
     rows: std.AutoHashMapUnmanaged(NodeIndex, Row),
     const Counts = struct { uses: u32, writes: u32 };
     const Row = struct { index: ?usize = null, is_unusable: bool = false };
 
-    /// The module keeps `references`. Everything else is only read until `publish` returns.
-    fn init(kept: std.mem.Allocator, a: std.mem.Allocator, ast: *const Ast, sem: *const ModuleSemanticData) !?PreparedCjsReferences {
+    /// Only the context and lookup data are needed before the first edit.
+    fn init(a: std.mem.Allocator, ast: *const Ast, sem: *const ModuleSemanticData) !?PreparedCjsReferences {
         if (ast.nodes.items.len == 0) return null;
         const root = ast.transformed_root orelse @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))));
         const contexts = (try @import("../../../semantic/output_runtime_witness.zig").captureNamedReferenceContexts(a, ast, root, &.{ "exports", "module" }, sem.symbol_ids, sem.symbols.items, sem.scopes, &sem.scope_owner_map)) orelse return null;
-        const changed = try a.alloc(bool, sem.symbol_ids.len);
-        @memset(changed, false);
         var rows: std.AutoHashMapUnmanaged(NodeIndex, Row) = .empty;
         try rows.ensureTotalCapacity(a, @intCast(contexts.len));
         for (contexts) |context| rows.putAssumeCapacity(context.node, .{});
@@ -1515,9 +1547,7 @@ const PreparedCjsReferences = struct {
         return .{
             .rows = rows,
             .contexts = contexts,
-            .changed = changed,
-            .ids = try a.dupe(?u32, sem.symbol_ids),
-            .references = try kept.alloc(semantic_symbol.Reference, sem.references.len + contexts.len),
+            .ids_len = sem.symbol_ids.len,
             .references_len = sem.references.len,
             .counts = try a.alloc(Counts, sem.symbols.items.len + 2),
         };
@@ -1546,8 +1576,8 @@ const PreparedCjsReferences = struct {
         }
     }
 
-    fn publish(self: *PreparedCjsReferences, ast: *const Ast, sem: *ModuleSemanticData, cache_ids: ?[]?u32, explicit_globals: []const u32, export_assignments: []const @import("../../../transformer/cjs_export_assignment.zig").ModuleReference, exports: semantic_symbol.SymbolId, module: semantic_symbol.SymbolId) !CjsWrapperBindings {
-        if (sem.symbols.items.len > self.counts.len or sem.symbol_ids.len != self.ids.len or sem.references.len != self.references_len) return error.InvalidCjsWrapperReference;
+    fn publish(self: *PreparedCjsReferences, arena: std.mem.Allocator, ast: *const Ast, sem: *ModuleSemanticData, cache: ?*module_mod.TransformCache, explicit_globals: []const u32, export_assignments: []const @import("../../../transformer/cjs_export_assignment.zig").ModuleReference, exports: semantic_symbol.SymbolId, module: semantic_symbol.SymbolId) !CjsWrapperBindings {
+        if (sem.symbols.items.len > self.counts.len or sem.symbol_ids.len != self.ids_len or sem.references.len != self.references_len) return error.InvalidCjsWrapperReference;
         // Only this source-created syntax receipt can consume an explicit
         // host marker into the actual registered callback parameter.
         for (export_assignments, 0..) |record, index| {
@@ -1565,7 +1595,11 @@ const PreparedCjsReferences = struct {
             }
             if (contexts != 1) return error.InvalidCjsWrapperReference;
         }
-        @memcpy(self.references[0..sem.references.len], sem.references);
+        // Validate against the input cache even when both output tables alias.
+        const cache_ids = if (cache) |c| c.symbol_ids else null;
+        var detached: ?CjsSymbolIds = null;
+        var references: []semantic_symbol.Reference = &.{};
+        var references_len = self.references_len;
         for (sem.symbols.items, 0..) |symbol, sid| self.counts[sid] = .{ .uses = symbol.reference_count, .writes = symbol.write_count };
         var result: CjsWrapperBindings = .{};
         for (self.contexts) |context| {
@@ -1585,7 +1619,7 @@ const PreparedCjsReferences = struct {
             }
             const target = if (is_exports) exports else module;
             const target_raw = @backingInt(target);
-            if (raw >= self.ids.len or target_raw >= sem.symbols.items.len or context.scope.isNone() or context.scope.toIndex() >= sem.scopes.len) return error.InvalidCjsWrapperReference;
+            if (raw >= self.ids_len or target_raw >= sem.symbols.items.len or context.scope.isNone() or context.scope.toIndex() >= sem.scopes.len) return error.InvalidCjsWrapperReference;
             var cursor = context.scope;
             var fuel = sem.scopes.len + 1;
             while (!cursor.isNone() and fuel > 0 and cursor != sem.symbols.items[target_raw].scope_id) : (fuel -= 1) cursor = sem.scopes[cursor.toIndex()].parent;
@@ -1593,7 +1627,7 @@ const PreparedCjsReferences = struct {
             const row = self.rows.get(context.node).?;
             if (row.is_unusable) return error.InvalidCjsWrapperReference;
             const existing_row = row.index;
-            const before = self.ids[raw];
+            const before = sem.symbol_ids[raw];
             if (before) |old| {
                 if (old >= sem.symbols.items.len) return error.InvalidCjsWrapperReference;
                 if (old != target_raw) {
@@ -1604,7 +1638,7 @@ const PreparedCjsReferences = struct {
                     }
                 }
                 if (existing_row) |index| {
-                    const reference = self.references[index];
+                    const reference = if (detached != null) references[index] else sem.references[index];
                     if (@backingInt(reference.symbol_id) != old or reference.scope_id != context.scope or !std.meta.eql(reference.flags, context.flags) or reference.stmt_idx != context.stmt_idx or reference.scope_stmt_idx != context.scope_stmt_idx) return error.InvalidCjsWrapperReference;
                     if (old == target_raw) continue;
                     try self.changeCount(old, reference.flags, false);
@@ -1619,22 +1653,19 @@ const PreparedCjsReferences = struct {
             }
             try self.changeCount(target_raw, context.flags, true);
             const reference: semantic_symbol.Reference = .{ .node_index = context.node, .symbol_id = target, .scope_id = context.scope, .flags = context.flags, .stmt_idx = context.stmt_idx, .scope_stmt_idx = context.scope_stmt_idx };
-            if (existing_row) |index| self.references[index] = reference else {
-                self.references[self.references_len] = reference;
-                self.references_len += 1;
+            if (detached == null) {
+                references = try arena.alloc(semantic_symbol.Reference, sem.references.len + self.contexts.len);
+                @memcpy(references[0..sem.references.len], sem.references);
+                detached = try CjsSymbolIds.detach(arena, sem, cache);
             }
-            self.ids[raw] = target_raw;
-            self.changed[raw] = true;
+            if (existing_row) |index| references[index] = reference else {
+                references[references_len] = reference;
+                references_len += 1;
+            }
+            detached.?.semantic[raw] = target_raw;
+            if (detached.?.cache) |ids| ids[raw] = target_raw;
         }
-        // All validation and allocation finished; publish each component with
-        // no fallible calls, including the transform-cache identity mirror.
-        @memcpy(@constCast(sem.symbol_ids), self.ids);
-        if (cache_ids) |ids| {
-            for (self.changed, 0..) |changed, raw| if (changed) {
-                ids[raw] = self.ids[raw];
-            };
-        }
-        sem.references = self.references[0..self.references_len];
+        if (detached != null) sem.references = references[0..references_len];
         for (sem.symbols.items, 0..) |*symbol, sid| {
             symbol.reference_count = self.counts[sid].uses;
             symbol.write_count = self.counts[sid].writes;
@@ -2361,6 +2392,11 @@ test "Buffer CJS wrapper reference producer is idempotent and OOM atomic" {
         // independent idempotence check must run with a recovered allocator.
         failing.fail_index = std.math.maxInt(usize);
         const first = module.semantic.?;
+        try std.testing.expect(first.symbol_ids.ptr != original.symbol_ids.ptr);
+        try std.testing.expect(first.symbol_ids.ptr == module.transform_cache.?.symbol_ids.ptr);
+        try std.testing.expectEqualSlices(?u32, original_ids, original.symbol_ids);
+        try std.testing.expectEqualSlices(Scope, original_scopes, original.scopes);
+        try std.testing.expect(!original.scope_maps[0].contains("exports") and !original.scope_maps[0].contains("module"));
         var leaves = module_origins.iterator();
         var kept: usize = 0;
         var promoted: usize = 0;
@@ -2408,7 +2444,13 @@ test "Buffer CJS wrapper reference producer is idempotent and OOM atomic" {
             for (first.references[0..index]) |earlier| try std.testing.expect(earlier.node_index != reference.node_index);
         }
         try registerCjsWrapperParameters(&module);
-        // The idempotent registration has no new origin to clear.
+        // A second registration still validates the graph, without recopying
+        // either snapshot when no binding changes.
+        try std.testing.expect(first.symbol_ids.ptr == module.semantic.?.symbol_ids.ptr);
+        try std.testing.expect(first.symbol_ids.ptr == module.transform_cache.?.symbol_ids.ptr);
+        try std.testing.expect(first.references.ptr == module.semantic.?.references.ptr);
+        try std.testing.expect(first.scope_history.source_scopes.ptr == module.semantic.?.scope_history.source_scopes.ptr);
+        try std.testing.expect(first.scope_history.events.ptr == module.semantic.?.scope_history.events.ptr);
         for (0..first.symbol_ids.len) |raw| {
             const node: NodeIndex = @fromBackingInt(@as(u32, @intCast(raw)));
             try std.testing.expectEqual(first.node_scope_provenance.getPtr(node), module.semantic.?.node_scope_provenance.getPtr(node));
@@ -2421,4 +2463,86 @@ test "Buffer CJS wrapper reference producer is idempotent and OOM atomic" {
     }
     try std.testing.expect(saw_success and oom_count > 0);
     std.debug.print("BUFFER_WRAPPER_PUBLICATION underlying_oom_windows={d} retry=1 idempotent=1\n", .{oom_count});
+}
+
+test "finalize: CJS wrapper preserves independent cache IDs and immutable scope history" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try Scanner.init(a, "function f(x){return x} exports.get=f; module.exports.value=f(1);");
+    var parser = @import("../../../parser/parser.zig").Parser.init(a, &scanner);
+    parser.configureFromExtension(".cjs");
+    _ = try parser.parse();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+    var analyzer = @import("../../../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
+    analyzer.is_module = false;
+    analyzer.is_strict_mode = false;
+    analyzer.enable_stmt_info = true;
+    analyzer.enable_exact_declaration_anchors = true;
+    analyzer.enable_source_external_origins = true;
+    try analyzer.analyze();
+    const history = @import("../../../semantic/scope_frame_history.zig");
+    var recorder = try history.Recorder.init(a, &parser.ast, analyzer.scopes.items, &analyzer.scope_owner_map);
+    const original: ModuleSemanticData = .{
+        .symbols = analyzer.symbols,
+        .scopes = analyzer.scopes.items,
+        .scope_maps = analyzer.scope_maps.items,
+        .scope_owner_map = analyzer.scope_owner_map,
+        .scope_history = try recorder.finish(a),
+        .node_scope_provenance = analyzer.node_scope_provenance,
+        .symbol_ids = analyzer.symbol_ids.items,
+        .exported_names = analyzer.exported_names,
+        .unresolved_references = analyzer.unresolved_references,
+        .references = analyzer.references.items,
+    };
+    const source_ids = try a.dupe(?u32, original.symbol_ids);
+    const source_rows = try a.dupe(semantic_symbol.Reference, original.references);
+    var module = Module.init(@fromBackingInt(@as(u32, 7)), "separate.cjs");
+    module.wrap_kind = .cjs;
+    module.ast = parser.ast;
+    module.parse_arena = &arena;
+    module.semantic = original;
+
+    // A prefix starts at the same address but cannot mirror all references.
+    var last: usize = 0;
+    var origins = original.node_scope_provenance.keyIterator();
+    while (origins.next()) |node| last = @max(last, @backingInt(node.*));
+    try std.testing.expect(last > 0 and last < source_ids.len);
+    module.transform_cache = .{ .runtime_helpers = .{}, .symbol_ids = original.symbol_ids[0..last] };
+    try std.testing.expectError(error.InvalidCjsWrapperReference, registerCjsWrapperParameters(&module));
+    try std.testing.expectEqual(last, module.transform_cache.?.symbol_ids.len);
+    try std.testing.expect(module.semantic.?.symbol_ids.ptr == original.symbol_ids.ptr);
+    try std.testing.expect(module.semantic.?.references.ptr == original.references.ptr);
+    try std.testing.expect(module.semantic.?.scope_maps.ptr == original.scope_maps.ptr);
+    try std.testing.expectEqualSlices(?u32, source_ids, original.symbol_ids);
+    try std.testing.expectEqualSlices(semantic_symbol.Reference, source_rows, original.references);
+
+    // A transformed node outside the parser domain must keep its own ID.
+    const extended = try a.alloc(?u32, source_ids.len + 1);
+    @memcpy(extended[0..source_ids.len], source_ids);
+    extended[source_ids.len] = 0;
+    module.transform_cache.?.symbol_ids = extended;
+    try registerCjsWrapperParameters(&module);
+    const published = module.semantic.?;
+    const mirror = module.transform_cache.?.symbol_ids;
+    try std.testing.expect(mirror.ptr != extended.ptr and mirror.ptr != published.symbol_ids.ptr);
+    try std.testing.expectEqualSlices(?u32, published.symbol_ids, mirror[0..source_ids.len]);
+    try std.testing.expectEqual(@as(?u32, 0), mirror[source_ids.len]);
+    try std.testing.expectEqualSlices(?u32, source_ids, extended[0..source_ids.len]);
+    try std.testing.expectEqualSlices(?u32, source_ids, original.symbol_ids);
+    try std.testing.expectEqualSlices(semantic_symbol.Reference, source_rows, original.references);
+    try std.testing.expectEqual(original.scopes.len + 1, published.scopes.len);
+    try std.testing.expect(original.scopes[0].parent.isNone());
+    try std.testing.expectEqual(original.scopes.len, published.scopes[0].parent.toIndex());
+    try std.testing.expect(!original.scope_maps[0].contains("exports") and !original.scope_maps[0].contains("module"));
+    try std.testing.expect(published.scope_maps[0].contains("exports") and published.scope_maps[0].contains("module"));
+    try std.testing.expect(published.scope_history.source_scopes.ptr == original.scope_history.source_scopes.ptr);
+    try std.testing.expect(published.scope_history.source_owners.ptr == original.scope_history.source_owners.ptr);
+    try std.testing.expect(original.scope_history.events.len == 0);
+    const events = published.scope_history.events;
+    try std.testing.expect(events.len == 2 and events[0].kind == .birth and events[1].kind == .frame);
+    for (events) |event| {
+        try std.testing.expect(event.actor.role == .cjs_wrapper);
+        try std.testing.expectEqual(@as(?u32, 7), event.actor.module_index);
+    }
 }
