@@ -54,6 +54,27 @@ const StatementBuild = struct {
     /// The module has statements from parsing, but they are not exact enough here.
     again: bool,
 
+    /// The package can opt into member augmentation after parsing. The only extra
+    /// rows that buildFromSemantic can produce then come from a top-level expression
+    /// statement. Keep the original reference buckets when no such statement exists.
+    /// Reject a stale statement list even when it happens to have the same length.
+    fn unaffectedByMemberAugment(m: *const Module) bool {
+        const infos = if (m.prebuilt_stmt_info) |*value| value else return false;
+        const ast = if (m.ast) |*value| value else return false;
+        const sem = if (m.semantic) |*value| value else return false;
+        if (infos.symbol_to_stmt.len != sem.symbols.items.len) return false;
+        const root = ast.program() orelse return false;
+        const list = root.data.list;
+        const extra = ast.extra_data.items;
+        if (list.len != infos.stmts.len or list.start > extra.len or list.len > extra.len - list.start) return false;
+        for (infos.stmts, extra[list.start..][0..list.len]) |stmt, raw| {
+            if (stmt.node_idx != raw or raw >= ast.nodes.items.len) return false;
+            const node = ast.nodes.items[raw];
+            if (node.tag == .expression_statement or node.span.start != stmt.span.start or node.span.end != stmt.span.end) return false;
+        }
+        return true;
+    }
+
     fn run(self: StatementBuild, allocator: std.mem.Allocator) ?StmtInfos {
         const m = self.module;
         const sem = if (m.semantic) |*value| value else return null;
@@ -119,6 +140,8 @@ pub const TreeShaker = struct {
     /// seedOpaqueModule/processModuleImportsInner가 live 필터로 읽고,
     /// 수렴 후 emitter/statement_shaker가 소비한다.
     reachable_stmts: []?std.DynamicBitSet = &.{},
+    /// Modules with new reachable statements since the last scan of their imports.
+    pending_statements: std.DynamicBitSet,
     /// 모듈별 sym_idx → import_binding_index 맵. 크로스-모듈 BFS에서 사용.
     sym_to_ib: []?[]?u32 = &.{},
     /// 모듈별 import_record_index → top-level stmt_index 맵. eval dependency 판정과
@@ -200,6 +223,8 @@ pub const TreeShaker = struct {
         errdefer entry_set.deinit();
         var all_exports_expanded = try std.DynamicBitSet.initEmpty(allocator, mod_count);
         errdefer all_exports_expanded.deinit();
+        var pending_statements = try std.DynamicBitSet.initEmpty(allocator, mod_count);
+        errdefer pending_statements.deinit();
 
         return .{
             .allocator = allocator,
@@ -209,6 +234,7 @@ pub const TreeShaker = struct {
             .used_exports = .empty,
             .entry_set = entry_set,
             .all_exports_expanded = all_exports_expanded,
+            .pending_statements = pending_statements,
         };
     }
 
@@ -226,6 +252,7 @@ pub const TreeShaker = struct {
         self.included.deinit();
         self.entry_set.deinit();
         self.all_exports_expanded.deinit();
+        self.pending_statements.deinit();
         if (self.module_stmt_infos.len > 0) {
             for (self.module_stmt_infos, 0..) |*si, i| {
                 if (si.*) |*infos| {
@@ -241,25 +268,12 @@ pub const TreeShaker = struct {
         if (self.prebuilt_mask) |*mask| mask.deinit();
         if (self.re_export_star_targets) |*mask| mask.deinit();
         if (self.passed_files) |*mask| mask.deinit();
-        self.re_export_modules.deinit(self.allocator);
-        if (self.re_export_namespace_sources.len > 0) {
-            for (self.re_export_namespace_sources) |*maybe_map| {
-                if (maybe_map.*) |*map| map.deinit(self.allocator);
-            }
-            self.allocator.free(self.re_export_namespace_sources);
-        }
-        self.seeded_exports.deinit(self.allocator);
+        self.releaseAnalysisScratch();
         if (self.reachable_stmts.len > 0) {
             for (self.reachable_stmts) |*rs| {
                 if (rs.*) |*bs| bs.deinit();
             }
             self.allocator.free(self.reachable_stmts);
-        }
-        if (self.sym_to_ib.len > 0) {
-            for (self.sym_to_ib) |s| {
-                if (s) |arr| self.allocator.free(arr);
-            }
-            self.allocator.free(self.sym_to_ib);
         }
         if (self.import_record_stmt_indices.len > 0) {
             for (self.import_record_stmt_indices) |s| {
@@ -276,8 +290,27 @@ pub const TreeShaker = struct {
         if (self.has_specific_used_export.len > 0) {
             self.allocator.free(self.has_specific_used_export);
         }
-        self.numeric_dfs_stack.deinit(self.allocator);
+    }
+
+    /// Emission borrows the reachability results, but not the indexes and worklists
+    /// used to compute them. Drop those before allocating output and source maps.
+    /// The import-record index is still used by isImportRecordLive.
+    fn releaseAnalysisScratch(self: *TreeShaker) void {
+        self.re_export_modules.clearAndFree(self.allocator);
+        for (self.re_export_namespace_sources) |*maybe_map| {
+            if (maybe_map.*) |*map| map.deinit(self.allocator);
+        }
+        self.allocator.free(self.re_export_namespace_sources);
+        self.re_export_namespace_sources = &.{};
+        self.seeded_exports.clearAndFree(self.allocator);
+        for (self.sym_to_ib) |mapping| {
+            if (mapping) |indices| self.allocator.free(indices);
+        }
+        self.allocator.free(self.sym_to_ib);
+        self.sym_to_ib = &.{};
+        self.numeric_dfs_stack.clearAndFree(self.allocator);
         if (self.materialize_scratch) |*s| s.deinit();
+        self.materialize_scratch = null;
     }
 
     fn view(self: *const TreeShaker) @import("../analysis/reachability.zig").Reachability {
@@ -637,8 +670,7 @@ pub const TreeShaker = struct {
                 const has_marks = pure_calls.len > 0 or initializers.len > 0;
                 // package sideEffects 는 transform_prepass(=prebuilt_stmt_info
                 // 생성 시점) **이후**에 applySideEffectsFromPackageJson 으로
-                // 적용되므로, prebuilt 은 항상 gate=false 로 만들어진다. 게이트가
-                // 성립하는 (pure + minify) 모듈은 prebuilt 을 버리고 여기서
+                // 적용될 수 있다. 게이트가 성립하고 영향을 받을 문장이 있으면 여기서
                 // buildFromSemantic (prebuilt 과 동일 알고리즘) 으로 정확한
                 // side-effect 상태 + 게이트 ON 으로 재빌드한다. build() (span 기반
                 // 휴리스틱) 으로 바꾸면 down-level 된 AST (es2021 private-field 등)
@@ -649,7 +681,8 @@ pub const TreeShaker = struct {
                 const job: StatementBuild = .{
                     .module = m,
                     .gate_member_augment = gate_member_augment,
-                    .again = m.wrap_kind != .cjs and (gate_member_augment or has_marks),
+                    .again = m.wrap_kind != .cjs and (has_marks or
+                        (gate_member_augment and !StatementBuild.unaffectedByMemberAugment(m))),
                 };
                 if (m.wrap_kind != .cjs and !job.again and m.prebuilt_stmt_info != null) {
                     module_stmt_infos[i] = m.prebuilt_stmt_info;
@@ -683,6 +716,7 @@ pub const TreeShaker = struct {
         // fixpoint 전체에서 visited set을 유지해 두 번째 pass가 같은 export를 다시
         // resolve/enqueue 하지 않고 새로 발견된 seed만 처리하게 한다.
         self.seeded_exports.clearRetainingCapacity();
+        self.pending_statements.unsetAll();
 
         var iteration: u32 = 0;
         while (iteration < max_fixpoint_iterations) : (iteration += 1) {
@@ -696,10 +730,14 @@ pub const TreeShaker = struct {
             try self.buildSymToIbMaps();
             try self.crossModuleBFS(module_stmt_infos, reachable_stmts);
 
+            // Binding identities and the linker stay fixed in this loop. Only newly
+            // reachable statements can add a read. A module reached before it was
+            // included keeps its pending bit until we actually process its imports.
             for (0..mod_count) |i| {
-                if (!self.included.isSet(i)) continue;
+                if (!self.pending_statements.isSet(i) or !self.included.isSet(i)) continue;
                 const m = self.getModule(@intCast(i)) orelse continue;
                 if (try self.processModuleImportsInner(m, @intCast(i))) changed = true;
+                self.pending_statements.unset(i);
             }
 
             if (self.used_exports.count() != used_count_before) changed = true;
@@ -787,6 +825,8 @@ pub const TreeShaker = struct {
                 try const_materialize.materializeNumericConstFactsWorklist(self, mod_count);
             }
         }
+
+        self.releaseAnalysisScratch();
 
         // emit-align: emitter (`emitter.zig` dead-stmt skip 경로) 는 reachable_stmts
         // 가 false 라도 ts_stmt.span 이 transformer-후 AST 에 매칭 안 되면 skip 안 set
@@ -927,6 +967,12 @@ pub const TreeShaker = struct {
             for (ts_infos.stmts, 0..) |ts_stmt, si| {
                 if (si >= reachable.capacity()) break;
                 if (reachable.isSet(si)) continue;
+                // Usually the statement is still at the same position, including in a
+                // large barrel. Keep the full search for reordered or replaced rows.
+                if (si < stmt_indices.len and stmt_indices[si] < ast.nodes.items.len) {
+                    const span = ast.nodes.items[stmt_indices[si]].span;
+                    if (span.start == ts_stmt.span.start and span.end == ts_stmt.span.end) continue;
+                }
                 var matched = false;
                 for (stmt_indices) |raw_ni| {
                     const ni = @as(usize, raw_ni);
@@ -1086,6 +1132,7 @@ pub const TreeShaker = struct {
         var ov = try std.DynamicBitSet.initEmpty(self.allocator, mod_count);
         defer ov.deinit();
         self.opaque_visited = ov;
+        defer self.opaque_visited = null;
         self.queued_lists.clearRetainingCapacity();
         defer self.queued_lists.clearAndFree(self.allocator);
 
@@ -1303,7 +1350,8 @@ pub const TreeShaker = struct {
             var final_scope = profile.begin(.shake_fixpoint_bfs_final_mark_exports);
             defer final_scope.end();
 
-            for (0..mod_count) |i| {
+            var pending = self.pending_statements.iterator(.{});
+            while (pending.next()) |i| {
                 const m = self.getModule(@intCast(i)) orelse continue;
                 const infos = module_stmt_infos[i] orelse continue;
                 for (m.export_bindings) |eb| {
@@ -1331,11 +1379,19 @@ pub const TreeShaker = struct {
         return !(try self.queued_lists.getOrPut(self.allocator, key)).found_existing;
     }
 
+    /// All additions during the fixpoint go through here, including CommonJS facts
+    /// that make a statement live without following all its dependencies.
+    fn markStatementReachable(self: *TreeShaker, mod: u32, stmt: u32, reachable: []?std.DynamicBitSet) bool {
+        if (reachable[mod].?.isSet(stmt)) return false;
+        reachable[mod].?.set(stmt);
+        self.pending_statements.set(mod);
+        return true;
+    }
+
     fn enqueue(self: *TreeShaker, mod: u32, stmt: u32, reachable: []?std.DynamicBitSet, queue: *std.ArrayListUnmanaged(BfsItem)) std.mem.Allocator.Error!void {
         if (mod >= reachable.len) return;
         if (reachable[mod] == null) return;
-        if (reachable[mod].?.isSet(stmt)) return;
-        reachable[mod].?.set(stmt);
+        if (!self.markStatementReachable(mod, stmt, reachable)) return;
         try queue.append(self.allocator, .{ .mod = mod, .stmt = stmt });
 
         // BFS가 새로 방문하는 모듈의 sym_to_ib 맵 lazy 구축(#1558).
@@ -1358,8 +1414,7 @@ pub const TreeShaker = struct {
                         const list = infos.sideEffectStmts(declared_sym);
                         if (!try self.firstTime(.{ .kind = .side_effects, .mod = mod, .symbol = declared_sym }, list)) continue;
                         for (list) |si| {
-                            if (!reachable[mod].?.isSet(si)) {
-                                reachable[mod].?.set(si);
+                            if (self.markStatementReachable(mod, si, reachable)) {
                                 try queue.append(self.allocator, .{ .mod = @intCast(mod), .stmt = @intCast(si) });
                             }
                         }
@@ -2221,7 +2276,7 @@ pub const TreeShaker = struct {
         }
 
         if (fact.statement_index < infos.stmts.len) {
-            reachable_stmts[mod_idx].?.set(fact.statement_index);
+            _ = self.markStatementReachable(mod_idx, fact.statement_index, reachable_stmts);
         }
 
         try self.seedCjsExportFactSymbol(mod_idx, infos, fact.helper_symbol, queue, reachable_stmts);
@@ -3154,6 +3209,100 @@ pub const TreeShaker = struct {
 fn containsU32(slice: []const u32, target: u32) bool {
     for (slice) |v| if (v == target) return true;
     return false;
+}
+
+test "tree shaker reuses unchanged package statements through a barrel and rebuilds member writes" {
+    const a = std.testing.allocator;
+    const helpers = @import("../../tests/test_helpers.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "package.json", "{\"sideEffects\":false}");
+    try helpers.writeFile(tmp.dir, "leaf.mjs", "export function read(x){return x.flag} export function unused(){return 13}");
+    try helpers.writeFile(tmp.dir, "augment.mjs", "export function Thing() {} Thing.flag = 42;");
+    try helpers.writeFile(tmp.dir, "barrel.mjs", "export { read, unused } from './leaf.mjs'; export { Thing } from './augment.mjs';");
+    try helpers.writeFile(tmp.dir, "entry.mjs", "import { read, Thing } from './barrel.mjs'; console.log(read(Thing));");
+    const entry = try helpers.absPath(&tmp, "entry.mjs");
+    defer a.free(entry);
+    const leaf_path = try helpers.absPath(&tmp, "leaf.mjs");
+    defer a.free(leaf_path);
+    const augment_path = try helpers.absPath(&tmp, "augment.mjs");
+    defer a.free(augment_path);
+
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = helpers.inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    graph.transform_options_base.minify_syntax = true;
+    try graph.build(std.testing.io, &.{entry});
+    var linker = @import("../linking/linker.zig").Linker.init(a, &graph, .esm);
+    defer linker.deinit();
+    try linker.link();
+    const leaf_index = graph.path_to_module.get(leaf_path) orelse return error.MissingLeaf;
+    const augment_index = graph.path_to_module.get(augment_path) orelse return error.MissingAugmentation;
+    const leaf = graph.getModule(leaf_index).?;
+    const augment = graph.getModule(augment_index).?;
+    try std.testing.expect(leaf.memberAugmentGate(true) and augment.memberAugmentGate(true));
+    try std.testing.expect(StatementBuild.unaffectedByMemberAugment(leaf));
+    try std.testing.expect(!StatementBuild.unaffectedByMemberAugment(augment));
+
+    var shaker = try TreeShaker.init(a, &graph, linker.analysisLinks());
+    defer shaker.deinit();
+    try shaker.analyze(&.{entry});
+    try std.testing.expect(shaker.prebuilt_mask.?.isSet(leaf_index.toU32()));
+    try std.testing.expect(!shaker.prebuilt_mask.?.isSet(augment_index.toU32()));
+    const leaf_infos = shaker.getModuleStmtInfos(leaf_index.toU32()).?;
+    try std.testing.expect(leaf_infos.stmts.ptr == leaf.prebuilt_stmt_info.?.stmts.ptr);
+    try std.testing.expect(shaker.isExportUsed(leaf_index.toU32(), "read"));
+    try std.testing.expect(!shaker.isExportUsed(leaf_index.toU32(), "unused"));
+    const augment_infos = shaker.getModuleStmtInfos(augment_index.toU32()).?;
+    const write = augment_infos.stmts.len - 1;
+    try std.testing.expect(!augment_infos.stmts[write].has_side_effects);
+    try std.testing.expect(shaker.isStmtReachable(augment_index.toU32(), @intCast(write)));
+    try std.testing.expect(shaker.sym_to_ib.len == 0 and shaker.seeded_exports.capacity() == 0);
+    try std.testing.expect(leaf.reachable_stmts.?.isSet(0));
+}
+
+test "tree shaker reschedules a CommonJS property statement only on a new read" {
+    const a = std.testing.allocator;
+    var shaker: TreeShaker = undefined;
+    shaker.allocator = a;
+    shaker.pending_statements = try std.DynamicBitSet.initEmpty(a, 1);
+    defer shaker.pending_statements.deinit();
+    var reachable = [_]?std.DynamicBitSet{try std.DynamicBitSet.initEmpty(a, 2)};
+    defer reachable[0].?.deinit();
+    var queue: std.ArrayList(TreeShaker.BfsItem) = .empty;
+    defer queue.deinit(a);
+    var stmts: [2]stmt_info_mod.StmtInfo = @splat(.{
+        .node_idx = 0,
+        .span = .{ .start = 0, .end = 1 },
+        .has_side_effects = false,
+        .declared_symbols = &.{},
+        .referenced_symbols = &.{},
+    });
+    const infos: StmtInfos = .{
+        .allocator = a,
+        .stmts = &stmts,
+        .symbol_to_stmt = &.{},
+        .sym_to_side_effect_stmts = &.{},
+        .sym_to_referencing_stmts = &.{},
+        .sym_to_writer_stmts = &.{},
+    };
+    var name = [_]u8{'x'};
+    var fact: stmt_info_mod.CjsExportFact = .{
+        .kind = .object_property,
+        .statement_index = 0,
+        .export_name = &name,
+        .export_assignment_node = 0,
+    };
+    // A property is retained without queueing every dependency of its siblings.
+    for ([_]u32{ 0, 0, 1 }, [_]bool{ true, false, true }) |stmt, changed| {
+        fact.statement_index = stmt;
+        try shaker.seedCjsExportFact(0, infos, fact, &queue, &reachable);
+        try std.testing.expectEqual(changed, shaker.pending_statements.isSet(0));
+        try std.testing.expect(reachable[0].?.isSet(stmt));
+        try std.testing.expect(queue.items.len == 0);
+        shaker.pending_statements.unset(0);
+    }
 }
 
 test "markAstMutated invalidates cached import-record statement indexes" {
