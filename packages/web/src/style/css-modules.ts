@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { basename, relative, sep } from 'node:path';
 
 import {
@@ -28,6 +27,8 @@ export function cssModuleProxyPath(file: string): string {
   return `${file}.js`;
 }
 
+// Plain CSS needs no hashes. Reuse the function across all classes of all modules.
+let createHash: typeof import('node:crypto').createHash | undefined;
 const SAFE_LOCAL_RE = /[^a-zA-Z0-9_]/g;
 
 /**
@@ -46,6 +47,7 @@ export function cssModuleLocalName(root: string, file: string, local: string): s
  */
 function cssModuleLocalNameWithCachedFile(rel: string, fileName: string, local: string): string {
   const safeLocal = local.replace(SAFE_LOCAL_RE, '_');
+  createHash ??= process.getBuiltinModule('node:crypto').createHash;
   const hash = createHash('sha1').update(`${rel}:${local}`).digest('base64url').slice(0, 8);
   return `${fileName}_${safeLocal}__${hash}`;
 }

@@ -20,21 +20,6 @@ import {
   SERVER,
   unusedFlags,
 } from './cli-flags.mjs';
-import { cleanAssetCatalog, planRnAssets, withoutRegisteredAssets } from './rn-asset-copy.mjs';
-import {
-  buildRnBundleExtra,
-  buildRnBundleOverride,
-  buildRnDevServerInput,
-} from './rn-dev-input.mjs';
-import { applyColorPreference, printZntcBanner } from './banner.mjs';
-import {
-  corsHeaders,
-  decodePath,
-  isSharedFile,
-  PRIVATE_FILE,
-  refuseRequest,
-  restAfter,
-} from './serve-access.mjs';
 
 function isMissingBuiltCore(error) {
   if (!error || error.code !== 'ERR_MODULE_NOT_FOUND') return false;
@@ -927,17 +912,22 @@ async function runAppBuild(opts, config, configEnv) {
   }
 }
 
+async function printWebBanner(opts) {
+  const { printZntcBanner } = await import('./banner.mjs');
+  printZntcBanner({
+    flavor: 'web',
+    version: getCliVersion(),
+    silent: opts.logLevel === 'silent',
+  });
+}
+
 // HMR_MSG / APP_DEV_HMR_*_PATH / createHmrChannel 등은 @zntc/server 가 source
 // of truth. dev/preview/build app 모드의 lazy load 한 web 모듈을 통해 접근
 // (web 의 dist 에 server 가 inline). #2539 PR #6a cut over.
 
 async function runAppDev(opts, config, configEnv) {
   refuseForPage(opts);
-  printZntcBanner({
-    flavor: 'web',
-    version: getCliVersion(),
-    silent: opts.logLevel === 'silent',
-  });
+  await printWebBanner(opts);
   const web = await loadWebModule();
   const root = resolve(opts.appRoot ?? '.');
   // Our own directory still holds what an earlier session served, including files
@@ -1071,6 +1061,9 @@ function warnRnBundleUnsupported(opts) {
 
 async function runRnBundle(opts, config) {
   const rn = await loadRnModule();
+  const { buildRnBundleExtra, buildRnBundleOverride } = await import('./rn-dev-input.mjs');
+  const { cleanAssetCatalog, planRnAssets, withoutRegisteredAssets } =
+    await import('./rn-asset-copy.mjs');
   const cfg = config ?? {};
   const projectRoot = resolve(opts.rnProjectRoot ?? cfg.projectRoot ?? cfg.root ?? '.');
   const entry = opts.entryPoints?.[0];
@@ -1252,6 +1245,7 @@ function findPortOwner({ port, https, bundle }) {
  */
 async function runRnDev(opts, config) {
   const rn = await loadRnModule();
+  const { buildRnDevServerInput } = await import('./rn-dev-input.mjs');
   const input = buildRnDevServerInput(opts, config);
   if (!input) {
     console.error(
@@ -2224,6 +2218,8 @@ async function emitRestartAfter(opts, reason, beforeSpawn) {
 // ─── Serve 모드 ───
 
 async function runServe(opts, config, { appDev = null } = {}) {
+  const { corsHeaders, decodePath, isSharedFile, PRIVATE_FILE, refuseRequest, restAfter } =
+    await import('./serve-access.mjs');
   const isBun = typeof globalThis.Bun !== 'undefined';
   // appDev 모드에서만 web 모듈 (HMR_MSG / APP_DEV_HMR_*_PATH / createHmrChannel /
   // APP_DEV_HMR_CLIENT) 이 필요. handleRequest / watch drain 의 hot path 마다
@@ -3189,11 +3185,7 @@ async function dispatchBuild(opts, config, configEnv) {
     return { errors: 0 };
   }
   if (opts.serve) {
-    printZntcBanner({
-      flavor: 'web',
-      version: getCliVersion(),
-      silent: opts.logLevel === 'silent',
-    });
+    await printWebBanner(opts);
     await runServe(opts, config);
     return { errors: 0 };
   }
@@ -3350,7 +3342,10 @@ async function main() {
   if (resumedWatch) opts.clean = false;
 
   // --color/--no-color 를 NO_COLOR/FORCE_COLOR env 로 환원 (명시 flag 가 기존 env override).
-  applyColorPreference(opts.color);
+  if (opts.color !== undefined) {
+    const { applyColorPreference } = await import('./banner.mjs');
+    applyColorPreference(opts.color);
+  }
 
   if (opts.help) {
     printUsage(opts.usageCommand);

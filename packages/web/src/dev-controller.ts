@@ -1,5 +1,4 @@
 import { existsSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync } from 'node:fs';
-import { createHash } from 'node:crypto';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 
 import {
@@ -885,6 +884,7 @@ export function createAppDevController(
         const name = basename(output);
         if (!name.startsWith(APP_DEV_BUNDLE_CSS) || !isCssFile(name)) continue;
         const contents = readFileSync(join(outdir, name));
+        const { createHash } = process.getBuiltinModule('node:crypto');
         next.set(joinUrl(base, name), createHash('sha1').update(contents).digest('hex'));
       }
       const previous = bundleCss;

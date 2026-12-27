@@ -443,11 +443,17 @@ export function unusedFlags(used, command) {
     .map(({ flag, only }) => `${flag} has no effect on '${command}', only on ${only.join(', ')}`);
 }
 
+// Use the same canonical names and aliases for matching and typo suggestions.
+const specByName = new Map();
+for (const spec of FLAG_REGISTRY) {
+  for (const name of flagsOf(spec)) specByName.set(name, spec);
+}
+
 /**
  * 알려진 CLI flag 이름 (canonical + aliases) — typo-suggest 등 외부 소비자가 사용.
  * `--serve`/`--host`/`--proxy` 는 if-chain 잔존이라 미포함 (next-arg optional / 특수 parser).
  */
-export const KNOWN_FLAGS = Object.freeze(FLAG_REGISTRY.flatMap(flagsOf).sort());
+export const KNOWN_FLAGS = Object.freeze([...specByName.keys()].sort());
 
 /**
  * 단일 flag 토큰을 registry spec 들과 매칭. 매칭 시 `{ spec, action, consumed }` 반환.
@@ -465,11 +471,15 @@ export const KNOWN_FLAGS = Object.freeze(FLAG_REGISTRY.flatMap(flagsOf).sort());
  *  - noop                                → { type: "noop" }
  */
 export function matchFlagFromRegistry(arg, args, i) {
-  for (const spec of FLAG_REGISTRY) {
-    const result = tryMatchSpec(spec, arg, args, i);
-    if (result) return result;
+  const equal = arg.indexOf('=');
+  const name = equal < 0 ? arg : arg.slice(0, equal);
+  // --banner:js is itself a flag. In --define:key and --inject:path the suffix is data.
+  let spec = specByName.get(name);
+  if (!spec) {
+    const colon = name.indexOf(':');
+    if (colon >= 0) spec = specByName.get(name.slice(0, colon));
   }
-  return null;
+  return spec ? tryMatchSpec(spec, arg, args, i) : null;
 }
 
 function tryMatchSpec(spec, arg, args, i) {

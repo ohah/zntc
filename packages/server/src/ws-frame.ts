@@ -1,5 +1,4 @@
 import { Buffer } from 'node:buffer';
-import { createHash } from 'node:crypto';
 import type { Socket } from 'node:net';
 
 import { HMR_WS_GUID } from './protocol.ts';
@@ -52,6 +51,7 @@ export function writeTextFrame(socket: Socket, text: string): void {
  * RFC 6455 §1.3 — `Sec-WebSocket-Accept = base64(sha1(key + GUID))`.
  */
 export function computeAcceptKey(secWebSocketKey: string): string {
+  const { createHash } = process.getBuiltinModule('node:crypto');
   return createHash('sha1').update(`${secWebSocketKey}${HMR_WS_GUID}`).digest('base64');
 }
 

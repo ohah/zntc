@@ -8,7 +8,6 @@
  * (esbuild `esbuild.config.bundled-*.mjs` 패턴).
  */
 
-import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, extname, isAbsolute, join, resolve as pathResolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -299,6 +298,8 @@ async function loadTsModule(
     throw new Error(`@zntc/core: ${kind} compile failed in ${absPath}\n${result.errors}`);
   }
 
+  // Only transpiled configs need a temporary module with a random name.
+  const { randomBytes } = await import('node:crypto');
   const tmpName = `.zntc-${kind}.bundled-${randomBytes(6).toString('hex')}.mjs`;
   const tmpPath = join(dirname(absPath), tmpName);
   writeFileSync(tmpPath, result.code, 'utf8');

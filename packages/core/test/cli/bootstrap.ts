@@ -20,30 +20,42 @@ import {
 import { pathToFileURL } from 'node:url';
 
 describe('CLI: bootstrap', () => {
-  test('build does not load the dev server HTTP modules', () => {
+  test('plain CSS builds skip server, banner, React Native and crypto modules', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-cli-build-'));
     try {
       writeFileSync(join(dir, 'index.html'), '<script type="module" src="./main.js"></script>');
-      writeFileSync(join(dir, 'main.js'), 'console.log("ok");');
+      writeFileSync(join(dir, 'main.js'), 'import "./main.css"; console.log("ok");');
+      writeFileSync(join(dir, 'main.css'), 'body { color: green }');
       const hook = join(dir, 'check.mjs');
       writeFileSync(
         hook,
         `import { registerHooks } from 'node:module';
+        const unused = new Set([
+          'node:http', 'node:https', 'node:net', 'node:crypto',
+          './serve-access.mjs', './banner.mjs', './rn-dev-input.mjs', './rn-asset-copy.mjs',
+        ]);
+        function check(name) {
+          if (unused.has(name)) throw new Error('unexpected CLI dependency ' + name);
+        }
+        const builtin = process.getBuiltinModule;
+        process.getBuiltinModule = (name) => {
+          check(name);
+          return builtin(name);
+        };
         registerHooks({
           resolve(name, context, next) {
-            if (name === 'node:http' || name === 'node:https') {
-              throw new Error('unexpected HTTP module ' + name);
-            }
+            check(name);
             return next(name, context);
           },
         });`,
       );
-      const result = runCli(['build', dir], {
+      const result = runCli(['build', dir, '--minify', '--sourcemap'], {
         cwd: dir,
         env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(hook).href}` },
       });
-      expect(result.stderr).not.toContain('unexpected HTTP module');
-      expect(result.exitCode).toBe(0);
+      expect(result.stderr).not.toContain('unexpected CLI dependency');
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(readdirSync(join(dir, 'dist')).some((name) => name.endsWith('.css'))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

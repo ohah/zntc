@@ -7,7 +7,14 @@
  */
 import { describe, expect, test } from 'bun:test';
 
-import { applyFlagAction, matchFlagFromRegistry, normalizeFallback } from './cli-flags.mjs';
+import {
+  applyFlagAction,
+  FLAG_REGISTRY,
+  flagsOf,
+  KNOWN_FLAGS,
+  matchFlagFromRegistry,
+  normalizeFallback,
+} from './cli-flags.mjs';
 
 /** 단일 토큰을 registry 로 매칭 후 빈 opts 에 적용한 결과 반환. */
 function parseOne(arg, next) {
@@ -18,6 +25,26 @@ function parseOne(arg, next) {
   applyFlagAction(opts, m.spec, m.action);
   return { matched: true, opts, consumed: m.consumed };
 }
+
+describe('CLI flag lookup', () => {
+  test('every canonical name and alias has a single owner', () => {
+    const names = FLAG_REGISTRY.flatMap(flagsOf);
+    expect(new Set(names).size).toBe(names.length);
+    expect(KNOWN_FLAGS).toEqual(names.sort());
+  });
+
+  test('distinguishes namespaces from colons and equals signs in values', () => {
+    expect(parseOne('--banner:js=a:b=c').opts).toEqual({ banner: 'a:b=c' });
+    expect(parseOne('--banner=a:b=c').opts).toEqual({ banner: 'a:b=c' });
+    expect(parseOne('--banner:css=x').matched).toBe(false);
+    expect(parseOne('--define:URL=https://site.test?a=b').opts).toEqual({
+      define: { URL: 'https://site.test?a=b' },
+    });
+    expect(parseOne('--inject:./a:b=c').opts).toEqual({ inject: ['./a:b=c'] });
+    expect(parseOne('-o', 'a=b').opts).toEqual({ outfile: 'a=b' });
+    expect(parseOne('-o=a').matched).toBe(false);
+  });
+});
 
 describe('엔진-옵션 노출 flag — string-bool toggle (default=true)', () => {
   for (const [flag, key] of [
