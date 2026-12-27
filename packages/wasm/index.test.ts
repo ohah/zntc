@@ -517,14 +517,16 @@ describe('Bundler (minimal)', () => {
     expect(result?.code).toContain('const bar = 7;');
   });
 
-  for (const [bytes, conditional, chooseMain] of [
-    [140, false, false],
-    [140, true, true],
-    [1023, true, true],
-    [1024, true, false],
-    [1025, true, false],
+  // Even a short main shim that selects a file by NODE_ENV follows module in the
+  // resolution order. Cover both sides of the former 1024-byte exception.
+  for (const [bytes, conditional] of [
+    [140, false],
+    [140, true],
+    [1023, true],
+    [1024, true],
+    [1025, true],
   ] as const) {
-    test(`build: CJS main shim ${bytes} bytes, conditional=${conditional}`, () => {
+    test(`build: module wins over a ${bytes}-byte CJS main shim, conditional=${conditional}`, () => {
       const root = `/shim-${bytes}-${conditional}`;
       const pkg = `${root}/node_modules/probe`;
       const entry = `${root}/entry.js`;
@@ -548,7 +550,7 @@ describe('Bundler (minimal)', () => {
       for (const NODE_ENV of ['production', 'development']) {
         run({ env: { NODE_ENV } }, (value: string) => recorded.push(value));
       }
-      expect(recorded).toEqual(chooseMain ? ['prod', 'dev'] : ['esm', 'esm']);
+      expect(recorded).toEqual(['esm', 'esm']);
     });
   }
 
