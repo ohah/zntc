@@ -319,6 +319,10 @@ pub const Linker = struct {
     /// **Inc-1: 채우기만(비활성 read)** — 동작 변경 0, 후속 increment 가 wire.
     cross_chunk_global_names: std.AutoHashMapUnmanaged(u32, std.StringHashMapUnmanaged([]const u8)) = .empty,
 
+    /// The entry exposes every local export before routes have been parsed. Its
+    /// property keys belong to source bindings, independently of lexical renames.
+    lazy_entry_keys: std.AutoHashMapUnmanaged(bundler_symbol.SymbolID, []const u8) = .empty,
+
     /// (#4572) **per-chunk transient**. non-wrap ESM 동명 provider 는 전역명이 없어(#4559 owner
     /// 한정) 소비자 import 블록(chunks.zig)이 `import { tag as tag$3 }` 로 소비자-로컬 deconflict
     /// 하는데, provider public 명(`export { tag }`)은 유지된다(external API 계약). import 블록은
@@ -711,6 +715,7 @@ pub const Linker = struct {
         // cross-chunk 전역 이름(#4101): owned value 해제 + inner/outer 맵 deinit.
         self.clearCrossChunkGlobalNames();
         self.cross_chunk_global_names.deinit(self.allocator);
+        self.lazy_entry_keys.deinit(self.allocator);
         // (#4572) per-chunk consumer-local import 이름 맵.
         self.clearConsumerImportLocal();
         self.consumer_import_local.deinit(self.allocator);
@@ -6044,6 +6049,9 @@ pub const Linker = struct {
 
     /// 전역 이름 맵 비우기 — owned value 해제 + inner 맵 deinit.
     pub fn clearCrossChunkGlobalNames(self: *Linker) void {
+        var keys = self.lazy_entry_keys.valueIterator();
+        while (keys.next()) |key| self.allocator.free(key.*);
+        self.lazy_entry_keys.clearRetainingCapacity();
         // Namespace-global names borrow the owned values below. Remove their temporary
         // reservation before freeing those values so no namespace-name key dangles.
         var ns_it = self.ns_shared_global_names.iterator();
@@ -8907,17 +8915,10 @@ pub const Linker = struct {
         try self.renameStrictReservedBindings(&name_to_owners, module_indices);
         try self.preparePinnedClassDescriptorHelperNames();
 
-        // 2.5 #4101 cross-chunk 전역 네이밍 override — 이 청크가 export 하는 cross-chunk 심볼을
-        // 전역 이름으로 고정. calculateRenames 의 per-chunk deconflict 순서(exec_index)가 전역
-        // 순서(mod,name)와 어긋나면 어느 심볼이 `v`/`v$1` 을 갖는지 달라진다 → override 로 전역
-        // 맵과 일치시켜 provider/consumer 가 같은 이름을 본다. dupe → exact local export
-        // SymbolId가 확인된 경우에만 canonical_strings로 소유권 이전. (전역명==per-chunk 결과면 no-op. reserve 마커는 안 둔다
-        // — non-cross-chunk 동명 심볼(dup.v)까지 밀어내 `v$2` 가 되는 부작용 때문. calculateRenames
-        // 자연 순서가 cross-chunk owner 에게 preferred 를 주므로 override 는 divergence 만 교정.)
-        // ⚠️ **lazy(dev_split) 전용** — production 은 `export { local as public }` 브리지가
-        // public=전역명을 따로 노출(emit 측 처리)하므로 local 을 전역명으로 강제하면 안 된다
-        // (브리지가 mangle 된 local 을 전역 public 으로 보존; override 하면 그 분리가 깨짐).
-        // dev_split 은 emitLazyEntryExportAll 이 local 명을 그대로 노출하므로 local==전역명 필요.
+        // Lazy entry exports have their own property keys. Forcing such a key
+        // back onto a local here can undo calculateRenames and replace another
+        // module's variable with the same spelling. Retain the legacy local-key
+        // convention only for providers without a separately planned key.
         if (self.graph.lazy_compilation) {
             for (module_indices) |mod_idx| {
                 const inner = self.cross_chunk_global_names.get(mod_idx.toU32()) orelse continue;
@@ -8933,6 +8934,11 @@ pub const Linker = struct {
                     // semantic SymbolId; its global alias was handed to the shared namespace
                     // owner when cross-chunk names were assigned.
                     if (self.isSharedNamespaceAssignment(mod_idx.toU32(), e.key_ptr.*, e.value_ptr.*)) continue;
+                    if (self.graph.getModule(mod_idx)) |owner| {
+                        if (owner.findLocalExportSemanticIndex(e.key_ptr.*)) |sid| {
+                            if (self.lazy_entry_keys.contains(bundler_symbol.SymbolID.make(mod_idx, sid))) continue;
+                        }
+                    }
                     const dup = try self.allocator.dupe(u8, e.value_ptr.*);
                     if (!try self.putCanonicalNameForLocalExport(mod_idx.toU32(), e.key_ptr.*, dup)) {
                         // A re-export key is a public alias, not a lexical binding in this

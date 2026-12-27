@@ -2134,6 +2134,45 @@ fn linkEntryNamespaces(
     }
 }
 
+/// A route compiled later must see the same entry keys as a route compiled
+/// with the entry. Allocate them for all eager ESM bindings in execution order,
+/// including exports with no known consumer. Private locals need no public key.
+fn planLazyEntryKeys(
+    allocator: std.mem.Allocator,
+    chunk_graph: *const ChunkGraph,
+    lnk: *Linker,
+    used: *std.StringHashMapUnmanaged(void),
+    free_globals: *const std.StringHashMapUnmanaged(void),
+) !void {
+    var modules: std.ArrayList(*const Module) = .empty;
+    defer modules.deinit(allocator);
+    for (chunk_graph.chunks.items) |*chunk| {
+        if (chunk.kind != .entry_point or chunk.kind.entry_point.is_dynamic) continue;
+        for (chunk.modules.items) |index| {
+            if (index == chunk.kind.entry_point.module) continue;
+            const module = lnk.graph.getModule(index) orelse continue;
+            if (module.wrap_kind != .esm or @import("../../../runtime_helper_modules.zig").isVirtualId(module.path)) continue;
+            try modules.append(allocator, module);
+        }
+    }
+    std.mem.sort(*const Module, modules.items, {}, Module.bundleOrderLessThan);
+    for (modules.items) |module| {
+        for (module.export_bindings) |binding| {
+            if (binding.kind != .local) continue;
+            const sid = module.exportBindingSemanticIndex(binding) orelse return error.InvalidCrossChunkExport;
+            const id = SymbolID.make(module.index, sid);
+            if (lnk.lazy_entry_keys.contains(id)) continue;
+            const preferred = module.exportBindingLocalName(binding);
+            const key = try deconflictGlobalNameAvoiding(lnk.allocator, used, free_globals, preferred);
+            lnk.lazy_entry_keys.put(lnk.allocator, id, key) catch |err| {
+                lnk.allocator.free(key);
+                return err;
+            };
+            try used.put(allocator, key, {});
+        }
+    }
+}
+
 /// RFC #3940 / 이슈 #4101 — cross-chunk 심볼에 **전역 일관 이름**을 배정한다.
 /// 모든 청크의 imports_from(`CrossChunkSym`=canonical_module+export_name)을 enumerate 해
 /// `(canonical_module, export_name)` 집합을 만들고, **occupied(per-chunk rename 입력)와 무관
@@ -2228,6 +2267,8 @@ pub fn computeCrossChunkGlobalNames(
     // Generated namespace locals have an exact module owner but no source ExportBinding. Keep
     // their names occupied so no ordinary export can claim one before its owner is processed.
     try lnk.reserveSharedNamespaceVarNames(allocator, &used);
+    if (wrapper.Mode.select(lnk.format, chunk_graph.preserve_modules, lnk.graph.lazy_compilation and lnk.dev_mode) == .dev_registry)
+        try planLazyEntryKeys(allocator, chunk_graph, lnk, &used, &free_globals);
     var short_names = try @import("short_export_names.zig").ShortExportNames.init(allocator, lnk, chunk_graph.preserve_modules);
     defer if (short_names) |*names| names.deinit();
     for (syms.items) |s| {
@@ -2238,7 +2279,7 @@ pub fn computeCrossChunkGlobalNames(
         // in lazy mode, while retaining distinct public-name contracts elsewhere.
         const symbol_id = s.lazy_identity;
         if (symbol_id) |id| {
-            if (lazy_symbol_globals.get(id)) |global_name| {
+            if (lnk.lazy_entry_keys.get(id) orelse lazy_symbol_globals.get(id)) |global_name| {
                 try lnk.putCrossChunkGlobalName(s.mod, s.name, try allocator.dupe(u8, global_name));
                 continue;
             }

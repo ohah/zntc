@@ -238,6 +238,66 @@ describe('cross-chunk 심볼 네이밍 (이슈 #4101 방어 스위트)', () => {
     expect(chunkText(/heavy-b/)).toMatch(/\{\s*value\$1\s*\}\s*=\s*__zntc_require\("entry\.js"\)/);
   });
 
+  // Loading a route adds an edge to just one of the two same-name declarations.
+  // A browser may still have the original entry or may reload the materialized one.
+  for (const [label, first, expected, key] of [
+    [
+      'another export',
+      "const string = () => 'regex'; export { string as read };",
+      'regex',
+      'string$1',
+    ],
+    [
+      'a private binding',
+      "const string = () => 'private'; export const read = () => string();",
+      'private',
+      'string',
+    ],
+  ]) {
+    test(`lazy export keys preserve the provider alongside ${label}`, async () => {
+      const fixture = await createFixture({
+        'first.ts': first,
+        'second.ts': "export function string() { return 'schema'; } export { string as alias };",
+        'entry.ts': [
+          "import { read as first } from './first';",
+          "import { string as second } from './second';",
+          'globalThis.eager = [first(), second()];',
+          "globalThis.load = () => import('./Route');",
+        ].join('\n'),
+        'Route.ts': "import { alias } from './second'; export function read() { return alias(); }",
+      });
+      cleanup = fixture.cleanup;
+      const rootDir = realpathSync(fixture.dir);
+      const options = {
+        rootDir,
+        entryPoints: [join(rootDir, 'entry.ts')],
+        platform: 'browser' as const,
+        devMode: true,
+        splitting: true,
+        format: 'iife' as const,
+        lazyCompilation: true,
+      };
+      const initial = await build(options);
+      expect(initial.errors).toEqual([]);
+      const loaded = await build({ ...options, lazyForceParse: [join(rootDir, 'Route.ts')] });
+      expect(loaded.errors).toEqual([]);
+      const route = loaded.outputFiles.find((file) => /Route-.*\.js$/.test(file.path))!;
+      for (const result of [initial, loaded]) {
+        const entry = result.outputFiles.find((file) => file.path.endsWith('entry.js'))!;
+        const context = vm.createContext({});
+        vm.runInContext(entry.text, context);
+        expect(context.eager).toEqual([expected, 'schema']);
+        // Dev mode can also resolve a read through the HMR registry. Check
+        // the key the route imports from each entry independently.
+        expect(context.__zntc_require('entry.js')[key]()).toBe('schema');
+        expect(route.text).toContain(`{ ${key} } = __zntc_require("entry.js")`);
+        vm.runInContext(route.text, context);
+        const id = Object.keys(context.__zntc_mods).find((path) => /Route/.test(path))!;
+        expect(context.__zntc_require(id).read()).toBe('schema');
+      }
+    });
+  }
+
   test('lazy entry export-all keeps re-export spellings out of local bindings', async () => {
     const fixtures: {
       label: string;

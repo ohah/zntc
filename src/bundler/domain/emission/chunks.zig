@@ -6704,16 +6704,9 @@ fn chunkRegistryId(
 ///     때만 skip.
 ///   - 없으면 비워진 청크(mergeSmallChunks/manualChunks 흡수) + PR-3a-ii lazy seed
 ///     (미파싱, on-demand)를 제외.
-/// PR-3b-ii: lazy 시 reg(IIFE/CJS) entry 청크가 hoisted 모듈들의 export 를 *local(deconflict)
-/// name* 으로 전부 노출한다 (`exports.<local> = <local>;`). on-demand 동적 청크가 시작 시
-/// 어떤 export 를 참조할지 몰라도(seed 미파싱) 찾을 수 있게 — demand-driven(chunk.exports_to)
-/// 이 아니라 export-all 이라 seed force-parse 유무와 무관히 결정적(초기 lazy 빌드와 동일).
-/// local name 키잉으로 동명 export(shared.v + dup.v, deconflict 로 local 구별) 충돌 회피.
-/// Direct local alias는 exact binding의 canonical local 이름으로 노출한다. Re-export는 현재
-/// 모듈에 local binding을 만들지 않으므로 건너뛴다. consumer는 canonical source의 실제 local
-/// 키를 요청하고, source가 다른 chunk에 있으면 그 provider가 자기 local 키를 노출한다.
-/// `re_export_namespace`는 별도 namespace local을 가지므로 계속 포함한다.
-/// entry 모듈 자신의 export 는 emitCjsEntryExports 담당 → 제외.
+/// A route may be parsed only after the browser has received the entry. The
+/// entry therefore publishes all its dependencies' local exports. Re-exports
+/// have no local storage, except namespace objects handled by their own owner.
 fn lazyEntryExportAllHasLocalBinding(kind: ExportBinding.Kind) bool {
     return kind != .re_export_star and kind != .re_export;
 }
@@ -6733,7 +6726,14 @@ fn emitLazyEntryExportAll(
     defer seen.deinit(allocator);
     var seen_namespace_owners: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer seen_namespace_owners.deinit(allocator);
-    var locals: std.ArrayListUnmanaged([]const u8) = .empty;
+    const Publication = struct {
+        key: []const u8,
+        local: []const u8,
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return types.stringLessThan({}, a.key, b.key);
+        }
+    };
+    var locals: std.ArrayListUnmanaged(Publication) = .empty;
     defer locals.deinit(allocator);
     for (sorted_mods) |mod_idx| {
         const mi = @backingInt(mod_idx);
@@ -6755,7 +6755,7 @@ fn emitLazyEntryExportAll(
                     if (owner_seen.found_existing) continue;
                     const key_seen = try seen.getOrPut(allocator, global_name);
                     if (key_seen.found_existing) continue;
-                    try locals.append(allocator, global_name);
+                    try locals.append(allocator, .{ .key = global_name, .local = global_name });
                     continue;
                 }
 
@@ -6783,17 +6783,21 @@ fn emitLazyEntryExportAll(
             // default facade와 같은 이름의 source binding을 혼동할 수 있다.
             const local = l.getCanonicalForExport(eb, @intCast(mi)) orelse return error.InvalidCrossChunkExport;
             if (local.len == 0) continue;
-            const gop = try seen.getOrPut(allocator, local);
+            const key = if (m.exportBindingSemanticIndex(eb)) |sid|
+                l.lazy_entry_keys.get(SymbolID.make(mod_idx, sid)) orelse local
+            else
+                local;
+            const gop = try seen.getOrPut(allocator, key);
             if (gop.found_existing) continue;
-            try locals.append(allocator, local);
+            try locals.append(allocator, .{ .key = key, .local = local });
         }
     }
-    std.mem.sort([]const u8, locals.items, {}, types.stringLessThan); // 결정론
-    for (locals.items) |local| {
+    std.mem.sort(Publication, locals.items, {}, Publication.lessThan); // 결정론
+    for (locals.items) |item| {
         try out.appendSlice(allocator, "exports.");
-        try out.appendSlice(allocator, local);
+        try out.appendSlice(allocator, item.key);
         try out.appendSlice(allocator, if (minify_whitespace) "=" else " = ");
-        try out.appendSlice(allocator, local);
+        try out.appendSlice(allocator, item.local);
         try out.appendSlice(allocator, if (minify_whitespace) ";" else ";\n");
     }
 }
