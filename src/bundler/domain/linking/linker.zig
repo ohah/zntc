@@ -8799,6 +8799,9 @@ pub const Linker = struct {
     ) !void {
         // 이전 청크의 리네임 결과 제거
         self.clearCanonicalNames();
+        // Clearing the previous chunk removed the HMR runtime rows as well.
+        // Restore them before parallel metadata readers can race to do so.
+        try self.ensureHmrRuntimeInternalNames();
         const shared_cjs_imports = @import("shared_cjs_imports.zig");
         try shared_cjs_imports.collect(self, module_indices);
 

@@ -74,6 +74,21 @@ describe('NAPI lazy dev split HMR runtime (RFC_LAZY_DEV_MODULE_HMR PR-2)', () =>
     };
   }
 
+  test('parallel chunk emission can read HMR names without restoring them in workers', async () => {
+    // A chunk with 32 or more modules enters the parallel emitter. In debug
+    // builds thaw() verifies that no worker changed the shared rename table.
+    const files: Record<string, string> = {
+      'entry.ts': "import './part0'; globalThis.load = () => import('./Route');",
+      'Route.ts': 'export function read() { return globalThis.visits; }',
+    };
+    for (let i = 0; i < 32; i++) {
+      const next = i < 31 ? `import './part${i + 1}';` : '';
+      files[`part${i}.ts`] = `${next} globalThis.visits = (globalThis.visits || 0) + 1; export {};`;
+    }
+    const { exports } = await loadDevSplitLazy(files, 'Route.ts');
+    expect((exports.read as () => number)()).toBe(32);
+  });
+
   test('dev_split HMR aliases do not capture source globals across chunks', async () => {
     const { exports } = await loadDevSplitLazy(
       {
