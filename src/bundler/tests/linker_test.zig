@@ -4618,6 +4618,7 @@ test "namespace access analysis uses import identity anchors under hostile scope
         "decoy0", "decoy1", "decoy2", "decoy3", "decoy4",
         "decoy5", "decoy6", "decoy7", "decoy8", "decoy9",
     };
+    var prior_properties: ?[*]const []const u8 = null;
     for (decoy_names) |decoy_name| {
         const decoy_symbol = semantic.scope_maps[0].get(decoy_name) orelse return error.MissingNamespaceDecoy;
         try std.testing.expect(decoy_symbol != binding_symbol);
@@ -4628,6 +4629,8 @@ test "namespace access analysis uses import identity anchors under hostile scope
         const properties = entry.import_bindings[binding_index].namespace_used_properties orelse
             return error.MissingNamespaceProperties;
         try std.testing.expectEqual(@as(usize, 1), properties.len);
+        if (prior_properties) |previous| try std.testing.expect(previous == properties.ptr);
+        prior_properties = properties.ptr;
         try std.testing.expectEqualStrings("answer", properties[0]);
     }
 

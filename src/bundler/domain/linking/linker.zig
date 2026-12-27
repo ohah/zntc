@@ -7583,6 +7583,10 @@ pub const Linker = struct {
             if (!self.graph.runtime.flags.ns_access_skip_disabled) self.carrierRecomputeSet() else null;
         defer if (recompute) |*r| r.deinit(self.allocator);
 
+        // Only the analysis reads these spans. A watch session keeps the
+        // importer's arena across edits, so keep one work buffer on the linker.
+        var spans: std.ArrayList(Span) = .empty;
+        defer spans.deinit(self.allocator);
         const mod_count = self.graph.moduleCount();
         for (0..mod_count) |i| {
             const importer = self.moduleAtMut(@intCast(i)) orelse continue;
@@ -7629,9 +7633,9 @@ pub const Linker = struct {
 
             // 모든 namespace import에 공통으로 쓰일 stmt span 배열을 importer당 1회 구축.
             const stmt_spans_opt: ?[]const Span = if (importer.prebuilt_stmt_info) |*infos| spans_blk: {
-                const spans_buf = arena.alloc(Span, infos.stmts.len) catch break :spans_blk null;
-                for (infos.stmts, 0..) |s, si| spans_buf[si] = s.span;
-                break :spans_blk spans_buf;
+                spans.resize(self.allocator, infos.stmts.len) catch break :spans_blk null;
+                for (infos.stmts, spans.items) |stmt, *span| span.* = stmt.span;
+                break :spans_blk spans.items;
             } else null;
 
             var inner_names: ?std.StringHashMapUnmanaged(void) = null;
@@ -7750,6 +7754,23 @@ pub const Linker = struct {
                 }
                 const count = merged.count();
                 if (count == 0) continue;
+                // Re-linking a cached importer often produces the same ordered
+                // member list and the same per-member statement indices. Keep
+                // the existing slices only if both projections still agree.
+                if (ib.namespace_used_properties) |previous| same: {
+                    if (previous.len != count) break :same;
+                    const indices = ib.namespace_used_property_stmts;
+                    if ((stmt_spans_opt == null) != (indices == null)) break :same;
+                    if (indices) |rows| if (rows.len != count) break :same;
+                    for (merged.keys(), previous, 0..) |key, old, row| {
+                        if (!std.mem.eql(u8, key, old)) break :same;
+                        if (indices) |rows| {
+                            const reads: []const u32 = if (access.members.get(key)) |v| v.items else &.{};
+                            if (!std.mem.eql(u32, reads, rows[row])) break :same;
+                        }
+                    }
+                    continue;
+                }
                 const props = arena.alloc([]const u8, count) catch continue;
                 const prop_stmts: ?[][]const u32 = if (stmt_spans_opt != null)
                     (arena.alloc([]const u32, count) catch null)
@@ -7765,7 +7786,10 @@ pub const Linker = struct {
                         // span 이 없으므로 빈 슬라이스 — 소비자가 "이 멤버의 문장을 특정할 수
                         // 없다" 로 보수적으로 처리한다.
                         const src: []const u32 = if (access.members.get(entry.key_ptr.*)) |v| v.items else &.{};
-                        const dst = arena.alloc(u32, src.len) catch continue;
+                        const dst = arena.alloc(u32, src.len) catch {
+                            ps[prop_i] = &.{};
+                            continue;
+                        };
                         @memcpy(dst, src);
                         ps[prop_i] = dst;
                     }
