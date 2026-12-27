@@ -43,6 +43,30 @@ pub fn moveGeneratedKeyScopes(self: anytype, root: NodeIndex, source: ScopeId, t
     return moveLexicalRoots(self, root, source, source, target, true);
 }
 
+/// Inlining a zero-argument arrow moves its reads to its parent. For an
+/// immediate call in a hoisted key, that parent is the key's evaluation
+/// scope. Saved closures and arrows using a class-local name stay put.
+fn moveKeyArrowCall(self: anytype, node: ast_mod.Node, source: ScopeId, target: ScopeId) !void {
+    if (node.tag != .call_expression or self.readU32(node.data.extra, 2) != 0) return;
+    var callee = self.readNodeIdx(node.data.extra, 0);
+    while (!callee.isNone() and self.ast.getNode(callee).tag == .parenthesized_expression)
+        callee = self.ast.getNode(callee).data.unary.operand;
+    if (callee.isNone()) return;
+    const arrow = self.ast.getNode(callee);
+    if (arrow.tag != .arrow_function_expression or self.ast.functionParams(arrow).len != 0) return;
+    const owned = self.outputOwnedScope(callee) orelse return;
+    const editor = &self.semantic_editor.?;
+    const frame = editor.scopes.items[owned.toIndex()];
+    if (frame.parent != source or frame.blocksMangling()) return;
+    const reads = try @import("../semantic/reference_walk.zig").collectIdentifierReferences(self.allocator, self.ast, callee);
+    defer self.allocator.free(reads);
+    for (reads) |read| {
+        const id = self.getSymbolIdAt(read) orelse continue;
+        if (id >= editor.symbols.items.len or editor.symbols.items[id].scope_id == source) return;
+    }
+    try self.reparentGeneratedScope(owned, target);
+}
+
 fn moveLexicalRoots(self: anytype, root: NodeIndex, source: ScopeId, previous_output: ScopeId, target: ScopeId, comptime generated_only: bool) !void {
     if (!self.semantic_edit_enabled) return;
     const editor = &self.semantic_editor.?;
@@ -51,6 +75,7 @@ fn moveLexicalRoots(self: anytype, root: NodeIndex, source: ScopeId, previous_ou
     try stack.append(self.allocator, root);
     while (stack.pop()) |idx| {
         if (idx.isNone()) continue;
+        if (generated_only) try moveKeyArrowCall(self, self.ast.getNode(idx), source, target);
         if (self.outputOwnedScope(idx)) |owned| {
             if (owned != source and owned != previous_output and owned != target) {
                 var lexical_root = owned;

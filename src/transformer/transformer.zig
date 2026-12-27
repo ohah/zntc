@@ -593,6 +593,7 @@ pub const Transformer = struct {
     enum_capture_plan: ?*EnumCapturePlan = null,
     /// Variables for literals whose methods read `super` that are declared before the literal is visited.
     declared_object_homes: std.AutoHashMapUnmanaged(u32, @import("object_super.zig").Home.Declared) = .empty,
+    lowered_loop_key_classes: std.AutoHashMapUnmanaged(u32, void) = .empty,
     retained_loop_key_cells: std.AutoHashMapUnmanaged(u32, []@import("retained_class_keys.zig").Cell) = .empty,
     class_private_keys: ?*const class_deco.PrivateKeys = null,
     retained_class_key_plan: ?*@import("retained_class_keys.zig").Plan = null,

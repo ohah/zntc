@@ -19,6 +19,29 @@ globalThis.keyName = 'ready';
   })();
 })();
 `,
+  // Inlining the two arrows leaves x at the point that evaluates the key.
+  // All constructors run after the loop and must still read different keys.
+  'arrow calls in repeated class keys': `
+let read;
+class Saved { [(read = () => Saved, 'own')] = 1; }
+console.log(read() === Saved, new Saved().own);
+const classes = [];
+for (let x = 0; x < 3; x++)
+  classes.push(class Local {
+    [('a' + x)] = () => 42;
+    [(() => 'b' + x)()] = function() {};
+    [(() => 'c' + x)()]() { return 3; }
+  });
+let i = 0;
+while (++i <= 3) {
+  class Declared { ['d' + i] = 5; }
+  classes.push(Declared);
+}
+console.log(JSON.stringify(classes.map((Type, index) => {
+  const o = new Type();
+  return index < 3 ? [Object.keys(o), o['a' + index].name, o['b' + index].name, o['c' + index]()] : Object.keys(o);
+})));
+`,
 };
 
 describe('evaluation of computed class keys', () => {

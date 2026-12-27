@@ -104,8 +104,9 @@ fn collectCells(self: anytype, original: ast.Node, cells: *std.ArrayList(Cell)) 
 /// storage binding on every iteration without moving class keys into an IIFE.
 pub fn prepareLoopBody(self: anytype, loop_body: *ast.NodeIndex) !bool {
     const body_idx = loop_body.*;
-    if (!self.semantic_edit_enabled or !self.options.unsupported.arrow or self.options.unsupported.class or
-        self.options.unsupported.class_field or !self.options.use_define_for_class_fields or self.options.experimental_decorators or body_idx.isNone()) return false;
+    if (!self.semantic_edit_enabled or self.options.experimental_decorators or body_idx.isNone()) return false;
+    const lowered = self.options.unsupported.class_field or self.options.unsupported.class;
+    if (!lowered and (!self.options.unsupported.arrow or !self.options.use_define_for_class_fields)) return false;
     const body = self.ast.getNode(body_idx);
     var body_owner = if (body.tag == .block_statement) self.outputOwnedScope(body_idx) else null;
     var stack: std.ArrayList(ast.NodeIndex) = .empty;
@@ -124,6 +125,12 @@ pub fn prepareLoopBody(self: anytype, loop_body: *ast.NodeIndex) !bool {
         switch (node.tag) {
             .class_declaration, .class_expression => {
                 const origin = self.scope_owner_origins.get(@backingInt(idx)) orelse @backingInt(idx);
+                // Lowered fields use the class prelude for per-evaluation storage.
+                // No extra loop closure is needed for these keys.
+                if (lowered) {
+                    try self.lowered_loop_key_classes.put(self.allocator, origin, {});
+                    continue;
+                }
                 if (self.retained_loop_key_cells.contains(origin)) {
                     found = true;
                     continue;

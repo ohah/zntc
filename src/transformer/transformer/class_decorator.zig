@@ -1420,7 +1420,9 @@ pub fn keysNeedClassScope(self: *Transformer, class: NodeIndex, body_idx: NodeIn
     if (!lower.methods and !lower.fields) return false;
     const own = if (wrapper and classBodyHasFieldAndComputedKey(self, body_idx)) self.class_self_symbol_map.get(@backingInt(class)) else null;
     const private = classBodyHasLowerableMember(self, body_idx, lower.methods, lower.fields, false);
-    if (own == null and !private) return false;
+    const origin = self.scope_owner_origins.get(@backingInt(class)) orelse @backingInt(class);
+    const in_loop = self.lowered_loop_key_classes.contains(origin);
+    if (own == null and !private and !in_loop) return false;
     var scan: KeyScan = .{ .transformer = self, .own = own, .private = private };
     var members = self.ast.iterateExtraList(self.ast.getNode(body_idx).data.list);
     while (members.next()) |idx| {
@@ -1431,6 +1433,15 @@ pub fn keysNeedClassScope(self: *Transformer, class: NodeIndex, body_idx: NodeIn
         }
         const key = self.readNodeIdx(member.data.extra, 0);
         if (key.isNone() or self.ast.getNode(key).tag != .computed_property_key) continue;
+        // A constructor can outlive the iteration that created the class.
+        // Its field key needs the same lifetime as the private helpers.
+        if (in_loop and member.tag == .property_definition and
+            self.readU32(member.data.extra, ast_mod.PropertyExtra.flags) & ast_mod.PropertyFlags.is_static == 0)
+        {
+            scan.found = true;
+            break;
+        }
+        if (own == null and !private) continue;
         try ast_walk.walkPreorderIterative(self.allocator, self.ast, key, &scan, KeyScan.visit);
         if (scan.found) break;
     }
