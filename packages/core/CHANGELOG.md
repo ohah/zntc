@@ -110,6 +110,7 @@ Check native CLI module formats, output paths, plugin errors and host allowlists
 
 ### Patch Changes
 
+- Prevent macOS dev servers from stalling after a config or environment edit when the system is busy closing a recursive file watcher.
 - Keep shared CommonJS imports defined in split bundles when a side-effect-free file only re-exports an import. This fixes a missing `useId` binding in `@headlessui/react` menus.
 
 - Remove getters for declarations discarded by tree shaking in dynamically imported modules. Keep generated names short when several files refer to the same package initializer.

@@ -49,6 +49,7 @@ describe('CLI: Vite-style app builder > dev server', () => {
           stderr += String(chunk);
         });
         let ws: WebSocket | undefined;
+        let stopped = false;
 
         async function waitForBundleText(expected: string) {
           const started = Date.now();
@@ -61,7 +62,7 @@ describe('CLI: Vite-style app builder > dev server', () => {
             }
             await new Promise((r) => setTimeout(r, 100));
           }
-          throw new Error(`bundle did not contain ${expected}`);
+          throw new Error(`bundle did not contain ${expected}\n${stderr}`);
         }
 
         try {
@@ -85,9 +86,18 @@ describe('CLI: Vite-style app builder > dev server', () => {
           writeConfig('inherited-edit', 'base.json');
           expect(await waitForBundleText('"inherited-edit"')).toContain('"inherited-edit"');
           expect(stderr).toContain('config');
+
+          // A supervised replacement inherits the CLI pipes. Terminating
+          // the original PID must close them after the last restart too.
+          if (process.platform === 'darwin') {
+            const closed = new Promise<void>((resolve) => proc.once('close', () => resolve()));
+            expect(proc.kill('SIGTERM')).toBe(true);
+            await closed;
+            stopped = true;
+          }
         } finally {
           ws?.close();
-          if (proc.pid) {
+          if (proc.pid && !stopped) {
             try {
               process.kill(-proc.pid, 'SIGTERM');
             } catch {

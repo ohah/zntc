@@ -2172,7 +2172,12 @@ async function emitRestartAfter(opts, reason, beforeSpawn) {
     return;
   }
   const args = [...process.execArgv, ...process.argv.slice(1)];
-  if (typeof process.execve === 'function' && process.platform !== 'win32') {
+  // On macOS, execve can block for seconds after a recursive fs.watch
+  // closes. Keep the web dev process as the supervisor in that case.
+  // Its children stay supervised even if loading a config fails before
+  // the next watcher starts.
+  const useSupervisor = supervised || (process.platform === 'darwin' && opts._appWatchRoot);
+  if (!useSupervisor && typeof process.execve === 'function' && process.platform !== 'win32') {
     process.execve(process.execPath, [process.execPath, ...args], {
       ...process.env,
       __ZNTC_WATCH_RESTART: 'exec',
@@ -2180,8 +2185,8 @@ async function emitRestartAfter(opts, reason, beforeSpawn) {
     return;
   }
 
-  // On runtimes without execve keep a single supervisor. Children ask it to
-  // replace them only after their own native watcher and server have stopped.
+  // Children ask the supervisor to replace them only after their own
+  // native watcher and server have stopped.
   if (supervised) {
     process.send('restart', () => process.exit(0));
     return;
