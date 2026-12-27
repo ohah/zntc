@@ -1798,7 +1798,6 @@ pub fn Build(comptime Host: type) type {
                 application.configureGraph(graph, &self.options, self.buildTransformOptionsBase(self.options.format), runtime);
                 // A cached AST does not know what `--inject` binds in it.
                 const selected_cache = if (self.options.inject.len == 0) self.cache_binding.select(self.allocator, io, &self.options) else null;
-                defer self.cache_binding.finish(io);
                 const previous_cache = graph.disk_cache;
                 const previous_hash = graph.disk_options_hash;
                 const previous_id = graph.disk_compiler_build_id;
@@ -1824,7 +1823,12 @@ pub fn Build(comptime Host: type) type {
                 defer if (!has_external_graph) graph.deinit();
                 defer if (graph.deadToplevelAudit()) |audit| audit.dump();
 
-                const discovery = try application.discover(self.allocator, io, graph, &self.options, has_external_graph);
+                const discovery = blk: {
+                    // Deserialization copies into module arenas. Once discovery
+                    // joins the workers the packs need not survive linking.
+                    defer self.cache_binding.finish(io);
+                    break :blk try application.discover(self.allocator, io, graph, &self.options, has_external_graph);
+                };
                 const reparsed_count = discovery.count;
                 const reparsed_paths_out = discovery.paths;
                 errdefer discovery.deinit(self.allocator);
