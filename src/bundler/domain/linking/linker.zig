@@ -6500,13 +6500,10 @@ pub const Linker = struct {
             if (actual != m) return error.InvalidCrossChunkExport;
             if (actual.semantic) |*sem| _ = sem.captureOwnerToken();
             self.mapped_exports.items[i] = m.export_bindings;
+            try @import("../symbol/canonical_export.zig").Receipt.captureModule(self, m);
             for (m.export_bindings, 0..) |*binding, position| {
                 const eb = binding.*;
                 if (std.mem.eql(u8, eb.exported_name, "*")) continue;
-                if (!m.ts_type_export_names.contains(eb.exported_name)) {
-                    const receipt = try @import("../symbol/canonical_export.zig").Receipt.capture(self, m, binding);
-                    try self.canonical_export_receipts.put(self.canonical_export_allocator, @intFromPtr(binding), receipt);
-                }
                 // 키는 name borrow → 중복 키는 value 만 덮어씀(free 불필요).
                 const entry = try self.export_map.getOrPut(self.allocator, .{ .module_index = @intCast(i), .name = eb.exported_name });
                 entry.value_ptr.* = .{
