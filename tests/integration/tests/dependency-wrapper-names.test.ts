@@ -9,10 +9,10 @@ test('private wrapper references stay short and distinct for nested copies of a 
   const { dir, cleanup } = await createFixture({
     'package.json': '{"type":"module"}',
     'main.js': `
-      const $i1 = 1, $e2 = 2, $r3 = 3;
+      const e_ = 1, t_ = 2, n_ = 3;
       const a = import('./one/load.js');
       const b = import('./two/load.js');
-      Promise.all([a, b]).then(([x,y]) => console.log(x.read(), y.read(), $i1+$e2+$r3));
+      Promise.all([a, b]).then(([x,y]) => console.log(x.read(), y.read(), e_+t_+n_));
     `,
     ...Object.fromEntries(
       ['one', 'two'].flatMap((name) => [

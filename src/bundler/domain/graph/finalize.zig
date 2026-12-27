@@ -376,6 +376,7 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
             esm_runtime_identity_registered = true;
         }
     }
+    var compact_names: CompactWrapperNames = .{};
     try WrapperParameters.registerAll(self, io);
     var it = self.modules.iterator(0);
     while (it.next()) |m| {
@@ -416,7 +417,7 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
         const sem_ptr = if (m.semantic) |*s| s else return error.MissingSemantic;
 
         // The same initializer can occur at hundreds of import sites.
-        // Use the deterministic module number instead of repeating a package
+        // Assign short names in module order instead of repeating a package
         // path at each site. Development and preserved files keep their own
         // naming scheme. A cached symbol may outlive this number, so still
         // reserve and disambiguate the name through the regular symbol table.
@@ -426,7 +427,7 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
             const init_base = if (m.dev_number != 0)
                 try std.fmt.allocPrint(arena, "init_{d}", .{m.dev_number})
             else if (compact)
-                try std.fmt.allocPrint(arena, "$i{d}", .{@backingInt(m.index)})
+                try compact_names.next(arena)
             else
                 try types.makeInitVarName(arena, m.path);
             const init_name = try uniqueName(arena, init_base, &used_names, self.allocator);
@@ -444,7 +445,7 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
             const exports_base = if (m.dev_number != 0)
                 try std.fmt.allocPrint(arena, "$_{d}", .{m.dev_number})
             else if (compact)
-                try std.fmt.allocPrint(arena, "$e{d}", .{@backingInt(m.index)})
+                try compact_names.next(arena)
             else
                 try types.makeExportsVarName(arena, m.path);
             const exports_name = try uniqueName(arena, exports_base, &used_names, self.allocator);
@@ -462,7 +463,7 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
             const require_base = if (m.dev_number != 0)
                 try std.fmt.allocPrint(arena, "require_{d}", .{m.dev_number})
             else if (compact)
-                try std.fmt.allocPrint(arena, "$r{d}", .{@backingInt(m.index)})
+                try compact_names.next(arena)
             else
                 try types.makeRequireVarName(arena, m.path);
             const require_name = try uniqueName(arena, require_base, &used_names, self.allocator);
@@ -1754,6 +1755,21 @@ fn extendCachedRefDeltas(allocator: std.mem.Allocator, m: *Module, old_symbol_co
     @memcpy(deltas[0..cache.ref_deltas.len], cache.ref_deltas);
     cache.ref_deltas = deltas;
 }
+
+/// A single sequence across all wrapper roles. The trailing underscore
+/// prevents keywords and keeps these names distinct from shortened external
+/// namespaces (trailing '$'). The caller also checks all retained names.
+const CompactWrapperNames = struct {
+    number: u32 = 0,
+
+    fn next(self: *CompactWrapperNames, arena: std.mem.Allocator) ![]const u8 {
+        var buffer: [8]u8 = undefined;
+        const name = @import("../../../codegen/mangler.zig").base54(self.number, &buffer);
+        self.number = std.math.add(u32, self.number, 1) catch return error.OutOfMemory;
+        buffer[name.len] = '_';
+        return arena.dupe(u8, buffer[0 .. name.len + 1]);
+    }
+};
 
 /// 같은 base name 이 여러 모듈에서 나오면 `$2`, `$3`... suffix 로 unique 화.
 /// 이미 등록된 suffix 와도 충돌하면 다음 N 으로 retry — incremental rebuild 에서
