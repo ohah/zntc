@@ -9,7 +9,7 @@ const Ast = @import("../../../parser/ast.zig").Ast;
 const CallFlags = @import("../../../parser/ast.zig").CallFlags;
 const profile = @import("../../../profile.zig");
 
-fn purityImportLocalSemanticIndex(module: *const Module, sem: *const ModuleSemanticData, ib: ImportBinding) ?u32 {
+pub fn purityImportLocalSemanticIndex(module: *const Module, sem: *const ModuleSemanticData, ib: ImportBinding) ?u32 {
     const anchored = module.checkedImportBindingSourceSymbol(ib) catch return null;
     if (!anchored.isValid() or anchored.moduleIndex() != module.index) return null;
     if (ib.local_symbol.isValid() and !ib.local_symbol.eql(anchored)) return null;

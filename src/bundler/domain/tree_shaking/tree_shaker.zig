@@ -620,6 +620,9 @@ pub const TreeShaker = struct {
 
             var prebuilt_mask = try std.DynamicBitSet.initEmpty(self.allocator, mod_count);
             self.prebuilt_mask = prebuilt_mask;
+            var factories: @import("closure_factories.zig") = .{};
+            defer factories.deinit(self.allocator);
+            if (!self.graph.ignore_annotations) try factories.collect(self.allocator, self.graph);
             const has_annotations = !self.graph.ignore_annotations and self.hasAnnotatedFunctions();
             // Reading a whole module for its statements is the heavy part, and it needs no other
             // module, so the threads of the build share it.
@@ -629,6 +632,9 @@ pub const TreeShaker = struct {
                 const m = self.getModule(@intCast(i)) orelse continue;
                 const pure_calls = if (has_annotations) try self.markPureCalls(@intCast(i)) else &.{};
                 defer self.unmarkPureCalls(@intCast(i), pure_calls);
+                const initializers = try factories.mark(self.allocator, self.graph, self.moduleAtMut(@intCast(i)) orelse continue);
+                defer self.unmarkPureCalls(@intCast(i), initializers);
+                const has_marks = pure_calls.len > 0 or initializers.len > 0;
                 // package sideEffects 는 transform_prepass(=prebuilt_stmt_info
                 // 생성 시점) **이후**에 applySideEffectsFromPackageJson 으로
                 // 적용되므로, prebuilt 은 항상 gate=false 로 만들어진다. 게이트가
@@ -643,12 +649,12 @@ pub const TreeShaker = struct {
                 const job: StatementBuild = .{
                     .module = m,
                     .gate_member_augment = gate_member_augment,
-                    .again = m.wrap_kind != .cjs and (gate_member_augment or pure_calls.len > 0),
+                    .again = m.wrap_kind != .cjs and (gate_member_augment or has_marks),
                 };
                 if (m.wrap_kind != .cjs and !job.again and m.prebuilt_stmt_info != null) {
                     module_stmt_infos[i] = m.prebuilt_stmt_info;
                     prebuilt_mask.set(i);
-                } else if (pure_calls.len > 0) {
+                } else if (has_marks) {
                     // The marks in the tree are gone after this turn.
                     module_stmt_infos[i] = job.run(self.allocator);
                 } else try builds.append(self.allocator, job);
