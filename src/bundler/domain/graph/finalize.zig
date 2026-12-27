@@ -254,18 +254,9 @@ pub fn promoteRunBeforeMainModules(self: *ModuleGraph) void {
     }
 }
 
-/// wrap_kind 확정 후 모든 래핑 모듈에 `init_<path>` + `exports_<path>` 합성
-/// 심볼을 semantic 공간에 등록한다. Emitter/linker가 Module.getInitName/
-/// getExportsName으로 이름을 조회해 중복 할당을 피한다.
-/// OOM/semantic 누락은 그래프 빌드 오류로 전파한다. fallback 이름으로 진행하면
-/// wrapper declaration/reference가 rename graph 밖에 남는다.
-///
-/// `makeVarNameWithPrefix` 는 path 의 마지막 `node_modules/` 이후만 사용해 이름을
-/// 생성하므로, bun lockfile 처럼 `node_modules/.bun/<HASH>/node_modules/<pkg>/...`
-/// 형태로 같은 패키지의 다른 hash 사본이 동시에 존재하면 두 사본의 init/exports
-/// 변수 이름이 동일해진다. emitter 가 같은 변수를 두 번 선언 + 같은 export object 의
-/// getter 를 두 번 정의 → 두번째가 첫번째를 덮어써서 사용처에서 undefined 참조.
-/// 충돌 감지 시 `$<N>` suffix 로 deconflict.
+/// Register synthetic wrapper symbols once after deciding which modules
+/// need them. The linker and emitter resolve every use through the symbol.
+/// Unique names cover multiple installed copies and cached registrations.
 pub fn registerWrapperSymbols(self: *ModuleGraph) !void {
     return registerWrapperSymbolsOnThreads(self, null);
 }
@@ -424,8 +415,20 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
         const arena = if (m.parse_arena) |a| a.allocator() else return error.OutOfMemory;
         const sem_ptr = if (m.semantic) |*s| s else return error.MissingSemantic;
 
+        // The same initializer can occur at hundreds of import sites.
+        // Use the deterministic module number instead of repeating a package
+        // path at each site. Development and preserved files keep their own
+        // naming scheme. A cached symbol may outlive this number, so still
+        // reserve and disambiguate the name through the regular symbol table.
+        const compact = !self.dev_mode and !self.preserve_modules and
+            @import("../dependency/resolve_cache.zig").findPackageDirPath(m.path) != null;
         if (needs_init) {
-            const init_base = if (m.dev_number != 0) try std.fmt.allocPrint(arena, "init_{d}", .{m.dev_number}) else try types.makeInitVarName(arena, m.path);
+            const init_base = if (m.dev_number != 0)
+                try std.fmt.allocPrint(arena, "init_{d}", .{m.dev_number})
+            else if (compact)
+                try std.fmt.allocPrint(arena, "$i{d}", .{@backingInt(m.index)})
+            else
+                try types.makeInitVarName(arena, m.path);
             const init_name = try uniqueName(arena, init_base, &used_names, self.allocator);
             m.init_symbol = semantic_symbol.extendSymbol(
                 arena,
@@ -438,7 +441,12 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
         }
 
         if (needs_exports) {
-            const exports_base = if (m.dev_number != 0) try std.fmt.allocPrint(arena, "$_{d}", .{m.dev_number}) else try types.makeExportsVarName(arena, m.path);
+            const exports_base = if (m.dev_number != 0)
+                try std.fmt.allocPrint(arena, "$_{d}", .{m.dev_number})
+            else if (compact)
+                try std.fmt.allocPrint(arena, "$e{d}", .{@backingInt(m.index)})
+            else
+                try types.makeExportsVarName(arena, m.path);
             const exports_name = try uniqueName(arena, exports_base, &used_names, self.allocator);
             m.exports_symbol = semantic_symbol.extendSymbol(
                 arena,
@@ -451,7 +459,12 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
         }
 
         if (needs_require) {
-            const require_base = if (m.dev_number != 0) try std.fmt.allocPrint(arena, "require_{d}", .{m.dev_number}) else try types.makeRequireVarName(arena, m.path);
+            const require_base = if (m.dev_number != 0)
+                try std.fmt.allocPrint(arena, "require_{d}", .{m.dev_number})
+            else if (compact)
+                try std.fmt.allocPrint(arena, "$r{d}", .{@backingInt(m.index)})
+            else
+                try types.makeRequireVarName(arena, m.path);
             const require_name = try uniqueName(arena, require_base, &used_names, self.allocator);
             m.require_symbol = semantic_symbol.extendSymbol(
                 arena,
