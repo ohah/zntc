@@ -199,6 +199,8 @@ Contributor docs (in-tree):
 
 ## Status
 
+Upgrading from 0.1.x to 0.2.0? Review the [output formats, asset paths and server defaults](./documents/src/content/docs/guides/migration.md) before deploying.
+
 **Phase 1–6 largely complete** — lexer / parser / semantic / transformer / codegen / bundler / dev server / HMR.
 
 - Test262: **50,504 / 50,504 (100%)**, 0 fail

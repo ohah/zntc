@@ -199,6 +199,8 @@ export default defineConfig({
 
 ## Status
 
+0.1.x에서 0.2.0으로 업데이트할 때는 배포 전에 [출력 형식, 파일 경로와 개발 서버 기본값](./documents/src/content/docs/guides/migration.md)을 확인하세요.
+
 **Phase 1–6 전반 완료** — 렉서 / 파서 / 세만틱 / 트랜스포머 / 코드젠 / 번들러 / Dev 서버 / HMR.
 
 - Test262: **50,504 / 50,504 (100%)**, 0 fail

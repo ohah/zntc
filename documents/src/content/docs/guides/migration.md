@@ -3,6 +3,17 @@ title: 마이그레이션 가이드
 description: esbuild, Vite, webpack에서 ZNTC로 마이그레이션하는 방법을 알아봅니다.
 ---
 
+## ZNTC 0.1.x에서 0.2.0으로 업데이트
+
+함께 쓰는 `@zntc/*` 패키지를 모두 `0.2.0`으로 맞추세요. 다음 항목은 기존 빌드와 배포 설정에 영향을 줍니다.
+
+- **네이티브 CLI**에서 형식을 생략하면 기본적으로 ES 모듈을 만듭니다. 브라우저에서 `<script type="module">`로 불러오세요. 기존 일반 스크립트를 유지하려면 `--format=iife`를 지정하세요. 확장자가 `.cjs`나 `.mjs`인 출력 파일에는 각각 CommonJS와 ES 모듈 형식을 사용합니다.
+- **웹 배포** 시 `zntc build`가 코드 분할을 꺼도 JS와 CSS 파일 이름에 해시를 넣습니다. 서버 템플릿이나 배포 스크립트에서 `bundle.js`, `main.css`를 직접 참조했다면 생성된 `index.html`에서 이름을 읽으세요.
+- **모듈별 출력**에서 `--preserve-modules`는 폴더 구조를 유지합니다. `package.json`의 `exports` 경로를 확인하세요. 예를 들어 `src/lib/x.js`를 `dist/lib/x.js`로 내보내려면 `--preserve-modules-root=src`를 지정하세요.
+- **개발 및 미리보기 서버**에 사용자 도메인이나 터널로 접속한다면 `server.allowedHosts` 또는 `--allowed-hosts`에 해당 호스트를 등록하세요.
+- **플러그인** 훅이 예외를 던지면 빌드가 실패합니다. 복구할 수 있는 예외는 훅에서 처리하세요. `@zntc/web`의 `rewriteSassReferences`, `rewriteCssModuleReferences`, `isStyleReferenceSource`, `runPostcssIfConfigured`를 직접 쓰던 코드는 호출을 제거하고 원본 스타일 파일을 가져오세요. 이제 번들러가 경로를 처리합니다.
+- **React Native**는 단일 번들을 읽습니다. `splitting`을 끄고 이미지 복사 경로는 `--assets-dest`로 지정하세요. 개발 서버가 기본 포트 8081을 사용하므로 기존 포트를 유지하려면 `--port`를 명시하세요.
+
 ## esbuild에서 마이그레이션
 
 ZNTC는 esbuild와 유사한 번들링 모델을 제공하지만 CLI flag surface는 아직 부분 집합입니다. 아래 표는 현재 `zntc` CLI에 실제로 노출된 옵션 기준입니다.
