@@ -117,7 +117,7 @@ pub fn build(b: *std.Build) void {
     ) catch @panic("cannot read version from packages/core/package.json");
     const cli_opts = b.addOptions();
     cli_opts.addOption([]const u8, "version", core_package.version);
-    exe_mod.addOptions("cli_build_options", cli_opts);
+    exe_mod.addOptions("build_options", cli_opts);
 
     // Now, we will create a static library based on the module we created above.
     // This creates a `std.Build.Step.Compile`, which is the build step responsible

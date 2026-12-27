@@ -187,5 +187,5 @@ pub fn printUsage(writer: anytype) !void {
         \\    zntc bench --phase=parse ./src/App.tsx --save=./perf/baseline.json
         \\    zntc bench --phase=parse ./src/App.tsx --compare=./perf/baseline.json
         \\
-    , .{@import("cli_build_options").version});
+    , .{@import("build_options").version});
 }
