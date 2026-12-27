@@ -103,6 +103,43 @@ describe('JS dev server lazy on-demand route (#4062 PR-B-2)', () => {
     }
   }, 30000);
 
+  test('a failed lazy request cannot serve a stale chunk or strand a second request', async () => {
+    const fixture = await createFixture({
+      'index.html': '<script type="module" src="/main.js"></script>',
+      'main.js': "import('./broken.js').then(console.log);",
+      'broken.js': 'export const broken = ;',
+    });
+    cleanup = fixture.cleanup;
+    const port = 5650 + Math.floor(Math.random() * 40);
+    proc = Bun.spawn({
+      cmd: ['bun', ZNTC_JS_CLI, 'dev', fixture.dir, '--port', String(port), '--lazy'],
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    await waitForServer(port);
+    const origin = `http://localhost:${port}`;
+    const entry = await (await fetch(origin + '/bundle.js')).text();
+    const path = entry.match(/__zntc_load_chunk\("([^"]+)"\)/)![1];
+    writeFileSync(join(fixture.dir, '.zntc-dev', path), 'STALE');
+    for (let i = 0; i < 2; i++) {
+      const response = await fetch(`${origin}/${path}`, { signal: AbortSignal.timeout(8000) });
+      expect(response.status).toBe(503);
+      expect(await response.text()).not.toContain('STALE');
+    }
+    writeFileSync(join(fixture.dir, 'broken.js'), 'export const value = "RECOVERED";');
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const response = await fetch(`${origin}/${path}`, { signal: AbortSignal.timeout(8000) });
+      const text = await response.text();
+      if (response.ok) {
+        expect(text).toContain('RECOVERED');
+        return;
+      }
+      await Bun.sleep(100);
+    }
+    throw new Error('the repaired route was not published');
+  }, 40000);
+
   test('--lazy/ZNTC_LAZY 미설정 → 기존 단일 번들(heavy 인라인, on-demand 라우트 비활성)', async () => {
     const fixture = await createFixture({
       'index.html': `<!doctype html><html><head><meta charset="utf-8"/><title>E</title></head><body><div id="root"></div><script type="module" src="/src/main.ts"></script></body></html>`,

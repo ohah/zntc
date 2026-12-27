@@ -2256,6 +2256,10 @@ async function runServe(opts, config, { appDev = null } = {}) {
   const lazyMode = opts.lazy === true || process.env.ZNTC_LAZY === '1';
   const lazySeedMap = new Map();
   const pendingChunks = new Map();
+  // Native watch keeps the requested seeds, even if compiling one failed.
+  // A repeat GET must not wait for a second notification until the next edit.
+  const unavailable = new Set();
+  const unavailableChunk = { status: 503, body: 'Chunk unavailable', type: 'text/plain' };
   let lazyEntryFiles = [];
 
   const mimeTypes = {
@@ -2400,9 +2404,10 @@ async function runServe(opts, config, { appDev = null } = {}) {
     }
     if (!Array.isArray(event.outputs)) return;
     lazySeedMap.clear();
+    unavailable.clear();
     for (const seed of event.lazySeeds ?? []) lazySeedMap.set(seed.pathHash, seed.path);
     // event.outputs 는 outdir 기준 bare 파일명("main.js") — serveDir 로 절대화한다(이미 절대면 그대로).
-    const outputs = (Array.isArray(event.outputs) ? event.outputs : [])
+    const outputs = event.outputs
       .filter((p) => typeof p === 'string')
       .map((p) => resolve(serveDir, p));
     // Another request can arrive while the worker is already building.
@@ -2463,12 +2468,14 @@ async function runServe(opts, config, { appDev = null } = {}) {
     const hash = pathname.match(/-([0-9a-f]{8})\.js$/)?.[1];
     const seed = lazySeedMap.get(hash);
     if (!seed) return null;
+    if (unavailable.has(hash)) return unavailableChunk;
     let pending = pendingChunks.get(hash);
     if (!pending) {
       const { promise, resolve: complete } = Promise.withResolvers();
       const finish = (published) => {
         clearTimeout(timer);
         pendingChunks.delete(hash);
+        if (!published && lazySeedMap.get(hash) === seed) unavailable.add(hash);
         complete(published);
       };
       const timer = setTimeout(() => finish(false), 60_000);
@@ -2484,7 +2491,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // Let the regular file server enforce path and access checks. Never
     // serve a leftover chunk of an earlier process if this build failed.
     if (await pending.promise) return null;
-    return { status: 503, body: 'Chunk unavailable', type: 'text/plain' };
+    return unavailableChunk;
   }
 
   const useTls = opts.certfile && opts.keyfile;
@@ -2695,6 +2702,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
       opts.entryPoints = entryPaths;
       cancelPendingChunks();
       lazySeedMap.clear();
+      unavailable.clear();
       lazyEntryFiles = [];
       watchBuildOpts.entryPoints = entryPaths.map((path) => resolve(path));
       watchBuildOpts._protectedInputs = opts._protectedInputs;
