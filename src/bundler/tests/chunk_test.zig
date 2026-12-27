@@ -1556,8 +1556,10 @@ fn checkBindinglessCjsEdges(source: []const u8, expected_kind: types.ImportKind)
         defer producer.modules.items = original;
         try std.testing.expectError(error.InvalidWrapperEdge, chunks.wrapperPublication(&graph, provider_chunk, id));
         try std.testing.expectError(error.InvalidCrossChunkProviderChunk, chunk_mod.computeCrossChunkLinks(&chunks, &graph, alloc, &linker));
+        try std.testing.expect(linker.ns_occupied_names == null);
     }
     try chunk_mod.computeCrossChunkLinks(&chunks, &graph, alloc, &linker);
+    try std.testing.expect(linker.ns_occupied_names == null);
     const published = chunks.getChunkMut(provider_chunk).wrappers.exports.getPtr(id).?;
     const saved = published.*;
     {
