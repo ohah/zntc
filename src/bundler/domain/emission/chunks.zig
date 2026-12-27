@@ -449,7 +449,9 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
     module_options.synchronous_module_environment = .{ .environment_name = environment.final_name, .dependencies = dependencies, .prefix = prefix.items };
     var body_mappings: ?[]const SourceMap.Mapping = null;
     var body_names: []const []const u8 = &.{};
-    const body = try parent.emitModuleWithHolderReservations(a, module, &module_options, l, true, null, chunk_graph.reachability, null, if (options.sourcemap.enable) &body_mappings else null, if (options.sourcemap.enable) &body_names else null, null, null, null, null, &holders) orelse return error.InvalidSynchronousModuleChunk;
+    var scratch = parent.ModuleScratch.init(a);
+    defer scratch.deinit();
+    const body = try parent.emitModuleWithHolderReservations(a, &scratch, module, &module_options, l, true, null, chunk_graph.reachability, null, if (options.sourcemap.enable) &body_mappings else null, if (options.sourcemap.enable) &body_names else null, null, null, null, null, &holders) orelse return error.InvalidSynchronousModuleChunk;
     var emission: ?@import("../../../codegen/compiler_statement_insertions.zig").Emission = null;
     const frame = try wrapper.emitValueTracked(a, body, options.minify_whitespace, &emission);
     const own_key = try helperRelativeArtifactKey(a, chunk_graph, helper.module, chunk, options);
@@ -732,6 +734,7 @@ const ChunkModuleEmitResult = struct {
 /// results in sorted module order before rewriting imports and appending code.
 fn emitChunkModuleRange(
     allocator: std.mem.Allocator,
+    serial: ?*parent.ModuleScratch,
     sorted_mods: []const ModuleIndex,
     graph: *const ModuleGraph,
     options: *const EmitOptions,
@@ -747,6 +750,9 @@ fn emitChunkModuleRange(
     lo: usize,
     hi: usize,
 ) void {
+    var worker = parent.ModuleScratch.init(allocator);
+    defer worker.deinit();
+    const scratch = serial orelse &worker;
     var i = lo;
     while (i < hi) : (i += 1) {
         const mod_idx = sorted_mods[i];
@@ -773,6 +779,7 @@ fn emitChunkModuleRange(
         }
         results[i].code = parent.emitModuleWithHolderReservations(
             allocator,
+            scratch,
             module,
             &module_options,
             linker,
@@ -4032,6 +4039,12 @@ fn emitChunksWithoutFacades(
             @min(sorted_mods.len, @min(@as(usize, 2048), @max(@as(usize, 1024), parallelism *| @as(usize, 512))))
         else
             1;
+        // A serial batch contains one module. Keep its scratch and the
+        // update writer for this chunk only, before renaming the next one.
+        var serial = parent.ModuleScratch.init(allocator);
+        defer serial.deinit();
+        var update_imports: parent.UpdateImports = .{};
+        defer update_imports.deinit(allocator);
         var batch_start: usize = 0;
         while (batch_start < sorted_mods.len) {
             const batch_end = @min(batch_start + emit_batch_size, sorted_mods.len);
@@ -4041,8 +4054,11 @@ fn emitChunksWithoutFacades(
                 try allocator.alloc(ChunkModuleEmitResult, batch_mods.len)
             else
                 single_result[0..];
+            // Joined bodies have already been copied into the chunk. Keep
+            // only the unconsumed suffix for cleanup if a later join fails.
+            var pending = module_results;
             defer {
-                for (module_results) |*result| result.deinit(allocator);
+                for (pending) |*result| result.deinit(allocator);
                 if (parallel_emit) allocator.free(module_results);
             }
             if (parallel_emit) {
@@ -4060,6 +4076,7 @@ fn emitChunksWithoutFacades(
                     const end = @min(start + range_size, batch_mods.len);
                     group.async(emit_io, emitChunkModuleRange, .{
                         allocator,
+                        null,
                         batch_mods,
                         graph,
                         module_emit_options,
@@ -4081,6 +4098,7 @@ fn emitChunksWithoutFacades(
             } else {
                 emitChunkModuleRange(
                     allocator,
+                    &serial,
                     batch_mods,
                     graph,
                     module_emit_options,
@@ -4100,6 +4118,10 @@ fn emitChunksWithoutFacades(
             for (module_results) |result| if (result.err) |err| return err;
 
             for (batch_mods, 0..) |mod_idx, batch_pos| {
+                const module_result = &pending[0];
+                pending = pending[1..];
+                defer module_result.deinit(allocator);
+
                 const sorted_pos = batch_start + batch_pos;
                 if (strictness == .from and strictness.from == sorted_pos) {
                     strict_function = .{ .arrow = !options.unsupported.arrow, .minify = options.minify_whitespace };
@@ -4111,7 +4133,6 @@ fn emitChunksWithoutFacades(
                 const m = graph.getModule(mod_idx) orelse continue;
 
                 const is_entry = if (entry_mod_idx) |ei| mi == ei else false;
-                const module_result = &module_results[batch_pos];
                 const emitted_code = module_result.code orelse continue;
                 const published_code = try parent.allocPublishedTdz(allocator, linker, options, m, emitted_code);
                 defer if (published_code) |text| allocator.free(text);
@@ -4132,6 +4153,7 @@ fn emitChunksWithoutFacades(
                 // 동적 import 경로 리라이트: import('./page') → import('./page.js')
                 const body = if (options.metafile) |r| r.body(m.index) else null;
                 if (module_mappings != null or body != null) moved_mappings.reset(module_mappings orelse &.{});
+                defer if (module_mappings != null or body != null) moved_mappings.reset(&.{});
                 if (body) |b| moved_mappings.boundaries = b.marks();
                 const rewritten_code = try rewriteDynamicImports(allocator, raw_code, m, graph, chunk_graph, options.public_path, options, reg_ids, linker, &compiler_snippets, if (module_mappings != null or body != null) &moved_mappings else null);
                 defer if (rewritten_code) |code| allocator.free(code);
@@ -4176,6 +4198,7 @@ fn emitChunksWithoutFacades(
                         .sm = sm,
                         .module_id = parent.sourcemapSourcePath(m.path, options),
                         .source = m.ownSource(),
+                        .borrow_source = !options.dev_mode and !options.sourcemap.lazy,
                         .maps = moved_mappings.items,
                         .module_names = module_names,
                         .start = module_start,
@@ -4207,8 +4230,6 @@ fn emitChunksWithoutFacades(
                 // 레지스트리 부트스트랩/클라이언트 적용은 후속 PR. sourcemap 은 후속(PR 범위 축소).
                 if (collect_dev_codes) {
                     const mod_id = parent.makeModuleId(m.path, options.root_dir);
-                    var update_imports: parent.UpdateImports = .{};
-                    defer update_imports.deinit(allocator);
                     const imports = try update_imports.declare(allocator, linker, m, code, browser_worker_base, hmr_runtime_names);
                     defer allocator.free(imports);
                     const hmr_code = try parent.wrapDevModuleCode(allocator, code, mod_id, imports, options.sourcemap.enable, hmr_runtime_names);
@@ -6438,8 +6459,8 @@ fn limitLines(allocator: std.mem.Allocator, outputs: []OutputFile, limit: u32, r
 /// 함수에 단일화:
 /// - lazy + (linked|external): builder 그대로 sourcemap_builder 유지 (caller 가
 ///   호출 시점에 generateJSON)
-/// - eager + (linked|external): generateJSONOwned(out.path) → sourcemap, builder destroy
-/// - inline_: lazy 옵션 무시하고 항상 eager — generateJSONOwned(out.path) →
+/// - eager + (linked|external): finishJSON(out.path, null) → sourcemap, builder destroy
+/// - inline_: lazy 옵션 무시하고 항상 eager — finishJSON(out.path, null) →
 ///   base64 + contents 끝에 embed, sourcemap=null, builder destroy. base64 가
 ///   contents 안에 들어가야 하므로 emit 단계 JSON 이 필수.
 ///
@@ -6468,7 +6489,7 @@ fn finalizeChunkSourceMaps(
             continue;
         }
 
-        const json = try builder.generateJSONOwned(out.path);
+        const json = try builder.finishJSON(out.path, null);
         // builder 는 이제 사용 끝 — destroy.
         builder.destroy(allocator);
         out.sourcemap_builder = null;
@@ -6480,25 +6501,45 @@ fn finalizeChunkSourceMaps(
                 out.sourcemap = json;
             },
             .inline_ => {
-                // base64 embed → contents 끝에 sourceMappingURL=data: 주석 append.
-                // contents 는 owned slice 라 새 ArrayList 로 복사 후 helper 로
-                // base64 부착. helper 가 json 을 consume (free) — caller (이 함수)
-                // 의 free 책임 해제. slot 은 따로 추적 안 해도 됨 (json 변수
-                // 이후 미사용).
+                // The helper consumes the JSON on success. Keep the old
+                // contents valid until the new buffer has been detached.
+                var inline_json: ?[]const u8 = json;
+                errdefer if (inline_json) |bytes| allocator.free(bytes);
                 var buf: std.ArrayList(u8) = .empty;
                 errdefer buf.deinit(allocator);
                 try buf.appendSlice(allocator, out.contents);
                 try SourceMap.appendSourceMappingURLComment(&buf, allocator, .{
                     .mode = .inline_,
                     .inline_json = json,
-                }, null);
+                }, &inline_json);
+                const contents = try buf.toOwnedSlice(allocator);
                 allocator.free(out.contents);
-                out.contents = try buf.toOwnedSlice(allocator);
+                out.contents = contents;
                 out.sourcemap = null;
             },
         }
         if (sm_options.debug_ids) try appendDebugId(allocator, out, &debug_id);
     }
+}
+
+test "inline chunk map cleanup on allocation failure" {
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var files = [_]OutputFile{.{ .path = try allocator.dupe(u8, "chunk.js"), .contents = "" }};
+            defer files[0].deinit(allocator);
+            files[0].contents = try allocator.dupe(u8, "f();\n");
+            const builder = try allocator.create(SourceMap.SourceMapBuilder);
+            builder.* = SourceMap.SourceMapBuilder.init(allocator);
+            files[0].sourcemap_builder = builder;
+            _ = try builder.addSource("file.js");
+            try builder.addBorrowedSourceContent("f();");
+            try builder.addMapping(.{ .generated_line = 0, .generated_column = 0, .original_line = 0, .original_column = 0 });
+            try finalizeChunkSourceMaps(allocator, &files, .{ .enable = true, .mode = .inline_ });
+            try std.testing.expect(files[0].sourcemap_builder == null and files[0].sourcemap == null);
+            try std.testing.expect(std.mem.startsWith(u8, files[0].contents, "f();\n//# sourceMappingURL=data:application/json;base64,"));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 /// The comment comes after the one that names the map.

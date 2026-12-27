@@ -756,14 +756,51 @@ pub fn reachableSet(allocator: std.mem.Allocator, ast: *const Ast, root_idx: Nod
 pub fn appendReachable(allocator: std.mem.Allocator, ast: *const Ast, root_idx: NodeIndex, visited: *std.DynamicBitSet, result: *std.ArrayList(u32)) !void {
     var stack: std.ArrayList(NodeIndex) = .empty;
     defer stack.deinit(allocator);
+    try appendWithStack(allocator, ast, root_idx, visited, result, &stack);
+}
+
+fn appendWithStack(allocator: std.mem.Allocator, ast: *const Ast, root_idx: NodeIndex, visited: *std.DynamicBitSet, result: *std.ArrayList(u32), stack: *std.ArrayList(NodeIndex)) !void {
     try stack.append(allocator, root_idx);
     while (stack.pop()) |idx| {
         if (idx.isNone() or @backingInt(idx) >= ast.nodes.items.len or visited.isSet(@backingInt(idx))) continue;
-        visited.set(@backingInt(idx));
         try result.append(allocator, @backingInt(idx));
-        try pushChildren(allocator, ast, ast.nodes.items[@backingInt(idx)], &stack);
+        visited.set(@backingInt(idx));
+        try pushChildren(allocator, ast, ast.nodes.items[@backingInt(idx)], stack);
     }
 }
+
+/// Independent walks of one immutable tree. Reset only nodes encountered on
+/// the last walk, including after an allocation failure partway through it.
+pub const SubtreeWalker = struct {
+    ast: *const Ast,
+    visited: std.DynamicBitSet,
+    nodes: std.ArrayList(u32) = .empty,
+    stack: std.ArrayList(NodeIndex) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, ast: *const Ast) !SubtreeWalker {
+        return .{ .ast = ast, .visited = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len) };
+    }
+
+    pub fn deinit(self: *SubtreeWalker) void {
+        self.stack.deinit(self.visited.allocator);
+        self.nodes.deinit(self.visited.allocator);
+        self.visited.deinit();
+    }
+
+    /// Borrowed until the next call to walk.
+    pub fn walk(self: *SubtreeWalker, root: NodeIndex) ![]const u32 {
+        for (self.nodes.items) |raw| self.visited.unset(raw);
+        self.nodes.clearRetainingCapacity();
+        self.stack.clearRetainingCapacity();
+        try appendWithStack(self.visited.allocator, self.ast, root, &self.visited, &self.nodes, &self.stack);
+        return self.nodes.items;
+    }
+
+    pub fn contains(self: *const SubtreeWalker, node: NodeIndex) bool {
+        const raw = @backingInt(node);
+        return raw < self.ast.nodes.items.len and self.visited.isSet(raw);
+    }
+};
 
 /// The decorator list of a class, member or parameter; empty for other nodes.
 fn decoratorList(ast: *const Ast, node: Node) []const u32 {
@@ -785,9 +822,8 @@ fn decoratorList(ast: *const Ast, node: Node) []const u32 {
 fn collectReachable(allocator: std.mem.Allocator, ast: *const Ast, root_idx: NodeIndex, edges: enum { structural, with_decorators }) ![]u32 {
     if (ast.nodes.items.len == 0 or root_idx.isNone()) return &.{};
 
-    var visited = try allocator.alloc(bool, ast.nodes.items.len);
-    defer allocator.free(visited);
-    @memset(visited, false);
+    var visited = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len);
+    defer visited.deinit();
 
     var result: std.ArrayList(u32) = .empty;
     errdefer result.deinit(allocator);
@@ -800,8 +836,8 @@ fn collectReachable(allocator: std.mem.Allocator, ast: *const Ast, root_idx: Nod
         if (idx.isNone()) continue;
         const ni: u32 = @backingInt(idx);
         if (ni >= ast.nodes.items.len) continue;
-        if (visited[ni]) continue;
-        visited[ni] = true;
+        if (visited.isSet(ni)) continue;
+        visited.set(ni);
 
         try result.append(allocator, ni);
 
@@ -1077,4 +1113,30 @@ test "appendReachable walks nested roots once" {
     try std.testing.expectEqualSlices(u32, whole, nodes.items);
     try appendReachable(a, &parser.ast, inner, &visited, &nodes);
     try std.testing.expectEqual(whole.len, nodes.items.len);
+}
+
+test "subtree walker resets rejected parents and walks overlapping roots independently" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try @import("../lexer/scanner.zig").Scanner.init(a, "function outer(x) { return function inner(y) { return x + y; }; }");
+    var parser = @import("parser.zig").Parser.init(a, &scanner);
+    const root = try parser.parse();
+    const whole = try collectReachableNodeIndicesFrom(a, &parser.ast, root);
+    var inner: NodeIndex = .none;
+    for (whole) |raw| if (parser.ast.nodes.items[raw].tag == .function_expression) {
+        inner = @fromBackingInt(raw);
+    };
+    try std.testing.expect(!inner.isNone());
+    const nested = try collectReachableNodeIndicesFrom(a, &parser.ast, inner);
+    var walker = try SubtreeWalker.init(std.testing.allocator, &parser.ast);
+    defer walker.deinit();
+    try std.testing.expectEqualSlices(u32, whole, try walker.walk(root));
+    try std.testing.expect(walker.contains(inner));
+    try std.testing.expectEqualSlices(u32, nested, try walker.walk(inner));
+    try std.testing.expect(!walker.contains(root));
+    try std.testing.expect(!walker.contains(.none));
+    try std.testing.expectEqual(@as(usize, 0), (try walker.walk(.none)).len);
+    try std.testing.expect(!walker.contains(inner));
+    try std.testing.expectEqualSlices(u32, whole, try walker.walk(root));
 }

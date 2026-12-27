@@ -67,6 +67,8 @@ pub const Relocation = struct {
                 try at.relocate(self)
             else if (comptime isHashMap(T))
                 try self.map(at)
+            else if (@hasDecl(T, "DataList") and @hasField(T, "index_header") and @hasField(T, "entries"))
+                try self.arrayMap(at)
             else if (comptime isList(T))
                 try self.list(at)
             else inline for (info.field_names, info.field_attrs) |name, attributes| {
@@ -143,6 +145,24 @@ pub const Relocation = struct {
         try self.value(copy);
     }
 
+    /// Move a pointer-free list before its aliases, with room for a known
+    /// edit. An alias sees only the original length. A list already copied
+    /// elsewhere must keep that copy, even if it will have to grow later.
+    pub fn reserveList(self: *Relocation, at: anytype, extra: usize) Allocator.Error!void {
+        const T = @typeInfo(@TypeOf(at.items)).pointer.child;
+        if (comptime holdsPointer(T)) @compileError("use value to move lists containing pointers");
+        const start = @intFromPtr(at.items.ptr);
+        if (extra == 0 or at.items.len == 0 or !self.holds(start)) return;
+        const old: Range = .{ .start = start, .end = start + at.items.len * @sizeOf(T) };
+        if (self.moved.contains(old)) return;
+        const capacity = std.math.add(usize, at.items.len, extra) catch return error.OutOfMemory;
+        const copy = try self.to.alloc(T, capacity);
+        @memcpy(copy[0..at.items.len], at.items);
+        try self.moved.put(self.from.allocator(), old, @intFromPtr(copy.ptr));
+        at.items = copy[0..at.items.len];
+        at.capacity = capacity;
+    }
+
     fn list(self: *Relocation, at: anytype) Allocator.Error!void {
         // The memory for more items goes away.
         if (at.items.len == 0) {
@@ -152,6 +172,36 @@ pub const Relocation = struct {
         const start = at.items.ptr;
         try self.slice(&at.items);
         if (at.items.ptr != start) at.capacity = at.items.len;
+    }
+
+    fn arrayMap(self: *Relocation, at: anytype) Allocator.Error!void {
+        const Map = @typeInfo(@TypeOf(at)).pointer.child;
+        if (at.entries.capacity == 0) return;
+        const start = @intFromPtr(at.entries.bytes);
+        if (self.holds(start) or (at.index_header != null and self.holds(@intFromPtr(at.index_header.?)))) {
+            const old: Range = .{ .start = start, .end = start };
+            if (self.moved.get(old)) |first| {
+                at.* = @as(*const Map, @ptrFromInt(first)).*;
+                return;
+            }
+            // A normal clone reserves growth capacity. These long-lived rows
+            // can be large even when a module has only one of them. Size the
+            // columns exactly and let the map allocate just the lookup index.
+            var copy: Map = .empty;
+            if (at.count() != 0) {
+                try copy.entries.setCapacity(self.to, at.count());
+                try copy.ensureTotalCapacity(self.to, at.count());
+                for (at.keys(), at.values()) |key, *value_ptr| copy.putAssumeCapacityNoClobber(key, value_ptr.*);
+            }
+            at.* = copy;
+            try self.moved.put(self.from.allocator(), old, @intFromPtr(at));
+        }
+        if (comptime !holdsPointer(Map.Data)) return;
+        var entries = at.iterator();
+        while (entries.next()) |entry| {
+            try self.value(entry.key_ptr);
+            try self.value(entry.value_ptr);
+        }
     }
 
     fn map(self: *Relocation, at: anytype) Allocator.Error!void {
@@ -213,6 +263,58 @@ fn holdsPointer(comptime T: type) bool {
         } else false,
         else => false,
     };
+}
+
+test "reserving space during relocation preserves aliases and the next append" {
+    var kept = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer kept.deinit();
+    var numbers: std.ArrayList(u32) = .empty;
+    var old: []const u32 = undefined;
+    {
+        var step = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer step.deinit();
+        try numbers.appendSlice(step.allocator(), &.{ 3, 4 });
+        old = numbers.items;
+        var move: Relocation = try .init(&step, kept.allocator());
+        try move.reserveList(&numbers, 1);
+        try move.value(&old);
+        try move.value(&numbers);
+    }
+    try std.testing.expectEqual(@as(usize, 3), numbers.capacity);
+    numbers.appendAssumeCapacity(5);
+    try std.testing.expectEqual(old.ptr, numbers.items.ptr);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 4 }, old);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 4, 5 }, numbers.items);
+}
+
+test "relocation keeps one dense copy of array map rows and their nested data" {
+    const Map = std.AutoArrayHashMapUnmanaged(u32, []const u8);
+    for ([_]u32{ 0, 1, 73 }) |n| {
+        var kept = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer kept.deinit();
+        var rows: Map = .empty;
+        var alias: Map = undefined;
+        {
+            var step = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer step.deinit();
+            try rows.ensureTotalCapacity(step.allocator(), n + 20);
+            const text = try step.allocator().dupe(u8, "retained");
+            for (0..n) |idx| rows.putAssumeCapacity(@intCast(idx), text);
+            alias = rows;
+            var move: Relocation = try .init(&step, kept.allocator());
+            try move.value(&rows);
+            try move.value(&alias);
+        }
+        try std.testing.expectEqual(n, rows.entries.capacity);
+        try std.testing.expectEqual(n, alias.count());
+        for (0..n) |idx| {
+            const key: u32 = @intCast(idx);
+            try std.testing.expectEqual(rows.getPtr(key), alias.getPtr(key));
+            try std.testing.expectEqualStrings("retained", alias.get(key).?);
+        }
+        try rows.put(kept.allocator(), n, "new");
+        try std.testing.expectEqualStrings("new", rows.get(n).?);
+    }
 }
 
 test "a relocated value does not need the old arena" {

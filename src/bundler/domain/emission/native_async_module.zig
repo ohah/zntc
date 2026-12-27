@@ -158,10 +158,7 @@ pub fn emit(
         .require_context_module_id_root = options.root_dir,
     });
     defer codegen.deinit();
-    if (options.sourcemap.enable) {
-        codegen.line_offsets = module.line_offsets;
-        try codegen.addSourceFile(parent.sourcemapSourcePath(module.path, options));
-    }
+    if (options.sourcemap.enable) codegen.line_offsets = module.line_offsets;
     var body: std.ArrayList(u8) = .empty;
     try Namespace.append(&body, arena, module, linker, &codegen, &imports, namespace, namespace_provider.local_name, bindings_name);
     if (options.native_module_publication) |plan| {

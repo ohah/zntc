@@ -8,6 +8,7 @@ const MpscChannel = @import("mpsc_channel.zig").MpscChannel;
 const profile = @import("../../../profile.zig");
 const Span = @import("../../../lexer/token.zig").Span;
 const graph_mod = @import("graph.zig");
+const parse = @import("parse_module.zig");
 const ModuleGraph = graph_mod.ModuleGraph;
 const graph_require_context = @import("require_context.zig");
 const expandRequireContextRecords = graph_require_context.expandRecords;
@@ -40,18 +41,22 @@ pub fn scanWorker(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, channel: *Mp
 /// 연속 구간이다 — 워커는 .state 를 읽지 않으므로 applyScanResult(메인) 와 race 없음.
 /// 모듈당 결과를 개별 send 하므로 recv/applyScanResult/inflight 회계는 per-module 그대로.
 pub fn scanRangeWorker(self: *ModuleGraph, io: std.Io, lo: usize, hi: usize, channel: *MpscChannel(ScanResult)) void {
+    var scratch: parse.Scratch = .{};
+    defer scratch.deinit(self.allocator);
     var i = lo;
     while (i < hi) : (i += 1) {
-        channel.send(io, self.scanModule(io, .fromUsize(i)));
+        channel.send(io, scanWithScratch(self, io, .fromUsize(i), &scratch));
     }
 }
 
 pub fn scanModuleRangeSequential(self: *ModuleGraph, io: std.Io, start: usize, end: usize) !usize {
+    var scratch: parse.Scratch = .{};
+    defer scratch.deinit(self.allocator);
     var i = start;
     while (i < end) : (i += 1) {
         const m = self.modules.at(i);
         if (m.state == .ready) continue;
-        const result = self.scanModule(io, .fromUsize(i));
+        const result = scanWithScratch(self, io, .fromUsize(i), &scratch);
         try self.applyScanResult(io, result);
     }
     return end;
@@ -93,13 +98,17 @@ pub fn applyScanResult(self: *ModuleGraph, io: std.Io, result: ScanResult) !void
 }
 
 pub fn scanModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) ScanResult {
+    return scanWithScratch(self, io, idx, null);
+}
+
+fn scanWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*parse.Scratch) ScanResult {
     var scope = profile.begin(.graph_discover_scan_worker);
     defer scope.end();
 
     {
         var parse_scope = profile.begin(.graph_discover_scan_worker_parse);
         defer parse_scope.end();
-        self.parseModule(io, idx);
+        parse.parseModuleWithScratch(self, io, idx, scratch);
     }
 
     const mod_idx = @backingInt(idx);

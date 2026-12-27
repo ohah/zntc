@@ -369,6 +369,9 @@ pub const Transformer = struct {
     record_explicit_global_references: bool = false,
     /// Where the end of the transform leaves what the output contains, for a caller that asks for it.
     output_program: ?*@import("../semantic/reference_walk.zig").Program = null,
+    /// A standalone caller that leaves syntax alone needs just the final set.
+    /// Only valid until the next edit of the tree.
+    output_reachable: ?*@import("../parser/ast_walk.zig").NodeMap(void) = null,
     /// Bundler retention must not treat opaque define text as an exact graph
     /// replacement; its lexical references are intentionally not represented
     /// by AST nodes or SymbolIds.

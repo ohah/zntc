@@ -395,6 +395,9 @@ pub const ModuleGraph = struct {
     /// exact match)의 동적 import 타겟은 deferred 하지 않고 즉시 parse(eager). 슬라이스
     /// borrow(BundleOptions 소유). 전체 on-demand 는 shared-off + export-all 까지 필요(RFC).
     lazy_force_parse: []const []const u8 = &.{},
+    /// The live browser session compared this request with its last successful
+    /// build. A new demand can arrive without any changed file.
+    same_lazy_requests: bool = false,
     /// PR-3a: discovery 중 동적 import 경계에서 정지한 타겟. BFS 종료 후 일괄
     /// materialize(`materializeLazySeeds`) — static 으로도 도달했으면 그 파싱 모듈에
     /// link, 아니면 미파싱 seed(`Module.is_lazy_seed`, state=.ready, ast=null)로 등록.

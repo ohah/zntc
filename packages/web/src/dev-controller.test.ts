@@ -338,6 +338,52 @@ describe('createAppDevController', () => {
     expect(html()).not.toContain('__zntc_bundle');
   });
 
+  test('a new route stylesheet needs a reload only when the route was already open', () => {
+    const c = controller();
+    const main = '__zntc_bundle-main.css';
+    const route = '__zntc_bundle-route.css';
+    touch('.zntc-dev/index.html', '<head></head>');
+    touch(`.zntc-dev/${main}`, '.main{}');
+    touch(`.zntc-dev/${route}`, '.route{}');
+    c.publishBundleCss([main], []);
+    touch(`.zntc-dev/${main}`, '.edited{}');
+    const publish = (outputs: string[], requested: string[]) =>
+      c.publishBundleCss(outputs, [], 'edit', { page: [main], requested });
+    expect(publish([main, route], [route])).toEqual({ linksChanged: false, hrefs: [`/${main}`] });
+    expect(publish([main], []).linksChanged).toBe(true);
+    expect(publish([main, route], []).linksChanged).toBe(true);
+    expect(readFileSync(join(dir, '.zntc-dev/index.html'), 'utf8')).not.toContain(route);
+  });
+
+  test('a requested chunk owns its links until the watch session changes', async () => {
+    const c = controller();
+    const html = () => readFileSync(join(dir, '.zntc-dev/index.html'), 'utf8');
+    const page = touch('index.html', '<head></head><script type="module" src="/main.js"></script>');
+    touch('main.js', 'console.log("main")');
+    await c.prepare();
+    const main = '__zntc_bundle-main.css';
+    const route = '__zntc_bundle-route.css';
+    touch(`.zntc-dev/${main}`, '.main{}');
+    touch(`.zntc-dev/${route}`, '.route{}');
+    c.publishBundleCss([main], []);
+    c.publishBundleCss([main, route], [], 'request');
+    expect(html()).toContain(main);
+    expect(html()).not.toContain(route);
+    await c.updatePage([page]);
+    expect(html()).toContain(main);
+    expect(html()).not.toContain(route);
+
+    touch(`.zntc-dev/${route}`, '');
+    expect(c.publishBundleCss([main, route], [], 'edit')).toEqual({
+      linksChanged: false,
+      hrefs: [`/${route}`],
+      lazyHrefs: new Set([`/${route}`]),
+    });
+    // The entry can change while the file names stay the same.
+    expect(c.publishBundleCss([main, route], []).linksChanged).toBe(true);
+    expect(html()).toContain(route);
+  });
+
   /**
    * #4672 — `css-update` 의 href 가 페이지의 `<link>` 와 안 맞으면 클라이언트가 링크를 하나도
    * 못 찾아 **페이지를 통째로 reload** 한다. 번들에 들어간 소스는 번들 CSS 로만 보이고,

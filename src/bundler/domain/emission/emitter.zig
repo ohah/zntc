@@ -33,6 +33,7 @@ const Ast = ast_mod.Ast;
 const NodeIndex = ast_mod.NodeIndex;
 const Transformer = @import("../../../transformer/transformer.zig").Transformer;
 const RuntimeHelpers = @import("../../../transformer/runtime_helper_bits.zig").RuntimeHelpers;
+pub const ModuleScratch = @import("module_scratch.zig");
 const CompiledModule = @import("../cache/compiled_module.zig").CompiledModule;
 const cache_mod = @import("../cache/compiled_cache.zig");
 const outer_scope = @import("outer_scopes.zig");
@@ -1306,11 +1307,13 @@ pub fn emitWithTreeShaking(
         }
         group.await(io) catch {};
     } else {
+        var scratch = ModuleScratch.init(allocator);
+        defer scratch.deinit();
         for (sorted.items, 0..) |m, i| {
             if (hit_mask[i]) continue;
             const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
             const used_names: ?[]const []const u8 = if (used_names_list[i].all_used) null else used_names_list[i].names;
-            results[i].code = emitModuleWithHolderReservations(allocator, m, per_module_options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, &holder_reservations) catch |err| blk: {
+            results[i].code = emitModuleWithHolderReservations(allocator, &scratch, m, per_module_options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, &holder_reservations) catch |err| blk: {
                 emit_errors[i] = err;
                 break :blk null;
             };
@@ -1489,6 +1492,7 @@ pub fn emitWithTreeShaking(
         collected_helpers = @bitCast(@as(u64, @bitCast(collected_helpers)) | @as(u64, @bitCast(results[i].helpers)));
 
         const emitted_code = results[i].code orelse continue;
+        defer if (!options.dev_mode) results[i].releaseBody(allocator);
         const published_code = try allocPublishedTdz(allocator, linker, options, m, emitted_code);
         defer if (published_code) |text| allocator.free(text);
         const code = published_code orelse emitted_code;
@@ -1585,6 +1589,7 @@ pub fn emitWithTreeShaking(
                     .sm = sm,
                     .module_id = sourcemapSourcePath(m.path, options),
                     .source = m.ownSource(),
+                    .borrow_source = !options.dev_mode and !options.sourcemap.lazy,
                     .maps = moved_mappings.items,
                     .module_names = results[i].names,
                     .start = module_start,
@@ -1755,15 +1760,14 @@ pub fn emitWithTreeShaking(
     if (metafile) |file| file.prepend(prologue, if (joins_helpers) "var ".len else 0);
     if (joins_helpers) {
         try joinVarDeclaration(&output, allocator, module_output.items);
-    } else if (options.dev_mode and (module_output.capacity - module_output.items.len) >= output.items.len) {
-        // A dev server writes the entire file even for a one-module edit.
-        // Reuse the body allocation instead of retaining two bundle-sized
-        // buffers until the end of each emit.
+    } else if ((module_output.capacity - module_output.items.len) >= output.items.len) {
+        // When the prologue fits, keep the body allocation for the bundle.
         module_output.insertSliceAssumeCapacity(0, output.items);
         std.mem.swap(std.ArrayList(u8), &output, &module_output);
     } else {
         try output.appendSlice(allocator, module_output.items);
     }
+    module_output.clearAndFree(allocator);
 
     // Plugin: renderChunk 훅 — 단일 파일 모드에서도 적용
     if (options.plugins.len > 0) {
@@ -1880,6 +1884,7 @@ pub fn emitWithTreeShaking(
     // The map lies next to the bundle, wherever both of them go.
     const output_name = std.fs.path.basename(options.output_filename);
     var sourcemap_json: ?[]const u8 = null;
+    errdefer if (sourcemap_json) |json| allocator.free(json);
     if (bundle_sm) |*sm| {
         // 모듈 코드는 prologue 가 끝난 자리에서 시작한다.
         for (sm.mappings.items) |*mapping| {
@@ -1964,15 +1969,9 @@ pub fn emitWithTreeShaking(
                 while (per_source_fn_maps.items.len < sm.sources.items.len) {
                     try per_source_fn_maps.append(allocator, null);
                 }
-                const json = try sm.generateJSONWithPerSourceFunctionMaps(
-                    allocator,
-                    output_name,
-                    per_source_fn_maps.items,
-                );
-                sourcemap_json = try allocator.dupe(u8, json);
+                sourcemap_json = try sm.finishJSON(output_name, per_source_fn_maps.items);
             } else {
-                const json = try sm.generateJSON(output_name);
-                sourcemap_json = try allocator.dupe(u8, json);
+                sourcemap_json = try sm.finishJSON(output_name, null);
             }
         }
     }
@@ -2056,6 +2055,7 @@ fn tdzName(linker: *const Linker) ?[]const u8 {
 /// behind the aliases of `wrapDevModuleCode`. The code is final here, so it tells which ones it
 /// reads, whoever wrote the reference.
 pub const UpdateImports = struct {
+    factories: ModuleScratch.FactoryNames = .{},
     by_name: std.StringHashMapUnmanaged(*const Module) = .empty,
     /// The wrapped modules by `Module.dev_number`.
     by_number: std.AutoHashMapUnmanaged(u32, *const Module) = .empty,
@@ -2103,8 +2103,8 @@ pub const UpdateImports = struct {
         // Minified code calls the helpers something else.
         const interop = try linked.currentEsmInteropRuntimeNames();
         for ([_][2][]const u8{
-            .{ "__commonJS", try linked.cjsFactoryRuntimeName() },
-            .{ "__esm", try linked.esmFactoryRuntimeName() },
+            .{ "__commonJS", try self.factories.cjsName(linked) },
+            .{ "__esm", try self.factories.esmName(linked) },
             .{ "__defProp", interop.get(.def_prop) },
             .{ "__copyProps", interop.get(.copy_props) },
             .{ "__toESM", interop.get(.to_esm) },
@@ -2890,13 +2890,15 @@ fn emitRangeThread(
     lo: usize,
     hi: usize,
 ) void {
+    var scratch = ModuleScratch.init(allocator);
+    defer scratch.deinit();
     var i = lo;
     while (i < hi) : (i += 1) {
         if (hit_mask[i]) continue;
         const m = sorted_items[i];
         const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
         const used_names: ?[]const []const u8 = if (used_names_list[i].all_used) null else used_names_list[i].names;
-        results[i].code = emitModuleWithHolderReservations(allocator, m, options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, holder_reservations) catch |err| blk: {
+        results[i].code = emitModuleWithHolderReservations(allocator, &scratch, m, options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, holder_reservations) catch |err| blk: {
             emit_errors[i] = err;
             break :blk null;
         };
@@ -2921,11 +2923,14 @@ pub fn emitModule(
     entry_chain_out: ?*?[]const u8,
     shared_ns_decls_out: ?*[]const CompiledModule.SharedNsDecl,
 ) !?[]const u8 {
-    return emitModuleWithHolderReservations(allocator, module, options, linker, is_entry, used_export_names, shaker, helpers_out, mappings_out, names_out, fn_map_json_out, entry_chain_out, null, shared_ns_decls_out, null);
+    var scratch = ModuleScratch.init(allocator);
+    defer scratch.deinit();
+    return emitModuleWithHolderReservations(allocator, &scratch, module, options, linker, is_entry, used_export_names, shaker, helpers_out, mappings_out, names_out, fn_map_json_out, entry_chain_out, null, shared_ns_decls_out, null);
 }
 
 pub fn emitModuleWithHolderReservations(
     allocator: std.mem.Allocator,
+    scratch: *ModuleScratch,
     module: *const Module,
     input_options: *const EmitOptions,
     linker: ?*const Linker,
@@ -2957,7 +2962,7 @@ pub fn emitModuleWithHolderReservations(
     // esbuild 호환: var require_X = __commonJS({ "(disabled)"(exports, module) {} });
     if (module.is_disabled) {
         const factory_name = if (linker) |l|
-            try l.cjsFactoryRuntimeName()
+            try scratch.factories.cjsName(l)
         else if (options.minify_whitespace)
             rt.NAMES.CJS_FACTORY_MIN
         else
@@ -2980,7 +2985,7 @@ pub fn emitModuleWithHolderReservations(
             if (helpers_out) |h| h.to_binary = true;
         }
         const factory_name = if (linker) |l|
-            try l.cjsFactoryRuntimeName()
+            try scratch.factories.cjsName(l)
         else if (options.minify_whitespace)
             rt.NAMES.CJS_FACTORY_MIN
         else
@@ -2995,10 +3000,7 @@ pub fn emitModuleWithHolderReservations(
 
     const ast = &(module.ast orelse return null);
 
-    // 변환용 arena (Transformer/Codegen 내부 메모리)
-    var emit_arena = std.heap.ArenaAllocator.init(allocator);
-    defer emit_arena.deinit();
-    const arena_alloc = emit_arena.allocator();
+    const arena_alloc = scratch.beginModule();
 
     // Transformer: TS 타입 스트리핑, define 치환, decorator 변환, JSX lowering 등
     // JSX lowering: 번들 모드에서 Transformer가 jsx_element → call_expression 변환.
@@ -3533,6 +3535,7 @@ pub fn emitModuleWithHolderReservations(
         } else try emitEsmWrappedModule(
             allocator,
             arena_alloc,
+            &scratch.factories,
             transformer.ast,
             root,
             module,
@@ -3834,11 +3837,9 @@ pub fn emitModuleWithHolderReservations(
         .assert_no_raw_private_syntax = options.unsupported.requiresPrivateDownlevel(),
     });
     if (inline_legal) cg.comments = module.legal_comments;
-    // 소스맵용: line_offsets와 소스 파일 등록
-    if (options.sourcemap.enable) {
-        cg.line_offsets = module.line_offsets;
-        try cg.addSourceFile(sourcemapSourcePath(module.path, options));
-    }
+    // Module codegen only hands off mappings and names. The final builder
+    // records the source path and contents when it places the module.
+    if (options.sourcemap.enable) cg.line_offsets = module.line_offsets;
     if (options.synchronous_module_environment) |environment| {
         try @import("synchronous_instantiation.zig").append(&cg, module, linker orelse return error.InvalidSynchronousModuleOwner, root);
         try cg.write(environment.prefix);
@@ -3922,7 +3923,7 @@ pub fn emitModuleWithHolderReservations(
     if (module.wrap_kind == .cjs) {
         const preamble_code = if (metadata) |md| md.cjs_import_preamble else null;
         const cjs_factory_name = if (linker) |l|
-            try l.cjsFactoryRuntimeName()
+            try scratch.factories.cjsName(l)
         else if (options.minify_whitespace)
             rt.NAMES.CJS_FACTORY_MIN
         else

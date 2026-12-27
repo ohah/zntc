@@ -299,8 +299,10 @@ describe('NAPI lazy compilation primitives (D105 PR-A)', () => {
   // dev materialize 의 토대 — 요청된 라우트를 watch 그래프에서 컴파일·감시하게 한다.
   test('#4079 PR-2: requestLazySeed → 다음 rebuild 가 그 seed 를 force-parse(emit + lazySeeds 제거)', async () => {
     const fixture = await createFixture({
-      'heavy.ts': `export const h = 'HEAVY_PR2';`,
-      'entry.ts': `async function go(){ const m = await import('./heavy'); console.log(m.h); }\ngo();`,
+      'heavy.css': '.heavy { color: green }',
+      'entry.css': '.entry { color: blue }',
+      'heavy.ts': `import './heavy.css'; export const h = 'HEAVY_PR2';`,
+      'entry.ts': `import './entry.css'; async function go(){ const m = await import('./heavy'); console.log(m.h); }\ngo();`,
     });
     cleanup = fixture.cleanup;
     const outdir = join(fixture.dir, 'out');
@@ -331,6 +333,9 @@ describe('NAPI lazy compilation primitives (D105 PR-A)', () => {
     try {
       const readyEvent = await ready;
       expect(readyEvent.lazySeeds.length).toBe(1);
+      expect(readyEvent.chunkStylesheets).toEqual([
+        { path: 'entry.js', stylesheets: [expect.stringMatching(/entry\.css$/)] },
+      ]);
       expect(heavyOnDisk()).toBe(false); // 초기엔 emit-skip(미파싱 seed)
       const seedPath = readyEvent.lazySeeds[0].path;
 
@@ -342,7 +347,15 @@ describe('NAPI lazy compilation primitives (D105 PR-A)', () => {
         new Promise((_r, rej) => setTimeout(() => rej(new Error('onRebuild timeout')), 8000)),
       ]);
       expect(rb.success).toBe(true);
-      await new Promise((r) => setTimeout(r, 300)); // emit flush
+      // The server can serve exactly the outputs of this snapshot as soon as
+      // the callback arrives, without polling disk or starting another build.
+      expect(rb.outputs.some((file: string) => /heavy-[0-9a-f]{8}\.js$/.test(file))).toBe(true);
+      expect(rb.chunkStylesheets).toHaveLength(2);
+      expect(rb.chunkStylesheets).toContainEqual(readyEvent.chunkStylesheets[0]);
+      expect(rb.chunkStylesheets).toContainEqual({
+        path: `heavy-${readyEvent.lazySeeds[0].pathHash}.js`,
+        stylesheets: [expect.stringMatching(/heavy\.css$/)],
+      });
 
       // force-parse 됨: heavy 가 정식 청크로 디스크 emit + 미파싱 seed 목록에서 빠짐.
       expect(heavyOnDisk()).toBe(true);

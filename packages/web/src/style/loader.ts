@@ -2,6 +2,8 @@ import { type Dirent, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 
+import { entryPathIn } from '../entry-path.ts';
+
 export interface NodeRequire {
   (specifier: string): unknown;
 }
@@ -85,9 +87,10 @@ function walkFiles(
   out: string[],
   links: string[] | undefined,
 ): void {
+  const pathOf = entryPathIn(dir);
   for (const entry of readEntriesOrEmpty(dir)) {
     if (SKIP_DIR_NAMES.has(entry.name)) continue;
-    const path = join(dir, entry.name);
+    const path = pathOf(entry.name);
     if (entry.isDirectory()) {
       if (skipResolved.has(resolve(path))) continue;
       walkFiles(path, skipResolved, predicate, out, links);

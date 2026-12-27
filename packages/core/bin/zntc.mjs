@@ -2251,36 +2251,17 @@ async function runServe(opts, config, { appDev = null } = {}) {
   const upgradedSockets = new Set();
   // Both serving modes must stop the previous writer before restarting.
   let nativeWatchHandle = null;
-  // #4062 — JS dev 서버 lazy on-demand 라우트. 게이트 = `--lazy` CLI 플래그(PR-C-3) 또는
-  // env `ZNTC_LAZY=1`(동치 fallback). D105 접근1: native lazy 프리미티브(#4069/#4070, watch
-  // lazySeeds + build lazyForceParse) 위에 JS 서버가 얇게 on-demand 라우팅을 얹는다. lazy 동적
-  // 청크는 emit-skip 되므로(디스크에 없음) 브라우저가 `/<stem>-<8hex>.js` 를 요청하면 그 seed 만
-  // force-parse 한 단발 build() 로 즉석 생성·캐시해서 서빙한다. 게이트 OFF 면 아래 전부 무시 → 0 영향.
+  // The watcher alone builds a visited route. Concurrent GETs share the
+  // notification that its JS and CSS reached disk, including their maps.
   const lazyMode = opts.lazy === true || process.env.ZNTC_LAZY === '1';
-  // pathHash(8 hex) → seed 절대경로. watch onReady/onRebuild 의 event.lazySeeds 로 갱신.
   const lazySeedMap = new Map();
-  // pathHash → { body, type }. on-demand 빌드 결과 캐시. rebuild 마다 무효화(seed 본문 변경 가능).
-  const lazyChunkCache = new Map();
-  // Stylesheets that came with those chunks, by file name. The watcher writes them
-  // to disk a moment later; until then the chunk would link a missing file.
-  const lazyStyles = new Map();
-  // pathHash → in-flight build Promise. 같은 청크 동시 요청을 coalesce(중복 build 회피).
-  const lazyInflight = new Map();
-  // on-demand build() 직렬화 tail. 페이지 로드 시 여러 lazy 청크가 동시 요청돼도 native build()
-  // 를 한 번에 하나씩만 돌려 watch worker 와의 동시 재진입 위험을 없앤다(/code-review Q2).
-  let lazyBuildTail = Promise.resolve();
-  // #4062 PR-C-2 — 캐시 세대(epoch). rebuild(captureLazyState)가 캐시를 무효화할 때마다 +1.
-  // on-demand build 가 시작 시 epoch 를 캡처하고 완료 후 비교해, 빌드 도중 rebuild 가 끼면
-  // (epoch 변동) 그 결과를 캐시에 넣지 않는다(옛 소스로 만든 stale 바이트가 비워진 캐시를
-  // 재오염하는 것을 막음 — native LazyState.epoch PR-4-iii 패턴 이식).
-  let lazyEpoch = 0;
-  // lazy entry 청크의 디스크 경로(`<entrystem>.js`). served index.html 은 prepareDev 가 non-split
-  // 으로 `/bundle.js` 를 참조하게 rewrite 했지만, watch lazy 빌드의 entry 청크는 stem 이름이라
-  // mismatch → `/bundle.js` 를 이 파일로 alias.
-  // 페이지의 모듈 스크립트마다 하나씩이며 차례로 이어 보낸다.
+  const pendingChunks = new Map();
+  // Native watch keeps the requested seeds, even if compiling one failed.
+  // A repeat GET must not wait for a second notification until the next edit.
+  const unavailable = new Set();
+  const unavailableChunk = { status: 503, body: 'Chunk unavailable', type: 'text/plain' };
   let lazyEntryFiles = [];
-  // on-demand 단발 build() 옵션 템플릿(watchBuildOpts 와 동일 lazy 설정, callback/outdir 제거).
-  let lazyOnDemandOpts = null;
+
   const mimeTypes = {
     '.html': 'text/html',
     '.js': 'application/javascript',
@@ -2411,56 +2392,37 @@ async function runServe(opts, config, { appDev = null } = {}) {
     return { status: 200, body, type };
   }
 
-  // #4062 PR-B-2 — lazy 상태 갱신. watch onReady/onRebuild event 의 lazySeeds 로 pathHash→seed
-  // 맵을 다시 채우고, entry 청크 파일을 식별하고, 캐시를 무효화한다(seed 본문 변경 가능).
-  // event.outputs 는 디스크 경로 목록. entry 청크 = entry stem(`<name>.js`)과 basename 이 일치하는
-  // 출력(splitting 의 entry 청크 네이밍). dev 모드는 content-hash off 라 stem 그대로.
+  function cancelPendingChunks() {
+    for (const pending of pendingChunks.values()) pending.finish(false);
+  }
+
   function captureLazyState(event) {
-    // 실패한 rebuild(event.success===false)는 무시 — 직전 성공 빌드의 seed/cache 를 유지한다
-    // (clear 하면 다음 요청이 또 실패할 빌드를 돌려 last-good 청크를 잃는다). onReady event 는
-    // success 필드가 없어(undefined) 통과한다.
-    if (!lazyMode || !event || event.success === false) return;
-    // 정밀 캐시 무효화(#4062 후속) — 매 rebuild 전체 clear 하면 무관한 편집에도 멀쩡한 lazy
-    // 청크가 버려져 다음 요청이 cold build()(store 없는 단발이라 ~수초)를 돈다. 대신 변경 파일
-    // (event.changed, 절대경로)이 *닿은* 청크만 버린다 — 캐시 항목의 moduleIds(청크 내 모듈
-    // 절대경로)와 교집합이 있을 때만. graph 모양이 바뀐 rebuild(graphChanged=모듈 추가/제거)는
-    // moduleIds 가 stale 일 수 있어(신규 파일이 옛 moduleIds 에 없음) 전체 clear 로 fallback.
-    // changed 가 없으면(onReady 등) 보수적으로 전체 clear.
-    const changedAbs =
-      Array.isArray(event.changed) && event.changed.length > 0
-        ? new Set(event.changed.map((p) => resolve(p)))
-        : null;
-    if (event.graphChanged || !changedAbs) {
-      lazyChunkCache.clear();
-    } else {
-      for (const [hash, entry] of lazyChunkCache) {
-        const ids = entry.moduleIds;
-        // moduleIds 미보유(방어) 또는 변경 파일과 교집합 → 버림.
-        if (!Array.isArray(ids) || ids.some((id) => changedAbs.has(resolve(id)))) {
-          lazyChunkCache.delete(hash);
-        }
-      }
+    if (!lazyMode || !event) return;
+    if (event.success === false) {
+      cancelPendingChunks();
+      return;
     }
-    // epoch 증가는 항상 — 진행 중 on-demand build 가 이 무효화를 넘겨 stale 바이트를 재캐시하지
-    // 못하게(in-flight race backstop). 정밀 delete 와 직교(어떤 항목을 버리든 race 가드는 유지).
-    lazyEpoch++;
-    // seed 맵은 event.lazySeeds 가 *실제로 올 때만* 교체한다. 일반 편집(동적 import 를 가진
-    // 모듈이 cache-hit)은 native 가 graph.lazy_seeds 를 다시 안 쌓아 lazySeeds 가 undefined 로
-    // 온다 — 무조건 clear 하면 직전 유효 맵을 날려(PR-B-2 보다 나쁨) on-demand 라우트가 죽는다.
-    // 새 seed 집합(동적 import 추가/제거 = importer 재파싱)일 때만 clear+repopulate.
-    // (lazyEntryFiles 가 직전 값을 지키는 것과 같은 원리.)
-    if (Array.isArray(event.lazySeeds)) {
-      lazySeedMap.clear();
-      for (const s of event.lazySeeds) {
-        if (s && typeof s.pathHash === 'string' && typeof s.path === 'string') {
-          lazySeedMap.set(s.pathHash, s.path);
-        }
-      }
-    }
+    if (!Array.isArray(event.outputs)) return;
+    lazySeedMap.clear();
+    unavailable.clear();
+    for (const seed of event.lazySeeds ?? []) lazySeedMap.set(seed.pathHash, seed.path);
     // event.outputs 는 outdir 기준 bare 파일명("main.js") — serveDir 로 절대화한다(이미 절대면 그대로).
-    const outputs = (Array.isArray(event.outputs) ? event.outputs : [])
+    const outputs = event.outputs
       .filter((p) => typeof p === 'string')
       .map((p) => resolve(serveDir, p));
+    // Another request can arrive while the worker is already building.
+    // Only the snapshot that contains this chunk can complete its request.
+    const requested = [];
+    for (const [hash, pending] of pendingChunks) {
+      const written = outputs.some((path) => path.endsWith(`-${hash}.js`));
+      // A source edit and a first visit can share a build. The browser
+      // already loads this chunk's new links, even in that case.
+      if (written && event.chunkStylesheets) {
+        const chunk = event.chunkStylesheets.find(({ path }) => path.endsWith(`-${hash}.js`));
+        if (chunk) requested.push(...chunk.stylesheets);
+      }
+      if (written || lazySeedMap.get(hash) !== pending.seed) pending.finish(written);
+    }
     const stem = (p) => p.slice(0, p.length - extname(p).length).replaceAll('\\', '/');
     const files = opts.entryPoints.map((entry) => {
       const source = stem(resolve(entry));
@@ -2491,11 +2453,13 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // 못 찾았으면 직전 값을 유지(entry 청크 파일명은 stem 고정이라 안정 — 매 요청 readFileSync 라
     // 내용은 자동 fresh). 찾았을 때만 갱신.
     lazyEntryFiles = files.map((path, i) => path ?? lazyEntryFiles[i]);
+    if (!event.chunkStylesheets || !lazyEntryFiles.some(Boolean)) return;
+    const page = event.chunkStylesheets
+      .filter(({ path }) => lazyEntryFiles.includes(resolve(serveDir, path)))
+      .flatMap(({ stylesheets }) => stylesheets);
+    return { page, requested };
   }
 
-  // #4062 PR-B-2 — lazy on-demand 라우트. 반환 null = lazy 라우트가 처리 안 함(기존 handleRequest 로).
-  //   ① `/bundle.js` (served index.html 이 참조) → lazy entry 청크 alias.
-  //   ② `/<stem>-<8hex>.js` → seed 역참조 후 그 seed 만 force-parse 한 단발 build() 로 동적 청크 생성.
   async function tryServeLazy(pathname) {
     if (!lazyMode) return null;
     pathname = stripBase(pathname);
@@ -2513,70 +2477,33 @@ async function runServe(opts, config, { appDev = null } = {}) {
         return null; // 파일 사라짐 — 정적 fallback
       }
     }
-    const style = lazyStyles.get(pathname.slice(1));
-    if (style && !existsSync(join(serveDir, pathname))) {
-      return { status: 200, body: style, type: 'text/css' };
-    }
-    // ② on-demand 동적 청크.
-    const m = pathname.match(/-([0-9a-f]{8})\.js$/);
-    if (!m) return null;
-    const pathHash = m[1];
-    const seedPath = lazySeedMap.get(pathHash);
-    if (!seedPath) return null; // 알 수 없는 hash — 정적 자산일 수 있어 fallback
-    // #4079 PR-3 (dev materialize) — 이 seed 가 방문됐으니 watch worker 가 그것을 force-parse 해
-    // 정식 청크로 emit(이후 정적 서빙) + transitive deps 를 감시(깊은 편집 HMR + warm 재빌드)하게
-    // 한다. native 가 dedup 하므로 매 요청 호출 무해. PR-1 의 path-hash 안정 이름 덕에 on-demand
-    // 청크 URL ↔ watch emit 청크 URL 이 동일해 전환이 매끄럽다. 아래 on-demand build 는 첫 요청
-    // 즉시성용(watch rebuild 는 ≤200ms 비동기). 구 native 바이너리면 메서드 부재 → 옵셔널 no-op.
-    nativeWatchHandle?.requestLazySeed?.(seedPath);
-    const cached = lazyChunkCache.get(pathHash);
-    if (cached) return cached;
-    if (!lazyOnDemandOpts) return null;
-    // 같은 청크 동시 요청은 진행 중 build 를 공유(coalesce).
-    const existing = lazyInflight.get(pathHash);
-    if (existing) return existing;
-    // tail 에 체인 → on-demand build 들을 직렬화(동시 native build()+watch worker 재진입 회피).
-    const job = lazyBuildTail.then(async () => {
-      // 큐 대기 중 cache 가 채워졌으면(다른 동일 요청이 먼저 완료) 그대로 재사용.
-      const c = lazyChunkCache.get(pathHash);
-      if (c) return c;
-      // build 시작 직전 세대 캡처 — 완료 후 변동(=빌드 도중 rebuild) 시 캐시 오염 방지.
-      const epoch = lazyEpoch;
+    const hash = pathname.match(/-([0-9a-f]{8})\.js$/)?.[1];
+    const seed = lazySeedMap.get(hash);
+    if (!seed) return null;
+    if (unavailable.has(hash)) return unavailableChunk;
+    let pending = pendingChunks.get(hash);
+    if (!pending) {
+      const { promise, resolve: complete } = Promise.withResolvers();
+      const finish = (published) => {
+        clearTimeout(timer);
+        pendingChunks.delete(hash);
+        if (!published && lazySeedMap.get(hash) === seed) unavailable.add(hash);
+        complete(published);
+      };
+      const timer = setTimeout(() => finish(false), 60_000);
+      timer.unref();
+      pending = { seed, finish, promise };
+      pendingChunks.set(hash, pending);
       try {
-        const r = await build({ ...lazyOnDemandOpts, lazyForceParse: [seedPath] });
-        if (r.errors && r.errors.length > 0) return null;
-        // seed 모듈을 포함한 청크를 moduleIds 로 찾는다(force-parse 라 그 seed 가 어느 청크에 인라인됨).
-        const chunk = (r.outputFiles ?? []).find(
-          (f) => Array.isArray(f.moduleIds) && f.moduleIds.includes(seedPath),
-        );
-        if (!chunk) return null;
-        for (const file of r.outputFiles) {
-          if (file.path.endsWith('.css')) lazyStyles.set(basename(file.path), file.contents);
-        }
-        const result = {
-          status: 200,
-          body: chunk.contents,
-          type: 'application/javascript',
-          // 정밀 무효화용 — 이 청크에 들어간 모듈 절대경로 집합. rebuild 시 event.changed 와
-          // 교집합이 있을 때만 이 항목을 버린다(무관한 편집엔 보존 → cold 재빌드 회피).
-          moduleIds: Array.isArray(chunk.moduleIds) ? chunk.moduleIds : [],
-        };
-        // 빌드 도중 rebuild 가 끼지 않았을 때만 캐시(epoch 불변). 끼었으면 이 결과는 옛 소스
-        // 기반이라 캐시하지 않고(다음 요청이 fresh 재빌드) 이번 응답으로만 반환.
-        if (lazyEpoch === epoch) lazyChunkCache.set(pathHash, result);
-        return result;
-      } catch (err) {
-        console.error('[serve] lazy chunk build failed:', err);
-        return null;
+        nativeWatchHandle.requestLazySeed(seed);
+      } catch {
+        finish(false);
       }
-    });
-    lazyBuildTail = job.catch(() => {}); // tail 은 reject 흡수(다음 build 가 멈추지 않게).
-    lazyInflight.set(pathHash, job);
-    try {
-      return await job;
-    } finally {
-      lazyInflight.delete(pathHash);
     }
+    // Let the regular file server enforce path and access checks. Never
+    // serve a leftover chunk of an earlier process if this build failed.
+    if (await pending.promise) return null;
+    return unavailableChunk;
   }
 
   const useTls = opts.certfile && opts.keyfile;
@@ -2620,30 +2547,11 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // Serve a complete bundle after every edit. Native dev watch still
     // compares module codes for HMR. Delta-only consumers opt in separately.
     watchBuildOpts.collectModuleCodes = false;
-    // #4062 PR-B-2 — lazy on-demand 활성화. lazy 동적 청크는 (a) code splitting 으로 분리되고
-    // (b) IIFE registry(`__zntc_require`/`__zntc_load_chunk`) 로 로드되어야 한다. dev 단일파일
-    // 기본(applySingleFileDynamicImportDefault 가 splitting 미설정 시 inlineDynamicImports=true)
-    // 을 명시적으로 끄고 splitting+iife 를 강제한다. on-demand 단발 build() 템플릿도 동일 설정으로
-    // 준비(watch callback/outdir 제거 — build() 는 outdir 없으면 in-memory outputFiles 반환).
     if (lazyMode) {
       watchBuildOpts.splitting = true;
       watchBuildOpts.inlineDynamicImports = false;
       watchBuildOpts.lazyCompilation = true;
       watchBuildOpts.format = 'iife';
-      lazyOnDemandOpts = {
-        ...watchBuildOpts,
-        splitting: true,
-        inlineDynamicImports: false,
-        lazyCompilation: true,
-        format: 'iife',
-      };
-      delete lazyOnDemandOpts.onReady;
-      delete lazyOnDemandOpts.onRebuild;
-      // outdir/outfile 둘 다 제거 → build() 가 write skip(in-memory outputFiles)해 watch 의
-      // 디스크 출력을 매 요청마다 clobber 하지 않게 한다(/code-review: outfile 누락 footgun).
-      delete lazyOnDemandOpts.outdir;
-      delete lazyOnDemandOpts.outfile;
-      delete lazyOnDemandOpts.watch;
     }
     // issue #3858 — appDev path 에서 watchFolders 자동 = app root. 사용자가 직접
     // .css 파일을 import 없이 만들었을 때 (graph 외) 신규 file 의 add 감지를
@@ -2678,8 +2586,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
           appDev.publishStyles();
           return;
         }
-        captureLazyState(event); // #4062 — lazySeed 맵 + entry 청크 식별 (lazyMode 아니면 no-op)
-        appDev.publishBundleCss(event?.outputs ?? [], event?.cssModules ?? []);
+        const styles = captureLazyState(event);
+        appDev.publishBundleCss(event?.outputs ?? [], event?.cssModules ?? [], undefined, styles);
         appDev.publishStyles();
       } catch (err) {
         console.error('[serve] initial appDev hooks failed:', err);
@@ -2699,11 +2607,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
       printWatchErrors(event, opts.logLevel);
       void (async () => {
         try {
-          // #4062 PR-C-1 — rebuild 마다 lazy 상태 갱신: seed 맵을 event.lazySeeds 로 다시 채우고
-          // (신규 동적 import 추가/제거 반영) 청크 캐시를 무효화한다. captureLazyState 가 실패한
-          // rebuild 는 skip, outputs 가 비면(skip_bundle_output) entry 는 유지한다. (PR-B-2 는
-          // onRebuild 가 lazySeeds 미노출이라 cache.clear 만 했음 — PR-C-1 에서 native 가 노출.)
-          captureLazyState(event);
+          const styles = captureLazyState(event);
           // issue #3858 — native onRebuild 의 cssChanges 분기는 PR #3859 머지로
           // 도입됐으나, drain (fs.watch) 가 이미 같은 fs event 받아 updateAppDevStyles
           // (PostCSS incremental) 로 처리. dual watch race 의 source 였음 + prepare 호출이
@@ -2712,10 +2616,16 @@ async function runServe(opts, config, { appDev = null } = {}) {
           // 가 신규 add event 받아 처리 — native 의 cssChanges 분기 redundant.
           // The full pipeline writes unprocessed styles first and publishes its own
           // result, so what the watcher sees in the meantime is not shown.
+          const loadingChunk = lazyMode && event?.changed?.length === 0;
           let css = null;
           if (event?.success && !fullRebuild) {
             try {
-              css = appDev.publishBundleCss(event.assets ?? [], event.cssModules ?? []);
+              css = appDev.publishBundleCss(
+                event.assets ?? [],
+                event.cssModules ?? [],
+                loadingChunk ? 'request' : 'edit',
+                styles,
+              );
             } catch (cssErr) {
               console.error('[serve] css update failed:', cssErr);
             }
@@ -2723,7 +2633,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
           // The watcher's only build without changed files is a requested lazy chunk.
           // Keep its modules and styles on record for later edits, but the browser
           // already loads both with import(). Even a new CSS link needs no reload.
-          if (lazyMode && event.success && event.changed?.length === 0 && !event.errors?.length) {
+          if (loadingChunk && event.success && !event.errors?.length) {
             hmr.clearError();
             return;
           }
@@ -2731,7 +2641,12 @@ async function runServe(opts, config, { appDev = null } = {}) {
           // the overlay, which must stay open for the errors reported below.
           if (css?.hrefs.length && !css.linksChanged && (!event.graphChanged || event.updates)) {
             for (const href of css.hrefs) {
-              hmr.broadcast({ type: web.HMR_MSG.CssUpdate, href, timestamp: Date.now() });
+              hmr.broadcast({
+                type: web.HMR_MSG.CssUpdate,
+                href,
+                ...(css.lazyHrefs?.has(href) ? { lazy: true } : {}),
+                timestamp: Date.now(),
+              });
             }
             if (opts.logLevel !== 'silent') console.error('[serve] css updated');
           }
@@ -2798,12 +2713,13 @@ async function runServe(opts, config, { appDev = null } = {}) {
       nativeWatchHandle?.stop();
       nativeWatchHandle = null;
       opts.entryPoints = entryPaths;
-      for (const options of [watchBuildOpts, lazyOnDemandOpts]) {
-        if (!options) continue;
-        options.entryPoints = entryPaths.map((path) => resolve(path));
-        options._protectedInputs = opts._protectedInputs;
-        options._preparedStyles = opts._preparedStyles;
-      }
+      cancelPendingChunks();
+      lazySeedMap.clear();
+      unavailable.clear();
+      lazyEntryFiles = [];
+      watchBuildOpts.entryPoints = entryPaths.map((path) => resolve(path));
+      watchBuildOpts._protectedInputs = opts._protectedInputs;
+      watchBuildOpts._preparedStyles = opts._preparedStyles;
       const ready = expectWatchReady();
       startAppWatch();
       await ready;
@@ -2972,6 +2888,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // 다음 시도도 안전.
     if (nativeWatchHandle) {
       try {
+        cancelPendingChunks();
         nativeWatchHandle.stop();
         nativeWatchHandle = null;
       } catch (err) {

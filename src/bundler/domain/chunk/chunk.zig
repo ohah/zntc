@@ -1772,53 +1772,50 @@ fn nsReExportTargetDepth(
 ) ?ModuleIndex {
     if (depth > ns_chain_max_depth) return null;
     const m = graph.getModule(mod_idx) orelse return null;
-    for (m.export_bindings) |eb| {
-        if (!std.mem.eql(u8, eb.exported_name, export_name)) continue;
-        if (eb.kind == .re_export_namespace) {
-            if (eb.import_record_index) |rec| {
-                if (rec < m.import_records.len) {
-                    const src = m.import_records[rec].resolved;
-                    if (graph.getModule(src)) |provider| if (provider.wrap_kind != .cjs) return src;
-                }
-            }
-            return null;
-        }
-        // 중첩 re-export: `export { X } from "m"` 가 m 에서 다시 namespace
-        // re-export 면 체인을 따라간다. m 측 이름은 eb.local_name.
-        if (eb.kind == .re_export) {
-            if (eb.import_record_index) |rec| {
-                if (rec < m.import_records.len) {
-                    const src = m.import_records[rec].resolved;
-                    if (!src.isNone())
-                        return nsReExportTargetDepth(graph, src, m.exportBindingLocalName(eb), depth + 1);
-                }
-            }
-            return null;
-        }
-        // Namespace value transport is selected by the source import SID.
-        // A diagnostic/local spelling never chooses another import's target.
-        for (m.import_bindings) |ib| {
-            if (ib.kind != .namespace or ib.local_role != .import_binding or ib.source_type_only == true) continue;
-            if (m.semantic != null) {
-                if (eb.kind != .local) continue;
-                const identity = m.checkedImportBindingIdentity(ib) catch {
-                    // Preserve the strict failure for a cached ref that claims
-                    // this export but disagrees with its source anchor. A missing
-                    // cache ref can still be matched below only through that
-                    // exact scanner-owned anchor.
-                    if (ib.local_symbol.isValid() and ib.local_symbol.eql(eb.symbol)) return null;
-                    continue;
-                };
-                if (!identity.symbol.eql(eb.symbol)) continue;
-            } else {
-                // Explicit graphless metadata API has no semantic identity.
-                if (!std.mem.eql(u8, ib.local_name, m.exportBindingLocalName(eb))) continue;
-            }
-            if (ib.import_record_index < m.import_records.len) {
-                const src = m.import_records[ib.import_record_index].resolved;
+    const eb = (m.findExportBinding(export_name) orelse return null).*;
+    if (eb.kind == .re_export_namespace) {
+        if (eb.import_record_index) |rec| {
+            if (rec < m.import_records.len) {
+                const src = m.import_records[rec].resolved;
                 if (graph.getModule(src)) |provider| if (provider.wrap_kind != .cjs) return src;
             }
-            return null;
+        }
+        return null;
+    }
+    // 중첩 re-export: `export { X } from "m"` 가 m 에서 다시 namespace
+    // re-export 면 체인을 따라간다. m 측 이름은 eb.local_name.
+    if (eb.kind == .re_export) {
+        if (eb.import_record_index) |rec| {
+            if (rec < m.import_records.len) {
+                const src = m.import_records[rec].resolved;
+                if (!src.isNone())
+                    return nsReExportTargetDepth(graph, src, m.exportBindingLocalName(eb), depth + 1);
+            }
+        }
+        return null;
+    }
+    // Namespace value transport is selected by the source import SID.
+    // A diagnostic/local spelling never chooses another import's target.
+    for (m.import_bindings) |ib| {
+        if (ib.kind != .namespace or ib.local_role != .import_binding or ib.source_type_only == true) continue;
+        if (m.semantic != null) {
+            if (eb.kind != .local) continue;
+            const identity = m.checkedImportBindingIdentity(ib) catch {
+                // Preserve the strict failure for a cached ref that claims
+                // this export but disagrees with its source anchor. A missing
+                // cache ref can still be matched below only through that
+                // exact scanner-owned anchor.
+                if (ib.local_symbol.isValid() and ib.local_symbol.eql(eb.symbol)) return null;
+                continue;
+            };
+            if (!identity.symbol.eql(eb.symbol)) continue;
+        } else {
+            // Explicit graphless metadata API has no semantic identity.
+            if (!std.mem.eql(u8, ib.local_name, m.exportBindingLocalName(eb))) continue;
+        }
+        if (ib.import_record_index < m.import_records.len) {
+            const src = m.import_records[ib.import_record_index].resolved;
+            if (graph.getModule(src)) |provider| if (provider.wrap_kind != .cjs) return src;
         }
         return null;
     }
@@ -1975,12 +1972,6 @@ fn shareNamespaceObjects(
     // 보존된 CommonJS 파일이 다른 파일에서 받는 것은 `exports` 이다. 이름이 정렬되어 있지 않고 default 만 있는
     // 파일에서는 그 값 자체라서, `import * as` 를 값으로 쓰는 파일은 자기 객체를 만든다.
     const own_objects = chunk_graph.preserve_modules and lnk.format == .cjs;
-    // Nothing here changes the names of the program, and the names of the objects are looked up
-    // where they are kept.
-    var occupied: @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations = .init(allocator);
-    defer occupied.deinit();
-    @constCast(lnk).ns_occupied_names = &occupied;
-    defer @constCast(lnk).ns_occupied_names = null;
     for (chunk_graph.chunks.items) |*chunk| {
         var seen_static = try staticImportsOf(allocator, chunk);
         defer seen_static.deinit(allocator);
@@ -2156,6 +2147,11 @@ fn planLazyEntryKeys(
         }
     }
     std.mem.sort(*const Module, modules.items, {}, Module.bundleOrderLessThan);
+    // This plan only adds to used, and free_globals is fixed. Every suffix
+    // rejected or assigned earlier for a given stem is still unavailable.
+    // Stems borrow the modules' local names for this call only.
+    var suffixes: std.StringHashMapUnmanaged(u32) = .empty;
+    defer suffixes.deinit(allocator);
     for (modules.items) |module| {
         for (module.export_bindings) |binding| {
             if (binding.kind != .local) continue;
@@ -2163,7 +2159,7 @@ fn planLazyEntryKeys(
             const id = SymbolID.make(module.index, sid);
             if (lnk.lazy_entry_keys.contains(id)) continue;
             const preferred = module.exportBindingLocalName(binding);
-            const key = try deconflictGlobalNameAvoiding(lnk.allocator, used, free_globals, preferred);
+            const key = try nextLazyEntryKey(allocator, lnk.allocator, &suffixes, used, free_globals, preferred);
             lnk.lazy_entry_keys.put(lnk.allocator, id, key) catch |err| {
                 lnk.allocator.free(key);
                 return err;
@@ -2405,16 +2401,93 @@ pub fn deconflictGlobalNameAvoiding(
     free_globals: ?*const std.StringHashMapUnmanaged(void),
     preferred: []const u8,
 ) ![]const u8 {
-    var candidate = try allocator.dupe(u8, preferred);
+    if (globalNameAvailable(used, free_globals, preferred)) return allocator.dupe(u8, preferred);
     var suffix: u32 = 0;
-    while (used.contains(candidate) or Linker.isReservedName(candidate) or
-        (if (free_globals) |g| g.contains(candidate) else false))
-    {
-        allocator.free(candidate);
+    return suffixedGlobalName(allocator, used, free_globals, preferred, &suffix);
+}
+
+fn nextLazyEntryKey(
+    scratch: std.mem.Allocator,
+    output: std.mem.Allocator,
+    suffixes: *std.StringHashMapUnmanaged(u32),
+    used: *const std.StringHashMapUnmanaged(void),
+    free_globals: *const std.StringHashMapUnmanaged(void),
+    preferred: []const u8,
+) ![]const u8 {
+    if (globalNameAvailable(used, free_globals, preferred)) return output.dupe(u8, preferred);
+    const entry = try suffixes.getOrPut(scratch, preferred);
+    if (!entry.found_existing) entry.value_ptr.* = 0;
+    return suffixedGlobalName(output, used, free_globals, preferred, entry.value_ptr);
+}
+
+fn globalNameAvailable(
+    used: *const std.StringHashMapUnmanaged(void),
+    free_globals: ?*const std.StringHashMapUnmanaged(void),
+    name: []const u8,
+) bool {
+    return !used.contains(name) and !Linker.isReservedName(name) and
+        (if (free_globals) |g| !g.contains(name) else true);
+}
+
+fn suffixedGlobalName(
+    allocator: std.mem.Allocator,
+    used: *const std.StringHashMapUnmanaged(void),
+    free_globals: ?*const std.StringHashMapUnmanaged(void),
+    preferred: []const u8,
+    last: *u32,
+) ![]const u8 {
+    var suffix = last.*;
+    while (true) {
         suffix += 1;
-        candidate = try std.fmt.allocPrint(allocator, "{s}${d}", .{ preferred, suffix });
+        const candidate = try std.fmt.allocPrint(allocator, "{s}${d}", .{ preferred, suffix });
+        // A natural name or a free global may still occupy this exact suffix.
+        if (globalNameAvailable(used, free_globals, candidate)) {
+            last.* = suffix;
+            return candidate;
+        }
+        allocator.free(candidate);
     }
-    return candidate;
+}
+
+test "lazy entry keys retain first-free order across reserved, natural and nested suffixes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var used: std.StringHashMapUnmanaged(void) = .empty;
+    var globals: std.StringHashMapUnmanaged(void) = .empty;
+    var suffixes: std.StringHashMapUnmanaged(u32) = .empty;
+    try globals.put(a, "foo$2", {});
+    try globals.put(a, "default$1", {});
+    const stems = [_][]const u8{ "foo", "foo", "foo$4", "foo", "foo", "foo$4", "default", "default", "foo$2" };
+    const names = [_][]const u8{ "foo", "foo$1", "foo$4", "foo$3", "foo$5", "foo$4$1", "default$2", "default$3", "foo$2$1" };
+    for (stems, names) |stem, expected| {
+        const key = try nextLazyEntryKey(a, a, &suffixes, &used, &globals, stem);
+        try std.testing.expectEqualStrings(expected, key);
+        try std.testing.expectEqualStrings(try deconflictGlobalNameAvoiding(a, &used, &globals, stem), key);
+        try used.put(a, key, {});
+    }
+}
+
+test "lazy entry keys only allocate the next free suffix for repeated names" {
+    const a = std.testing.allocator;
+    var used: std.StringHashMapUnmanaged(void) = .empty;
+    defer used.deinit(a);
+    const globals: std.StringHashMapUnmanaged(void) = .empty;
+    var suffixes: std.StringHashMapUnmanaged(u32) = .empty;
+    defer suffixes.deinit(a);
+    var storage = std.heap.ArenaAllocator.init(a);
+    defer storage.deinit();
+    for (0..512) |_| {
+        const key = try nextLazyEntryKey(a, storage.allocator(), &suffixes, &used, &globals, "item");
+        try used.put(a, key, {});
+    }
+    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, nextLazyEntryKey(a, fail.allocator(), &suffixes, &used, &globals, "item"));
+    try std.testing.expectEqual(@as(u32, 511), suffixes.get("item").?);
+    var one = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+    const key = try nextLazyEntryKey(a, one.allocator(), &suffixes, &used, &globals, "item");
+    defer one.allocator().free(key);
+    try std.testing.expectEqualStrings("item$512", key);
 }
 
 /// (#4494) **직접 CJS import** 바인딩이 cross-chunk 배선 대상이면 그 canonical 을 반환.
@@ -2519,6 +2592,16 @@ pub fn computeCrossChunkLinks(
 ) !void {
     if (linker) |l| if (l.graph != graph) return error.InvalidChunkGraphOwner;
     try chunk_graph.indexMembership(graph);
+    // Fan-out can request a shared namespace long before shareNamespaceObjects,
+    // including in dev builds. The program names stay fixed for this pass.
+    // Shared names added during it are checked against the live linker table.
+    var occupied: @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations = .init(allocator);
+    defer occupied.deinit();
+    const previous = if (linker) |l| l.ns_occupied_names else null;
+    if (linker) |l| @constCast(l).ns_occupied_names = previous orelse &occupied;
+    defer if (linker) |l| {
+        @constCast(l).ns_occupied_names = previous;
+    };
     const module_count = graph.moduleCount();
     if (linker) |l| {
         @constCast(l).ns_object_readers.clearRetainingCapacity();

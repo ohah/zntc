@@ -6456,6 +6456,11 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
     self.semantic_editor = null;
     self.tracked_runtime_helper_refs.clearRetainingCapacity();
     self.tracked_runtime_helper_ref_index.clearRetainingCapacity();
+    if (self.output_reachable) |out| {
+        std.debug.assert(self.output_program == null and out.values.len == 0);
+        out.* = own;
+        own = .empty;
+    }
     return result;
 }
 

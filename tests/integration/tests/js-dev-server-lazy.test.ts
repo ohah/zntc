@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach } from 'bun:test';
-import { writeFileSync, readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createFixture, ZNTC_JS_CLI } from './helpers';
 
@@ -7,7 +7,7 @@ import { createFixture, ZNTC_JS_CLI } from './helpers';
 // 게이트 = `zntc dev --lazy`(PR-C-3) 또는 env `ZNTC_LAZY=1`. native lazy 프리미티브(#4069/#4070 + #4071 watch parity)
 // 위에 JS 서버가 얇게 on-demand 라우팅을 얹는다:
 //   ① served index.html 의 `/bundle.js` → watch lazy entry 청크(`__zntc_load_chunk` 포함) alias
-//   ② `/<stem>-<8hex>.js` → 그 seed 만 force-parse 한 단발 build() 로 동적 청크 즉석 생성·서빙
+//   ② `/<stem>-<8hex>.js` → 감시기가 해당 청크를 실제로 썼을 때 응답
 // 동적 import 타겟(heavy)은 emit-skip 되어 초기 디스크에 없고, 브라우저가 그 URL 을 요청할 때만 빌드된다.
 
 async function waitForServer(port: number, timeoutMs = 15000): Promise<void> {
@@ -77,10 +77,17 @@ describe('JS dev server lazy on-demand route (#4062 PR-B-2)', () => {
     const reqMatch = entry.match(/__zntc_require\("([^"]+)"\)/g) ?? [];
     expect(reqMatch.some((r) => r.includes('heavy'))).toBe(true);
 
-    // ② on-demand 동적 청크: entry 가 참조한 그 URL 을 요청하면 즉석 빌드돼 heavy 본문을 서빙.
-    const chunkRes = await fetch(`http://localhost:${port}/${chunkUrl}`);
-    expect(chunkRes.status).toBe(200);
-    const chunk = await chunkRes.text();
+    // An old server can leave a chunk at the same stable URL. Concurrent
+    // first requests must see the watcher's new publication, even then.
+    const file = join(fixture.dir, '.zntc-dev', chunkUrl);
+    writeFileSync(file, 'STALE_CHUNK');
+    const first = await Promise.all(
+      Array.from({ length: 5 }, () => fetch(`http://localhost:${port}/${chunkUrl}`)),
+    );
+    for (const response of first) expect(response.status).toBe(200);
+    const chunk = await first[0].text();
+    expect(readFileSync(file, 'utf8')).toBe(chunk);
+    for (const response of first.slice(1)) expect(await response.text()).toBe(chunk);
     expect(chunk).toContain('HEAVY_LAZY_PRB2'); // 본문 존재
     expect(chunk).toContain('__zntc_register'); // IIFE registry 로 등록
     // registry 키가 entry 의 require 키와 정합해야 런타임에 resolve 된다(cross-chunk 정합).
@@ -95,6 +102,43 @@ describe('JS dev server lazy on-demand route (#4062 PR-B-2)', () => {
       expect(await res.text()).toContain('HEAVY_LAZY_PRB2');
     }
   }, 30000);
+
+  test('a failed lazy request cannot serve a stale chunk or strand a second request', async () => {
+    const fixture = await createFixture({
+      'index.html': '<script type="module" src="/main.js"></script>',
+      'main.js': "import('./broken.js').then(console.log);",
+      'broken.js': 'export const broken = ;',
+    });
+    cleanup = fixture.cleanup;
+    const port = 5650 + Math.floor(Math.random() * 40);
+    proc = Bun.spawn({
+      cmd: ['bun', ZNTC_JS_CLI, 'dev', fixture.dir, '--port', String(port), '--lazy'],
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+    await waitForServer(port);
+    const origin = `http://localhost:${port}`;
+    const entry = await (await fetch(origin + '/bundle.js')).text();
+    const path = entry.match(/__zntc_load_chunk\("([^"]+)"\)/)![1];
+    writeFileSync(join(fixture.dir, '.zntc-dev', path), 'STALE');
+    for (let i = 0; i < 2; i++) {
+      const response = await fetch(`${origin}/${path}`, { signal: AbortSignal.timeout(8000) });
+      expect(response.status).toBe(503);
+      expect(await response.text()).not.toContain('STALE');
+    }
+    writeFileSync(join(fixture.dir, 'broken.js'), 'export const value = "RECOVERED";');
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const response = await fetch(`${origin}/${path}`, { signal: AbortSignal.timeout(8000) });
+      const text = await response.text();
+      if (response.ok) {
+        expect(text).toContain('RECOVERED');
+        return;
+      }
+      await Bun.sleep(100);
+    }
+    throw new Error('the repaired route was not published');
+  }, 40000);
 
   test('--lazy/ZNTC_LAZY 미설정 → 기존 단일 번들(heavy 인라인, on-demand 라우트 비활성)', async () => {
     const fixture = await createFixture({

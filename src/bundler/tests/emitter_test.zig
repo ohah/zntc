@@ -674,6 +674,15 @@ test "emitChunks: parallel module emit preserves ordered output" {
         try std.testing.expectEqualStrings(serial_file.path, parallel_file.path);
         try std.testing.expectEqualStrings(serial_file.contents, parallel_file.contents);
         try std.testing.expectEqualStrings(serial_file.sourcemap.?, parallel_file.sourcemap.?);
+        // Check the final chunk after all module buffers have been released.
+        // A matching but incomplete serial map would hide a lifetime bug.
+        for (0..module_count) |i| {
+            var buf: [32]u8 = undefined;
+            const path = try std.fmt.bufPrint(&buf, "mod{d}.ts", .{i});
+            try std.testing.expect(std.mem.indexOf(u8, parallel_file.sourcemap.?, path) != null);
+            const symbol = try std.fmt.bufPrint(&buf, "value{d} = {d};", .{ i, i });
+            try std.testing.expect(std.mem.indexOf(u8, parallel_file.contents, symbol) != null);
+        }
     }
 }
 

@@ -4171,6 +4171,53 @@ fn reserveFlowEnumCodegenNames(
     }
 }
 
+/// This is an output optimization only. Keep JS on the full source semantic
+/// plan, including its diagnostics and exact declaration anchors. Only accept
+/// syntax for which the default transformer has no edits to make. New syntax
+/// and all lowering options must go through the editor until proven inert.
+fn isUnchangedJavaScriptCandidate(options: TranspileOptions, parser: *const Parser, analyzer: *const SemanticAnalyzer, flags: runtime_port.Flags) bool {
+    return !flags.transpile_fast_path_disabled and !flags.debug_symbol_coverage and
+        !flags.debug_synthetic_coverage and options.stop_after == null and
+        !optionsRequireTransformSemantic(options) and !options.unsupported.hasAny() and
+        options.es_target == null and options.module_format == .esm and
+        parser.source_mode == .js_strict and !parser.is_flow and !parser.ast.has_jsx and !parser.ast.has_decorator and
+        analyzer.errors.items.len == 0 and analyzer.scopes.items.len != 0 and !analyzer.scopes.items[0].blocksMangling();
+}
+
+fn unchangedJavaScriptSyntax(
+    allocator: std.mem.Allocator,
+    ast: *const Ast,
+    root: ast_mod.NodeIndex,
+    reachable: *ast_walk.NodeMap(void),
+) error{OutOfMemory}!bool {
+    for (ast.nodes.items, 0..) |node, raw| switch (node.tag) {
+        // Parsing a ? (b = f()) : c speculatively tries a typed arrow.
+        // Its parameter and return type can stay in the arena after rollback.
+        // Ignore only discarded nodes, never the same syntax in the program.
+        .assignment_pattern, .ts_type_reference, .ts_parenthesized_type, .ts_literal_type, .ts_null_keyword, .ts_void_keyword => {
+            if (reachable.values.len == 0) reachable.* = try ast_walk.reachableSet(allocator, ast, root);
+            if (reachable.contains(@intCast(raw))) return false;
+        },
+        .variable_declaration => if (ast.variableDeclarationKind(node).isUsing()) return false,
+        .function_expression, .function_declaration => if (ast.functionBodyBlock(node) == null or
+            ast.readExtra(node.data.extra, ast_mod.FunctionExtra.flags) != 0) return false,
+        .formal_parameter => if (!ast.readExtraNode(node.data.extra, ast_mod.FormalParameterExtra.default).isNone()) return false,
+        .program, .elision, .boolean_literal, .null_literal, .numeric_literal, .string_literal, .regexp_literal, .this_expression => {},
+        .identifier_reference, .binding_identifier, .assignment_target_identifier => {},
+        .array_expression, .object_expression, .object_property, .computed_property_key => {},
+        .unary_expression, .update_expression, .binary_expression, .logical_expression => {},
+        .computed_member_expression, .static_member_expression, .call_expression, .new_expression => {},
+        .conditional_expression, .assignment_expression, .sequence_expression, .parenthesized_expression => {},
+        .block_statement, .empty_statement, .expression_statement, .if_statement, .switch_statement, .switch_case => {},
+        .while_statement, .do_while_statement, .for_statement, .for_in_statement, .for_of_statement => {},
+        .break_statement, .continue_statement, .return_statement, .throw_statement, .try_statement, .catch_clause => {},
+        .labeled_statement, .debugger_statement, .directive, .hashbang => {},
+        .variable_declarator, .formal_parameters, .function_body => {},
+        else => return false,
+    };
+    return true;
+}
+
 fn buildTransformPlan(
     allocator: std.mem.Allocator,
     options: TranspileOptions,
@@ -4662,12 +4709,16 @@ fn buildStandaloneLateOutputNameOverrides(
     // available as the parameter's base name, while still reserving every
     // other source/generated name. The declaration span maps the virtual
     // parameter back to the exact enum name node, including merged enums.
+    var needs_names = false;
     for (transformer.symbols) |symbol| {
-        if (!shouldUseStandaloneLateOutputName(transformer, symbol) or
-            symbol.synthetic_kind != .enum_iife_parameter) continue;
+        if (!shouldUseStandaloneLateOutputName(transformer, symbol)) continue;
+        needs_names = true;
+        if (symbol.synthetic_kind != .enum_iife_parameter) continue;
         if (enumIifeSourceSymbolId(transformer, symbol)) |source_id|
             try enum_source_symbols.put(allocator, source_id, {});
     }
+
+    if (!needs_names) return overrides;
 
     for (transformer.symbols, 0..) |symbol, raw_id| {
         if (shouldUseStandaloneLateOutputName(transformer, symbol) or
@@ -4720,6 +4771,7 @@ fn buildStandaloneLateOutputNameOverrides(
 /// Without this check a producer can reserve a readable output name, forget to
 /// mark its exact SymbolId, and silently emit the staging spelling instead.
 fn validateDeferredOutputNameSymbols(allocator: std.mem.Allocator, transformer: *const Transformer) TranspileError!void {
+    if (transformer.late_output_name_bases.count() == 0) return;
     const State = enum { pending, found };
     var deferred: std.StringHashMapUnmanaged(State) = .empty;
     defer deferred.deinit(allocator);
@@ -4924,8 +4976,22 @@ fn standaloneOutputNormalForm(
     minified: bool,
 ) std.mem.Allocator.Error!@import("transformer/symbol_coverage.zig").OutputNormalFormReport {
     const cov = @import("transformer/symbol_coverage.zig");
+    // Between the semantic edit and the identity check only a syntax
+    // minifier can change reachability. Never lend it a pre-minification set.
+    const reachable: ?std.DynamicBitSet = known: {
+        if (minified) break :known null;
+        const set = transformer.output_reachable orelse break :known null;
+        if (set.values.len != transformer.ast.nodes.items.len) break :known null;
+        if (std.debug.runtime_safety) {
+            var current = try @import("parser/ast_walk.zig").reachableSet(allocator, transformer.ast, root);
+            defer current.deinit(allocator);
+            std.debug.assert(current.present.eql(set.present));
+        }
+        break :known .{ .allocator = allocator, .unmanaged = set.present };
+    };
     return cov.checkOutputNormalFormQuiet(allocator, transformer.ast, root, transformer.parser_node_count, transformer.symbol_ids.items, analyzer.symbols.items, analyzer.scopes.items, analyzer.scope_maps.items, &analyzer.scope_owner_map, analyzer.references.items, transformer.helper_ref_nodes.items, &analyzer.helper_scope_map, &analyzer.unresolved_reference_nodes, &transformer.explicit_global_reference_nodes, &transformer.reference_origin_map, .{
         .require_declaration_anchors = true,
+        .reachable = if (reachable) |*set| set else null,
         .minified = minified,
         .known_output_names = if (transformer.block_rename_map) |*names| names else null,
         .namespace_member_owners = &analyzer.namespace_member_owners,
@@ -4944,7 +5010,7 @@ fn standaloneOutputNormalForm(
 }
 
 fn requireStandaloneOutputNormalForm(
-    allocator: std.mem.Allocator,
+    backing: std.mem.Allocator,
     file_path: []const u8,
     transformer: *const Transformer,
     analyzer: *const SemanticAnalyzer,
@@ -4953,6 +5019,11 @@ fn requireStandaloneOutputNormalForm(
     pre_transform_scope_history_event_count: usize,
     minified: bool,
 ) error{ OutOfMemory, TransformError }!void {
+    // The coverage reports and their traversal tables are consumed here.
+    // Release them before code generation builds its own tables.
+    var audit = std.heap.ArenaAllocator.init(backing);
+    defer audit.deinit();
+    const allocator = audit.allocator();
     var normal = try standaloneOutputNormalForm(
         allocator,
         transformer,
@@ -4972,6 +5043,39 @@ fn requireStandaloneOutputNormalForm(
         trace.diagnostics.emit(.raw, "R1_RETIREMENT_STATE_INVALID count={d} scope_boundary_missing={d} scope_boundary_mismatch={d} unproven_binding_scope_delegations={d}\n", .{ normal.retirement_state_mismatch, normal.scope_boundary_missing, normal.scope_boundary_mismatch, normal.unproven_binding_scope_delegations });
     }
     return error.TransformError;
+}
+
+/// The output check sees exactly the source program inspected above. Leave
+/// no reachability cache behind if the editor needs to normalize that graph.
+fn canEmitUnchangedJavaScript(
+    allocator: std.mem.Allocator,
+    file_path: []const u8,
+    transformer: *Transformer,
+    analyzer: *const SemanticAnalyzer,
+    source_root: ast_mod.NodeIndex,
+) error{OutOfMemory}!bool {
+    transformer.ast.assertInvariants();
+    var reachable: ast_walk.NodeMap(void) = .empty;
+    defer reachable.deinit(allocator);
+    if (!try unchangedJavaScriptSyntax(allocator, transformer.ast, source_root, &reachable)) return false;
+
+    const previous = transformer.output_reachable;
+    transformer.output_reachable = if (reachable.values.len == 0) null else &reachable;
+    defer transformer.output_reachable = previous;
+    requireStandaloneOutputNormalForm(
+        allocator,
+        file_path,
+        transformer,
+        analyzer,
+        source_root,
+        analyzer.scopes.items.len,
+        analyzer.scope_history.events.len,
+        false,
+    ) catch |err| switch (err) {
+        error.TransformError => return false,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return true;
 }
 
 fn transpileWithCallbackInternal(
@@ -5255,7 +5359,14 @@ fn transpileConfigured(
             snapshot.diagnostics.audit(.source_scope_owners, file_path, &source_scope_owner_audit);
         }
     }
-    const root = transformer.transform() catch |err| return loweringError(&transformer, err, arena_alloc, on_error, source, file_path, &scanner);
+    // The original graph can go straight to codegen only after the same
+    // output check as an edited graph. No diagnostic callback is repeated.
+    const emit_source = if (analyzer_storage) |*analyzer|
+        isUnchangedJavaScriptCandidate(options, &parser, analyzer, snapshot.flags) and
+            try canEmitUnchangedJavaScript(allocator, file_path, &transformer, analyzer, source_root)
+    else
+        false;
+    const root = if (emit_source) source_root else transformer.transform() catch |err| return loweringError(&transformer, err, arena_alloc, on_error, source, file_path, &scanner);
     if (transformer.unsupported_class_heritage_eval_span) |span| {
         if (on_error) |cb| cb(source, file_path, &scanner, &.{.{
             .code = .class_heritage_eval,
@@ -5360,24 +5471,30 @@ fn transpileConfigured(
     if (options.keep_names or has_compiler_class_name_alias)
         try transformer.ensureStandaloneRuntimeHelperPreambleSymbol("__name", options.minify_whitespace);
     var output_program: reference_walk.Program = .{};
-    if (analyzer_storage) |*analyzer| {
-        // The transformer took the analyzer's map header by value and kept
-        // adding classes to it; a put that grows the map frees the backing the
-        // analyzer's copy still points at. Hand the live map back instead of
-        // copying the stale header over it (#5757).
-        analyzer.class_self_symbol_map = transformer.class_self_symbol_map;
-        if (options.minify_syntax) transformer.output_program = &output_program;
-        if (transformer.finishSemanticEdit() catch |err| return loweringError(&transformer, err, arena_alloc, on_error, source, file_path, &scanner)) |edited| {
-            analyzer.applyEdit(edited);
-            transformer.symbols = analyzer.symbols.items;
-            transformer.references = analyzer.references.items;
-            transformer.scopes = analyzer.scopes.items;
-            transformer.scope_maps = analyzer.scope_maps.items;
-            transformer.scope_owner_map = analyzer.scope_owner_map;
-            transformer.node_scope_provenance = analyzer.node_scope_provenance;
-            transformer.source_owned_retirements = analyzer.source_owned_retirements;
-            transformer.scope_history = analyzer.scope_history;
-            transformer.helper_scope_map = analyzer.helper_scope_map;
+    var output_reachable: @import("parser/ast_walk.zig").NodeMap(void) = .empty;
+    if (!emit_source) {
+        if (analyzer_storage) |*analyzer| {
+            // The transformer took the analyzer's map header by value and kept
+            // adding classes to it; a put that grows the map frees the backing the
+            // analyzer's copy still points at. Hand the live map back instead of
+            // copying the stale header over it (#5757).
+            analyzer.class_self_symbol_map = transformer.class_self_symbol_map;
+            if (options.minify_syntax)
+                transformer.output_program = &output_program
+            else
+                transformer.output_reachable = &output_reachable;
+            if (transformer.finishSemanticEdit() catch |err| return loweringError(&transformer, err, arena_alloc, on_error, source, file_path, &scanner)) |edited| {
+                analyzer.applyEdit(edited);
+                transformer.symbols = analyzer.symbols.items;
+                transformer.references = analyzer.references.items;
+                transformer.scopes = analyzer.scopes.items;
+                transformer.scope_maps = analyzer.scope_maps.items;
+                transformer.scope_owner_map = analyzer.scope_owner_map;
+                transformer.node_scope_provenance = analyzer.node_scope_provenance;
+                transformer.source_owned_retirements = analyzer.source_owned_retirements;
+                transformer.scope_history = analyzer.scope_history;
+                transformer.helper_scope_map = analyzer.helper_scope_map;
+            }
         }
     }
     if (options.minify_identifiers) {
@@ -5593,32 +5710,8 @@ fn transpileConfigured(
         };
         defer journal.freeApplicationReceipt(receipt);
         if (retirement) |plan| {
-            var selected: std.ArrayList(@import("parser/ast.zig").NodeIndex) = .empty;
-            var selected_nodes = try std.DynamicBitSet.initEmpty(arena_alloc, transformer.ast.nodes.items.len);
-            for (plan.functions) |known| {
-                const raw = @backingInt(known.owner);
-                if (live.contains(raw) or selected_nodes.isSet(raw)) continue;
-                const closure = try @import("parser/ast_walk.zig").collectReachableNodeIndicesFrom(arena_alloc, plan.source, known.owner);
-                var wholly_dead = true;
-                for (closure) |child| if (live.contains(child)) {
-                    wholly_dead = false;
-                    break;
-                };
-                if (!wholly_dead) continue;
-                var transferred = false;
-                for (receipt.owner_changes) |change| {
-                    for (closure) |child| if (@backingInt(change.source_owner) == child) {
-                        transferred = true;
-                        break;
-                    };
-                }
-                // A moved/elided function is consumed by phase 1, never again
-                // as a whole-function retirement from its former source edges.
-                if (transferred) continue;
-                try selected.append(arena_alloc, known.owner);
-                for (closure) |child| selected_nodes.set(child);
-            }
-            if (selected.items.len != 0 and !(editor.retireSelectedSourceOwnedFunctions(plan, selected.items, receipt) catch |err| switch (err) {
+            const selected = try plan.selectDead(arena_alloc, live, receipt);
+            if (selected.len != 0 and !(editor.retireSelectedSourceOwnedFunctions(plan, selected, receipt) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => break :minify_transaction,
             })) break :minify_transaction;
@@ -5678,12 +5771,12 @@ fn transpileConfigured(
         analyzer.class_self_symbol_map = transformer.class_self_symbol_map;
     }
 
-    // Every full-semantic producer finishes one edited output graph. Verify
-    // its reachable source and generated identities before any output-name
-    // consumer runs, whether or not identifier minification was requested.
-    // Syntax categories never select a replacement identity space.
-    if (analyzer_storage) |*a| try requireStandaloneOutputNormalForm(
-        arena_alloc,
+    // Check the actual output graph before selecting names. Unchanged JS
+    // already passed this same gate and has no helper, edit or minifier work.
+    if (emit_source) {
+        snapshot.trace.print(.transform_plan, "file={s} output=source\n", .{file_path});
+    } else if (analyzer_storage) |*a| try requireStandaloneOutputNormalForm(
+        allocator,
         file_path,
         &transformer,
         a,
@@ -16895,6 +16988,8 @@ test "standalone full-semantic output identity gate runs before name allocation 
     transformer.semantic_edit_enabled = true;
 
     const root = try transformer.transform();
+    var retained: ast_walk.NodeMap(void) = .empty;
+    transformer.output_reachable = &retained;
     if (try transformer.finishSemanticEdit()) |edited| {
         analyzer.applyEdit(edited);
         transformer.symbol_ids = analyzer.symbol_ids;
@@ -16908,6 +17003,7 @@ test "standalone full-semantic output identity gate runs before name allocation 
         transformer.scope_history = analyzer.scope_history;
         transformer.helper_scope_map = analyzer.helper_scope_map;
     }
+    try std.testing.expect(retained.contains(@backingInt(root)));
     try requireStandaloneOutputNormalForm(
         a,
         "standalone-identity-gate.js",
@@ -17415,6 +17511,104 @@ test "artifact generator runtime rejects absent demand and invalid host capture"
     try std.testing.expectError(error.InvalidArtifactGeneratorRuntime, transpile(a, "function* frame(){yield 42}", "artifact.cjs", .{ .unsupported = legacy, .artifact_generator_runtime = .{ .module_specifier = "", .public_key = "generator" } }));
     try std.testing.expectError(error.InvalidArtifactGeneratorRuntime, transpile(a, "function* frame(){yield 42}", "artifact.cjs", .{ .unsupported = legacy, .artifact_generator_runtime = .{ .module_specifier = "./shared.cjs", .public_key = "" } }));
     try std.testing.expectError(error.InvalidArtifactGeneratorRuntime, transpile(a, "function* frame(){yield 42}", "artifact.cjs", .{ .unsupported = legacy, .artifact_generator_runtime = .{ .module_specifier = "./shared.cjs", .public_key = "\xff" } }));
+}
+
+fn expectUnchangedJavaScriptParity(source: []const u8, file_path: []const u8, options: TranspileOptions, expect_source: bool, expect_diagnostics: bool) !void {
+    const Probe = struct {
+        writer: std.Io.Writer,
+        fn emit(ctx: ?*anyopaque, _: runtime_port.Level, message: runtime_port.Message) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.writer.print("{f}", .{message}) catch unreachable;
+        }
+    };
+    var bytes: [2048]u8 = undefined;
+    var probe: Probe = .{ .writer = .fixed(&bytes) };
+    const host: runtime_port.Runtime = .{ .diagnostics = .{ .context = &probe, .emitFn = Probe.emit } };
+    const a = std.testing.allocator;
+    var snapshot = host.snapshotForBuild(1, &.{"transform_plan"});
+    var fast = try transpileWithRuntime(a, source, file_path, options, snapshot);
+    defer fast.deinit(a);
+    const trace = probe.writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, trace, "semantic=full") != null);
+    try std.testing.expectEqual(expect_source, std.mem.indexOf(u8, trace, "output=source") != null);
+
+    snapshot.flags.transpile_fast_path_disabled = true;
+    var full = try transpileWithRuntime(a, source, file_path, options, snapshot);
+    defer full.deinit(a);
+    const forced_trace = probe.writer.buffered()[trace.len..];
+    try std.testing.expect(std.mem.indexOf(u8, forced_trace, "reason=disabled_by_env") != null);
+    try std.testing.expect(std.mem.indexOf(u8, forced_trace, "output=source") == null);
+    try std.testing.expectEqualStrings(full.code, fast.code);
+    try std.testing.expectEqual(full.has_helpers, fast.has_helpers);
+    try std.testing.expectEqual(expect_diagnostics, fast.diagnostics.len != 0);
+    try std.testing.expectEqualDeep(full.diagnostics, fast.diagnostics);
+    try std.testing.expectEqualSlices(u32, full.line_offsets, fast.line_offsets);
+    if (options.sourcemap) {
+        try std.testing.expect(full.sourcemap != null and fast.sourcemap != null);
+        try std.testing.expectEqualStrings(full.sourcemap.?, fast.sourcemap.?);
+    }
+}
+
+test "unchanged JavaScript: missing source binding identity requires the editor" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try Scanner.init(a, "var value; flag ? (value = read()) : fallback; consume(value);");
+    var parser = Parser.init(a, &scanner);
+    parser.configureFromExtension(".js");
+    const root = try parser.parse();
+    var analyzer = SemanticAnalyzer.init(a, &parser.ast);
+    analyzer.is_module = parser.is_module;
+    analyzer.is_strict_mode = parser.is_strict_mode;
+    analyzer.collect_unresolved_reference_nodes = true;
+    analyzer.enable_exact_declaration_anchors = true;
+    analyzer.enable_source_external_origins = true;
+    try analyzer.analyze();
+    try std.testing.expect(isUnchangedJavaScriptCandidate(.{}, &parser, &analyzer, .{}));
+
+    var transformer = try Transformer.initFromOwnedAst(a, &parser.ast, .{});
+    try transformer.initSymbolIdsOwned(analyzer.ast, analyzer.symbol_ids.items);
+    try std.testing.expect(try canEmitUnchangedJavaScript(a, "input.js", &transformer, &analyzer, root));
+    try std.testing.expect(transformer.output_reachable == null);
+    for (parser.ast.nodes.items, 0..) |node, raw| {
+        if (node.tag != .binding_identifier) continue;
+        try std.testing.expect(transformer.symbol_ids.items[raw] != null);
+        transformer.symbol_ids.items[raw] = null;
+        try std.testing.expect(!try canEmitUnchangedJavaScript(a, "input.js", &transformer, &analyzer, root));
+        try std.testing.expect(transformer.output_reachable == null);
+        return;
+    }
+    return error.MissingSourceBinding;
+}
+
+test "unchanged JavaScript: checked source output agrees with lowering and source maps" {
+    try expectUnchangedJavaScriptParity("var value = 3; consume(value);", "input.js", .{}, true, false);
+    try expectUnchangedJavaScriptParity(
+        \\/* library */
+        \\"use strict";
+        \\if (process.env.NODE_ENV !== "production") (function () {
+        \\  var names = ["one", "two"], values = {};
+        \\  function store(name, index) { values[name] = index; }
+        \\  for (var i = 0; i < names.length; ++i) store(names[i], i);
+        \\  module.exports = values;
+        \\})();
+    , "input.js", .{ .sourcemap = true, .sourcemap_output_filename = "out.js" }, true, false);
+}
+
+test "unchanged JavaScript: discarded typed arrow nodes do not exclude ordinary ternaries" {
+    const source = "var value; var result = flag ? (value = read()) : fallback; consume(result, value);";
+    try expectUnchangedJavaScriptParity(source, "ternary.js", .{ .sourcemap = true }, true, false);
+
+    // A real default parameter after the same ternary is reachable, even
+    // though it has the same tag as the discarded parameter before it.
+    try expectUnchangedJavaScriptParity(source ++ " function use(x = read()) { return x; }", "defaults.js", .{ .sourcemap = true }, false, false);
+}
+
+test "unchanged JavaScript: lowering options, dynamic scope and diagnostics keep the editor" {
+    try expectUnchangedJavaScriptParity("console.log(DEBUG);", "input.js", .{ .define = &.{.{ .key = "DEBUG", .value = "false" }}, .sourcemap = true }, false, false);
+    try expectUnchangedJavaScriptParity("function read(x) { return eval('x'); }", "input.js", .{}, false, false);
+    try expectUnchangedJavaScriptParity("class Box { value = 1; }", "input.js", .{}, false, false);
+    try expectUnchangedJavaScriptParity("var o = { __proto__: null, __proto__: null };", "input.js", .{ .sourcemap = true }, false, true);
 }
 
 test "nested transpile uses only the supplied runtime for plans, AST tracing and reports" {

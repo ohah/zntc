@@ -859,6 +859,8 @@ pub const Module = struct {
     /// 다시 등록하지 않도록 한다. 등록은 모듈의 의미 정보를 통째로 복사하므로, 매번 하면
     /// 시간뿐 아니라 parse_arena 도 저장할 때마다 커진다.
     cjs_wrapper_registration: ?CjsWrapperRegistration = null,
+    /// Owned by the parse arena. Only unshaken development builds reuse this projection.
+    strict_dev_program: ?*@import("../linking/strict_function_context.zig").PreparedProgram = null,
     holder_names: ?HolderNames = null,
     /// Synthetic identity for the graph-level `__commonJS`/`$cj` runtime
     /// factory preamble. The linker keeps this ID as the shared output binding
@@ -1182,6 +1184,18 @@ pub const Module = struct {
     pub fn relocate(self: *Module, relocation: anytype) std.mem.Allocator.Error!void {
         @setEvalBranchQuota(100_000);
         try relocation.text(&self.source);
+        // Strict ESM lowering appends the directive and a new statement
+        // list. Growing a just-compacted array in the module arena would
+        // keep both copies of the entire file until the next parse.
+        if (self.ast) |*ast| if (self.semantic) |*semantic| {
+            if (semantic.scopes.len != 0 and semantic.scopes[0].is_strict and ast.nodes.items.len != 0) {
+                const root = if (ast.transformed_root) |index| ast.getNode(index) else ast.nodes.items[ast.nodes.items.len - 1];
+                if (root.tag == .program) {
+                    try relocation.reserveList(&ast.nodes, 1);
+                    try relocation.reserveList(&ast.extra_data, @as(usize, root.data.list.len) + 1);
+                }
+            }
+        };
         inline for (@typeInfo(Module).@"struct".field_names) |name| {
             if (comptime !isOwnedByGraph(name)) try relocation.value(&@field(self, name));
         }
@@ -1472,10 +1486,17 @@ pub const Module = struct {
         return self.isStatementAliveBySym(sym_idx);
     }
 
-    /// exported_name으로 ExportBinding을 찾는다. #1338 Phase 4c-1 Export Registry.
-    /// 선형 스캔 — 일반적으로 모듈당 export 수가 < 20 수준이라 충분히 빠름.
-    /// 성능 프로파일에서 병목이 되면 내부적으로 HashMap 구축 가능 (R1 캡슐화).
+    /// A barrel can be queried once for every name it exports. Use the
+    /// scanner's index when every binding has a unique key. Stars are left
+    /// out of that index, and duplicate names must keep first-match order.
     pub fn findExportBinding(self: *const Module, exported_name: []const u8) ?*const ExportBinding {
+        if (self.export_index_by_name) |*index| indexed: {
+            if (self.export_bindings.len < 8 or index.count() != self.export_bindings.len) break :indexed;
+            const slot = index.get(exported_name) orelse break :indexed;
+            if (slot >= self.export_bindings.len) break :indexed;
+            const binding = &self.export_bindings[slot];
+            if (std.mem.eql(u8, binding.exported_name, exported_name)) return binding;
+        }
         for (self.export_bindings) |*eb| {
             if (std.mem.eql(u8, eb.exported_name, exported_name)) return eb;
         }

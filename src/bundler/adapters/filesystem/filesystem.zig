@@ -34,6 +34,18 @@ pub fn realpath(io: std.Io, alloc: std.mem.Allocator, path: []const u8) FsError!
 /// at most 4 threads opening 365 ms. Other systems have no such lock.
 const max_opening: ?usize = if (builtin.os.tag.isDarwin()) 4 else null;
 
+// allocRemaining writes straight to the destination. A reader buffer adds
+// a second iovec to every read, even when the file fits in the first one.
+// Pass through a known regular file size so Writer.Allocating.sendFile
+// doesn't stat a second time before allocating.
+fn readSourceBytes(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator, max_bytes: usize, stat: ?std.Io.File.Stat) FsError![]u8 {
+    var scope = profile.begin(.graph_discover_pm_setup_read_bytes);
+    defer scope.end();
+    const size = if (stat) |st| if (st.kind == .file) st.size else null else null;
+    var reader = std.Io.File.Reader.initSize(file, io, &.{}, size);
+    return reader.interface.allocRemaining(allocator, .limited(max_bytes)) catch |err| return mapFsError(err);
+}
+
 pub const RealReadFileCache = struct {
     dirs: std.StringHashMapUnmanaged(std.Io.Dir) = .empty,
     // 0.16: getOrOpenDir 가 openDir(blocking syscall)을 락 *밖* double-check 로 빼서
@@ -55,7 +67,7 @@ pub const RealReadFileCache = struct {
         self.dirs.deinit(allocator);
     }
 
-    /// stat 없는 read — fresh build path 에서 mtime 이 caller 없을 때 사용.
+    /// mtime 이 필요 없는 fresh build 에서 사용.
     /// dir-fd cache (`openFile`) 는 그대로 활용해 path lookup 비용 절감.
     pub fn readFile(
         self: *RealReadFileCache,
@@ -77,14 +89,7 @@ pub const RealReadFileCache = struct {
             file.close(io);
         }
 
-        const bytes = blk: {
-            var scope = profile.begin(.graph_discover_pm_setup_read_bytes);
-            defer scope.end();
-            // 0.16: File.readToEndAlloc 제거 → File.Reader.allocRemaining (EOF 까지 grow).
-            var read_buf: [64 * 1024]u8 = undefined;
-            var fr = file.reader(io, &read_buf);
-            break :blk fr.interface.allocRemaining(content_allocator, std.Io.Limit.limited(max_bytes)) catch |err| return mapFsError(err);
-        };
+        const bytes = try readSourceBytes(file, io, content_allocator, max_bytes, null);
 
         return .{
             .contents = bytes,
@@ -121,14 +126,7 @@ pub const RealReadFileCache = struct {
             defer scope.end();
             break :blk file.stat(io) catch |err| return mapFsError(err);
         };
-        const bytes = blk: {
-            var scope = profile.begin(.graph_discover_pm_setup_read_bytes);
-            defer scope.end();
-            // 0.16: readToEndAllocOptions 제거 → File.Reader.allocRemaining.
-            var read_buf: [64 * 1024]u8 = undefined;
-            var fr = file.reader(io, &read_buf);
-            break :blk fr.interface.allocRemaining(content_allocator, std.Io.Limit.limited(max_bytes)) catch |err| return mapFsError(err);
-        };
+        const bytes = try readSourceBytes(file, io, content_allocator, max_bytes, stat);
         const kind = mapEntryKind(stat.kind);
 
         return .{
@@ -239,14 +237,7 @@ pub const RealFS = struct {
             defer scope.end();
             break :blk file.stat(io) catch |err| return mapFsError(err);
         };
-        const bytes = blk: {
-            var scope = profile.begin(.graph_discover_pm_setup_read_bytes);
-            defer scope.end();
-            // 0.16: readToEndAllocOptions 제거 → File.Reader.allocRemaining.
-            var read_buf: [64 * 1024]u8 = undefined;
-            var fr = file.reader(io, &read_buf);
-            break :blk fr.interface.allocRemaining(allocator, std.Io.Limit.limited(max_bytes)) catch |err| return mapFsError(err);
-        };
+        const bytes = try readSourceBytes(file, io, allocator, max_bytes, stat);
         const kind = mapEntryKind(stat.kind);
 
         return .{
@@ -499,4 +490,36 @@ fn mapEntryKind(kind: std.Io.File.Kind) EntryKind {
         .sym_link => .symlink,
         else => .other,
     };
+}
+
+test "module source bytes preserve read limits and the stat snapshot" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache: RealReadFileCache = .{};
+    defer cache.deinit(a);
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const file = try std.fs.path.join(a, &.{ path, "input.js" });
+    defer a.free(file);
+
+    const large = try a.alloc(u8, 65539);
+    defer a.free(large);
+    @memset(large, 'x');
+    large[large.len - 1] = 'y';
+    for ([_][]const u8{ "", "export default 1", large }) |source| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "input.js", .data = source });
+        const fresh = try cache.readFile(io, a, a, file, source.len, &.{});
+        defer a.free(fresh.contents);
+        const warm = try cache.readFileWithStat(io, a, a, file, source.len, &.{});
+        defer a.free(warm.loaded.contents);
+        try std.testing.expectEqualStrings(source, fresh.contents);
+        try std.testing.expectEqualStrings(source, warm.loaded.contents);
+        try std.testing.expectEqual(source.len, warm.stat.size);
+        if (source.len != 0) {
+            try std.testing.expectError(error.IoError, cache.readFile(io, a, a, file, source.len - 1, &.{}));
+            try std.testing.expectError(error.IoError, cache.readFileWithStat(io, a, a, file, source.len - 1, &.{}));
+        }
+    }
 }

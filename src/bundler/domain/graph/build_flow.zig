@@ -1357,7 +1357,10 @@ fn parseMissedModules(self: *ModuleGraph, io: std.Io, missed: []const MissedModu
 }
 
 fn parseMissedRange(self: *ModuleGraph, io: std.Io, missed: []const MissedModule) void {
-    for (missed) |miss| self.parseModule(io, miss.index);
+    const parse = @import("parse_module.zig");
+    var scratch: parse.Scratch = .{};
+    defer scratch.deinit(self.allocator);
+    for (missed) |miss| parse.parseModuleWithScratch(self, io, miss.index, &scratch);
 }
 
 pub const IncrementalBuildResult = struct {
@@ -1672,6 +1675,29 @@ pub fn buildIncremental(
 // (IncrementalBundler.deinit / RN worker defer)이 parse_arena 를 단독 해제 → double-free 없음.
 // ============================================================
 
+/// Keep the previous lazy seeds untouched. Resolving a dynamic import would
+/// defer it again, leaving its record without a target until seed materialization.
+/// Seed importer indices belong to the original discovery, before renumbering.
+fn staticLazyEdit(module: *const @import("module.zig").Module) bool {
+    if (module.is_lazy_seed or module.ast == null or !module.module_type.isJavaScriptLike() or
+        module.is_entry_point or module.is_module_field or module.asset_data != null or
+        module.self_uses_top_level_await or module.glob_dirs.len != 0) return false;
+    for (module.import_records) |record| switch (record.kind) {
+        .static_import, .side_effect, .re_export, .require => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// A changed wrapper forces more modules to be parsed. Their dynamic edges
+/// have not been checked, so rediscover the lazy graph in that case.
+fn finishPreserved(self: *ModuleGraph, io: std.Io, entries: []const []const u8) !?std.ArrayListUnmanaged([]const u8) {
+    if (!self.lazy_compilation) return try finalizeReused(self, io, entries, finalizePreservedGraph);
+    const outdated = try finalizePreservedGraph(self, io, entries);
+    defer self.allocator.free(outdated);
+    return if (outdated.len == 0) .empty else null;
+}
+
 /// 위상(topology) 보존 증분 빌드. `preserve_topology=true` 일 때 bundler 가 호출.
 ///
 /// - cold(graph 비어있음) 또는 위상 변화 가드 위반 시 → full discovery(`buildIncremental`).
@@ -1770,7 +1796,9 @@ pub fn buildIncrementalPreserved(
             // 이 fresh 와 달라질 위험. 변경 모듈이 그런 barrel 후보면 보수적 full fallback. 현재
             // canPreserveTopology 의 `!dev_mode` 게이트 + isLazyBarrelCandidate 의 dev=false 로 dev
             // 보존 경로에선 dead 지만, 비-dev 보존이 미래에 켜질 때를 위한 방어로 유지.
-            if (graph_requested_exports.isLazyBarrelCandidate(self, self.modules.at(ui))) {
+            if ((self.lazy_compilation and !staticLazyEdit(self.modules.at(ui))) or
+                graph_requested_exports.isLazyBarrelCandidate(self, self.modules.at(ui)))
+            {
                 return fallbackFullRebuild(self, io, entry_points, store, changed_files);
             }
             try changed_indices.append(self.allocator, ui);
@@ -1785,13 +1813,16 @@ pub fn buildIncrementalPreserved(
     // 링크가 만든 코드로 변경 모듈을 가리키던 모듈들. 위상은 그대로지만 다시 읽어야 한다.
     var linked_consumers = try collectLinkedConsumers(self, changed_indices.items);
     defer linked_consumers.deinit(self.allocator);
+    if (self.lazy_compilation and linked_consumers.items.len != 0)
+        return fallbackFullRebuild(self, io, entry_points, store, changed_files);
     // 변경 모듈이 없으면(force_dirty 등) 보존된 graph 그대로 finalize — 출력 불변.
     if (changed_indices.items.len == 0) {
         resetPerBuildStateForPreserved(self);
+        var rewrapped = try finishPreserved(self, io, entry_points) orelse
+            return fallbackFullRebuild(self, io, entry_points, store, changed_files);
         self.topology_preserved_hits += 1;
         // PR-B: 변경 0 — carrier 빈 set(non-null) → emit 이 전 모듈을 peek 재사용(출력 불변).
         self.changed_emit_paths = .empty;
-        var rewrapped = try finalizeReused(self, io, entry_points, finalizePreservedGraph);
         defer rewrapped.deinit(self.allocator);
         const again = try self.allocator.alloc(types.ModuleIndex, rewrapped.items.len);
         errdefer self.allocator.free(again);
@@ -1875,10 +1906,22 @@ pub fn buildIncrementalPreserved(
         for (indices) |ui| reparseChangedModulePreserveEdges(self, io, ui);
     }
 
+    // A new dynamic import, context, worker or glob needs ordinary discovery.
+    // We have already replaced the old modules but have no resolved edges to
+    // replay yet. Do not transfer these incomplete modules to the store.
+    if (self.lazy_compilation) for (changed_indices.items) |ui| {
+        if (!staticLazyEdit(self.modules.at(ui))) {
+            discover_scope.end();
+            self.topology_fallback_count += 1;
+            return rebuildInvalidPreservedGraphFromSource(self, io, entry_points);
+        }
+    };
+
     // 4) 변경 모듈 재resolve — edge link 억제(보존된 edge 유지), import_records[].resolved +
     //    resolved_deps 만 새 parse_arena 기준으로 재구성. 새 모듈이 추가되면(addModule count
     //    증가) 위상 변화이므로 그 즉시 fallback.
     const count_before_resolve = self.modules.count();
+    const seeds_before_resolve = self.lazy_seeds.items.len;
     self.suppress_edge_link = true;
     for ([_][]const usize{ changed_indices.items, linked_consumers.items }) |indices| for (indices) |ui| {
         const m = self.modules.at(ui);
@@ -1893,7 +1936,11 @@ pub fn buildIncrementalPreserved(
 
     // 5) 위상 일치 검사. (a) 모듈이 추가됐거나(count 증가 = 신규 dep) (b) 어느 변경 모듈이라도
     //    snapshot 과 위상 불일치(specifier/kind/resolve-target diff)면 → full fallback.
-    if (self.modules.count() != count_before_resolve) {
+    // Resolution can also visit an unchanged dependency or call a plugin.
+    // Never publish a preserved graph with an unmaterialized seed or new worker.
+    if (self.modules.count() != count_before_resolve or
+        (self.lazy_compilation and (self.lazy_seeds.items.len != seeds_before_resolve or !canPreserveTopology(self))))
+    {
         discover_scope.end();
         return fallbackFullRebuild(self, io, entry_points, store, changed_files);
     }
@@ -1925,8 +1972,9 @@ pub fn buildIncrementalPreserved(
     discover_scope.end();
 
     // 6) 위상 보존 확정 — renumber(identity) + DFS exec_index 재부여.
+    var rewrapped = try finishPreserved(self, io, entry_points) orelse
+        return fallbackFullRebuild(self, io, entry_points, store, changed_files);
     self.topology_preserved_hits += 1;
-    var rewrapped = try finalizeReused(self, io, entry_points, finalizePreservedGraph);
     defer rewrapped.deinit(self.allocator);
 
     // 변경 모듈만 reparsed(HMR diff source-of-truth). renumber 가 module index 를 재배치하므로
@@ -2029,8 +2077,7 @@ fn rebuildInvalidPreservedGraphFromSource(
 /// 상태"를 가진 빌드는 다루지 못한다 — 변경되지 않은 모듈의 기여분을 재생성할 수 없어
 /// byte-identical 이 깨진다. 다음 중 하나라도 활성이면 보수적으로 거부(full):
 ///   - 사용자 plugin (resolveId/load/transform 비결정 — plan §12 제외)
-///   - code_splitting / preserve_modules (per-chunk 처리 — plan §12 제외)
-///   - lazy_compilation (동적 import seed materialize)
+///   - preserve_modules / splitting outside a live lazy watch with the same requests
 ///   - runtime_polyfills (usage-mode 는 모듈 전체 feature 스캔 — body edit 가 feature 변화 가능)
 ///   - inject_files / run_before_main_files (execution root 합류 — 변경 모듈만으론 재배선 불가)
 ///   - MF(emit_store) (federation/emit chunk)
@@ -2051,8 +2098,10 @@ fn canPreserveTopology(self: *const ModuleGraph) bool {
     //  RN preset)이면 결정적·모듈별 순수 plugin 으로 보고 has_unsafe_* 가 0 → 보존 통과. 변경 모듈만
     //  plugin 재실행되고 unchanged 는 캐시 보존, topologyMatches 가 plugin 의 import/resolve 변화를 잡는다.
     if (self.has_unsafe_resolve_id_plugins or self.has_unsafe_load_plugins or self.has_unsafe_transform_plugins) return false;
-    if (self.code_splitting or self.preserve_modules) return false;
-    if (self.lazy_compilation) return false;
+    if (self.preserve_modules) return false;
+    if (self.code_splitting or self.lazy_compilation) {
+        if (!self.code_splitting or !self.lazy_compilation or !self.same_lazy_requests) return false;
+    }
     // (runtime_polyfills 게이트 제거 — PR-2: usage mode 는 buildIncrementalPreserved 의 변경-모듈
     //  feature-diff 가드가 union 변화를 잡아 fallback, entry mode 는 고정이라 무조건 보존.)
     // (run_before_main_files 게이트 제거 — PR-2: 고정 리스트(InitializeCore)라 보존 경로가 edge +
@@ -2080,9 +2129,9 @@ fn logPreserveFallbackGates(self: *const ModuleGraph) void {
         self.runtime.trace.print(.topology_preserve, "preserve-fallback gate: non-dev\n", .{});
     if (self.has_unsafe_resolve_id_plugins or self.has_unsafe_load_plugins or self.has_unsafe_transform_plugins)
         self.runtime.trace.print(.topology_preserve, "preserve-fallback gate: unsafe-plugin (resolveId={} load={} transform={}; preserve_safe={})\n", .{ self.has_unsafe_resolve_id_plugins, self.has_unsafe_load_plugins, self.has_unsafe_transform_plugins, self.preserve_safe_plugins });
-    if (self.code_splitting or self.preserve_modules)
+    if ((self.code_splitting and !self.lazy_compilation) or self.preserve_modules)
         self.runtime.trace.print(.topology_preserve, "preserve-fallback gate: splitting={} preserve_modules={}\n", .{ self.code_splitting, self.preserve_modules });
-    if (self.lazy_compilation)
+    if (self.lazy_compilation and (!self.code_splitting or !self.same_lazy_requests))
         self.runtime.trace.print(.topology_preserve, "preserve-fallback gate: lazy_compilation\n", .{});
     if (self.inject_files.len > 0)
         self.runtime.trace.print(.topology_preserve, "preserve-fallback gate: inject_files ({d})\n", .{self.inject_files.len});

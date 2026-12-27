@@ -360,10 +360,12 @@ export interface AppDevStyleUpdate {
 
 /** What a rebuild changed about the stylesheets the bundler writes. */
 export interface AppDevBundleCss {
-  /** The page gained or lost one of them, so open pages have to load again. */
+  /** The set of links changed. After a source edit the page has to load again. */
   linksChanged: boolean;
   /** Links whose contents differ from the previous result. */
   hrefs: string[];
+  /** Changed links owned by a dynamic import. Some tabs may never load them. */
+  lazyHrefs?: ReadonlySet<string>;
 }
 
 export interface AppDevController {
@@ -392,9 +394,16 @@ export interface AppDevController {
    *
    * `outputs` are the files of the last bundle and `sources` the stylesheets that
    * went into it. Both have to be complete, because links that are no longer
-   * backed by an output are removed.
+   * backed by an output are removed. A fresh build starts with the links of
+   * the page. Later a requested chunk brings its own links to the tab that
+   * requested it. Keep watching those styles without adding them to the page.
    */
-  publishBundleCss(outputs: readonly string[], sources: readonly string[]): AppDevBundleCss;
+  publishBundleCss(
+    outputs: readonly string[],
+    sources: readonly string[],
+    change?: 'request' | 'edit',
+    chunks?: { page: readonly string[]; requested: readonly string[] },
+  ): AppDevBundleCss;
   /**
    * Take on the stylesheets from outside the application that a bundle has reached: `used`
    * are part of it, and `unloadable` are those the bundler could not read. A `complete`
@@ -474,6 +483,8 @@ export function createAppDevController(
   const sassReverseDep = new Map<string, Set<string>>();
   // Stylesheets of the last bundle by href, with a digest of their contents.
   let bundleCss = new Map<string, string>();
+  // Only these belong to the HTML, even after a route was opened in another tab.
+  let pageCss = new Set<string>();
   // The stylesheets that went into them, by their names in the application.
   let bundledSources = new Set<string>();
   // Stays for the whole session once there is something to prepare.
@@ -751,7 +762,7 @@ export function createAppDevController(
       // prepareAppDevSync 가 HTML 을 매 cycle 덮어쓰므로 HMR client 와 똑같이 매번 재주입.
       if (reactRefreshInject) injectAppDevReactRefreshPreamble(outdir);
       // The page was written anew, while the last bundle is still the current one.
-      injectAppDevCssLinks(outdir, Array.from(bundleCss.keys()));
+      injectAppDevCssLinks(outdir, Array.from(pageCss));
       // The HTML can link generated CSS by name, so copy it next to the page. Only
       // needed when a Sass file or a CSS Module changed.
       if (
@@ -867,7 +878,7 @@ export function createAppDevController(
       for (const path of copiedStyles) if (isCssFile(path) && !paths.has(path)) removeStyle(path);
       copyStyles(Array.from(names, (name) => ({ name, contents: contentsOf(name) })));
     },
-    publishBundleCss(outputs, sources) {
+    publishBundleCss(outputs, sources, change, chunks) {
       const next = new Map<string, string>();
       for (const output of outputs) {
         // The bundler writes these to the top of the output directory.
@@ -880,15 +891,32 @@ export function createAppDevController(
       bundleCss = next;
       bundledSources = new Set(sources.map(nameInApp));
       const hrefs = Array.from(next.keys());
-      const linksChanged =
-        hrefs.length !== previous.size || hrefs.some((href) => !previous.has(href));
-      if (linksChanged) {
-        injectAppDevCssLinks(outdir, hrefs);
-        pruneAppDevCssLinks(outdir, new Set(hrefs));
+      const hrefOf = (path: string) => joinUrl(base, basename(path));
+      const entry = chunks && new Set(chunks.page.map(hrefOf));
+      const requested = chunks && new Set(chunks.requested.map(hrefOf));
+      const links = hrefs.filter((href) => {
+        if (entry) return entry.has(href);
+        // Older hosts only identify requests with no concurrent edits.
+        if (!change) return true;
+        return previous.has(href) ? pageCss.has(href) : change !== 'request';
+      });
+      const pageChanged = links.length !== pageCss.size || links.some((href) => !pageCss.has(href));
+      if (pageChanged) {
+        pageCss = new Set(links);
+        injectAppDevCssLinks(outdir, links);
+        pruneAppDevCssLinks(outdir, pageCss);
       }
+      const changed = hrefs.filter(
+        (href) => previous.has(href) && previous.get(href) !== next.get(href),
+      );
+      const lazy = changed.filter((href) => !pageCss.has(href));
       return {
-        linksChanged,
-        hrefs: hrefs.filter((href) => previous.has(href) && previous.get(href) !== next.get(href)),
+        linksChanged:
+          pageChanged ||
+          Array.from(previous.keys()).some((href) => !next.has(href)) ||
+          hrefs.some((href) => !previous.has(href) && !requested?.has(href)),
+        hrefs: changed,
+        ...(lazy.length ? { lazyHrefs: new Set(lazy) } : {}),
       };
     },
     adoptStyles(used, unloadable, complete) {

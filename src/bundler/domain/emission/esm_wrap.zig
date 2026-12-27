@@ -261,6 +261,7 @@ pub const EsmEmitResult = struct {
 pub fn emitEsmWrappedModule(
     allocator: std.mem.Allocator,
     arena_alloc: std.mem.Allocator,
+    factories: *@import("module_scratch.zig").FactoryNames,
     esm_ast: *const Ast,
     root: NodeIndex,
     module: *const Module,
@@ -278,7 +279,7 @@ pub fn emitEsmWrappedModule(
     // RFC #3940 L.4c-2a-ii: wrapper-name 을 build-scope rename_table 경유로. parity 로 byte-identical.
     const rename_tbl: ?*const RenameTable = if (linker) |l| &l.rename_table else null;
     const esm_factory_name = if (linker) |l|
-        try l.esmFactoryRuntimeName()
+        try factories.esmName(l)
     else if (options.minify_whitespace)
         rt.NAMES.ESM_FACTORY_MIN
     else
@@ -777,10 +778,7 @@ pub fn emitEsmWrappedModule(
             .require_context_init_refs = rc_init_refs,
             .assert_no_raw_private_syntax = options.unsupported.requiresPrivateDownlevel(),
         });
-        if (options.sourcemap.enable) {
-            hoist_cg.line_offsets = module.line_offsets;
-            try hoist_cg.addSourceFile(parent.sourcemapSourcePath(module.path, options));
-        }
+        if (options.sourcemap.enable) hoist_cg.line_offsets = module.line_offsets;
         hoist_start = hoist_start.after(wrapped.items);
         const hoisted_code = try hoist_cg.generateStatements(root, hoisted_stmts.items);
         try wrapped.appendSlice(allocator, hoisted_code);
@@ -1125,11 +1123,7 @@ pub fn emitEsmWrappedModule(
         .require_context_init_refs = rc_init_refs,
         .assert_no_raw_private_syntax = options.unsupported.requiresPrivateDownlevel(),
     });
-    // 소스맵: 소스 파일 등록 + line_offsets 설정
-    if (options.sourcemap.enable) {
-        body_cg.line_offsets = module.line_offsets;
-        try body_cg.addSourceFile(parent.sourcemapSourcePath(module.path, options));
-    }
+    if (options.sourcemap.enable) body_cg.line_offsets = module.line_offsets;
     // strict execution order: 함수 선언을 body 최상단에 배치 (forward reference 보존)
     var func_code: []const u8 = "";
     if (body_func_stmts.items.len > 0) {
@@ -1169,10 +1163,7 @@ pub fn emitEsmWrappedModule(
             .require_context_init_refs = rc_init_refs,
             .assert_no_raw_private_syntax = options.unsupported.requiresPrivateDownlevel(),
         });
-        if (options.sourcemap.enable) {
-            func_cg.line_offsets = module.line_offsets;
-            try func_cg.addSourceFile(parent.sourcemapSourcePath(module.path, options));
-        }
+        if (options.sourcemap.enable) func_cg.line_offsets = module.line_offsets;
         func_code = try func_cg.generateStatements(root, body_func_stmts.items);
         if (func_cg.sm_builder) |*sm| {
             if (sm.mappings.items.len > 0) func_mappings = sm.mappings.items;

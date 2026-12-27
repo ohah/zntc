@@ -93,19 +93,9 @@ pub const ModuleStmtInfos = struct {
         freeFactNames(self.allocator, self.cjs_export_facts);
         if (self.cjs_export_facts.len > 0) self.allocator.free(self.cjs_export_facts);
         self.allocator.free(self.symbol_to_stmt);
-        // 역인덱스 해제
-        for (self.sym_to_side_effect_stmts) |s| {
-            if (s.len > 0) self.allocator.free(s);
-        }
-        self.allocator.free(self.sym_to_side_effect_stmts);
-        for (self.sym_to_referencing_stmts) |s| {
-            if (s.len > 0) self.allocator.free(s);
-        }
-        self.allocator.free(self.sym_to_referencing_stmts);
-        for (self.sym_to_writer_stmts) |s| {
-            if (s.len > 0) self.allocator.free(s);
-        }
-        self.allocator.free(self.sym_to_writer_stmts);
+        freeStatementRows(self.allocator, self.sym_to_side_effect_stmts);
+        freeStatementRows(self.allocator, self.sym_to_referencing_stmts);
+        freeStatementRows(self.allocator, self.sym_to_writer_stmts);
     }
 
     pub fn cjsExportFactByName(self: *const ModuleStmtInfos, export_name: []const u8) ?CjsExportFact {
@@ -1318,7 +1308,31 @@ pub fn findStmtIndexFromInfos(infos: ModuleStmtInfos, pos: u32) ?u32 {
 const ReverseIndex = struct {
     sym_to_referencing_stmts: []const []const u32,
     sym_to_side_effect_stmts: []const []const u32,
+
+    fn deinit(self: ReverseIndex, allocator: std.mem.Allocator) void {
+        freeStatementRows(allocator, self.sym_to_referencing_stmts);
+        freeStatementRows(allocator, self.sym_to_side_effect_stmts);
+    }
 };
+
+fn freeStatementRows(allocator: std.mem.Allocator, rows: []const []const u32) void {
+    for (rows) |row| allocator.free(row);
+    allocator.free(rows);
+}
+
+/// Keep symbol IDs as row indices, but stop after the last nonempty row.
+/// The same headers hold the writable buffers and the published slices.
+fn allocateStatementRows(allocator: std.mem.Allocator, counts: []const u32) ![][]u32 {
+    var end = counts.len;
+    while (end > 0 and counts[end - 1] == 0) end -= 1;
+    const rows = try allocator.alloc([]u32, end);
+    for (rows) |*row| row.* = &.{};
+    errdefer freeStatementRows(allocator, rows);
+    for (rows, counts[0..end]) |*row, count| {
+        if (count != 0) row.* = try allocator.alloc(u32, count);
+    }
+    return rows;
+}
 
 /// symbol → referencing/side-effect stmt indices 역인덱스를 구축한다.
 /// build()와 buildFromSemantic() 공통으로 사용.
@@ -1342,21 +1356,9 @@ fn buildReverseIndex(allocator: std.mem.Allocator, stmts: []const StmtInfo, sym_
         }
     }
 
-    // 할당
-    var sym_to_ref_stmts = try allocator.alloc([]const u32, sym_count);
-    errdefer allocator.free(sym_to_ref_stmts);
-    var sym_to_se_stmts = try allocator.alloc([]const u32, sym_count);
-    errdefer allocator.free(sym_to_se_stmts);
-
-    var ref_bufs = try allocator.alloc([]u32, sym_count);
-    defer allocator.free(ref_bufs);
-    var se_bufs = try allocator.alloc([]u32, sym_count);
-    defer allocator.free(se_bufs);
-
-    for (0..sym_count) |sym| {
-        ref_bufs[sym] = if (ref_counts[sym] > 0) try allocator.alloc(u32, ref_counts[sym]) else &.{};
-        se_bufs[sym] = if (se_counts[sym] > 0) try allocator.alloc(u32, se_counts[sym]) else &.{};
-    }
+    const ref_bufs = try allocateStatementRows(allocator, ref_counts);
+    errdefer freeStatementRows(allocator, ref_bufs);
+    const se_bufs = try allocateStatementRows(allocator, se_counts);
 
     // 기록 패스 (카운터 재활용)
     @memset(ref_counts, 0);
@@ -1375,14 +1377,9 @@ fn buildReverseIndex(allocator: std.mem.Allocator, stmts: []const StmtInfo, sym_
         }
     }
 
-    for (0..sym_count) |sym| {
-        sym_to_ref_stmts[sym] = ref_bufs[sym];
-        sym_to_se_stmts[sym] = se_bufs[sym];
-    }
-
     return .{
-        .sym_to_referencing_stmts = sym_to_ref_stmts,
-        .sym_to_side_effect_stmts = sym_to_se_stmts,
+        .sym_to_referencing_stmts = ref_bufs,
+        .sym_to_side_effect_stmts = se_bufs,
     };
 }
 
@@ -1875,9 +1872,11 @@ pub fn buildFromSemantic(
     try invalidateFactsReadByModule(allocator, ast, cjs_export_facts_buf.items, stmts, symbols, unresolved_globals);
 
     const sym_to_writer_stmts = try finalizeWriterBuckets(allocator, writer_buckets, sym_to_stmt);
+    errdefer freeStatementRows(allocator, sym_to_writer_stmts);
 
     // 역인덱스 구축 (buildReverseIndex 재사용)
     const reverse = try buildReverseIndex(allocator, stmts, symbols.len);
+    errdefer reverse.deinit(allocator);
 
     const cjs_export_facts = try cjs_export_facts_buf.toOwnedSlice(allocator);
 
@@ -1901,10 +1900,7 @@ fn finalizeWriterBuckets(
     writer_buckets: []std.ArrayListUnmanaged(u32),
     sym_to_stmt: []const ?u32,
 ) ![]const []const u32 {
-    const result = try allocator.alloc([]const u32, writer_buckets.len);
-    errdefer allocator.free(result);
-    for (result) |*r| r.* = &.{};
-
+    var end: usize = 0;
     for (writer_buckets, 0..) |*bucket, sym| {
         if (bucket.items.len == 0) continue;
         std.mem.sort(u32, bucket.items, {}, std.sort.asc(u32));
@@ -1918,9 +1914,16 @@ fn finalizeWriterBuckets(
             bucket.items[out_len] = stmt_idx;
             out_len += 1;
         }
-        if (out_len > 0) {
-            result[sym] = try allocator.dupe(u32, bucket.items[0..out_len]);
-        }
+        bucket.items.len = out_len;
+        if (out_len > 0) end = sym + 1;
+    }
+
+    // A trailing bucket can become empty when its only write is the declaration.
+    const result = try allocator.alloc([]const u32, end);
+    for (result) |*row| row.* = &.{};
+    errdefer freeStatementRows(allocator, result);
+    for (result, writer_buckets[0..end]) |*row, *bucket| {
+        if (bucket.items.len > 0) row.* = try bucket.toOwnedSlice(allocator);
     }
     return result;
 }
@@ -2158,9 +2161,11 @@ pub fn build(
     try invalidateFactsReadByModule(allocator, ast, cjs_export_facts_buf.items, stmts, symbols, unresolved_globals);
 
     const sym_to_writer_stmts = try finalizeWriterBuckets(allocator, writer_bufs, sym_to_stmt);
+    errdefer freeStatementRows(allocator, sym_to_writer_stmts);
 
     // Phase 3: 역인덱스 구축
     const reverse = try buildReverseIndex(allocator, stmts, symbols.len);
+    errdefer reverse.deinit(allocator);
 
     const cjs_export_facts = try cjs_export_facts_buf.toOwnedSlice(allocator);
 
@@ -2174,6 +2179,65 @@ pub fn build(
         .default_name_stmt = defaultNameStatement(ast, stmts),
         .allocator = allocator,
     };
+}
+
+test "stmt_info: compact reverse indexes preserve symbol IDs and release partial rows on OOM" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var stmts = [_]StmtInfo{
+                .{ .node_idx = 0, .span = .EMPTY, .has_side_effects = true, .declared_symbols = &.{63}, .referenced_symbols = &.{ 1, 3 } },
+                .{ .node_idx = 1, .span = .EMPTY, .has_side_effects = false, .declared_symbols = &.{4}, .referenced_symbols = &.{ 1, 6 } },
+                .{ .node_idx = 2, .span = .EMPTY, .has_side_effects = false, .declared_symbols = &.{}, .referenced_symbols = &.{4} },
+            };
+            var declarations: [64]?u32 = @splat(null);
+            declarations[4] = 1;
+            declarations[63] = 0;
+            var buckets: [64]std.ArrayListUnmanaged(u32) = @splat(.empty);
+            defer for (&buckets) |*bucket| bucket.deinit(allocator);
+            try buckets[1].appendSlice(allocator, &.{ 2, 0, 2 });
+            try buckets[4].appendSlice(allocator, &.{ 2, 1, 2 });
+            try buckets[63].append(allocator, 0);
+            const writers = try finalizeWriterBuckets(allocator, &buckets, &declarations);
+            defer freeStatementRows(allocator, writers);
+            const reverse = try buildReverseIndex(allocator, &stmts, declarations.len);
+            defer reverse.deinit(allocator);
+            const infos = ModuleStmtInfos{
+                .stmts = &stmts,
+                .symbol_to_stmt = &declarations,
+                .sym_to_writer_stmts = writers,
+                .sym_to_referencing_stmts = reverse.sym_to_referencing_stmts,
+                .sym_to_side_effect_stmts = reverse.sym_to_side_effect_stmts,
+                .allocator = allocator,
+            };
+
+            try std.testing.expectEqual(7, infos.sym_to_referencing_stmts.len);
+            try std.testing.expectEqual(4, infos.sym_to_side_effect_stmts.len);
+            try std.testing.expectEqual(5, infos.sym_to_writer_stmts.len);
+            try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, infos.referencingStmts(1));
+            try std.testing.expectEqualSlices(u32, &.{1}, infos.referencingStmts(6));
+            try std.testing.expectEqualSlices(u32, &.{0}, infos.sideEffectStmts(3));
+            try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, infos.writerStmts(1));
+            try std.testing.expectEqualSlices(u32, &.{2}, infos.writerStmts(4));
+            for ([_]u32{ 2, 63, 64 }) |sym| {
+                try std.testing.expectEqual(0, infos.referencingStmts(sym).len);
+                try std.testing.expectEqual(0, infos.sideEffectStmts(sym).len);
+                try std.testing.expectEqual(0, infos.writerStmts(sym).len);
+            }
+            try std.testing.expectEqual(@as(?u32, 0), infos.declaredStmtBySymbol(63));
+        }
+    }.run, .{});
+}
+
+test "stmt_info: compact reverse indexes need no rows for unused symbols" {
+    const allocator = std.testing.allocator;
+    var buckets: [64]std.ArrayListUnmanaged(u32) = @splat(.empty);
+    const writers = try finalizeWriterBuckets(allocator, &buckets, &.{});
+    defer freeStatementRows(allocator, writers);
+    const reverse = try buildReverseIndex(allocator, &.{}, buckets.len);
+    defer reverse.deinit(allocator);
+    try std.testing.expectEqual(0, reverse.sym_to_referencing_stmts.len);
+    try std.testing.expectEqual(0, reverse.sym_to_side_effect_stmts.len);
+    try std.testing.expectEqual(0, writers.len);
 }
 
 test "CJS callback bindings count as Program top-level without admitting nested scopes" {

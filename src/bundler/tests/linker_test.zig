@@ -2458,12 +2458,22 @@ test "linker: ESM raw runtime locals recover by exact IDs and fail closed" {
     const original_factory_linker_id = r.linker.esm_factory_runtime_symbol_id;
     const saved_esm_factory_name = try std.testing.allocator.dupe(u8, try r.linker.esmFactoryRuntimeName());
     defer std.testing.allocator.free(saved_esm_factory_name);
+    const FactoryNames = @import("../domain/emission/module_scratch.zig").FactoryNames;
+    {
+        var factories: FactoryNames = .{};
+        try std.testing.expectEqualStrings(saved_esm_factory_name, try factories.esmName(&r.linker));
+        try std.testing.expectEqualStrings(saved_esm_factory_name, try factories.esmName(&r.linker));
+    }
 
     const duplicate_index = try r.graph.addDisabledModule("runtime-helper-decoy");
     const duplicate_module = r.graph.moduleAtMut(duplicate_index) orelse return error.TestUnexpectedResult;
     const duplicate_factory_inner = try addGraphRuntimeHelperIdentity(duplicate_module, "__esm");
     duplicate_module.esm_runtime_factory_symbol = duplicate_factory_inner;
     try std.testing.expectError(error.EsmRuntimeFactoryIdentityInvalid, r.linker.esmFactoryRuntimeName());
+    {
+        var next: FactoryNames = .{};
+        try std.testing.expectError(error.EsmRuntimeFactoryIdentityInvalid, next.esmName(&r.linker));
+    }
     duplicate_module.esm_runtime_factory_symbol = null;
 
     // The semantic row remains present, but dropping both exact handles must
@@ -4618,6 +4628,7 @@ test "namespace access analysis uses import identity anchors under hostile scope
         "decoy0", "decoy1", "decoy2", "decoy3", "decoy4",
         "decoy5", "decoy6", "decoy7", "decoy8", "decoy9",
     };
+    var prior_properties: ?[*]const []const u8 = null;
     for (decoy_names) |decoy_name| {
         const decoy_symbol = semantic.scope_maps[0].get(decoy_name) orelse return error.MissingNamespaceDecoy;
         try std.testing.expect(decoy_symbol != binding_symbol);
@@ -4628,6 +4639,8 @@ test "namespace access analysis uses import identity anchors under hostile scope
         const properties = entry.import_bindings[binding_index].namespace_used_properties orelse
             return error.MissingNamespaceProperties;
         try std.testing.expectEqual(@as(usize, 1), properties.len);
+        if (prior_properties) |previous| try std.testing.expect(previous == properties.ptr);
+        prior_properties = properties.ptr;
         try std.testing.expectEqualStrings("answer", properties[0]);
     }
 
@@ -12409,10 +12422,9 @@ test "const enum erasure consumes its source declarations after literal folding"
         const tree = &module.ast.?;
         const expected_environments: u32 = if (source_index >= 2) 2 else 1;
         try std.testing.expectEqual(1 + expected_environments, sem.source_owned_retirements.count());
-        var retired = sem.source_owned_retirements.valueIterator();
         var outer: ?@import("../../semantic/source_owned_retirement.zig").Witness = null;
         var environment_count: usize = 0;
-        while (retired.next()) |item| {
+        for (sem.source_owned_retirements.values()) |*item| {
             if (item.reason == .erased_const_enum_binding) outer = item.* else if (item.reason == .erased_const_enum_environment) environment_count += 1 else return error.UnexpectedRetirement;
         }
         try std.testing.expectEqual(@as(usize, expected_environments), environment_count);
@@ -12501,10 +12513,9 @@ test "const enum surviving writes preserve actual erased and outer binding looku
         const tree = &module.ast.?;
         const expected_environments: u32 = 1;
         try std.testing.expectEqual(1 + expected_environments, sem.source_owned_retirements.count());
-        var retired = sem.source_owned_retirements.valueIterator();
         var outer: ?@import("../../semantic/source_owned_retirement.zig").Witness = null;
         var environment_count: usize = 0;
-        while (retired.next()) |item| {
+        for (sem.source_owned_retirements.values()) |*item| {
             if (item.reason == .erased_const_enum_binding) outer = item.* else if (item.reason == .erased_const_enum_environment) environment_count += 1 else return error.UnexpectedRetirement;
         }
         try std.testing.expectEqual(@as(usize, expected_environments), environment_count);

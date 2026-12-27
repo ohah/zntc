@@ -305,7 +305,7 @@ socket.addEventListener("message", function(event) {
       link.after(replacement);
       updated = true;
     }
-    if (!updated) location.reload();
+    if (!updated && !msg.lazy) location.reload();
   }
 });
 

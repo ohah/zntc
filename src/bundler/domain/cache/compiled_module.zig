@@ -41,12 +41,23 @@ pub const CompiledModule = struct {
         var_name: []const u8,
     };
 
-    /// 모듈 소유 자원 해제 (code/mappings/fn_map_json/entry_chain).
-    pub fn deinit(self: CompiledModule, allocator: std.mem.Allocator) void {
+    /// Once the body is in the bundle, only the function map and the
+    /// bootstrap chain still have readers. A cached copy is independent.
+    pub fn releaseBody(self: *CompiledModule, allocator: std.mem.Allocator) void {
         if (self.code) |c| allocator.free(c);
         if (self.mappings) |m| allocator.free(m);
         for (self.names) |n| allocator.free(n);
         if (self.names.len > 0) allocator.free(self.names);
+        self.code = null;
+        self.mappings = null;
+        self.names = &.{};
+        self.exports_object = null;
+    }
+
+    /// 모듈 소유 자원 해제 (code/mappings/fn_map_json/entry_chain).
+    pub fn deinit(self: CompiledModule, allocator: std.mem.Allocator) void {
+        var owned = self;
+        owned.releaseBody(allocator);
         if (self.fn_map_json) |j| allocator.free(j);
         if (self.entry_chain) |c| allocator.free(c);
         for (self.shared_ns_decls) |d| {
@@ -134,4 +145,26 @@ test "CompiledModule.dupe: 모든 할당 지점 OOM 에서 누수 없음 (#3983)
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{src});
+}
+
+test "CompiledModule.releaseBody leaves the entry chain, function map and cached copy intact" {
+    const allocator = std.testing.allocator;
+    const source: CompiledModule = .{
+        .code = "console.log(value);",
+        .mappings = &.{.{ .generated_line = 0, .generated_column = 0, .original_line = 1, .original_column = 2 }},
+        .names = &.{"value"},
+        .fn_map_json = "functions",
+        .entry_chain = "start();",
+    };
+    var result = try source.dupe(allocator);
+    defer result.deinit(allocator);
+    const cached = try result.dupe(allocator);
+    defer cached.deinit(allocator);
+    result.releaseBody(allocator);
+    try std.testing.expect(result.code == null and result.mappings == null and result.names.len == 0);
+    try std.testing.expectEqualStrings("functions", result.fn_map_json.?);
+    try std.testing.expectEqualStrings("start();", result.entry_chain.?);
+    try std.testing.expectEqualStrings(source.code.?, cached.code.?);
+    try std.testing.expectEqualStrings("value", cached.names[0]);
+    try std.testing.expectEqualDeep(source.mappings.?, cached.mappings.?);
 }

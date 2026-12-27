@@ -1327,10 +1327,8 @@ pub fn serialize(sem: *const ModuleSemanticData, out: *std.ArrayList(u8), alloc:
     try putU32(&payload, alloc, @backingInt(sem.strict_output_context.directive));
 
     try putU32(&payload, alloc, @intCast(sem.source_owned_retirements.count()));
-    const retirement_keys = try alloc.alloc(u32, sem.source_owned_retirements.count());
+    const retirement_keys = try alloc.dupe(u32, sem.source_owned_retirements.keys());
     defer alloc.free(retirement_keys);
-    var retirement_it = sem.source_owned_retirements.keyIterator();
-    for (retirement_keys) |*key| key.* = retirement_it.next().?.*;
     std.mem.sortUnstable(u32, retirement_keys, {}, std.sort.asc(u32));
     for (retirement_keys) |sid| {
         const witness = sem.source_owned_retirements.get(sid).?;

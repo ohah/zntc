@@ -25,6 +25,39 @@ pub const Receipt = struct {
     },
 
     pub fn capture(l: *const Linker, owner: *const Module, binding: *const Binding) Error!Receipt {
+        return captureChecked(l, owner, binding, null);
+    }
+
+    /// The linker visits every binding of one immutable module here. Count
+    /// owners once for large barrels, including stars and type-only entries
+    /// that don't themselves receive a receipt. Never reuse counts across
+    /// modules or graph publications.
+    pub fn captureModule(l: *Linker, owner: *const Module) !void {
+        var local: [256]u8 = undefined;
+        const size = if (owner.alias_table) |*table| table.aliases.items.len else 0;
+        const counts = if (size > local.len) try l.allocator.alloc(u8, size) else local[0..size];
+        defer if (size > local.len) l.allocator.free(counts);
+        if (size != 0) countAliasOwners(owner.index, owner.export_bindings, counts);
+        for (owner.export_bindings) |*binding| {
+            if (std.mem.eql(u8, binding.exported_name, "*") or owner.ts_type_export_names.contains(binding.exported_name)) continue;
+            const receipt = try captureChecked(l, owner, binding, counts);
+            try l.canonical_export_receipts.put(l.canonical_export_allocator, @intFromPtr(binding), receipt);
+        }
+    }
+
+    fn countAliasOwners(index: symbols.ModuleIndex, bindings: []const Binding, counts: []u8) void {
+        @memset(counts, 0);
+        for (bindings) |binding| {
+            const alias = switch (binding.symbol) {
+                .alias => |value| value,
+                .semantic => continue,
+            };
+            const raw = @backingInt(alias.symbol);
+            if (alias.module == index and raw < counts.len) counts[raw] +|= 1;
+        }
+    }
+
+    fn captureChecked(l: *const Linker, owner: *const Module, binding: *const Binding, counts: ?[]const u8) Error!Receipt {
         if (l.getModule(owner.index.toU32()) != owner or !source.registered(owner, binding)) return error.InvalidCrossChunkExport;
         const token = if (owner.semantic) |sem| sem.owner_token else .unassigned;
         const role: @FieldType(Receipt, "role") = role: {
@@ -49,11 +82,15 @@ pub const Receipt = struct {
             };
             const table = if (owner.alias_table) |*value| value else return error.InvalidCrossChunkExport;
             if (@backingInt(id) >= table.aliases.items.len or !std.mem.eql(u8, table.getName(id), binding.exported_name)) return error.InvalidCrossChunkExport;
-            var owners: usize = 0;
-            for (owner.export_bindings) |candidate| if (candidate.symbol.eql(binding.symbol)) {
-                owners += 1;
-            };
-            if (owners != 1) return error.InvalidCrossChunkExport;
+            if (counts) |known| {
+                if (known[@backingInt(id)] != 1) return error.InvalidCrossChunkExport;
+            } else {
+                var owners: usize = 0;
+                for (owner.export_bindings) |candidate| if (candidate.symbol.eql(binding.symbol)) {
+                    owners += 1;
+                };
+                if (owners != 1) return error.InvalidCrossChunkExport;
+            }
             const record = owner.import_records[binding.import_record_index.?];
             break :role .{ .alias = .{ .table = table, .backing = table.aliases.items, .id = id, .name = table.getName(id), .external = record.is_external } };
         };
@@ -210,4 +247,36 @@ fn samePublicationBinding(owner: *const Module, candidate: *const Module, before
         expected.public_key_origin = current;
     } else if (after.public_key_origin != null) return false;
     return std.meta.eql(expected, after);
+}
+
+test "alias owner counts match exact SymbolRef equality including skipped exports" {
+    const index: symbols.ModuleIndex = @fromBackingInt(7);
+    const other: symbols.ModuleIndex = @fromBackingInt(8);
+    const binding: Binding = .{
+        .exported_name = "x",
+        .local_name = "x",
+        .local_span = .{ .start = 0, .end = 1 },
+        .kind = .re_export,
+        .symbol = .{ .alias = .{ .module = index, .symbol = @fromBackingInt(1) } },
+    };
+    var bindings: [265]Binding = @splat(binding);
+    bindings[0].symbol.alias.symbol = @fromBackingInt(0);
+    bindings[1].symbol = .makeSemantic(index, 0);
+    bindings[2].symbol = .{ .alias = .{ .module = other, .symbol = @fromBackingInt(0) } };
+    bindings[3].symbol = .invalid;
+    bindings[4].symbol.alias.symbol = @fromBackingInt(4);
+    bindings[5].symbol.alias.symbol = @fromBackingInt(2);
+    bindings[6].symbol.alias.symbol = @fromBackingInt(2);
+    bindings[6].exported_name = "*";
+    var counts: [4]u8 = undefined;
+    Receipt.countAliasOwners(index, &bindings, &counts);
+    for (counts, 0..) |count, i| {
+        const expected: symbols.SymbolRef = .{ .alias = .{ .module = index, .symbol = @fromBackingInt(@intCast(i)) } };
+        var owners: usize = 0;
+        for (bindings) |b| if (b.symbol.eql(expected)) {
+            owners += 1;
+        };
+        try std.testing.expectEqual(owners == 1, count == 1);
+    }
+    try std.testing.expectEqualSlices(u8, &.{ 1, 255, 2, 0 }, &counts);
 }

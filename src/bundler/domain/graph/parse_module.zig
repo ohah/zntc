@@ -191,6 +191,23 @@ fn initAnalyzer(self: *const ModuleGraph, parser: *Parser, arena_alloc: std.mem.
     return analyzer;
 }
 
+/// Only the installed tree needs statement buckets. A successful prepass
+/// publishes its own, including null when it removed every statement.
+fn buildSourceStatements(module: *module_mod.Module, arena_alloc: std.mem.Allocator, source_gate: ?bool) void {
+    const gate_member_augment = source_gate orelse return;
+    const semantic = &module.semantic.?;
+    module.prebuilt_stmt_info = stmt_info_mod.buildFromSemantic(
+        arena_alloc,
+        &module.ast.?,
+        semantic.symbols.items,
+        semantic.scopes,
+        semantic.references,
+        &semantic.unresolved_references,
+        false,
+        gate_member_augment,
+    ) catch null;
+}
+
 /// The module keeps what it holds at the end of the step. If there is no memory for a copy, it keeps
 /// everything.
 fn keepResult(module: *module_mod.Module, step: *std.heap.ArenaAllocator) void {
@@ -213,6 +230,12 @@ fn addStepDiag(
 }
 
 pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
+    return parseModuleWithScratch(self, io, idx, null);
+}
+
+pub const Scratch = @import("parse_scratch.zig");
+
+pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*Scratch) void {
     const mod_idx = @backingInt(idx);
     if (mod_idx >= self.modules.count()) return;
 
@@ -303,8 +326,8 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
         module.state = .ready;
         return;
     };
-    step.* = .init(self.allocator);
-    defer step.deinit();
+    step.* = if (scratch) |s| s.take(self.allocator) else .init(self.allocator);
+    defer if (scratch) |s| s.release(step) else step.deinit();
     defer keepResult(module, step);
     const arena_alloc = step.allocator();
 
@@ -334,6 +357,9 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     // pre-parse 설정값으로 키를 조회하므로, store 경로도 같은 시점의 effective flags 를 써야 키가
     // 일치한다(post-parse 확정 is_module/is_strict 는 source 함수라 source_hash 에 반영됨).
     // source 는 plugin transform 까지 반영된 최종값. disk_cache 비활성이면 skip(출력·비용 0).
+    // A snapshot without the scanner data needed to restore this file would
+    // be serialized and rewritten on every build, but could never be used.
+    const cacheable = self.disk_cache != null and !loadUnsafeSource(module.source);
     if (self.disk_cache != null) {
         // compiler_build_id == 0 은 cache_key 의 컴파일러-버전 가드를 무력화한다(로직이 바뀐
         // rebuild 후에도 같은 키 → stale). production wiring 은 build_id.current()(0→1 매핑)로
@@ -350,7 +376,7 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
 
         // load hit: 캐시에서 AST+semantic 복원 → parse/semantic/legal_comments/store 를 스킵하고
         // 메타를 재구성한다. miss/손상/load 비활성이면 false → 아래 기존 parse 경로로 계속.
-        if (tryDiskLoadHit(self, io, module, arena_alloc, plugin_transform_applied)) {
+        if (cacheable and tryDiskLoadHit(self, io, module, arena_alloc, plugin_transform_applied)) {
             setup_scope.end();
             return;
         }
@@ -442,6 +468,7 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     // arena_alloc으로 실행: SemanticAnalyzer의 모든 데이터가 parse_arena에 할당.
     // analyzer.deinit()을 의도적으로 호출하지 않음 — arena가 일괄 해제.
     // 주의: 이후에 defer analyzer.deinit()을 추가하면 double-free 발생.
+    var source_stmt_gate: ?bool = null;
     {
         var semantic_scope = profile.begin(.graph_discover_pm_semantic);
         defer semantic_scope.end();
@@ -521,26 +548,10 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
             // base(self) 값 보존 — propagateTopLevelAwait 가 매 빌드 이 값으로 reset 후 전파.
             module.self_uses_top_level_await = analyzer.has_top_level_await;
 
-            // Semantic Analyzer에서 사전 수집한 stmt↔symbol 매핑으로 StmtInfo 구축.
-            // tree_shaker가 AST를 다시 순회하지 않아도 된다 (Phase 2 최적화).
-            if (analyzer.stmt_info_count > 0) {
-                // 파싱 시점엔 package sideEffects 가 아직 resolve 안 됐을 수
-                // 있어 isUserDeclaredPure() 가 false 면 게이트 off — 이 경우
-                // transform_prepass resync 가 정확한 게이트로 재빌드한다
-                // (minify_identifiers 시 shouldRun=true).
-                const gate_member_augment =
-                    module.memberAugmentGate(self.transform_options_base.minify_syntax);
-                module.prebuilt_stmt_info = stmt_info_mod.buildFromSemantic(
-                    arena_alloc,
-                    &parser.ast,
-                    analyzer.symbols.items,
-                    analyzer.scopes.items,
-                    analyzer.references.items,
-                    if (module.semantic) |*s| &s.unresolved_references else null,
-                    false,
-                    gate_member_augment,
-                ) catch null;
-            }
+            // Keep the parse-time sideEffects decision. False still needs
+            // an index, null means the analyzer found no statements.
+            if (analyzer.stmt_info_count > 0)
+                source_stmt_gate = module.memberAugmentGate(self.transform_options_base.minify_syntax);
         }
     }
 
@@ -557,11 +568,12 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     // PR)는 이 산출물을 복원한 뒤 materialize/pre-pass 를 재실행하므로, store/load 가 같은 시점
     // (parse 직후) AST 여야 정합한다. best-effort: 쓰기 실패는 catch 로 흘려 캐시가 no-cache 보다
     // 빌드를 더 깨뜨리지 않게 한다(disk full 등). semantic 이 OOM 으로 null 이면 skip(부분 데이터
-    // 저장 방지). 키는 parse 직전 동일 게이트(self.disk_cache != null)에서 이미 캡처됐다.
+    // 저장 방지). 키는 parse 직전 동일 게이트에서 이미 캡처됐다.
     // load hit 은 위에서 이 parse-time AST+semantic 을 복원한 뒤 같은 transformer pre-pass 를
     // 다시 실행한다. store/load 가 모두 pre-pass 전 snapshot 을 사용해야 cold/warm 이 정합한다.
     // self.allocator 는 worker 동시 호출에 안전(release=mimalloc / debug=DebugAllocator).
-    if (self.disk_cache) |dc| {
+    if (cacheable) {
+        const dc = self.disk_cache.?;
         // #4438 ON==OFF: 진단을 낸 모듈은 store skip — load hit 이 parse 를 스킵해 그 진단을
         // 재발행 못 하므로, 캐시되면 다음 빌드에서 에러가 사라진다(cold≠load).
         if (!emitted_error_diag) {
@@ -573,7 +585,10 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
         }
     }
 
-    if (!self.materializeParserMetadata(module, &parser, arena_alloc)) return;
+    if (!self.materializeParserMetadata(module, &parser, arena_alloc)) {
+        buildSourceStatements(module, arena_alloc, source_stmt_gate);
+        return;
+    }
     markSourceTypeOnlyImports(self, module, &parser.ast, arena_alloc);
     markTypeOnlyExports(module, &parser.ast, arena_alloc);
 
@@ -597,6 +612,11 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
             self.runTransformerPrePass(module, arena_alloc);
         } else {
             module.transform_cache = null;
+        }
+        // Preparing a candidate never reads the source index. If publication
+        // failed, the original AST and semantic graph are still installed.
+        if (module.transform_cache == null) buildSourceStatements(module, arena_alloc, source_stmt_gate);
+        if (!run_prepass) {
             // PR #3738: prepass 미실행 — parser_metadata.zig:111 의 1차 index 가 module.
             // namespace_access_index 에 이미 store 됨. pre-transform AST = post-transform AST
             // (no mutation) → 그대로 linker 가 fetch.
@@ -607,21 +627,8 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     module.state = .parsed;
 }
 
-/// #4438 디스크 캐시 load hit — parse/semantic 을 스킵하고 캐시에서 복원+재구성한다. 키 캡처
-/// 직후·parse 전에 호출. hit 처리 시 true(caller 는 parse 스킵 후 return), miss/손상/비활성이면
-/// false(기존 parse 계속).
-///
-/// cold 경로(parse→semantic→materialize→pre-pass)와 **동일 최종 module 상태**에 도달:
-///  - `load`: AST(pre-transform) + semantic 복원
-///  - `line_offsets`: scanner 없이 source 에서 재계산(Scanner.computeLineOffsets)
-///  - `materializeFromCachedAst`: 복원 semantic graph를 유지하며 import_records/bindings/exports_kind 등 재구성
-///  - transformer pre-pass: cold(parse_module 286-301)와 동일 분기로 transform_cache + post-transform
-///    AST 재생성(pre-pass 가 끝에 resync 재호출해 materialize 결과를 덮어쓰는 것도 cold 동일)
-///
-/// `legal_comments`/`mtime`/`uses_top_level_await` 등은: legal=주석이 없는 모듈만 load,
-/// uses_tla=resync 가 재설정, mtime=source read 시 설정. (graph 통합 3 PR②)
-/// #4438 load hit 안전성 게이트 — load 가 cold parse 와 출력이 달라지는 두 패턴이 source 에 있으면
-/// 보수적으로 load OFF(cold parse 로 정확성 유지). 둘 다 load 가 scanner 산출물을 근사하지 못하는
+/// #4438 store/load 안전성 게이트 — load 가 cold parse 와 출력이 달라지는 두 패턴이 source 에 있으면
+/// 보수적으로 store/load OFF(cold parse 로 정확성 유지). 둘 다 load 가 scanner 산출물을 근사하지 못하는
 /// 데서 비롯한다:
 ///  1) **string/template 안 U+2028/U+2029** — scanner 는 토큰 내부의 이 문자를 line break 로
 ///     기록하지 않지만(content) `computeLineOffsets` 는 무조건 기록 → load 시 line_offsets 가
@@ -639,6 +646,19 @@ fn loadUnsafeSource(source: []const u8) bool {
         std.mem.indexOf(u8, source, "//!") != null;
 }
 
+/// #4438 디스크 캐시 load hit — parse/semantic 을 스킵하고 캐시에서 복원+재구성한다. 키 캡처
+/// 직후·parse 전에 호출. hit 처리 시 true(caller 는 parse 스킵 후 return), miss/손상/비활성이면
+/// false(기존 parse 계속).
+///
+/// cold 경로(parse→semantic→materialize→pre-pass)와 **동일 최종 module 상태**에 도달:
+///  - `load`: AST(pre-transform) + semantic 복원
+///  - `line_offsets`: scanner 없이 source 에서 재계산(Scanner.computeLineOffsets)
+///  - `materializeFromCachedAst`: 복원 semantic graph를 유지하며 import_records/bindings/exports_kind 등 재구성
+///  - transformer pre-pass: cold(parse_module 286-301)와 동일 분기로 transform_cache + post-transform
+///    AST 재생성(pre-pass 가 끝에 resync 재호출해 materialize 결과를 덮어쓰는 것도 cold 동일)
+///
+/// `legal_comments`/`mtime`/`uses_top_level_await` 등은: legal=주석이 없는 모듈만 load,
+/// uses_tla=resync 가 재설정, mtime=source read 시 설정. (graph 통합 3 PR②)
 fn tryDiskLoadHit(
     self: *ModuleGraph,
     io: std.Io,
@@ -647,7 +667,6 @@ fn tryDiskLoadHit(
     plugin_transform_applied: bool,
 ) bool {
     if (!self.disk_load_enabled) return false;
-    if (loadUnsafeSource(module.source)) return false;
     const dc = self.disk_cache orelse return false;
     var restored = (dc.load(io, self.allocator, arena_alloc, module.disk_cache_key) catch return false) orelse return false;
 
@@ -692,4 +711,47 @@ fn tryDiskLoadHit(
     module.state = .parsed;
     _ = self.disk_load_hits.fetchAdd(1, .monotonic);
     return true;
+}
+
+test "cold parse indexes the installed statements after skipped, published and rejected prepasses" {
+    const ResolveCache = @import("../dependency/resolve_cache.zig").ResolveCache;
+    const Case = enum { plain, minified, rejected };
+    for ([_]Case{ .plain, .minified, .rejected }) |case| {
+        var cache = ResolveCache.init(std.testing.allocator, .{
+            .inputs = @import("../../tests/test_helpers.zig").inputs,
+            .platform = .node,
+        });
+        defer cache.deinit();
+        var graph = ModuleGraph.init(std.testing.allocator, &cache);
+        defer graph.deinit();
+        const index = try graph.addModule(std.testing.io, "/input.mjs");
+        const module = graph.moduleAtMut(index).?;
+        module.source = "function read(value) { return value + (2 * 3); }";
+        switch (case) {
+            .plain => {},
+            .minified => {
+                graph.minify_identifiers = true;
+                graph.transform_options_base.minify_syntax = true;
+            },
+            .rejected => {
+                // Moving this eval out of the static initializer is unsafe.
+                module.source = "class Box { static read = () => eval(code); }";
+                graph.transform_options_base.unsupported = @import("../../../transformer/compat.zig").fromESTarget(.es2015);
+            },
+        }
+        graph.parseModule(std.testing.io, index);
+        try std.testing.expectEqual(case == .minified, module.transform_cache != null);
+        var rejected = false;
+        for (graph.diagnostics.items) |diagnostic| {
+            if (diagnostic.code == .static_initializer_dynamic_scope) rejected = true;
+        }
+        try std.testing.expectEqual(case == .rejected, rejected);
+        const ast = &module.ast.?;
+        const list = ast.getNode(ast.programIndex().?).data.list;
+        const infos = module.prebuilt_stmt_info orelse return error.MissingStatementInfo;
+        try std.testing.expectEqual(@as(usize, list.len), infos.stmts.len);
+        for (infos.stmts, 0..) |stmt, i| {
+            try std.testing.expectEqual(@as(u32, @intCast(ast.extra_data.items[list.start + i])), stmt.node_idx);
+        }
+    }
 }
