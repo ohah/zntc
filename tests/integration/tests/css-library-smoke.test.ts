@@ -75,6 +75,39 @@ describe.skipIf(!hasEmotion)('CSS Library Smoke — Emotion', () => {
     }
   });
 
+  const packages = [
+    '@emotion/css',
+    '@emotion/cache',
+    '@emotion/serialize',
+    '@emotion/sheet',
+    '@emotion/utils',
+    '@emotion/hash',
+    '@emotion/unitless',
+    '@emotion/memoize',
+    'stylis',
+  ];
+
+  it('@emotion/css v11 adds autoLabel to an injectGlobal binding', async () => {
+    const fixture = await createFixture({
+      'index.ts': `
+        import { injectGlobal } from "@emotion/css";
+        const reset = injectGlobal\`* { box-sizing: border-box; }\`;
+        console.log(reset);
+      `,
+      'zntc.config.json': JSON.stringify({ compiler: { emotion: true } }),
+    });
+    cleanup = fixture.cleanup;
+    await linkNodeModules(fixture.dir, packages);
+    const outFile = join(fixture.dir, 'out.js');
+    const result = await runZntcInDir(fixture.dir, ['--bundle', 'index.ts', '-o', outFile], {
+      bin: 'js',
+    });
+    expect(result.exitCode, result.stderr).toBe(0);
+    const js = await readFile(outFile, 'utf-8');
+    expect(js).toContain('label:reset;');
+    expect(js).toContain('box-sizing: border-box');
+  });
+
   it('@emotion/css bundle succeeds + contains core modules', async () => {
     const fixture = await createFixture({
       'index.ts': `
@@ -85,17 +118,7 @@ describe.skipIf(!hasEmotion)('CSS Library Smoke — Emotion', () => {
     });
     cleanup = fixture.cleanup;
 
-    await linkNodeModules(fixture.dir, [
-      '@emotion/css',
-      '@emotion/cache',
-      '@emotion/serialize',
-      '@emotion/sheet',
-      '@emotion/utils',
-      '@emotion/hash',
-      '@emotion/unitless',
-      '@emotion/memoize',
-      'stylis',
-    ]);
+    await linkNodeModules(fixture.dir, packages);
 
     const outFile = join(fixture.dir, 'out.js');
     const bundle = await runZntc(['--bundle', join(fixture.dir, 'index.ts'), '-o', outFile]);
@@ -120,17 +143,7 @@ describe.skipIf(!hasEmotion)('CSS Library Smoke — Emotion', () => {
     });
     cleanup = fixture.cleanup;
 
-    await linkNodeModules(fixture.dir, [
-      '@emotion/css',
-      '@emotion/cache',
-      '@emotion/serialize',
-      '@emotion/sheet',
-      '@emotion/utils',
-      '@emotion/hash',
-      '@emotion/unitless',
-      '@emotion/memoize',
-      'stylis',
-    ]);
+    await linkNodeModules(fixture.dir, packages);
 
     const outFile = join(fixture.dir, 'out.js');
     const bundle = await runZntc(['--bundle', join(fixture.dir, 'index.ts'), '-o', outFile]);

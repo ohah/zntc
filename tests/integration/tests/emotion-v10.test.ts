@@ -217,19 +217,19 @@ describe.skipIf(!hasV10)('Emotion v10 — autoLabel + 번들링', () => {
 
   // ─── Global / injectGlobal (v10) ───
 
-  it('@emotion/css v10 — injectGlobal binding autoLabel', async () => {
-    const r = await runV10Bundle({
-      source: `
-        import { injectGlobal } from "@emotion/css";
-        const reset = injectGlobal\`* { box-sizing: border-box; }\`;
-        console.log(reset);
-      `,
-      config: { compiler: { emotion: true } },
-    });
-    cleanup = r.cleanup;
-    expect(r.exitCode).toBe(0);
-    expect(r.out).toContain('label:reset;');
-    expect(r.out).toContain('box-sizing: border-box');
+  it('@emotion/css v10 rejects the v11-only injectGlobal export', async () => {
+    // The v10 entry exports only a default function. Check the actual linker
+    // diagnostic so unrelated build failures cannot make this test pass.
+    await expect(
+      runV10Bundle({
+        source: `
+          import { injectGlobal } from "@emotion/css";
+          const reset = injectGlobal\`* { box-sizing: border-box; }\`;
+          console.log(reset);
+        `,
+        config: { compiler: { emotion: true } },
+      }),
+    ).rejects.toThrow('No matching export "injectGlobal"');
   });
 
   it('@emotion/core v10 — <Global styles={css`...`}> autoLabel', async () => {
