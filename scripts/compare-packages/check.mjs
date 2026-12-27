@@ -210,16 +210,42 @@ export function openUndeclared(installed) {
   return (text, sourceType) => {
     const program = parse(text, { ...options, sourceType });
     const { globalScope } = analyze(program, { ecmaVersion: 2026, sourceType });
-    // "typeof name" is how a script asks whether there is one.
     const asked = new Set();
-    const visit = (value) => {
-      if (value?.type === 'UnaryExpression' && value.operator === 'typeof')
+    const unreachable = new WeakSet();
+    // A bundler can replace typeof loader with "undefined" and leave the
+    // comparison in place. Return true only for a provably false test,
+    // so other uses of the very same name still need a declaration.
+    const visit = (value, skipped = false) => {
+      if (skipped) {
+        if (value.type === 'Identifier') unreachable.add(value);
+      } else if (value.type === 'UnaryExpression' && value.operator === 'typeof') {
         asked.add(value.argument.name);
+      } else if (value.type === 'LogicalExpression' && value.operator === '&&') {
+        const leftIsFalse = visit(value.left);
+        visit(value.right, leftIsFalse);
+        return leftIsFalse;
+      } else if (value.type === 'IfStatement' || value.type === 'ConditionalExpression') {
+        const testIsFalse = visit(value.test);
+        visit(value.consequent, testIsFalse);
+        if (value.alternate) visit(value.alternate);
+        return;
+      } else if (
+        value.type === 'BinaryExpression' &&
+        (value.operator === '==' || value.operator === '===') &&
+        value.left.type === 'Literal' &&
+        value.right.type === 'Literal' &&
+        typeof value.left.value === 'string' &&
+        typeof value.right.value === 'string'
+      ) {
+        return value.left.value !== value.right.value;
+      }
       for (const child of Object.values(value))
-        if (child && typeof child === 'object') visit(child);
+        if (child && typeof child === 'object') visit(child, skipped);
     };
     visit(program);
-    const names = globalScope.through.map(({ identifier }) => identifier.name);
+    const names = globalScope.through
+      .filter(({ identifier }) => !unreachable.has(identifier))
+      .map(({ identifier }) => identifier.name);
     return [...new Set(names)].filter((name) => !known.has(name) && !asked.has(name)).sort();
   };
 }
