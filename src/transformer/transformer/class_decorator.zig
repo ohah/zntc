@@ -1362,6 +1362,9 @@ fn hoistAllComputedKeys(self: *Transformer, source_idx: NodeIndex, tag: Node.Tag
         const assign = captured.paren_assign;
         if (self.semantic_edit_enabled) {
             const class_scope = self.outputOwnedScope(source_idx) orelse return giveUp(self, "prehoisted class key has no source environment", .{});
+            // A function or class inside the key moves with it. Keep its own scopes,
+            // but parent their lexical root to the scope where the key now runs.
+            try @import("../class_strict_context.zig").moveInitializerScopes(self, assign, class_scope, class_scope, self.outputScopeParent(class_scope));
             try @import("../../semantic/class_key_evaluation.zig").apply(self, source_idx, assign, self.outputScopeParent(class_scope));
         }
         if (tag == .class_expression) {
