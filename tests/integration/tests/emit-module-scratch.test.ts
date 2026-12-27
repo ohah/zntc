@@ -50,6 +50,8 @@ for (const split of [false, true]) {
           for (const match of text.matchAll(/"marker-(\d+)"/g)) {
             const id = Number(match[1]);
             const entry = map.findEntry(line, match.index);
+            if (!('originalSource' in entry))
+              throw new Error(`Missing source map entry for ${match[0]}`);
             expect(entry.originalSource).toEndWith(filename(id));
             const source = payload.sources.findIndex((name: string) => name.endsWith(filename(id)));
             expect(payload.sourcesContent[source]).toBe(files[filename(id)]);
