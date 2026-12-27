@@ -143,6 +143,24 @@ pub const Relocation = struct {
         try self.value(copy);
     }
 
+    /// Move a pointer-free list before its aliases, with room for a known
+    /// edit. An alias sees only the original length. A list already copied
+    /// elsewhere must keep that copy, even if it will have to grow later.
+    pub fn reserveList(self: *Relocation, at: anytype, extra: usize) Allocator.Error!void {
+        const T = @typeInfo(@TypeOf(at.items)).pointer.child;
+        if (comptime holdsPointer(T)) @compileError("use value to move lists containing pointers");
+        const start = @intFromPtr(at.items.ptr);
+        if (extra == 0 or at.items.len == 0 or !self.holds(start)) return;
+        const old: Range = .{ .start = start, .end = start + at.items.len * @sizeOf(T) };
+        if (self.moved.contains(old)) return;
+        const capacity = std.math.add(usize, at.items.len, extra) catch return error.OutOfMemory;
+        const copy = try self.to.alloc(T, capacity);
+        @memcpy(copy[0..at.items.len], at.items);
+        try self.moved.put(self.from.allocator(), old, @intFromPtr(copy.ptr));
+        at.items = copy[0..at.items.len];
+        at.capacity = capacity;
+    }
+
     fn list(self: *Relocation, at: anytype) Allocator.Error!void {
         // The memory for more items goes away.
         if (at.items.len == 0) {
@@ -213,6 +231,28 @@ fn holdsPointer(comptime T: type) bool {
         } else false,
         else => false,
     };
+}
+
+test "reserving space during relocation preserves aliases and the next append" {
+    var kept = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer kept.deinit();
+    var numbers: std.ArrayList(u32) = .empty;
+    var old: []const u32 = undefined;
+    {
+        var step = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer step.deinit();
+        try numbers.appendSlice(step.allocator(), &.{ 3, 4 });
+        old = numbers.items;
+        var move: Relocation = try .init(&step, kept.allocator());
+        try move.reserveList(&numbers, 1);
+        try move.value(&old);
+        try move.value(&numbers);
+    }
+    try std.testing.expectEqual(@as(usize, 3), numbers.capacity);
+    numbers.appendAssumeCapacity(5);
+    try std.testing.expectEqual(old.ptr, numbers.items.ptr);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 4 }, old);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 4, 5 }, numbers.items);
 }
 
 test "a relocated value does not need the old arena" {

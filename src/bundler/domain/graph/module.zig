@@ -1184,6 +1184,18 @@ pub const Module = struct {
     pub fn relocate(self: *Module, relocation: anytype) std.mem.Allocator.Error!void {
         @setEvalBranchQuota(100_000);
         try relocation.text(&self.source);
+        // Strict ESM lowering appends the directive and a new statement
+        // list. Growing a just-compacted array in the module arena would
+        // keep both copies of the entire file until the next parse.
+        if (self.ast) |*ast| if (self.semantic) |*semantic| {
+            if (semantic.scopes.len != 0 and semantic.scopes[0].is_strict and ast.nodes.items.len != 0) {
+                const root = if (ast.transformed_root) |index| ast.getNode(index) else ast.nodes.items[ast.nodes.items.len - 1];
+                if (root.tag == .program) {
+                    try relocation.reserveList(&ast.nodes, 1);
+                    try relocation.reserveList(&ast.extra_data, @as(usize, root.data.list.len) + 1);
+                }
+            }
+        };
         inline for (@typeInfo(Module).@"struct".field_names) |name| {
             if (comptime !isOwnedByGraph(name)) try relocation.value(&@field(self, name));
         }
