@@ -228,8 +228,7 @@ test "erased const enum source handoff retains exact declaration witnesses acros
     };
     var binding_count: usize = 0;
     var environment_count: usize = 0;
-    var states = data.source_owned_retirements.valueIterator();
-    while (states.next()) |state| {
+    for (data.source_owned_retirements.values()) |*state| {
         if (state.reason == .erased_const_enum_binding) binding_count += 1 else if (state.reason == .erased_const_enum_environment) environment_count += 1 else return error.UnexpectedRetirement;
     }
     try std.testing.expectEqual(@as(usize, 2), binding_count);
@@ -238,8 +237,7 @@ test "erased const enum source handoff retains exact declaration witnesses acros
     try std.testing.expect(try Check.run(a, transformer.ast, root, parser_count, &data, &analyzer.unresolved_reference_nodes, &transformer));
     var environments: [2]Retirement.Witness = undefined;
     var environment_index: usize = 0;
-    var environment_states = data.source_owned_retirements.valueIterator();
-    while (environment_states.next()) |state| if (state.reason == .erased_const_enum_environment) {
+    for (data.source_owned_retirements.values()) |*state| if (state.reason == .erased_const_enum_environment) {
         environments[environment_index] = state.*;
         environment_index += 1;
     };
@@ -697,8 +695,7 @@ test "erased const enum member birth rejects foreign keys reads flags and retire
     try std.testing.expect(try Check.run(a, transformer.ast, root, parser_count, &data, &analyzer.unresolved_reference_nodes, &transformer));
     var members: [2]Retirement.Witness = undefined;
     var count: usize = 0;
-    var states = data.source_owned_retirements.valueIterator();
-    while (states.next()) |state| if (state.before.synthetic_kind == .enum_iife_member) {
+    for (data.source_owned_retirements.values()) |*state| if (state.before.synthetic_kind == .enum_iife_member) {
         members[count] = state.*;
         count += 1;
     };

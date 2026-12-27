@@ -28,7 +28,9 @@ pub const Witness = struct {
     generated_branch: ?@import("generated_branch_retirement.zig").Witness = null,
 };
 
-pub const Map = std.AutoHashMapUnmanaged(u32, Witness);
+// A witness carries the complete proof of a retired binding. Keep the rows
+// dense so each empty hash bucket no longer reserves an entire proof.
+pub const Map = std.AutoArrayHashMapUnmanaged(u32, Witness);
 
 /// Additional published roots owned by a caller (exports/runtime metadata),
 /// never inferred from names. A retired identity cannot remain one of these.
@@ -425,8 +427,7 @@ pub fn validateWithIndex(
 pub fn hasHistoricalArgumentsOrigin(state: *const Map, sid: u32, current: symbols.Symbol) bool {
     if (current.kind != .parameter or current.synthetic_kind != .implicit_arguments or current.scope_id.isNone() or
         current.origin_scope.isNone() or current.scope_id == current.origin_scope or !std.mem.eql(u8, current.synthetic_name, "arguments")) return false;
-    var entries = state.valueIterator();
-    while (entries.next()) |retired| {
+    for (state.values()) |*retired| {
         if (retired.reason != .elided_function_name) continue;
         const name = retired.function_name_elision orelse continue;
         const engine = name.engine orelse continue;

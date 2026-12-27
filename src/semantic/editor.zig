@@ -5861,8 +5861,7 @@ test "source function retirement includes only its actual named expression self 
                 var legacy_strict = try coverage.checkOutputSymbolIdentity(a, &parser.ast, root, @intCast(parser.ast.nodes.items.len), editor.symbol_ids.items, editor.symbols.items, editor.scopes.items, &editor.scope_owner_map, editor.references.items, .{ .unresolved_reference_nodes = &analyzer.unresolved_reference_nodes, .explicit_global_reference_nodes = &empty_nodes, .reference_origin_map = &empty_origins }, null);
                 defer legacy_strict.deinit(a);
                 var retired_arguments: usize = 0;
-                var retired_it = editor.source_owned_retirements.valueIterator();
-                while (retired_it.next()) |entry| if (entry.before.synthetic_kind == .implicit_arguments) {
+                for (editor.source_owned_retirements.values()) |*entry| if (entry.before.synthetic_kind == .implicit_arguments) {
                     retired_arguments += 1;
                 };
                 try std.testing.expectEqual(retired_arguments, legacy_strict.orphan_symbols);

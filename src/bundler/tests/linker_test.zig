@@ -12422,10 +12422,9 @@ test "const enum erasure consumes its source declarations after literal folding"
         const tree = &module.ast.?;
         const expected_environments: u32 = if (source_index >= 2) 2 else 1;
         try std.testing.expectEqual(1 + expected_environments, sem.source_owned_retirements.count());
-        var retired = sem.source_owned_retirements.valueIterator();
         var outer: ?@import("../../semantic/source_owned_retirement.zig").Witness = null;
         var environment_count: usize = 0;
-        while (retired.next()) |item| {
+        for (sem.source_owned_retirements.values()) |*item| {
             if (item.reason == .erased_const_enum_binding) outer = item.* else if (item.reason == .erased_const_enum_environment) environment_count += 1 else return error.UnexpectedRetirement;
         }
         try std.testing.expectEqual(@as(usize, expected_environments), environment_count);
@@ -12514,10 +12513,9 @@ test "const enum surviving writes preserve actual erased and outer binding looku
         const tree = &module.ast.?;
         const expected_environments: u32 = 1;
         try std.testing.expectEqual(1 + expected_environments, sem.source_owned_retirements.count());
-        var retired = sem.source_owned_retirements.valueIterator();
         var outer: ?@import("../../semantic/source_owned_retirement.zig").Witness = null;
         var environment_count: usize = 0;
-        while (retired.next()) |item| {
+        for (sem.source_owned_retirements.values()) |*item| {
             if (item.reason == .erased_const_enum_binding) outer = item.* else if (item.reason == .erased_const_enum_environment) environment_count += 1 else return error.UnexpectedRetirement;
         }
         try std.testing.expectEqual(@as(usize, expected_environments), environment_count);
