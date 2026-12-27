@@ -37,6 +37,9 @@ pub fn moveInitializerScopes(self: anytype, root: NodeIndex, source: ScopeId, pr
 /// A generated class wrapper in a key must follow that key. Source closures,
 /// however, can still read the class's inner name. Keep their source frame.
 pub fn moveGeneratedKeyScopes(self: anytype, root: NodeIndex, source: ScopeId, target: ScopeId) !void {
+    // Generated scopes are registered through the lazy semantic editor. A
+    // literal key can be hoisted before the first edit, with no scope to move.
+    if (self.semantic_editor == null) return;
     return moveLexicalRoots(self, root, source, source, target, true);
 }
 
