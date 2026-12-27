@@ -4,7 +4,7 @@
 
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
-import { builtinModules } from 'node:module';
+import { builtinModules, createRequire } from 'node:module';
 import { dirname, join, relative, resolve } from 'node:path';
 import { findRule, firstLine, modeName, packageOf } from './check.mjs';
 import { BUNDLERS, isRefusal } from './bundlers.mjs';
@@ -190,8 +190,26 @@ else import(pathToFileURL(file).href);
 
 const nameOfFile = (index) => `${index}.program`;
 
+// Exercise the documented settings on the same program, in addition to its default forms.
+// Resolve a transitive dependency from the package that owns it. For a direct import keep
+// the original specifier so the bundler picks its import condition, not Node's require one.
+function configuredNativeForm(dir, forms, { importFirst, from, alias, conditions }) {
+  const mode = forms.find((form) => form.platform === 'react-native');
+  if (!mode) throw new Error(`no React Native form in ${dir}`);
+  const app = createRequire(join(dir, 'package.json'));
+  const owner = from && createRequire(app.resolve(from));
+  if (alias) return { ...mode, alias: { [alias]: owner.resolve(alias) } };
+  if (importFirst) {
+    const path = owner ? owner.resolve(importFirst) : importFirst;
+    const before = join(dir, 'before.mjs');
+    fs.writeFileSync(before, `import ${JSON.stringify(path)};\n`);
+    return { ...mode, runBeforeMain: [before] };
+  }
+  return { ...mode, conditions };
+}
+
 /** Writes the programs. Returns them with their forms, or with the packages that are missing. */
-export function writePrograms(folder, find, only) {
+export function writePrograms(folder, find, only, expected = []) {
   fs.writeFileSync(join(folder, 'run.cjs'), RUN);
   const chosen = readPrograms().filter(
     ({ name }) => !only || only.some((text) => name.includes(text)),
@@ -212,7 +230,11 @@ export function writePrograms(folder, find, only) {
       .map(([one, place]) => {
         return `${one} ${JSON.parse(fs.readFileSync(join(place, 'package.json'), 'utf8')).version}`;
       });
-    return { name, index, dir, missing, versions, dom: program.document, forms: formsOf(program) };
+    const forms = formsOf(program);
+    const rule = expected.find((one) => one.verify && one.packages.includes(name));
+    const configured =
+      rule && !missing.length ? configuredNativeForm(dir, forms, rule.verify) : undefined;
+    return { name, index, dir, missing, versions, dom: program.document, forms, configured };
   });
 }
 
@@ -242,11 +264,12 @@ export function runProgram(folder, file, mode, dom, node = process.execPath) {
   });
 }
 
-const idOf = (name, mode) => (mode ? `${name}|${modeName(mode)}` : name);
+const idOf = (name, mode, configured = false) =>
+  mode ? `${name}|${modeName(mode)}${configured ? '+configured' : ''}` : name;
 export { idOf };
 
-function problemOf(results, node, name, mode) {
-  const result = results[idOf(name, mode)];
+function problemOf(results, node, name, mode, configured = false) {
+  const result = results[idOf(name, mode, configured)];
   if (!result) return 'no result';
   if (result.build) return `does not build: ${result.build}`;
   if (result.error) return `does not run: ${result.error}`;
@@ -259,7 +282,7 @@ function problemOf(results, node, name, mode) {
 
 /** Prints the result. Returns whether there is nothing new. */
 export function reportBehaviour(all, { node, ours, other }, list, details) {
-  const used = new Set();
+  const used = new Map();
   const compared = all.filter(({ name }) => node[name]?.output);
   const forms = [...new Map(all.flatMap((one) => one.forms).map((form) => [modeName(form), form]))];
   let good = true;
@@ -272,7 +295,8 @@ export function reportBehaviour(all, { node, ours, other }, list, details) {
       const now = problemOf(ours, node[name], name, mode);
       const rule = now && findRule(list.expected, now, name, 'program', mode);
       if (rule) {
-        used.add(rule);
+        if (!used.has(rule)) used.set(rule, new Set());
+        used.get(rule).add(name);
         count.expected++;
         continue;
       }
@@ -310,11 +334,20 @@ export function reportBehaviour(all, { node, ours, other }, list, details) {
   }
   const ran = new Set(all.map(({ name }) => name));
   for (const rule of list.expected) {
-    if (used.has(rule) || !rule.packages?.some((name) => ran.has(name))) continue;
+    for (const name of rule.packages ?? []) {
+      if (!ran.has(name) || used.get(rule)?.has(name)) continue;
+      console.log(`FAIL ${name} no longer matches "${rule.reason}". Check compare-packages.json`);
+      good = false;
+    }
+  }
+  // These are checks of the current version only. Keep them out of the bundler comparison.
+  for (const { name, configured } of compared) {
+    if (!configured) continue;
+    const problem = problemOf(ours, node[name], name, configured, true);
     console.log(
-      `FAIL "${rule.reason}" (${rule.packages}) is right now: remove it from compare-packages.json`,
+      `${problem ? 'FAIL' : 'ok  '} configured React Native: ${name}${problem ? ': ' + problem : ''}`,
     );
-    good = false;
+    if (problem) good = false;
   }
   if (details)
     console.log(

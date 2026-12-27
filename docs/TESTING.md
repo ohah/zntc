@@ -246,6 +246,31 @@ node scripts/compare-packages.mjs --behaviour --bundlers <폴더>               
 - `FAIL`은 이전 버전에서 되던 것이 지금 안 되거나, 프로그램이 Node에서 실행되지 않는다는 뜻이고 종료 코드가 1이다. 두 버전에서 모두 틀린 것은
   `--details`로 본다. 실패가 당연한 것은 `compare-packages.json`의 `behaviour.expected`에 이유와 함께 적는다.
 
+#### React Native에서 패키지의 초기화 순서와 진입점 확인
+
+`node scripts/compare-packages.mjs --behaviour --only arktype,preact,echarts,firebase`로 확인한다. 기본 설정에서는 Metro와 같은 오류가
+나는지 패키지별로 검사한다. 이어서 `verify`에 적은 설정으로 해당 프로그램을 다시 번들한다. `configured React Native`는 현재 버전의
+출력이 Node와 같아야 통과하며, 다른 번들러와 비교하는 표에는 포함하지 않는다. 이 검사는 Node에서 번들을 실행한다.
+
+다음은 2026-12-27에 확인한 `@zntc/core`의 `buildSync()` 옵션 예시다. 앱에 필요한 항목만 적용한다.
+
+- Preact 10.29.1은 첫 렌더링 전에 훅을 등록해야 한다. 앱의 `before.mjs`에 `import 'preact/hooks';`를 적고 그 파일의 절대 경로를
+  `runBeforeMain`에 추가한다. `require.resolve('preact/hooks')`는 앱이 쓰는 ES 모듈과 다른 파일을 가리킬 수 있다.
+- ArkType 2.2.0과 `@ark/schema` 0.56.0은 첫 스코프를 만들기 전에 스키마 기본값을 등록해야 한다. 아래의 `kinds`를
+  `runBeforeMain`에 추가한다. 내부 경로이므로 패키지를 업데이트한 뒤에는 다시 확인한다.
+- ECharts 6.0.0과 tslib 2.3.0은 `conditions: ['module']`을 주면 tslib가 ES 모듈 진입점을 쓴다. 이 조건은 다른 패키지의
+  진입점에도 영향을 준다.
+- Firebase 11.3.1은 앱과 Auth가 같은 `@firebase/app` 인스턴스에 등록하고 조회하도록 아래의 `alias`를 지정한다.
+
+앱 루트의 ES 모듈에서 다음과 같이 경로를 구할 수 있다. React Native 프리셋이 지정한 `runBeforeMain` 목록은 유지한다.
+
+```js
+import { createRequire } from 'node:module';
+const app = createRequire(import.meta.url);
+const kinds = createRequire(app.resolve('arktype')).resolve('@ark/schema/internal/kinds.js');
+const alias = { '@firebase/app': createRequire(app.resolve('firebase/app')).resolve('@firebase/app') };
+```
+
 ## 파일 하나씩 변환
 
 실제 패키지의 ES 모듈 파일을 하나도 빠짐없이 따로따로 CommonJS로 바꾸고(Jest 같은 도구가 하는 일이다), `require()`로 불러와서 Node에서 원래 패키지를

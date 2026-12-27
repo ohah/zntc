@@ -2,19 +2,32 @@
   "behaviour": {
     "expected": [
       {
-        "packages": ["arktype", "preact"],
+        "packages": ["arktype"],
         "mode": { "platform": "react-native" },
-        "reason": "Files run when something of them is used, there. These have to run before that. The same in Metro."
+        "message": "Cannot read properties of undefined (reading 'name')",
+        "reason": "Like Metro, inline requires delay registration of the schema defaults until after the first scope reads them.",
+        "verify": { "importFirst": "@ark/schema/internal/kinds.js", "from": "arktype" }
+      },
+      {
+        "packages": ["preact"],
+        "mode": { "platform": "react-native" },
+        "message": "Cannot read properties of undefined (reading 'context')",
+        "reason": "Like Metro, inline requires load the hooks too late for them to observe the start of the first render.",
+        "verify": { "importFirst": "preact/hooks" }
       },
       {
         "packages": ["echarts, parts of it", "echarts, all of it"],
         "mode": { "platform": "react-native" },
-        "reason": "Its tslib 2.3 reads a default export that Babel's rules do not give. The same in Metro."
+        "message": "Cannot destructure property '__extends' of 'tslib' as it is undefined",
+        "reason": "The wrapper in tslib 2.3 imports a default that Babel and Metro do not supply for CommonJS marked __esModule.",
+        "verify": { "conditions": ["module"] }
       },
       {
         "packages": ["firebase, auth"],
         "mode": { "platform": "react-native" },
-        "reason": "The two ways to import firebase give two copies of @firebase/app. The same in Metro."
+        "message": "Component auth has not been registered yet",
+        "reason": "Like Metro, import and require select separate instances of @firebase/app. Only one registers auth.",
+        "verify": { "alias": "@firebase/app", "from": "firebase/app" }
       }
     ]
   },

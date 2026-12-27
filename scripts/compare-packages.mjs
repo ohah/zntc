@@ -207,8 +207,13 @@ async function workOnPrograms(job, build, programs, known, put) {
   for (let index = shard; index < programs.length; index += jobs) {
     const program = programs[index];
     const dom = program.dom && jsdom;
-    for (const mode of build ? program.forms : [undefined]) {
-      const id = idOf(program.name, mode);
+    const forms =
+      engine === 'ours' && program.configured
+        ? [...program.forms, program.configured]
+        : program.forms;
+    for (const mode of build ? forms : [undefined]) {
+      const configured = mode && mode === program.configured;
+      const id = idOf(program.name, mode, configured);
       const entry = entryOf(program, mode);
       if (known.has(id) || program.missing.length) continue;
       if (!build) {
@@ -216,7 +221,8 @@ async function workOnPrograms(job, build, programs, known, put) {
         continue;
       }
       fs.writeFileSync(`${log}.now`, id);
-      const out = join(folder, 'out', [engine, program.index, modeName(mode)].join('-'));
+      const form = modeName(mode) + (configured ? '+configured' : '');
+      const out = join(folder, 'out', [engine, program.index, form].join('-'));
       fs.mkdirSync(out, { recursive: true });
       const failure = await build(entry, out, mode, program.dir);
       const output = failure.build ? failure : outputOf(entry, out, mode, () => []);
@@ -314,7 +320,7 @@ async function compareBehaviour(list) {
   const folder = fs.mkdtempSync(join(options.keep ? resolve(options.keep) : tmpdir(), 'programs-'));
   try {
     const find = openPackages(options.packages, root);
-    const all = writePrograms(folder, find, options.only?.split(','));
+    const all = writePrograms(folder, find, options.only?.split(','), list.expected);
     const [[, jsdom]] = openPackages(undefined, root)(['jsdom']);
     fs.writeFileSync(join(folder, 'packages.json'), JSON.stringify(all));
     fs.writeFileSync(join(folder, 'environment.json'), JSON.stringify({ jsdom }));
