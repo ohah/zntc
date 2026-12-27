@@ -2412,8 +2412,15 @@ async function runServe(opts, config, { appDev = null } = {}) {
       .map((p) => resolve(serveDir, p));
     // Another request can arrive while the worker is already building.
     // Only the snapshot that contains this chunk can complete its request.
+    const requested = [];
     for (const [hash, pending] of pendingChunks) {
       const written = outputs.some((path) => path.endsWith(`-${hash}.js`));
+      // A source edit and a first visit can share a build. The browser
+      // already loads this chunk's new links, even in that case.
+      if (written && event.chunkStylesheets) {
+        const chunk = event.chunkStylesheets.find(({ path }) => path.endsWith(`-${hash}.js`));
+        if (chunk) requested.push(...chunk.stylesheets);
+      }
       if (written || lazySeedMap.get(hash) !== pending.seed) pending.finish(written);
     }
     const stem = (p) => p.slice(0, p.length - extname(p).length).replaceAll('\\', '/');
@@ -2446,6 +2453,11 @@ async function runServe(opts, config, { appDev = null } = {}) {
     // 못 찾았으면 직전 값을 유지(entry 청크 파일명은 stem 고정이라 안정 — 매 요청 readFileSync 라
     // 내용은 자동 fresh). 찾았을 때만 갱신.
     lazyEntryFiles = files.map((path, i) => path ?? lazyEntryFiles[i]);
+    if (!event.chunkStylesheets || !lazyEntryFiles.some(Boolean)) return;
+    const page = event.chunkStylesheets
+      .filter(({ path }) => lazyEntryFiles.includes(resolve(serveDir, path)))
+      .flatMap(({ stylesheets }) => stylesheets);
+    return { page, requested };
   }
 
   async function tryServeLazy(pathname) {
@@ -2574,8 +2586,8 @@ async function runServe(opts, config, { appDev = null } = {}) {
           appDev.publishStyles();
           return;
         }
-        captureLazyState(event); // #4062 — lazySeed 맵 + entry 청크 식별 (lazyMode 아니면 no-op)
-        appDev.publishBundleCss(event?.outputs ?? [], event?.cssModules ?? []);
+        const styles = captureLazyState(event);
+        appDev.publishBundleCss(event?.outputs ?? [], event?.cssModules ?? [], undefined, styles);
         appDev.publishStyles();
       } catch (err) {
         console.error('[serve] initial appDev hooks failed:', err);
@@ -2595,7 +2607,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
       printWatchErrors(event, opts.logLevel);
       void (async () => {
         try {
-          captureLazyState(event);
+          const styles = captureLazyState(event);
           // issue #3858 — native onRebuild 의 cssChanges 분기는 PR #3859 머지로
           // 도입됐으나, drain (fs.watch) 가 이미 같은 fs event 받아 updateAppDevStyles
           // (PostCSS incremental) 로 처리. dual watch race 의 source 였음 + prepare 호출이
@@ -2612,6 +2624,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
                 event.assets ?? [],
                 event.cssModules ?? [],
                 loadingChunk ? 'request' : 'edit',
+                styles,
               );
             } catch (cssErr) {
               console.error('[serve] css update failed:', cssErr);

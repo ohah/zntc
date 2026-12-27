@@ -330,8 +330,10 @@ const WatchReadyEvent = struct {
     /// `<link>` 를 걸 때 쓴다 — **import 된 것만** 담기므로 쓰이지 않는 CSS 가 페이지에
     /// 적용되지 않는다. `outputs`(산출물)와 달리 이건 **입력** 목록이다.
     css_modules: ?[]const []const u8 = null,
+    chunk_styles: []const ChunkStyles = &.{},
 
     fn deinit(self: *WatchReadyEvent, allocator: std.mem.Allocator) void {
+        ChunkStyles.freeAll(allocator, self.chunk_styles);
         if (self.cli) |cli| cli.finishDelivery();
         if (self.error_msg) |msg| allocator.free(msg);
         if (self.css_modules) |paths| {
@@ -451,8 +453,10 @@ const WatchRebuildEvent = struct {
     /// (#4675) ready 이벤트의 `css_modules` 와 같은 의미 — 이번 rebuild 기준 목록.
     /// JS 가 새로 import 한 CSS 에도 링크를 걸 수 있게 매 rebuild 마다 실어 보낸다.
     css_modules: ?[]const []const u8 = null,
+    chunk_styles: []const ChunkStyles = &.{},
 
     fn deinit(self: *WatchRebuildEvent) void {
+        ChunkStyles.freeAll(native_alloc, self.chunk_styles);
         if (self.cli) |cli| cli.finishDelivery();
         if (self.css_modules) |cm| {
             for (cm) |s| native_alloc.free(s);
@@ -546,6 +550,7 @@ fn watchReadyTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data: 
 
     // (#4675) cssModules: string[] — 모듈 그래프에 들어온 CSS **소스** 경로.
     if (event.css_modules) |paths| setStringArrayProp(env, js_event, "cssModules", paths);
+    ChunkStyles.expose(env, js_event, event.chunk_styles);
 
     // onReady(event) 호출
     var js_undefined: c.napi_value = undefined;
@@ -641,6 +646,7 @@ fn watchRebuildTsfn(env: c.napi_env, js_func: c.napi_value, _: ?*anyopaque, data
         if (event.css_modules) |paths| {
             setStringArrayProp(env, js_event, "cssModules", paths);
         }
+        ChunkStyles.expose(env, js_event, event.chunk_styles);
 
         // updates?: [{id, code}]
         if (event.updates) |upd| {
@@ -765,6 +771,58 @@ fn takeCssModulePaths(result: *bundler_mod.BundleResult) ?[]const []const u8 {
     result.css_module_paths = &.{};
     return if (paths.len != 0) paths else null;
 }
+
+/// The watcher can publish a requested chunk and an edit together. Keep the
+/// bundler's exact association even when equal chunk names need disambiguation.
+const ChunkStyles = struct {
+    path: []const u8,
+    sheets: []const []const u8,
+
+    /// Called after publication and tracking. Only the callback needs these
+    /// names now, and its lifetime is independent of the result.
+    fn take(result: *bundler_mod.BundleResult, lazy: bool) []const ChunkStyles {
+        if (!lazy) return &.{};
+        const outputs = result.outputs orelse return &.{};
+        var count: usize = 0;
+        for (outputs) |file| {
+            if (file.stylesheets.len != 0) count += 1;
+        }
+        if (count == 0) return &.{};
+        const chunks = native_alloc.alloc(ChunkStyles, count) catch return &.{};
+        var index: usize = 0;
+        for (outputs) |*file| {
+            if (file.stylesheets.len == 0) continue;
+            chunks[index] = .{ .path = file.path, .sheets = file.stylesheets };
+            file.path = &.{};
+            file.stylesheets = &.{};
+            index += 1;
+        }
+        return chunks;
+    }
+
+    fn freeAll(allocator: std.mem.Allocator, chunks: []const ChunkStyles) void {
+        for (chunks) |chunk| {
+            allocator.free(chunk.path);
+            for (chunk.sheets) |sheet| allocator.free(sheet);
+            allocator.free(chunk.sheets);
+        }
+        allocator.free(chunks);
+    }
+
+    fn expose(env: c.napi_env, event: c.napi_value, chunks: []const ChunkStyles) void {
+        if (chunks.len == 0) return;
+        var entries: c.napi_value = undefined;
+        if (c.napi_create_array_with_length(env, chunks.len, &entries) != c.napi_ok) return;
+        for (chunks, 0..) |chunk, i| {
+            var entry: c.napi_value = undefined;
+            if (c.napi_create_object(env, &entry) != c.napi_ok) return;
+            common.setStringProp(env, entry, "path", chunk.path);
+            setStringArrayProp(env, entry, "stylesheets", chunk.sheets);
+            _ = c.napi_set_element(env, entries, @intCast(i), entry);
+        }
+        _ = c.napi_set_named_property(env, event, "chunkStylesheets", entries);
+    }
+};
 
 /// Only copy names retained by the callback. Ready and full recovery need
 /// primary and asset names. Lazy requests also need confirmation of exactly
@@ -959,6 +1017,7 @@ const NodeHost = struct {
             .paths = report.paths,
             .primary_count = report.primary_count,
             .css_modules = takeCssModulePaths(result),
+            .chunk_styles = ChunkStyles.take(result, self.session.options.lazy_compilation),
             .changed = copyPaths(changes.changed),
             .updates = round.delivery.updates,
             .lazy_seeds = result.lazy_seed_paths,
@@ -992,6 +1051,7 @@ const NodeHost = struct {
             .output_error = report.failure,
             .lazy_seeds = result.lazy_seed_paths,
             .css_modules = takeCssModulePaths(result),
+            .chunk_styles = ChunkStyles.take(result, self.session.options.lazy_compilation),
             // #3799 root-cause — initial build 의 diagnostics 에 error 가 있으면 별도 노출.
             // success/lifecycle 영향 없음, consumer (runServe onReady) 가 reportError 처리.
             .errors = Errors.copy(native_alloc, result) catch .{},

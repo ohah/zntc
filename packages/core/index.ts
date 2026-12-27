@@ -1544,6 +1544,8 @@ export interface WatchReadyEvent {
   /** Compiler diagnostics are independent of disk I/O. */
   errors?: WatchErrorEntry[];
   cssModules?: string[];
+  /** Ordered stylesheet outputs of each lazy build chunk that needs CSS. */
+  chunkStylesheets?: Array<{ path: string; stylesheets: string[] }>;
   files: number;
   bytes: number;
   /**
@@ -1567,6 +1569,8 @@ export interface WatchRebuildEvent {
   /** Asset paths from a successfully published rebuild. */
   assets?: string[];
   cssModules?: string[];
+  /** Same ownership as on ready, including chunks compiled on demand. */
+  chunkStylesheets?: WatchReadyEvent['chunkStylesheets'];
   success: boolean;
   /** Why the rebuild failed, one error per line as `file:line:column: message`. */
   error?: string;

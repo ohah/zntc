@@ -402,6 +402,7 @@ export interface AppDevController {
     outputs: readonly string[],
     sources: readonly string[],
     change?: 'request' | 'edit',
+    chunks?: { page: readonly string[]; requested: readonly string[] },
   ): AppDevBundleCss;
   /**
    * Take on the stylesheets from outside the application that a bundle has reached: `used`
@@ -877,7 +878,7 @@ export function createAppDevController(
       for (const path of copiedStyles) if (isCssFile(path) && !paths.has(path)) removeStyle(path);
       copyStyles(Array.from(names, (name) => ({ name, contents: contentsOf(name) })));
     },
-    publishBundleCss(outputs, sources, change) {
+    publishBundleCss(outputs, sources, change, chunks) {
       const next = new Map<string, string>();
       for (const output of outputs) {
         // The bundler writes these to the top of the output directory.
@@ -890,9 +891,12 @@ export function createAppDevController(
       bundleCss = next;
       bundledSources = new Set(sources.map(nameInApp));
       const hrefs = Array.from(next.keys());
-      // Keep the owner of an existing link through edits, even when the
-      // stylesheet becomes empty. A new watch session starts fresh.
+      const hrefOf = (path: string) => joinUrl(base, basename(path));
+      const entry = chunks && new Set(chunks.page.map(hrefOf));
+      const requested = chunks && new Set(chunks.requested.map(hrefOf));
       const links = hrefs.filter((href) => {
+        if (entry) return entry.has(href);
+        // Older hosts only identify requests with no concurrent edits.
         if (!change) return true;
         return previous.has(href) ? pageCss.has(href) : change !== 'request';
       });
@@ -909,8 +913,8 @@ export function createAppDevController(
       return {
         linksChanged:
           pageChanged ||
-          hrefs.length !== previous.size ||
-          hrefs.some((href) => !previous.has(href)),
+          Array.from(previous.keys()).some((href) => !next.has(href)) ||
+          hrefs.some((href) => !previous.has(href) && !requested?.has(href)),
         hrefs: changed,
         ...(lazy.length ? { lazyHrefs: new Set(lazy) } : {}),
       };

@@ -338,6 +338,23 @@ describe('createAppDevController', () => {
     expect(html()).not.toContain('__zntc_bundle');
   });
 
+  test('a new route stylesheet needs a reload only when the route was already open', () => {
+    const c = controller();
+    const main = '__zntc_bundle-main.css';
+    const route = '__zntc_bundle-route.css';
+    touch('.zntc-dev/index.html', '<head></head>');
+    touch(`.zntc-dev/${main}`, '.main{}');
+    touch(`.zntc-dev/${route}`, '.route{}');
+    c.publishBundleCss([main], []);
+    touch(`.zntc-dev/${main}`, '.edited{}');
+    const publish = (outputs: string[], requested: string[]) =>
+      c.publishBundleCss(outputs, [], 'edit', { page: [main], requested });
+    expect(publish([main, route], [route])).toEqual({ linksChanged: false, hrefs: [`/${main}`] });
+    expect(publish([main], []).linksChanged).toBe(true);
+    expect(publish([main, route], []).linksChanged).toBe(true);
+    expect(readFileSync(join(dir, '.zntc-dev/index.html'), 'utf8')).not.toContain(route);
+  });
+
   test('a requested chunk owns its links until the watch session changes', async () => {
     const c = controller();
     const html = () => readFileSync(join(dir, '.zntc-dev/index.html'), 'utf8');
