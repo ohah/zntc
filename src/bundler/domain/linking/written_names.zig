@@ -154,10 +154,19 @@ pub fn check(linker: *const Linker, module: *const Module, texts: *const Linking
         const list = try written.getOrPut(a, id);
         if (list.found_existing) continue;
         list.value_ptr.* = .empty;
-        if (texts.renames.get(id)) |text| try namesIn(a, text, list.value_ptr);
-        if (texts.ns_inline_objects.get(id)) |object| try namesIn(a, object.var_name, list.value_ptr);
+        const rewrites = texts.ns_member_rewrites.get(id);
+        const inline_object = texts.ns_inline_objects.get(id);
+        if (texts.renames.get(id)) |text| {
+            // For a re-exported namespace, metadata keeps the import's local name as a fallback.
+            // With only static reads of a closed namespace and no object, emitStaticMember writes
+            // the member's replacement (or void 0 for a missing member), never that fallback.
+            const members_only = rewrites != null and inline_object == null and binding.usedNames() != null and
+                !linker.dev_mode and !texts.ns_member_rewrites.isOpen(id) and std.mem.eql(u8, text, binding.local_name);
+            if (!members_only) try namesIn(a, text, list.value_ptr);
+        }
+        if (inline_object) |object| try namesIn(a, object.var_name, list.value_ptr);
         // This list has a text for every export of the other file, also for those that nobody reads here.
-        if (texts.ns_member_rewrites.get(id)) |members| if (binding.usedNames()) |names| {
+        if (rewrites) |members| if (binding.usedNames()) |names| {
             for (names) |name| if (members.get(name)) |text| try namesIn(a, text, list.value_ptr);
         } else {
             var values = members.valueIterator();

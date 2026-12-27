@@ -90,6 +90,27 @@ describe('a local name does not hide a member of a namespace', () => {
     }
   });
 
+  test('a minified parameter can reuse the name of a replaced namespace import', async () => {
+    // The parameter gets the name t. The output reads the function behind t.x1 directly.
+    // In safety builds the linker mistook t for an actual read and aborted the build.
+    const one = await createFixture({
+      'package.json': '{ "type": "module" }',
+      'a.js': 'export const x1 = () => 1;',
+      'b.js': "export * as ns from './a.js';",
+      'entry.js': `import { ns as t } from './b.js';
+        export const read = (value) => value + t.x1();
+        console.log(read(4));`,
+    });
+    try {
+      const out = join(one.dir, 'out.js');
+      const built = await runZntcInDir(one.dir, ['--bundle', 'entry.js', '--minify', '-o', out]);
+      expect(built.exitCode, built.stderr).toBe(0);
+      expect((await runNode(out)).stdout).toBe('5');
+    } finally {
+      await one.cleanup();
+    }
+  });
+
   test('a member of a namespace that another file exports, in one file', async () => {
     const imports = [
       "import { z } from './named.js'",
