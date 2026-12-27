@@ -1295,3 +1295,45 @@ test "Builtins: Proxy across modules" {
     try std.testing.expect(!result.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, result.output, "new Proxy") != null);
 }
+
+test "Re-export: dynamic namespace getters only name surviving hoisted declarations" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "leaf.js", "export function live(){return 42} export function removed(){return 99}");
+    try writeFile(tmp.dir, "middle.js", "export * from './leaf.js';");
+    try writeFile(tmp.dir, "app.js", "import * as ns from './bridge.js'; export function run(){return ns.live()}");
+    const entry = try absPath(&tmp, "entry.js");
+    defer t.allocator.free(entry);
+
+    // Importing the provider statically hoists its declarations outside
+    // the dynamic wrapper. Only the provider's live export is needed.
+    for ([_][]const u8{
+        "export { live, removed as unused } from './leaf.js';",
+        "export * from './leaf.js';",
+        "export * from './middle.js';",
+    }, 0..) |bridge, i| {
+        try writeFile(tmp.dir, "bridge.js", bridge);
+        try writeFile(tmp.dir, "entry.js", if (i == 2)
+            "import {live} from './middle.js'; console.log(live()); import('./app.js').then(m=>console.log(m.run()));"
+        else
+            "import {live} from './leaf.js'; console.log(live()); import('./app.js').then(m=>console.log(m.run()));");
+        for ([_]bool{ false, true }) |minify| {
+            var b = Bundler.init(t.allocator, .{
+                .entry_points = &.{entry},
+                .platform = if (minify) .browser else .node,
+                .format = if (minify) .iife else .cjs,
+                .minify_identifiers = minify,
+                .minify_syntax = minify,
+                .minify_whitespace = minify,
+            });
+            defer b.deinit();
+            const result = try b.bundle(t.io);
+            defer result.deinit(t.allocator);
+            try t.expect(!result.hasErrors());
+            try t.expect(std.mem.indexOf(u8, result.output, "removed") == null);
+            try t.expect(std.mem.indexOf(u8, result.output, "unused") == null);
+            try test_helpers.expectOutputRuntime(result.output, "42\n42\n");
+        }
+    }
+}

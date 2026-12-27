@@ -1951,6 +1951,9 @@ fn makeStarGetterValue(
                     const target = resolveReExportTarget(l, src_mod, src_eb) orelse return null;
                     return try makeStarGetterValue(allocator, l, src_mod, target.mod, target.index, target.name, options);
                 }
+                // A hoisted file can survive through another export while
+                // the declaration this getter would read was shaken out.
+                if (!src_mod.isExportBindingAlive(src_eb)) return null;
                 const local = l.getCanonicalForExport(src_eb, src_i) orelse return error.InvalidCrossChunkExport;
                 return try allocator.dupe(u8, local);
             }
@@ -1974,6 +1977,7 @@ fn makeStarGetterValue(
                 // .none: canonical 로컬 변수
                 for (canonical_mod.export_bindings) |ceb| {
                     if (std.mem.eql(u8, ceb.exported_name, resolved.export_name)) {
+                        if (!canonical_mod.isExportBindingAlive(ceb)) return null;
                         const local = l.getCanonicalForExport(ceb, canonical_mod_i) orelse return error.InvalidCrossChunkExport;
                         return try allocator.dupe(u8, local);
                     }
