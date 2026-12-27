@@ -2302,10 +2302,11 @@ pub const Linker = struct {
             if (self.cjs_factory_runtime_symbol_id == null) if (m.cjs_runtime_factory_symbol) |symbol_id| {
                 self.cjs_factory_runtime_symbol_id = bundler_symbol.SymbolID.make(m.index, @backingInt(symbol_id));
             };
-            if (m.wrap_kind != .cjs) continue;
-            if ((!self.tree_shaker_active or m.is_included) and !has_included_cjs_runtime) {
+            if (m.wrap_kind == .cjs and (!self.tree_shaker_active or m.is_included))
                 has_included_cjs_runtime = true;
-            }
+            // Each chunk prepares these names. Once both facts are known,
+            // later modules can change neither the first identity nor inclusion.
+            if (has_included_cjs_runtime and self.cjs_factory_runtime_symbol_id != null) break;
         }
         const graph_wide_alias = self.graph.code_splitting or self.graph.preserve_modules;
         if (!has_included_cjs_runtime) return;

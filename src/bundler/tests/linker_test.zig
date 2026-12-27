@@ -2228,6 +2228,41 @@ test "linker: semantic-less binary entry assigns exact runtime SymbolIds" {
     linker.to_binary_runtime_symbol_id = original_binary_linker_id;
 }
 
+test "linker: a CJS runtime identity can precede the only live wrapper" {
+    var cache = resolve_cache_mod.ResolveCache.init(std.testing.allocator, .{
+        .inputs = @import("test_helpers.zig").inputs,
+    });
+    defer cache.deinit();
+    const graph = try std.testing.allocator.create(ModuleGraph);
+    graph.* = ModuleGraph.init(std.testing.allocator, &cache);
+    defer {
+        graph.deinit();
+        std.testing.allocator.destroy(graph);
+    }
+
+    const first = try graph.addDisabledModule("first");
+    const second = try graph.addDisabledModule("second");
+    try graph_finalize.registerWrapperSymbols(graph);
+    const identity = graph.moduleAtMut(first).?.cjs_runtime_factory_symbol orelse return error.TestUnexpectedResult;
+    graph.moduleAtMut(first).?.wrap_kind = .none;
+
+    var linker = Linker.init(std.testing.allocator, graph, .esm);
+    defer linker.deinit();
+    try linker.prepareCjsRuntimeName();
+    const expected = bundler_symbol.SymbolID.make(first, @backingInt(identity));
+    try std.testing.expectEqual(expected, linker.cjs_factory_runtime_symbol_id.?);
+    try expectCjsRuntimeInternalNames(&linker, first, graph.moduleAtMut(first).?.cjs_runtime_internal_symbols.?);
+
+    // A later pass starts with a cached identity. It still needs a live wrapper.
+    linker.clearCanonicalNames();
+    graph.moduleAtMut(second).?.wrap_kind = .none;
+    try linker.prepareCjsRuntimeName();
+    try std.testing.expectEqual(0, linker.rename_table.map.count());
+    graph.moduleAtMut(second).?.wrap_kind = .cjs;
+    try linker.prepareCjsRuntimeName();
+    try expectCjsRuntimeInternalNames(&linker, first, graph.moduleAtMut(first).?.cjs_runtime_internal_symbols.?);
+}
+
 test "linker: CJS runtime factory emission requires a graph SymbolId" {
     var cache = resolve_cache_mod.ResolveCache.init(std.testing.allocator, .{
         .inputs = @import("test_helpers.zig").inputs,
