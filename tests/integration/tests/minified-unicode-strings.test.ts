@@ -28,7 +28,7 @@ for (const args of [
       expect(actual.stderr).toBe('');
       expect(actual.stdout).toBe(expected.stdout);
       const output = readFileSync(out, 'utf8');
-      if (args.includes('--ascii-only')) expect(output).not.toMatch(/[^\x00-\x7f]/u);
+      if (args.includes('--ascii-only')) expect(output).not.toMatch(/\P{ASCII}/u);
       else if (args.includes('--minify')) expect(output).toContain('ᵁ가😃🚀');
       else expect(output).toContain('\\u1d41');
       expect(output).not.toContain('</script>');
