@@ -1275,9 +1275,9 @@ pub const Ast = struct {
         // 8 corpus 모두에서 cloned.{nodes,extra_data} 의 prewarm 직후 capacity 와
         // transform 끝의 capacity 가 동일 — 한 round 도 lazy grow 발생 안 함을
         // instrumented 측정으로 확인.
-        try cloned.nodes.ensureTotalCapacity(allocator, source_ast.nodes.items.len * 2);
+        try cloned.nodes.ensureTotalCapacityPrecise(allocator, source_ast.nodes.items.len * 2);
         cloned.nodes.appendSliceAssumeCapacity(source_ast.nodes.items);
-        try cloned.extra_data.ensureTotalCapacity(allocator, source_ast.extra_data.items.len * 21 / 10);
+        try cloned.extra_data.ensureTotalCapacityPrecise(allocator, source_ast.extra_data.items.len * 21 / 10);
         cloned.extra_data.appendSliceAssumeCapacity(source_ast.extra_data.items);
         try cloned.string_table.appendSlice(allocator, source_ast.string_table.items);
         // A transformed AST may be cloned for later emission. Generated

@@ -204,14 +204,18 @@ pub const SemanticEditor = struct {
         if (scopes.len != scope_maps.len) return error.InvalidScope;
         var self: SemanticEditor = .{ .allocator = allocator, .ast = ast };
         errdefer self.deinit();
-        try self.symbols.appendSlice(allocator, symbols);
-        try self.scopes.appendSlice(allocator, scopes);
-        try self.scope_maps.ensureTotalCapacity(allocator, scope_maps.len);
+        try self.symbols.ensureTotalCapacityPrecise(allocator, symbols.len);
+        self.symbols.appendSliceAssumeCapacity(symbols);
+        try self.scopes.ensureTotalCapacityPrecise(allocator, scopes.len);
+        self.scopes.appendSliceAssumeCapacity(scopes);
+        try self.scope_maps.ensureTotalCapacityPrecise(allocator, scope_maps.len);
         for (scope_maps) |source_map| self.scope_maps.appendAssumeCapacity(try source_map.clone(allocator));
         self.scope_owner_map = try scope_owner_map.clone(allocator);
         self.helper_scope_map = try helper_scope_map.clone(allocator);
-        try self.references.appendSlice(allocator, references);
-        try self.symbol_ids.appendSlice(allocator, symbol_ids);
+        try self.references.ensureTotalCapacityPrecise(allocator, references.len);
+        self.references.appendSliceAssumeCapacity(references);
+        try self.symbol_ids.ensureTotalCapacityPrecise(allocator, symbol_ids.len);
+        self.symbol_ids.appendSliceAssumeCapacity(symbol_ids);
         return self;
     }
 
@@ -6160,4 +6164,35 @@ test "removeUnreachableDeclarations does what removeDeclarationAtNode does for e
     var nothing: NodeSet = .empty;
     try std.testing.expectError(error.DuplicateBinding, twice.removeUnreachableDeclarations(&nothing, null));
     try std.testing.expectEqual(@as(usize, 3), twice.references.items.len);
+}
+
+test "transform snapshots reserve exact source rows and grow independently" {
+    const a = std.testing.allocator;
+    var scanner = try Scanner.init(a, "export function read(x) { const value = [x, x]; return value; }");
+    defer scanner.deinit();
+    var parser = @import("../parser/parser.zig").Parser.init(a, &scanner);
+    defer parser.deinit();
+    parser.is_module = true;
+    _ = try parser.parse();
+    var analyzer = @import("analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
+    defer analyzer.deinit();
+    analyzer.is_module = true;
+    try analyzer.analyze();
+    var ast = try parser.ast.cloneForTransformer(a);
+    defer ast.deinit();
+    try std.testing.expectEqual(parser.ast.nodes.items.len * 2, ast.nodes.capacity);
+    try std.testing.expectEqual(parser.ast.extra_data.items.len * 21 / 10, ast.extra_data.capacity);
+    var edit = try SemanticEditor.init(a, &ast, analyzer.symbols.items, analyzer.scopes.items, analyzer.scope_maps.items, analyzer.scope_owner_map, analyzer.references.items, analyzer.symbol_ids.items, analyzer.helper_scope_map);
+    defer edit.deinit();
+    inline for (.{ "symbols", "references", "symbol_ids", "scopes", "scope_maps" }) |field| {
+        const copy = @field(edit, field);
+        const original = @field(analyzer, field);
+        try std.testing.expectEqual(original.items.len, copy.capacity);
+        try std.testing.expectEqual(original.items.len, copy.items.len);
+        if (original.items.len != 0) try std.testing.expect(original.items.ptr != copy.items.ptr);
+    }
+    const before = analyzer.symbol_ids.items.len;
+    try edit.symbol_ids.append(a, null);
+    try std.testing.expectEqual(before, analyzer.symbol_ids.items.len);
+    try std.testing.expectEqualSlices(?u32, analyzer.symbol_ids.items, edit.symbol_ids.items[0..before]);
 }
