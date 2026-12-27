@@ -4924,8 +4924,22 @@ fn standaloneOutputNormalForm(
     minified: bool,
 ) std.mem.Allocator.Error!@import("transformer/symbol_coverage.zig").OutputNormalFormReport {
     const cov = @import("transformer/symbol_coverage.zig");
+    // Between the semantic edit and the identity check only a syntax
+    // minifier can change reachability. Never lend it a pre-minification set.
+    const reachable: ?std.DynamicBitSet = known: {
+        if (minified) break :known null;
+        const set = transformer.output_reachable orelse break :known null;
+        if (set.values.len != transformer.ast.nodes.items.len) break :known null;
+        if (std.debug.runtime_safety) {
+            var current = try @import("parser/ast_walk.zig").reachableSet(allocator, transformer.ast, root);
+            defer current.deinit(allocator);
+            std.debug.assert(current.present.eql(set.present));
+        }
+        break :known .{ .allocator = allocator, .unmanaged = set.present };
+    };
     return cov.checkOutputNormalFormQuiet(allocator, transformer.ast, root, transformer.parser_node_count, transformer.symbol_ids.items, analyzer.symbols.items, analyzer.scopes.items, analyzer.scope_maps.items, &analyzer.scope_owner_map, analyzer.references.items, transformer.helper_ref_nodes.items, &analyzer.helper_scope_map, &analyzer.unresolved_reference_nodes, &transformer.explicit_global_reference_nodes, &transformer.reference_origin_map, .{
         .require_declaration_anchors = true,
+        .reachable = if (reachable) |*set| set else null,
         .minified = minified,
         .known_output_names = if (transformer.block_rename_map) |*names| names else null,
         .namespace_member_owners = &analyzer.namespace_member_owners,
@@ -4944,7 +4958,7 @@ fn standaloneOutputNormalForm(
 }
 
 fn requireStandaloneOutputNormalForm(
-    allocator: std.mem.Allocator,
+    backing: std.mem.Allocator,
     file_path: []const u8,
     transformer: *const Transformer,
     analyzer: *const SemanticAnalyzer,
@@ -4953,6 +4967,11 @@ fn requireStandaloneOutputNormalForm(
     pre_transform_scope_history_event_count: usize,
     minified: bool,
 ) error{ OutOfMemory, TransformError }!void {
+    // The coverage reports and their traversal tables are consumed here.
+    // Release them before code generation builds its own tables.
+    var audit = std.heap.ArenaAllocator.init(backing);
+    defer audit.deinit();
+    const allocator = audit.allocator();
     var normal = try standaloneOutputNormalForm(
         allocator,
         transformer,
@@ -5360,13 +5379,17 @@ fn transpileConfigured(
     if (options.keep_names or has_compiler_class_name_alias)
         try transformer.ensureStandaloneRuntimeHelperPreambleSymbol("__name", options.minify_whitespace);
     var output_program: reference_walk.Program = .{};
+    var output_reachable: @import("parser/ast_walk.zig").NodeMap(void) = .empty;
     if (analyzer_storage) |*analyzer| {
         // The transformer took the analyzer's map header by value and kept
         // adding classes to it; a put that grows the map frees the backing the
         // analyzer's copy still points at. Hand the live map back instead of
         // copying the stale header over it (#5757).
         analyzer.class_self_symbol_map = transformer.class_self_symbol_map;
-        if (options.minify_syntax) transformer.output_program = &output_program;
+        if (options.minify_syntax)
+            transformer.output_program = &output_program
+        else
+            transformer.output_reachable = &output_reachable;
         if (transformer.finishSemanticEdit() catch |err| return loweringError(&transformer, err, arena_alloc, on_error, source, file_path, &scanner)) |edited| {
             analyzer.applyEdit(edited);
             transformer.symbols = analyzer.symbols.items;
@@ -5683,7 +5706,7 @@ fn transpileConfigured(
     // consumer runs, whether or not identifier minification was requested.
     // Syntax categories never select a replacement identity space.
     if (analyzer_storage) |*a| try requireStandaloneOutputNormalForm(
-        arena_alloc,
+        allocator,
         file_path,
         &transformer,
         a,
@@ -16895,6 +16918,8 @@ test "standalone full-semantic output identity gate runs before name allocation 
     transformer.semantic_edit_enabled = true;
 
     const root = try transformer.transform();
+    var retained: ast_walk.NodeMap(void) = .empty;
+    transformer.output_reachable = &retained;
     if (try transformer.finishSemanticEdit()) |edited| {
         analyzer.applyEdit(edited);
         transformer.symbol_ids = analyzer.symbol_ids;
@@ -16908,6 +16933,7 @@ test "standalone full-semantic output identity gate runs before name allocation 
         transformer.scope_history = analyzer.scope_history;
         transformer.helper_scope_map = analyzer.helper_scope_map;
     }
+    try std.testing.expect(retained.contains(@backingInt(root)));
     try requireStandaloneOutputNormalForm(
         a,
         "standalone-identity-gate.js",
