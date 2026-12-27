@@ -2715,6 +2715,13 @@ async function runServe(opts, config, { appDev = null } = {}) {
               console.error('[serve] css update failed:', cssErr);
             }
           }
+          // The watcher's only build without changed files is a requested lazy chunk.
+          // Keep its modules and styles on record for later edits, but the browser
+          // already loads both with import(). Even a new CSS link needs no reload.
+          if (lazyMode && event.success && event.changed?.length === 0 && !event.errors?.length) {
+            hmr.clearError();
+            return;
+          }
           // Before the result itself: a client that swaps a stylesheet also closes
           // the overlay, which must stay open for the errors reported below.
           if (css?.hrefs.length && !css.linksChanged && (!event.graphChanged || event.updates)) {

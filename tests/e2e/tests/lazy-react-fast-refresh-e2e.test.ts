@@ -12,11 +12,6 @@ import { PORTS } from './ports';
 // (카운터 값 유지) 돼야 한다. 단일 번들 버전(react-fast-refresh-e2e.test.ts)은 이미 green;
 // 이 테스트는 그 경로가 lazy 동적 청크에도 성립함을 닫는다(= 에픽 완결 신호).
 //
-// 핵심 타이밍: 첫 방문 시 watch 가 라우트 seed 를 materialize(force-parse)하며 **1회**
-// graph_changed full-reload 가 발생(#4085, watch.zig:1391). 그래서 marker/state 를 세팅하기
-// *전에* materialize 가 안정될 때까지 기다린 뒤 한 번 reload 해 깨끗한 post-materialize 상태로
-// 만든다. 이후 컴포넌트 편집은 graph 안정 → updates 경로 → Fast Refresh accept → 리로드 없음.
-//
 // fixture 는 tests/e2e 하위에 만들어 react/react-dom/react-refresh 가 tests/e2e/node_modules
 // 로 resolve 되게 한다(tmp /tmp 면 resolve 실패).
 
@@ -90,28 +85,16 @@ test.describe.serial('Lazy split React Fast Refresh (zntc dev --lazy)', () => {
   };
 
   test('lazy 라우트 컴포넌트 편집 → 리로드 없이 반영 + 카운터 state 보존', async ({ page }) => {
+    let navigations = 0;
+    page.on('request', (request) => {
+      if (request.isNavigationRequest()) navigations++;
+    });
     await page.goto(`http://localhost:${PORT}/`);
     // 동적 청크 on-demand 로드 → 라우트 렌더.
     await expect(page.getByTestId('ver')).toHaveText('LAZY_COUNTER_V1', { timeout: 20000 });
 
-    // 첫 materialize(force-parse)는 graph_changed full-reload 를 1회 유발(#4085). 그게 끝나
-    // 페이지가 안정될 때까지 기다린다 — probe marker 가 1.5s 생존하면 더 이상 reload 가 없다는
-    // 뜻(materialize 완료). 이후의 편집만이 updates(Fast Refresh)를 만든다. (명시적 page.reload()는
-    // materialize 의 auto-reload 와 경합해 ERR_ABORTED 나므로 쓰지 않는다.)
-    for (let i = 0; i < 150 && !materialized(); i++) await page.waitForTimeout(100);
-    expect(materialized()).toBe(true);
-    let stable = false;
-    for (let i = 0; i < 15 && !stable; i++) {
-      try {
-        await page.evaluate(() => ((window as { __stab?: string }).__stab = 'S'));
-        await page.waitForTimeout(1500);
-        stable = await page.evaluate(() => (window as { __stab?: string }).__stab === 'S');
-      } catch {
-        stable = false; // reload 로 실행 컨텍스트 파괴 → 재시도
-      }
-    }
-    expect(stable).toBe(true);
-    await expect(page.getByTestId('ver')).toHaveText('LAZY_COUNTER_V1', { timeout: 20000 });
+    // 첫 방문 때 라우트를 감시 대상에 추가하는 작업은 파일 편집이 아니다.
+    await expect.poll(materialized, { timeout: 15000 }).toBe(true);
 
     // state 를 올린다(카운터 → 2).
     await page.getByTestId('inc').click();
@@ -135,5 +118,6 @@ test.describe.serial('Lazy split React Fast Refresh (zntc dev --lazy)', () => {
     );
     await expect(page.getByTestId('count')).toHaveText('2');
     await expect(page.getByTestId('title')).toHaveText('TITLE');
+    expect(navigations).toBe(1);
   });
 });

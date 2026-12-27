@@ -2,13 +2,15 @@ import { test, expect } from '@playwright/test';
 import { findFreePort, waitForServer } from '@zntc/test-helpers';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const CLI = resolve(__dirname, '../../../packages/core/bin/zntc.mjs');
 
-test('lazy dev keeps the entry stylesheet in its place in the cascade', async ({ page }) => {
+test('lazy dev keeps the entry cascade and loads a route stylesheet without reloading', async ({
+  page,
+}) => {
   const port = await findFreePort();
   const dir = await mkdtemp(join(tmpdir(), 'zntc-lazy-css-'));
   const put = (name: string, text: string) => writeFile(join(dir, name), text);
@@ -24,8 +26,15 @@ test('lazy dev keeps the entry stylesheet in its place in the cascade', async ({
       <script type="module" src="/main.js"></script>
     </body></html>`,
   );
-  await put('main.js', 'import "./own.css"; document.body.dataset.ready = "yes";');
+  await put(
+    'main.js',
+    `import "./own.css";
+     document.body.dataset.ready = "yes";
+     document.body.onclick = () => import("./later.js");`,
+  );
   await put('own.css', 'body { color: red; background: yellow }');
+  await put('later.js', 'import "./later.css"; document.body.dataset.visited = "yes";');
+  await put('later.css', 'body { background: green }');
   const server = spawn(process.execPath, [CLI, 'dev', dir, '--port', String(port), '--lazy']);
   try {
     await waitForServer(port);
@@ -35,6 +44,21 @@ test('lazy dev keeps the entry stylesheet in its place in the cascade', async ({
     await expect(body).toHaveCSS('background-color', 'rgb(255, 255, 0)');
     await expect(body).toHaveCSS('color', 'rgb(0, 0, 255)');
     await expect(page.locator('link[rel=stylesheet]')).toHaveCount(1);
+
+    // Loading the route gives the watcher a new stylesheet. Only the chunk needs to load it.
+    await body.dispatchEvent('click');
+    await expect(body).toHaveAttribute('data-visited', 'yes');
+    await expect(body).toHaveCSS('background-color', 'rgb(0, 128, 0)');
+    await expect
+      .poll(async () =>
+        (await readdir(join(dir, '.zntc-dev'))).some((f) => /^later-.*\.js$/.test(f)),
+      )
+      .toBe(true);
+    // A real edit still updates the route stylesheet, with the very same document open.
+    await put('later.css', 'body { background: orange }');
+    await expect(body).toHaveCSS('background-color', 'rgb(255, 165, 0)');
+    await expect(body).toHaveAttribute('data-visited', 'yes');
+    await expect(page.locator('link[rel=stylesheet]')).toHaveCount(2);
   } finally {
     if (server.exitCode === null && server.kill()) await once(server, 'close');
     await rm(dir, { recursive: true, force: true });
