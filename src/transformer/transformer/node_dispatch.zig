@@ -837,7 +837,7 @@ pub fn visitNodeInner(self: *Transformer, idx: NodeIndex) Error!NodeIndex {
             }
             // Plugin visitor 훅 — web-check 치환 등
             if (try self.dispatchVisitor(.on_call_expression, idx)) |replacement| return replacement;
-            // ES2015: spread in call → .apply()
+            // ES2015: spread in call → invoke the callee with an argument array
             if (self.options.unsupported.spread) {
                 if (es2015_spread.ES2015Spread(Transformer).hasSpreadArg(self, node)) {
                     return es2015_spread.ES2015Spread(Transformer).lowerSpreadCall(self, node);

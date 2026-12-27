@@ -2,11 +2,9 @@
 //!
 //! --target < es2015 일 때 활성화.
 //!
-//! 함수 호출 spread:
-//!   f(...arr)         → f.apply(void 0, arr)
-//!   f(a, ...arr)      → f.apply(void 0, [a].concat(arr))
-//!   obj.f(...arr)     → obj.f.apply(obj, arr)
-//!   obj.f(a, ...arr)  → obj.f.apply(obj, [a].concat(arr))
+//! 함수 호출 spread (인자를 배열로 변환한 뒤):
+//!   f(...arr)         → __suspensionInvoke(f, void 0, args)
+//!   obj.f(...arr)     → __suspensionInvoke(obj.f, obj, args)
 //!
 //! 배열 spread:
 //!   [...arr]          → [].concat(arr)
@@ -47,11 +45,6 @@ pub fn ES2015Spread(comptime Transformer: type) type {
             return false;
         }
 
-        /// call_expression의 spread를 .apply()로 변환.
-        ///
-        /// f(...arr)       → f.apply(void 0, arr)
-        /// f(a, ...arr)    → f.apply(void 0, [a].concat(arr))
-        /// obj.f(...arr)   → obj.f.apply(obj, arr)
         pub fn lowerSpreadCall(self: *Transformer, node: Node) Transformer.Error!NodeIndex {
             return lowerSpreadCallImpl(self, node, false, 0);
         }
@@ -85,76 +78,38 @@ pub fn ES2015Spread(comptime Transformer: type) type {
             std.debug.assert(previsited_prefix_len <= args_len);
             const new_callee = if (callee_previsited) callee_idx else try self.visitNode(callee_idx);
 
-            // this context: obj.f(...) → obj.f.apply(obj, ...)
-            // 단순 f(...) → f.apply(void 0, ...)
-            const new_callee_node = self.ast.getNode(new_callee);
+            // Parentheses and type assertions preserve a method's receiver.
+            const new_callee_node = self.ast.getNode(es_helpers.unwrapTransparentWrappers(self, new_callee));
             const is_member = new_callee_node.tag == .static_member_expression or
                 new_callee_node.tag == .computed_member_expression;
 
             const this_arg = if (is_member) blk: {
-                // Already-visited receiver from new_callee. A simple identifier
-                // needs a distinct AST reference; an effectful receiver must
-                // be captured so `.apply` does not evaluate it a second time.
-                const obj_idx: NodeIndex = @fromBackingInt(@intCast(self.ast.extra_data.items[new_callee_node.data.extra]));
-                if (es_helpers.isSimpleIdentifier(self, obj_idx)) {
+                // A getter or computed key can change the receiver's binding before the call.
+                // Keep a distinct reference for stable identifiers and namespace imports.
+                const obj_idx = self.readNodeIdx(new_callee_node.data.extra, 0);
+                const repeat = if (self.getSymbolIdAt(obj_idx)) |id|
+                    id < self.symbols.len and self.symbols[id].write_count == 0
+                else
+                    false;
+                if (es_helpers.isSimpleIdentifier(self, obj_idx) and repeat) {
                     const receiver_ref = try es_helpers.cloneNode(self, obj_idx);
                     try self.duplicateUserReference(obj_idx, receiver_ref);
                     break :blk receiver_ref;
                 }
 
-                const receiver_capture = try es_helpers.captureToTempWithIdentity(self, obj_idx, span);
-                self.ast.extra_data.items[new_callee_node.data.extra] = @backingInt(receiver_capture.paren_assign);
-                const receiver_ref = try es_helpers.makeTempVarRef(self, receiver_capture.span, span);
-                if (receiver_capture.symbol_id) |symbol_id| {
-                    try self.addSyntheticRefInScope(receiver_ref, symbol_id, receiver_capture.reference_scope, .{ .read = true });
-                } else {
-                    const producer_id = receiver_capture.temp_producer_id orelse
-                        return giveUp(self, "spread receiver temp has no allocator producer identity", .{});
-                    const assignment = self.ast.getNode(receiver_capture.paren_assign);
-                    try self.trackCapturedTempReference(
-                        producer_id,
-                        receiver_capture.span,
-                        assignment.data.binary.left,
-                        self.current_scope,
-                        .{ .write = true },
-                    );
-                    try self.trackCapturedTempReference(
-                        producer_id,
-                        receiver_capture.span,
-                        receiver_ref,
-                        self.current_scope,
-                        .{ .read = true },
-                    );
-                }
-                break :blk receiver_ref;
+                const capture = try es_helpers.captureToTrackedTemp(self, obj_idx, span);
+                self.ast.extra_data.items[new_callee_node.data.extra] = @backingInt(capture.paren_assign);
+                break :blk try es_helpers.makeCapturedTempRef(self, capture, span, .{ .read = true });
             } else try es_helpers.makeVoidZero(self, span);
 
             // args를 하나의 배열로 조합
             const combined_args = try buildSpreadArgs(self, args_start, args_len, span, previsited_prefix_len);
 
-            // callee.apply(this, args)
-            const apply_prop = try es_helpers.makePropertyName(self, "apply");
-            const member_extra = try self.ast.addExtras(&.{
-                @backingInt(new_callee), @backingInt(apply_prop), 0,
-            });
-            const apply_member = try self.ast.addNode(.{
-                .tag = .static_member_expression,
-                .span = span,
-                .data = .{ .extra = member_extra },
-            });
-
-            const call_args = try self.ast.addNodeList(&.{ this_arg, combined_args });
-            const call_extra = try self.ast.addExtras(&.{
-                @backingInt(apply_member),
-                call_args.start,
-                call_args.len,
-                0,
-            });
-            return self.ast.addNode(.{
-                .tag = .call_expression,
-                .span = span,
-                .data = .{ .extra = call_extra },
-            });
+            // Spread calls use [[Call]] even if the function has no prototype or defines
+            // its own "apply". Reuse the intrinsic invocation helper used for suspended calls.
+            self.suspension_invoke_used = true;
+            const invoke = try es_helpers.makeRuntimeHelperRef(self, "__suspensionInvoke");
+            return es_helpers.makeCallExpr(self, invoke, &.{ new_callee, this_arg, combined_args }, span);
         }
 
         /// new Foo(...args) → new (Foo.bind.apply(Foo, [null].concat(args)))()

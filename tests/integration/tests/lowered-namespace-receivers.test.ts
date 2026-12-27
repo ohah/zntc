@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createFixture, runNode, runZntc } from './helpers';
 
-// `ns.f(...args)` is `ns.f.apply(ns, args)` in old syntax. That must not bring all exports of the
+// `ns.f(...args)` passes ns to a helper in old syntax. That must not bring all exports of the
 // file along, and a function that reads its `this` still has to get it.
 const FILES = {
   'package.json': '{"type":"module"}',

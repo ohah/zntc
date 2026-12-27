@@ -5931,7 +5931,8 @@ fn transpileConfigured(
     // All output consumers share the producer's live map, with or without
     // identifier/syntax minification. Graphless callers retain their empty map.
     const codegen_symbol_ids = transformer.symbol_ids.items;
-    var has_helpers = transformer.runtime_helpers.hasAny() or transformer.spread_props_used or transformer.spread_values_used or transformer.class_methods_used or transformer.native_setter_used;
+    var has_helpers = transformer.runtime_helpers.hasAny() or transformer.spread_props_used or transformer.spread_values_used or
+        transformer.class_methods_used or transformer.native_setter_used or transformer.suspension_invoke_used;
     var helper_final_renames: ?*const std.AutoHashMapUnmanaged(u32, []const u8) = null;
     if (mangle_result) |*mr| helper_final_renames = &mr.renames;
     const helper_name_resolver: StandaloneRuntimeHelperNameResolver = .{

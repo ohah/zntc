@@ -1961,13 +1961,13 @@ test "ES2015: params no transform on esnext" {
 test "ES2015: spread in call" {
     var r = try e2eTarget(std.testing.allocator, "f(...arr);", .es5);
     defer r.deinit();
-    try std.testing.expectEqualStrings("f.apply(void 0,[].concat(__toConsumableArray(arr)));", r.output);
+    try std.testing.expectEqualStrings("__suspensionInvoke(f,void 0,[].concat(__toConsumableArray(arr)));", r.output);
 }
 
 test "ES2015: spread in call with args" {
     var r = try e2eTarget(std.testing.allocator, "f(a,...arr);", .es5);
     defer r.deinit();
-    try std.testing.expectEqualStrings("f.apply(void 0,[].concat([a],__toConsumableArray(arr)));", r.output);
+    try std.testing.expectEqualStrings("__suspensionInvoke(f,void 0,[].concat([a],__toConsumableArray(arr)));", r.output);
 }
 
 test "ES2015: spread in array" {

@@ -1,6 +1,6 @@
 //! The namespace that a lowered call passes as `this`.
 //!
-//! `ns.f(...args)` becomes `ns.f.apply(ns, args)`, and `ns.f?.()` ends in `_a.call(ns)`. As a
+//! `ns.f(...args)` becomes `__suspensionInvoke(ns.f, ns, args)`, and `ns.f?.()` ends in `_a.call(ns)`. As a
 //! value, `ns` keeps an object with every export of the file: `import { z } from 'zod'` had the
 //! texts of all languages. So it goes where a bundle writes `ns.f(a)` as `f(a)`, too: the
 //! function is not known to read `this`.
@@ -74,7 +74,7 @@ fn removeFrom(graph: *const ModuleGraph, module: *Module) !void {
     var receivers: std.ArrayList(Receiver) = .empty;
     for (try ast_walk.collectReachableNodeIndices(s, tree)) |raw| {
         const parent: NodeIndex = @fromBackingInt(raw);
-        // An argument: `f.apply(ns, list)`, `f.call.apply(f, [].concat([ns], list))`. The test in
+        // An argument: `__suspensionInvoke(f, ns, list)` or a receiver in an argument array. The test in
         // `ns == null ? void 0 : ns.f` is a copy, too, and stays.
         if (tree.getNode(parent).tag != .call_expression and tree.getNode(parent).tag != .array_expression) continue;
         var children = ast_walk.children(tree, tree.getNode(parent));
