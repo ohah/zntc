@@ -952,6 +952,26 @@ test "CJS: default import keeps __toESM when defineProperty __esModule marker ex
     try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(require_lib()).default") != null);
 }
 
+fn expectPackageInterop(
+    tmp: *std.testing.TmpDir,
+    options: @import("../../composition.zig").BundleOptions,
+    dependency: []const u8,
+    mode: enum { babel, node, both },
+    suffix: []const u8,
+) !void {
+    var bundle: test_helpers.GraphBundle = undefined;
+    const output = try bundle.build(options);
+    defer bundle.deinit();
+    const target = try bundle.module(tmp, dependency);
+    const name = target.getRequireName(null) orelse return error.MissingWrapperSymbol;
+    const babel = try std.fmt.allocPrint(std.testing.allocator, "__toESM({s}()){s}", .{ name, suffix });
+    defer std.testing.allocator.free(babel);
+    const node = try std.fmt.allocPrint(std.testing.allocator, "__toESM({s}(), 1){s}", .{ name, suffix });
+    defer std.testing.allocator.free(node);
+    try std.testing.expectEqual(mode != .node, std.mem.indexOf(u8, output, babel) != null);
+    try std.testing.expectEqual(mode != .babel, std.mem.indexOf(u8, output, node) != null);
+}
+
 test "CJS: React Native type module default import uses Babel interop" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -970,17 +990,10 @@ test "CJS: React Native type module default import uses Babel interop" {
     const entry = try absPath(&tmp, "entry.cjs");
     defer std.testing.allocator.free(entry);
 
-    var b = Bundler.init(std.testing.allocator, .{
+    try expectPackageInterop(&tmp, .{
         .entry_points = &.{entry},
         .platform = .react_native,
-    });
-    defer b.deinit();
-    const result = try b.bundle(std.testing.io);
-    defer result.deinit(std.testing.allocator);
-
-    try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(require_pkg_styled()).default") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(require_pkg_styled(), 1).default") == null);
+    }, "node_modules/pkg/styled.cjs", .babel, ".default");
 }
 
 test "CJS: multiple ESM modules importing same CJS module" {
@@ -3282,15 +3295,8 @@ test "#4659 interop: \"module\" 필드 해석분은 Babel 모드 — __toESM 인
     const entry = try absPath(&tmp, "entry.mjs");
     defer std.testing.allocator.free(entry);
 
-    var b = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry} });
-    defer b.deinit();
-    const result = try b.bundle(std.testing.io);
-    defer result.deinit(std.testing.allocator);
-
-    try std.testing.expect(!result.hasErrors());
     // 핵심: Node 모드(`, 1`)가 아니라 Babel 모드여야 한다.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(require_dep_makeThing())") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(require_dep_makeThing(), 1)") == null);
+    try expectPackageInterop(&tmp, .{ .entry_points = &.{entry} }, "node_modules/dep/makeThing.js", .babel, "");
 }
 
 // 대조군 — `.mjs` importer 는 진짜 Node ESM 이므로 Node 모드(`, 1`)가 유지돼야 한다.
@@ -3353,13 +3359,7 @@ test "#4659 interop: \"module\" + \"type\":\"module\" 동시 → Node 모드가 
     const entry = try absPath(&tmp, "entry.mjs");
     defer std.testing.allocator.free(entry);
 
-    var b = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry} });
-    defer b.deinit();
-    const result = try b.bundle(std.testing.io);
-    defer result.deinit(std.testing.allocator);
-
-    try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(require_dep_makeThing(), 1)") != null);
+    try expectPackageInterop(&tmp, .{ .entry_points = &.{entry} }, "node_modules/dep/makeThing.js", .node, "");
 }
 
 // ============================================================
@@ -3398,14 +3398,7 @@ test "#4659 re-export: 판정 주체는 소비자가 아니라 import 문을 쓴
     const entry = try absPath(&tmp, "entry.mjs");
     defer std.testing.allocator.free(entry);
 
-    var b = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry} });
-    defer b.deinit();
-    const result = try b.bundle(std.testing.io);
-    defer result.deinit(std.testing.allocator);
-
-    try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(require_dep_b())") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(require_dep_b(), 1)") == null);
+    try expectPackageInterop(&tmp, .{ .entry_points = &.{entry} }, "node_modules/dep/b.js", .babel, "");
 }
 
 // 같은 CJS 를 서로 **다른 형식**이 import 하는 위상. re-export 경유분은 Babel,
@@ -3436,15 +3429,8 @@ test "#4659 re-export: importer 형식이 갈려도 각자 제 모드" {
     const entry = try absPath(&tmp, "entry.mjs");
     defer std.testing.allocator.free(entry);
 
-    var b = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry} });
-    defer b.deinit();
-    const result = try b.bundle(std.testing.io);
-    defer result.deinit(std.testing.allocator);
-
-    try std.testing.expect(!result.hasErrors());
     // 두 모드가 **함께** 나와야 한다 — 한쪽으로 통일되면 둘 중 하나가 틀린 것이다.
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(require_dep_b(), 1)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(require_dep_b())") != null);
+    try expectPackageInterop(&tmp, .{ .entry_points = &.{entry} }, "node_modules/dep/b.js", .both, "");
 }
 
 // 대조군 — 중간 모듈이 `.mjs` 면 Node 모드가 유지돼야 한다.
@@ -3470,13 +3456,7 @@ test "#4659 re-export 대조군: 중간 모듈이 .mjs 면 Node 모드" {
     const entry = try absPath(&tmp, "entry.mjs");
     defer std.testing.allocator.free(entry);
 
-    var b = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry} });
-    defer b.deinit();
-    const result = try b.bundle(std.testing.io);
-    defer result.deinit(std.testing.allocator);
-
-    try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "__toESM(require_dep_b(), 1)") != null);
+    try expectPackageInterop(&tmp, .{ .entry_points = &.{entry} }, "node_modules/dep/b.js", .node, "");
 }
 
 // ============================================================

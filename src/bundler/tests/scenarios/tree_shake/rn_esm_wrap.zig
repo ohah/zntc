@@ -317,19 +317,19 @@ test "TreeShaking: RN .esm wrap unused namespace re-export drops orphan import i
     const entry = try absPath(&tmp, "entry.ts");
     defer std.testing.allocator.free(entry);
 
-    var b = Bundler.init(std.testing.allocator, .{
+    var bundle: test_helpers.GraphBundle = undefined;
+    const output = try bundle.build(.{
         .entry_points = &.{entry},
         .platform = .react_native,
         .tree_shaking = true,
     });
-    defer b.deinit();
-    const result = try b.bundle(std.testing.io);
-    defer result.deinit(std.testing.allocator);
+    defer bundle.deinit();
 
-    try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "USED_EXPORT_MARKER") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "UNUSED_LOGGER_MARKER") == null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "pkg_logs_public_api") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "USED_EXPORT_MARKER") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "UNUSED_LOGGER_MARKER") == null);
+    const target = try bundle.module(&tmp, "node_modules/pkg/logs/public-api.js");
+    try std.testing.expect(!target.is_included);
+    try test_helpers.expectOutputRuntime(output, "USED_EXPORT_MARKER\n");
 }
 
 test "TreeShaking: RN .esm wrap used namespace re-export includes namespace target" {
@@ -362,19 +362,19 @@ test "TreeShaking: RN .esm wrap used namespace re-export includes namespace targ
     const entry = try absPath(&tmp, "entry.ts");
     defer std.testing.allocator.free(entry);
 
-    var b = Bundler.init(std.testing.allocator, .{
+    var bundle: test_helpers.GraphBundle = undefined;
+    const output = try bundle.build(.{
         .entry_points = &.{entry},
         .platform = .react_native,
         .tree_shaking = true,
     });
-    defer b.deinit();
-    const result = try b.bundle(std.testing.io);
-    defer result.deinit(std.testing.allocator);
+    defer bundle.deinit();
 
-    try std.testing.expect(!result.hasErrors());
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "USED_LOGGER_MARKER") != null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "init_pkg_logs_public_api") != null);
-    try @import("../../test_helpers.zig").expectOutputRuntime(result.output, "USED_LOGGER_MARKER\n");
+    try std.testing.expect(std.mem.indexOf(u8, output, "USED_LOGGER_MARKER") != null);
+    const target = try bundle.module(&tmp, "node_modules/pkg/logs/public-api.js");
+    const init = target.getInitName(null) orelse return error.MissingWrapperSymbol;
+    try std.testing.expect(test_helpers.countWrapperCalls(output, init) > 0);
+    try test_helpers.expectOutputRuntime(output, "USED_LOGGER_MARKER\n");
 }
 
 test "TreeShaking: RN .esm wrap export-star drops getter for pruned source" {
@@ -416,5 +416,7 @@ test "TreeShaking: RN .esm wrap export-star drops getter for pruned source" {
     try std.testing.expect(!result.hasErrors());
     try std.testing.expect(std.mem.indexOf(u8, result.output, "USED_FROM_STAR_BARREL") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.output, "UNUSED_STAR_STYLE_MARKER") == null);
-    try std.testing.expect(std.mem.indexOf(u8, result.output, "pkg_style") == null);
+    // The scanner may skip style.js entirely. No getter for its export can survive.
+    try std.testing.expect(std.mem.indexOf(u8, result.output, "unusedStyle") == null);
+    try test_helpers.expectOutputRuntime(result.output, "USED_FROM_STAR_BARREL\n");
 }

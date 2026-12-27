@@ -150,23 +150,22 @@ test "sideEffects: CJS side-effect import must not be duplicated in barrel init 
     const entry = try absPath(&tmp, "entry.ts");
     defer std.testing.allocator.free(entry);
 
-    var b = Bundler.init(std.testing.allocator, .{
+    var bundle: test_helpers.GraphBundle = undefined;
+    const output = try bundle.build(.{
         .entry_points = &.{entry},
         .platform = .react_native,
     });
-    defer b.deinit();
-    const result = try b.bundle(std.testing.io);
-    defer result.deinit(std.testing.allocator);
+    defer bundle.deinit();
 
-    try std.testing.expect(!result.hasErrors());
-
-    const index_init_start = std.mem.indexOf(u8, result.output, "var init_pkg_index = __esm") orelse
-        return error.IndexInitMissing;
-    const index_init_end_off = std.mem.indexOfPos(u8, result.output, index_init_start, "})") orelse
-        return error.IndexInitMalformed;
-    const index_init_block = result.output[index_init_start .. index_init_end_off + 2];
-    const count = std.mem.count(u8, index_init_block, "require_pkg_sideeffect()");
-    try std.testing.expectEqual(@as(usize, 1), count);
+    const barrel = try bundle.module(&tmp, "node_modules/pkg/index.js");
+    const effect = try bundle.module(&tmp, "node_modules/pkg/sideeffect.js");
+    const init = barrel.getInitName(null) orelse return error.MissingWrapperSymbol;
+    const require = effect.getRequireName(null) orelse return error.MissingWrapperSymbol;
+    const header = try std.fmt.allocPrint(std.testing.allocator, "var {s} = __esm", .{init});
+    defer std.testing.allocator.free(header);
+    const start = std.mem.indexOf(u8, output, header) orelse return error.IndexInitMissing;
+    const end = std.mem.indexOfPos(u8, output, start, "})") orelse return error.IndexInitMalformed;
+    try std.testing.expectEqual(@as(usize, 1), test_helpers.countWrapperCalls(output[start..end], require));
 }
 
 // ============================================================

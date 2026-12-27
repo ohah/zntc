@@ -25,6 +25,57 @@ pub const Bundled = struct {
     }
 };
 
+/// Keep the graph with its output to check calls to private wrappers by
+/// the exact module that owns them. The fixtures use unminified names.
+pub const GraphBundle = struct {
+    cache: resolve_cache_mod.ResolveCache,
+    graph: @import("../domain/graph/graph.zig").ModuleGraph,
+    result: BundleResult,
+
+    pub fn build(self: *GraphBundle, options: BundleOptions) ![]const u8 {
+        const a = std.testing.allocator;
+        self.cache = Bundler.initResolveCacheFromOptions(a, options);
+        errdefer self.cache.deinit();
+        self.graph = .init(a, &self.cache);
+        errdefer self.graph.deinit();
+        var b = Bundler.initWithGraph(a, options, &self.cache, &self.graph);
+        defer b.deinit();
+        self.result = try b.bundle(std.testing.io);
+        errdefer self.result.deinit(a);
+        try std.testing.expect(!self.result.hasErrors());
+        return self.result.output;
+    }
+
+    pub fn deinit(self: *GraphBundle) void {
+        self.result.deinit(std.testing.allocator);
+        self.graph.deinit();
+        self.cache.deinit();
+    }
+
+    pub fn module(self: *const GraphBundle, tmp: *std.testing.TmpDir, rel: []const u8) !*const @import("../domain/graph/module.zig").Module {
+        const path = try absPath(tmp, rel);
+        defer std.testing.allocator.free(path);
+        const index = self.graph.path_to_module.get(path) orelse return error.MissingModule;
+        return self.graph.getModule(index) orelse error.MissingModule;
+    }
+};
+
+/// A short private name can also be the suffix of a different identifier.
+pub fn countWrapperCalls(output: []const u8, name: []const u8) usize {
+    std.debug.assert(name.len != 0);
+    var count: usize = 0;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, output, at, name)) |start| {
+        at = start + name.len;
+        if (start != 0) {
+            const prev = output[start - 1];
+            if (std.ascii.isAlphanumeric(prev) or prev == '_' or prev == '$') continue;
+        }
+        if (std.mem.startsWith(u8, output[at..], "()")) count += 1;
+    }
+    return count;
+}
+
 /// tmpDir 의 entry 파일을 IIFE 로 번들링. `extra` 로 scope_hoist / tree_shaking 등 추가 옵션 전달.
 /// `entry_points` / `format` 은 헬퍼가 강제로 채우므로 caller 는 나머지 필드만 명시.
 pub fn bundleEntry(
