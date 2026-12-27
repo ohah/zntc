@@ -11,7 +11,7 @@ pub const NullableStringPair = struct { []const u8, ?[]const u8 };
 // debug 빌드: DebugAllocator → process 종료 시 atexit 으로 leak 리포트(stack
 // trace 포함) 를 stderr 로 dump. RSS 폭증의 root site 식별이 목적이므로 영구
 // 변경이 아닌 임시 측정 인프라다.
-// release 빌드: c_allocator 그대로 (overhead 0, 기존 동작 유지).
+// release 빌드: macOS의 2 MiB 이상 버퍼는 페이지 단위로 반환하고 나머지는 c_allocator 사용.
 //
 // 모든 NAPI 파일이 `common.nativeAlloc()` 1개 인스턴스를 공유해야 cross-file
 // alloc/free (예: watch.zig 가 transpile_entry 결과 free) 시 false leak 이
@@ -21,7 +21,7 @@ pub const NullableStringPair = struct { []const u8, ?[]const u8 };
 // page_allocator backing 은 size_class 마다 fresh page (macOS ≥64KB, Linux 4KB-
 // 1MB) 점유 → small-alloc 다양성 시 RSS 인플레이션이 측정 시그널을 왜곡
 // (#dev-leak-investigation PR #3695 review MEDIUM). c_allocator (libc malloc)
-// 는 baseline c_allocator release 빌드와 동일 backing — Debug vs Release delta
+// 는 소형 할당에서 release 빌드와 동일 backing — Debug vs Release delta
 // 가 GPA overhead 보다 진짜 leak signal 을 더 잘 노출.
 //
 // **`backing_allocator_zeroes = false` 필수**: Config default = `true` 가
@@ -40,6 +40,7 @@ var debug_gpa: std.heap.DebugAllocator(.{
 
 pub fn nativeAlloc() std.mem.Allocator {
     if (comptime builtin.mode == .debug) return debug_gpa.allocator();
+    if (comptime builtin.os.tag == .macos) return @import("large_buffers.zig").allocator;
     return std.heap.c_allocator;
 }
 
