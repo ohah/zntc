@@ -2800,18 +2800,18 @@ pub const EarlyCjsInit = struct {
         return if (a.slot != b.slot) a.slot < b.slot else a.importer_exec < b.importer_exec;
     }
 
-    // Every slot precedes its importer. An entry at or beyond 'next' and
-    // the entire sorted suffix after it must therefore still be pending.
-    // Consume each earlier entry once, including ones handled by their
-    // importer's own preamble when no hoisted module intervenes.
-    fn takeBefore(pending: *[]const EarlyCjsInit, next: u32) ?*const Module {
-        while (pending.len != 0) {
-            const entry = pending.*[0];
+    // Only a trailing group of calls can be left to the next module's
+    // preamble. If it imports A, but B must run before that preamble, an
+    // earlier A must run before B too. Each slot is consumed just once.
+    fn takeBefore(pending: *[]const EarlyCjsInit, next: u32) []const EarlyCjsInit {
+        const entries = pending.*;
+        var emit_count: usize = 0;
+        for (entries, 0..) |entry, i| {
             if (entry.slot >= next) break;
-            pending.* = pending.*[1..];
-            if (next < entry.importer_exec) return entry.target;
+            pending.* = entries[i + 1 ..];
+            if (next < entry.importer_exec) emit_count = i + 1;
         }
-        return null;
+        return entries[0..emit_count];
     }
 };
 
@@ -2869,9 +2869,9 @@ pub fn appendEarlyCjsInitsBefore(
 ) !void {
     if (next.wrap_kind != .none) return;
     const l = linker orelse return;
-    while (EarlyCjsInit.takeBefore(pending, next.exec_index)) |target| {
-        const name = target.allocRequireName(allocator, &l.rename_table) catch continue;
-        defer allocator.free(name);
+    for (EarlyCjsInit.takeBefore(pending, next.exec_index)) |entry| {
+        if (entry.importer_exec < next.exec_index) continue;
+        const name = entry.target.getRequireName(&l.rename_table) orelse continue;
         try output.appendSlice(allocator, name);
         try output.appendSlice(allocator, if (minify_whitespace) "();" else "();\n");
     }
@@ -2894,18 +2894,25 @@ test "early CommonJS initialization preserves import position and earliest impor
     var pending: []const EarlyCjsInit = entries.items;
     try std.testing.expectEqual(5, pending.len);
     // The first importer has already handled slot 1. Slot 2 is not due yet.
-    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 2) == null);
+    try std.testing.expectEqual(0, EarlyCjsInit.takeBefore(&pending, 2).len);
     try std.testing.expectEqual(4, pending.len);
-    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 5) == &files[1]);
-    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 5) == &files[2]);
-    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 5) == null);
-    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 6) == null);
-    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 9) == &files[3]);
-    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 9) == null);
+    const pair = EarlyCjsInit.takeBefore(&pending, 5);
+    try std.testing.expectEqual(2, pair.len);
+    try std.testing.expect(pair[0].target == &files[1]);
+    try std.testing.expect(pair[1].target == &files[2]);
+    try std.testing.expectEqual(0, EarlyCjsInit.takeBefore(&pending, 6).len);
+    const last = EarlyCjsInit.takeBefore(&pending, 9);
+    try std.testing.expectEqual(1, last.len);
+    try std.testing.expect(last[0].target == &files[3]);
     try std.testing.expectEqual(0, pending.len);
 }
 
 test "early CommonJS initialization runs once before later ESM effects in both emitters" {
+    try checkEarlyCjsOrder(true);
+    try checkEarlyCjsOrder(false);
+}
+
+fn checkEarlyCjsOrder(comptime between: bool) !void {
     const helper = @import("../../tests/test_helpers.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2913,7 +2920,7 @@ test "early CommonJS initialization runs once before later ESM effects in both e
         \\import './first.mjs';
         \\import a from './a.cjs';
         \\import b from './b.cjs';
-        \\import './between.mjs';
+    ++ (if (between) "\nimport './between.mjs';\n" else "\n") ++
         \\import './later.mjs';
         \\console.log(a + b);
     );
@@ -2933,7 +2940,7 @@ test "early CommonJS initialization runs once before later ESM effects in both e
             try std.testing.expectEqual(1, files.len);
             break :blk files[0].contents;
         } else code;
-        try helper.expectOutputRuntime(output, "first\na\nb\nbetween\nlater 1\n3\n");
+        try helper.expectOutputRuntime(output, if (between) "first\na\nb\nbetween\nlater 1\n3\n" else "first\na\nb\nlater 1\n3\n");
     }
 }
 
