@@ -1,6 +1,6 @@
 {
   "name": "@zntc/core-linux-x64-gnu",
-  "version": "0.1.10",
+  "version": "0.2.0",
   "description": "Linux x64 (glibc) native binary for @zntc/core",
   "keywords": [
     "compiler",

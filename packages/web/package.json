@@ -1,6 +1,6 @@
 {
   "name": "@zntc/web",
-  "version": "0.1.10",
+  "version": "0.2.0",
   "description": "ZNTC web platform — dev server + HMR overlay + postcss/sass pipeline + dev controller",
   "keywords": [
     "bundler",
