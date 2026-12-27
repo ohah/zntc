@@ -15,9 +15,40 @@ import {
   shellQuote,
   readRedirectedProcessOutput,
   runCli,
+  writeFileSync,
 } from './helpers';
+import { pathToFileURL } from 'node:url';
 
 describe('CLI: bootstrap', () => {
+  test('build does not load the dev server HTTP modules', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'zntc-cli-build-'));
+    try {
+      writeFileSync(join(dir, 'index.html'), '<script type="module" src="./main.js"></script>');
+      writeFileSync(join(dir, 'main.js'), 'console.log("ok");');
+      const hook = join(dir, 'check.mjs');
+      writeFileSync(
+        hook,
+        `import { registerHooks } from 'node:module';
+        registerHooks({
+          resolve(name, context, next) {
+            if (name === 'node:http' || name === 'node:https') {
+              throw new Error('unexpected HTTP module ' + name);
+            }
+            return next(name, context);
+          },
+        });`,
+      );
+      const result = runCli(['build', dir], {
+        cwd: dir,
+        env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(hook).href}` },
+      });
+      expect(result.stderr).not.toContain('unexpected HTTP module');
+      expect(result.exitCode).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('prints actionable setup error when built JS dist is missing', () => {
     const dir = mkdtempSync(join(tmpdir(), 'zntc-cli-bootstrap-'));
     try {

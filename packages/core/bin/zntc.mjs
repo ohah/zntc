@@ -9,8 +9,6 @@
 
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { resolve, dirname, basename, extname, join, sep, relative, isAbsolute } from 'node:path';
-import { createServer, get } from 'node:http';
-import { createServer as createHttpsServer, get as getHttps } from 'node:https';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
@@ -1232,17 +1230,15 @@ async function runRnBundle(opts, config) {
 
 /** Who answers on the port. Binding does not tell: another address of it may still be free. */
 function findPortOwner({ port, https, bundle }) {
+  const { get } = requireFromCli(https ? 'node:https' : 'node:http');
   const address = { host: 'localhost', port, path: '/status', timeout: 2000 };
   return new Promise((done) => {
-    const request = (https ? getHttps : get)(
-      { ...address, rejectUnauthorized: false },
-      (response) => {
-        response.resume();
-        const root = response.headers['x-react-native-project-root'];
-        if (root === bundle.projectRoot) done('this project');
-        else done(root ? `the dev server of ${root}` : 'another process');
-      },
-    );
+    const request = get({ ...address, rejectUnauthorized: false }, (response) => {
+      response.resume();
+      const root = response.headers['x-react-native-project-root'];
+      if (root === bundle.projectRoot) done('this project');
+      else done(root ? `the dev server of ${root}` : 'another process');
+    });
     request.on('timeout', () => request.destroy(new Error('timeout')));
     request.on('error', ({ code }) => {
       done(code === 'ECONNREFUSED' || code === 'EADDRNOTAVAIL' ? undefined : 'another process');
@@ -2910,8 +2906,9 @@ async function runServe(opts, config, { appDev = null } = {}) {
         if (!res.headersSent) res.writeHead(500);
         res.end();
       });
+    const { createServer } = requireFromCli(useTls ? 'node:https' : 'node:http');
     const server = useTls
-      ? createHttpsServer(
+      ? createServer(
           { cert: readFileSync(opts.certfile), key: readFileSync(opts.keyfile) },
           handler,
         )
