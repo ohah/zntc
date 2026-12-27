@@ -327,10 +327,12 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
                 opts.compiled_cache = &self.compiled_cache;
                 if (opts.dev_mode and opts.sourcemap.enable) opts.sourcemap.lazy = true;
             }
-            opts.reuse_renames = self.allow_delta and opts.dev_mode and opts.collect_module_codes;
-            opts.skip_bundle_output = opts.reuse_renames and !self.full_reload;
+            // Serving a fresh full file on every edit still permits guarded
+            // reuse of the linker names. Only delta consumers may omit the file.
+            opts.reuse_renames = self.output == .live and opts.dev_mode and opts.collect_module_codes;
+            opts.skip_bundle_output = self.allow_delta and opts.reuse_renames and !self.full_reload;
             opts.module_numbers = &self.module_numbers;
-            opts.preserved_renames = if (self.preserved_renames) |*pr| pr else null;
+            opts.preserved_renames = if (self.full_reload) null else if (self.preserved_renames) |*pr| pr else null;
             opts.changed_files = if (cold or periodic) null else request.changed_files;
             opts.module_store = if (!cold or self.enable_persistence) &self.persistent_store else null;
             opts.preserve_topology = self.enable_persistence;

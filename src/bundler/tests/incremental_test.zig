@@ -4852,3 +4852,44 @@ test "a kept graph accepts the code its last link lowered" {
         try std.testing.expectEqualStrings(expected.output, kept.output);
     }
 }
+
+test "live watch reuses names while preserving full output for a new tab" {
+    const Session = @import("../composition.zig").incremental.IncrementalBundler;
+    const helpers = @import("../tests/test_helpers.zig");
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const entry = try helpers.absPath(&tmp, "entry.js");
+    defer t.allocator.free(entry);
+    const path = try helpers.absPath(&tmp, "dep.js");
+    defer t.allocator.free(path);
+    try helpers.writeFile(tmp.dir, "entry.js", "import { value } from './dep.js'; const local = 'entry'; console.log(local,value);");
+    const options: @import("../composition.zig").BundleOptions = .{ .entry_points = &.{entry}, .dev_mode = true, .collect_module_codes = false };
+    var session = Session.initWatch(t.allocator, options, .live);
+    defer session.deinit();
+    var changes: std.StringHashMapUnmanaged(void) = .empty;
+    defer changes.deinit(t.allocator);
+    try changes.put(t.allocator, path, {});
+    var old: ?*const anyopaque = null;
+    for ([_][]const u8{
+        "const local = 'BEFORE'; export const value = local;",
+        "const local = 'AFTER_EDIT'; export const value = local;",
+        "const other = 'AFTER_RENAME'; export const value = other;",
+    }, 0..) |code, i| {
+        try helpers.writeFile(tmp.dir, "dep.js", code);
+        const result = try session.build(t.io, .{ .changed_files = &changes, .changed_paths = &.{path} });
+        defer result.deinit(t.allocator);
+        try t.expect(!result.hasErrors() and !result.module_delta);
+        try t.expect(std.mem.indexOf(u8, result.output, "entry") != null);
+        const now: *const anyopaque = session.preserved_renames.?.fingerprint.ptr;
+        if (i == 1) try t.expect(old == now);
+        if (i == 2) try t.expect(old != now);
+        old = now;
+        session.settle(&result, true);
+        var fresh = Session.initWatch(t.allocator, options, .live);
+        defer fresh.deinit();
+        const cold = try fresh.build(t.io, .{});
+        defer cold.deinit(t.allocator);
+        try t.expectEqualStrings(cold.output, result.output);
+    }
+}

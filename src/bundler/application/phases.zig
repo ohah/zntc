@@ -219,19 +219,15 @@ pub fn prepareNames(allocator: std.mem.Allocator, io: std.Io, l: *Linker, option
     // perf/hmr-link-rename-reuse: HMR-incremental 경로에서 가드 통과 시
     // computeRenames 를 skip 하고 초기 빌드 rename_table 을 재주입한다.
     //
-    // - capture_eligible: 스냅샷을 *만들* 수 있는 빌드(초기 dev 빌드 포함). 초기
-    //   빌드는 `skip_bundle_output=false`(full output 필요)라 capture 는 여기서 허용하되
-    //   reuse(inject)는 막는다. minify(prod-deconflict→mangle)는 rename_table 의미가
-    //   달라 제외 — dev_mode 는 minify 비활성이라 실질 무관.
-    // - reuse_eligible: 스냅샷을 *주입* 할 수 있는 빌드(skip_bundle_output=HMR-incremental).
-    // 비-dev/splitting/RN prod 는 `reuse_renames=false` 라 두 경로 모두 비활성 →
-    // 기존 computeRenames 경로 byte-identical(회귀 0).
+    // A live session may need both an HMR update and a current file for a
+    // new browser tab. Reusing names does not change which of those we emit.
+    // The session supplies no snapshot on a cold build or a forced reload.
     const capture_eligible = options.reuse_renames and
         options.dev_mode and
         options.collect_module_codes and
         !options.code_splitting and
         !options.minify_identifiers;
-    const reuse_eligible = capture_eligible and options.skip_bundle_output;
+    const reuse_eligible = capture_eligible and options.preserved_renames != null;
     var can_reuse = false;
     if (reuse_eligible) {
         if (options.preserved_renames) |snap| {
