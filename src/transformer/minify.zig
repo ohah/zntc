@@ -1326,13 +1326,79 @@ fn isPrimitiveConstantExpr(ast: *const Ast, idx: NodeIndex) bool {
     };
 }
 
-fn inlineTopLevelPrimitiveConstants(ast: *Ast, ctx: MinifyCtx, live_nodes: ?*const std.DynamicBitSet, sites: *InlineSites, changed: *bool, scratch: std.mem.Allocator) void {
-    if (!ctx.allow_top_level_inline) return;
-    if (!ctx.hasSemantic()) return;
+/// The preceding single-use pass can move references and change their IDs.
+/// Within this pass, a read can only become a literal. Build from the current
+/// AST once, keeping declaration order and the original node order per symbol.
+const PrimitiveReads = struct {
+    offsets: []u32 = &.{},
+    nodes: []u32 = &.{},
+    direct_left: u8 = 2,
+    failed: bool = false,
 
-    var forbidden = std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch return;
-    defer forbidden.deinit();
-    markForbiddenInlineSites(ast, &forbidden);
+    fn deinit(self: PrimitiveReads, scratch: std.mem.Allocator) void {
+        scratch.free(self.nodes);
+        scratch.free(self.offsets);
+    }
+
+    /// Null means use the ordinary scan. Tiny trees and the first two
+    /// candidates avoid the two walks and allocations needed for the index.
+    fn lookup(self: *PrimitiveReads, ast: *const Ast, ctx: MinifyCtx, sid: u32, scratch: std.mem.Allocator) ?[]const u32 {
+        if (self.offsets.len == 0) {
+            if (self.failed or ast.nodes.items.len < 64) return null;
+            if (self.direct_left != 0) {
+                self.direct_left -= 1;
+                return null;
+            }
+            self.build(ast, ctx, scratch) catch {
+                self.failed = true;
+                return null;
+            };
+        }
+        return self.nodes[self.offsets[sid]..self.offsets[sid + 1]];
+    }
+
+    fn topLevelRead(node: Node, raw: usize, ctx: MinifyCtx) ?u32 {
+        if (node.tag != .identifier_reference) return null;
+        const sid = ctx.symbol_ids[raw] orelse return null;
+        if (sid >= ctx.symbols.len or @backingInt(ctx.symbols[sid].scope_id) != 0) return null;
+        return sid;
+    }
+
+    fn build(self: *PrimitiveReads, ast: *const Ast, ctx: MinifyCtx, scratch: std.mem.Allocator) !void {
+        const nodes = ast.nodes.items[0..@min(ast.nodes.items.len, ctx.symbol_ids.len)];
+        const offsets = try scratch.alloc(u32, ctx.symbols.len + 1);
+        errdefer scratch.free(offsets);
+        @memset(offsets, 0);
+        for (nodes, 0..) |node, raw| {
+            const sid = topLevelRead(node, raw, ctx) orelse continue;
+            offsets[sid] += 1;
+        }
+        // Cumulative ends become starts when filling backwards. The final
+        // sentinel remains the total number of reads.
+        var total: u32 = 0;
+        for (offsets) |*offset| {
+            total += offset.*;
+            offset.* = total;
+        }
+        const reads = try scratch.alloc(u32, total);
+        var raw = nodes.len;
+        while (raw != 0) {
+            raw -= 1;
+            const sid = topLevelRead(nodes[raw], raw, ctx) orelse continue;
+            offsets[sid] -= 1;
+            reads[offsets[sid]] = @intCast(raw);
+        }
+        self.* = .{ .offsets = offsets, .nodes = reads };
+    }
+};
+
+fn inlineTopLevelPrimitiveConstants(ast: *Ast, ctx: MinifyCtx, live_nodes: ?*const std.DynamicBitSet, sites: *InlineSites, changed: *bool, scratch: std.mem.Allocator) void {
+    if (!ctx.allow_top_level_inline or !ctx.hasSemantic() or ctx.scopes[0].blocksMangling()) return;
+
+    var forbidden: ?std.DynamicBitSet = null;
+    defer if (forbidden) |*bits| bits.deinit();
+    var reads: PrimitiveReads = .{};
+    defer reads.deinit(scratch);
 
     for (ast.nodes.items, 0..) |node, node_index| {
         if (node.tag != .variable_declaration) continue;
@@ -1361,7 +1427,6 @@ fn inlineTopLevelPrimitiveConstants(ast: *Ast, ctx: MinifyCtx, live_nodes: ?*con
             if (sym_id >= ctx.symbols.len) continue;
             const sym = ctx.symbols[sym_id];
             if (@backingInt(sym.scope_id) != 0) continue;
-            if (ctx.scopes.len > 0 and ctx.scopes[0].blocksMangling()) continue;
             if (sym.isExported()) continue;
             if (sym.write_count != 0) continue;
 
@@ -1372,11 +1437,19 @@ fn inlineTopLevelPrimitiveConstants(ast: *Ast, ctx: MinifyCtx, live_nodes: ?*con
             const init_node = ast.nodes.items[init_ni];
             const decl_start = sourceSpanStart(node);
 
-            for (ast.nodes.items, 0..) |read_node, read_i| {
+            if (forbidden == null) {
+                forbidden = std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch return;
+                markForbiddenInlineSites(ast, &forbidden.?);
+            }
+            const indexed = reads.lookup(ast, ctx, sym_id, scratch);
+            const count = if (indexed) |list| list.len else ast.nodes.items.len;
+            for (0..count) |pos| {
+                const read_i: usize = if (indexed) |list| list[pos] else pos;
+                const read_node = ast.nodes.items[read_i];
                 if (read_node.tag != .identifier_reference) continue;
                 if (read_i >= ctx.symbol_ids.len) continue;
                 if ((ctx.symbol_ids[read_i] orelse continue) != sym_id) continue;
-                if (forbidden.isSet(read_i)) continue;
+                if (forbidden.?.isSet(read_i)) continue;
                 if (!isLiveMinifyNode(live_nodes, @intCast(read_i))) continue;
                 if (sourceSpanStart(read_node) <= decl_start) continue;
                 if (!sites.readRunsAfterDecl(ast, scratch, @intCast(read_i), node_i)) continue;
@@ -1390,6 +1463,83 @@ fn inlineTopLevelPrimitiveConstants(ast: *Ast, ctx: MinifyCtx, live_nodes: ?*con
                 changed.* = true;
             }
         }
+    }
+}
+
+test "inline (top-level): primitive reads keep declaration order and survive index OOM" {
+    const source =
+        "const a=1,b=2,c=3,d=c,e=d; sink(a,a,b,b,c,c,d,d,e,e);" ++
+        "function inner(c){return c} sink({c}); sink(later); const later=11; sink(later,later);" ++
+        "sink(a,b,c,d,e,later); sink(a,b,c,d,e,later);";
+    // The first allocation holds forbidden sites. Fail each of the two index
+    // allocations separately, with the lexical owner proof already available.
+    for ([_]usize{ std.math.maxInt(usize), 1, 2 }) |fail_index| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var scanner = try @import("../lexer/scanner.zig").Scanner.init(a, source);
+        var parser = @import("../parser/parser.zig").Parser.init(a, &scanner);
+        const root = try parser.parse();
+        try std.testing.expect(parser.errors.items.len == 0 and parser.ast.nodes.items.len >= 64);
+        var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
+        try analyzer.analyze();
+        const deltas = try a.alloc(u32, analyzer.symbols.items.len);
+        @memset(deltas, 0);
+        const ctx: MinifyCtx = .{
+            .symbols = analyzer.symbols.items,
+            .symbol_ids = analyzer.symbol_ids.items,
+            .scopes = analyzer.scopes.items,
+            .unresolved_globals = null,
+            .ref_deltas = deltas,
+            .allow_top_level_inline = true,
+        };
+        var sites: InlineSites = .{ .root = root };
+        try std.testing.expect(sites.build(&parser.ast, a));
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var changed = false;
+        inlineTopLevelPrimitiveConstants(&parser.ast, ctx, null, &sites, &changed, failing.allocator());
+        try std.testing.expect(changed);
+        try std.testing.expectEqual(fail_index != std.math.maxInt(usize), failing.has_induced_failure);
+        const bindings = analyzer.scope_maps.items[0];
+        try std.testing.expectEqual(@as(u32, 5), deltas[bindings.get("c").?]);
+        try std.testing.expectEqual(@as(u32, 4), deltas[bindings.get("later").?]);
+        var cg = @import("../codegen/codegen.zig").Codegen.initWithOptions(a, &parser.ast, .{ .minify_whitespace = true });
+        const code = try cg.generate(root);
+        try std.testing.expect(std.mem.indexOf(u8, code, "sink(1,1,2,2,3,3,3,3,3,3)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, code, "return c") != null);
+        try std.testing.expect(std.mem.indexOf(u8, code, "sink({c})") != null);
+        try std.testing.expect(std.mem.indexOf(u8, code, "sink(later)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, code, "sink(11,11)") != null);
+    }
+}
+
+test "inline (top-level): primitive reads avoid index allocations for sparse inputs" {
+    for ([_][]const u8{ "var a=1,b=2;", "const a=1,b=2;" }, 0..) |decl, expected_allocations| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const calls = "sink(a,b);sink(a,b);sink(a,b);sink(a,b);sink(a,b);";
+        const source = try std.mem.concat(a, u8, &.{ decl, calls, calls, calls, calls });
+        var scanner = try @import("../lexer/scanner.zig").Scanner.init(a, source);
+        var parser = @import("../parser/parser.zig").Parser.init(a, &scanner);
+        const root = try parser.parse();
+        try std.testing.expect(parser.errors.items.len == 0 and parser.ast.nodes.items.len >= 64);
+        var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
+        try analyzer.analyze();
+        const ctx: MinifyCtx = .{
+            .symbols = analyzer.symbols.items,
+            .symbol_ids = analyzer.symbol_ids.items,
+            .scopes = analyzer.scopes.items,
+            .unresolved_globals = null,
+            .allow_top_level_inline = true,
+        };
+        var sites: InlineSites = .{ .root = root };
+        try std.testing.expect(sites.build(&parser.ast, a));
+        var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var changed = false;
+        inlineTopLevelPrimitiveConstants(&parser.ast, ctx, null, &sites, &changed, backing.allocator());
+        try std.testing.expectEqual(expected_allocations, backing.allocations);
+        try std.testing.expectEqual(expected_allocations != 0, changed);
     }
 }
 
