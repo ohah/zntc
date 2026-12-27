@@ -1403,14 +1403,21 @@ pub fn emitWithTreeShaking(
     // 가 매번 grow (~log2(N) realloc) 하는 비용을 제거 (Issue #1727 §1).
     if (!skip_bundle_concat) {
         var module_output_estimate: usize = 0;
+        var dev_mappings: usize = 0;
         for (sorted.items, 0..) |m, i| {
             const code = results[i].code orelse continue;
+            if (options.dev_mode and bundle_sm != null) {
+                if (results[i].mappings) |maps| dev_mappings += maps.len + 4;
+            }
             module_output_estimate += code.len;
             if (!options.minify_whitespace) {
                 // `"//#region " + basename + "\n"` (11 + basename) + `"//#endregion\n"` (13)
                 module_output_estimate += std.fs.path.basename(m.path).len + 24;
             }
         }
+        // Reserve the cached mappings and the region and wrapper lines.
+        // Additional mappings for blank lines can still grow the list.
+        if (dev_mappings > 0) try bundle_sm.?.mappings.ensureTotalCapacity(allocator, dev_mappings);
         try module_output.ensureTotalCapacity(allocator, module_output_estimate);
     }
 
@@ -1733,10 +1740,17 @@ pub fn emitWithTreeShaking(
         std.mem.endsWith(u8, output.items, ");") and
         std.mem.indexOf(u8, output.items, cjs_var_prefix) != null and
         joinsVarDeclaration(output.items, module_output.items);
-    if (joins_helpers)
-        try joinVarDeclaration(&output, allocator, module_output.items)
-    else
+    if (joins_helpers) {
+        try joinVarDeclaration(&output, allocator, module_output.items);
+    } else if (options.dev_mode and (module_output.capacity - module_output.items.len) >= output.items.len) {
+        // A dev server writes the entire file even for a one-module edit.
+        // Reuse the body allocation instead of retaining two bundle-sized
+        // buffers until the end of each emit.
+        module_output.insertSliceAssumeCapacity(0, output.items);
+        std.mem.swap(std.ArrayList(u8), &output, &module_output);
+    } else {
         try output.appendSlice(allocator, module_output.items);
+    }
 
     // Plugin: renderChunk 훅 — 단일 파일 모드에서도 적용
     if (options.plugins.len > 0) {
