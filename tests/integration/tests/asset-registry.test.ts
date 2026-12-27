@@ -2,6 +2,7 @@ import { describe, test, expect } from 'bun:test';
 import {
   createFixture,
   createRNFixture,
+  runNode,
   runZntc,
   spawnWatchJson,
   createNdjsonTail,
@@ -88,7 +89,7 @@ test('auxiliary input protection and watch cover scale variants added, edited, d
 describe('--asset-registry', () => {
   test('RN 플랫폼 프리셋 → 기본 registry 경로 자동 주입', async () => {
     const { dir, cleanup } = await createRNFixture({
-      'entry.ts': `import logo from "./logo.png"; console.log(logo);`,
+      'entry.ts': `import logo from "./logo.png"; console.log(JSON.stringify(logo));`,
     });
     writeFileSync(join(dir, 'logo.png'), PNG_1x1);
 
@@ -105,8 +106,13 @@ describe('--asset-registry', () => {
       expect(exitCode).toBe(0);
       expect(stderr).not.toContain('error:');
       const bundle = readFileSync(outFile, 'utf8');
-      // RN 프리셋이 react-native/Libraries/Image/AssetRegistry를 require_xxx 함수로 변환
-      expect(bundle).toMatch(/require_+react_native[A-Za-z_]*AssetRegistry/);
+      // Stub returns the asset it received via react-native/Libraries/Image/AssetRegistry.
+      expect(JSON.parse((await runNode(outFile)).stdout)).toMatchObject({
+        __packager_asset: true,
+        width: 1,
+        height: 1,
+        type: 'png',
+      });
       expect(bundle).toContain('registerAsset');
       expect(bundle).toContain('__packager_asset');
       expect(bundle).toContain('"width": 1');
@@ -122,11 +128,11 @@ describe('--asset-registry', () => {
 
   test('--asset-registry=PATH로 커스텀 registry 경로 지정 가능', async () => {
     const { dir, cleanup } = await createFixture({
-      'entry.ts': `import logo from "./logo.png"; console.log(logo);`,
+      'entry.ts': `import logo from "./logo.png"; console.log(JSON.stringify(logo));`,
       'node_modules/@my/custom-registry/package.json':
         '{"name": "@my/custom-registry", "main": "index.js"}',
       'node_modules/@my/custom-registry/index.js':
-        'module.exports = { registerAsset: function(a) { return a; }, getAssetByID: function() { return null; } };\n',
+        'module.exports = { registerAsset: function(a) { return "custom:" + a.name + "." + a.type; } };\n',
     });
     writeFileSync(join(dir, 'logo.png'), PNG_1x1);
 
@@ -142,8 +148,7 @@ describe('--asset-registry', () => {
       ]);
       expect(exitCode).toBe(0);
       const bundle = readFileSync(outFile, 'utf8');
-      // custom registry path가 require_xxx 함수로 변환
-      expect(bundle).toMatch(/require_+my_custom_registry/);
+      expect(JSON.parse((await runNode(outFile)).stdout)).toBe('custom:logo.png');
       expect(bundle).toContain('registerAsset');
     } finally {
       await cleanup();
