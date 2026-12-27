@@ -1461,6 +1461,7 @@ pub fn emitWithTreeShaking(
         }
         sortEarlyCjsInits(&early_cjs_inits);
     }
+    var pending_cjs: []const EarlyCjsInit = early_cjs_inits.items;
     var star_copies: @import("star_copies.zig").Pending = .{};
     defer star_copies.deinit(allocator);
     if (!skip_bundle_concat) {
@@ -1511,9 +1512,9 @@ pub fn emitWithTreeShaking(
             rbm_calls_emitted = true;
         }
 
-        if (early_cjs_inits.items.len > 0) {
+        if (pending_cjs.len > 0) {
             const before_len = module_output.items.len;
-            try appendEarlyCjsInitsBefore(&module_output, allocator, early_cjs_inits.items, m, linker, options.minify_whitespace);
+            try appendEarlyCjsInitsBefore(&module_output, allocator, &pending_cjs, m, linker, options.minify_whitespace);
             if (module_output.items.len != before_len) prev_was_cjs_var_minify = false;
         }
         if (star_copies.entries.items.len > 0) {
@@ -2794,10 +2795,23 @@ pub const EarlyCjsInit = struct {
     slot: u32,
     importer_exec: u32,
     target: *const Module,
-    done: bool = false,
 
     fn lessThan(_: void, a: EarlyCjsInit, b: EarlyCjsInit) bool {
         return if (a.slot != b.slot) a.slot < b.slot else a.importer_exec < b.importer_exec;
+    }
+
+    // Every slot precedes its importer. An entry at or beyond 'next' and
+    // the entire sorted suffix after it must therefore still be pending.
+    // Consume each earlier entry once, including ones handled by their
+    // importer's own preamble when no hoisted module intervenes.
+    fn takeBefore(pending: *[]const EarlyCjsInit, next: u32) ?*const Module {
+        while (pending.len != 0) {
+            const entry = pending.*[0];
+            if (entry.slot >= next) break;
+            pending.* = pending.*[1..];
+            if (next < entry.importer_exec) return entry.target;
+        }
+        return null;
     }
 };
 
@@ -2848,26 +2862,78 @@ pub fn sortEarlyCjsInits(entries: *std.ArrayList(EarlyCjsInit)) void {
 pub fn appendEarlyCjsInitsBefore(
     output: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
-    entries: []EarlyCjsInit,
+    pending: *[]const EarlyCjsInit,
     next: *const Module,
     linker: ?*const Linker,
     minify_whitespace: bool,
 ) !void {
     if (next.wrap_kind != .none) return;
     const l = linker orelse return;
-    for (entries) |*entry| {
-        if (entry.done) continue;
-        if (next.exec_index >= entry.importer_exec) {
-            // The importer's own preamble runs it from here on.
-            entry.done = true;
-            continue;
-        }
-        if (entry.slot >= next.exec_index) continue;
-        entry.done = true;
-        const name = entry.target.allocRequireName(allocator, &l.rename_table) catch continue;
+    while (EarlyCjsInit.takeBefore(pending, next.exec_index)) |target| {
+        const name = target.allocRequireName(allocator, &l.rename_table) catch continue;
         defer allocator.free(name);
         try output.appendSlice(allocator, name);
         try output.appendSlice(allocator, if (minify_whitespace) "();" else "();\n");
+    }
+}
+
+test "early CommonJS initialization preserves import position and earliest importer" {
+    const a = std.testing.allocator;
+    var files: [5]Module = undefined; // Only identities are needed for scheduling.
+    var entries: std.ArrayList(EarlyCjsInit) = .empty;
+    defer entries.deinit(a);
+    try entries.appendSlice(a, &.{
+        .{ .slot = 6, .importer_exec = 11, .target = &files[3] },
+        .{ .slot = 1, .importer_exec = 10, .target = &files[0] },
+        .{ .slot = 2, .importer_exec = 8, .target = &files[1] },
+        .{ .slot = 3, .importer_exec = 7, .target = &files[2] },
+        .{ .slot = 1, .importer_exec = 2, .target = &files[0] },
+        .{ .slot = 7, .importer_exec = 9, .target = &files[4] },
+    });
+    sortEarlyCjsInits(&entries);
+    var pending: []const EarlyCjsInit = entries.items;
+    try std.testing.expectEqual(5, pending.len);
+    // The first importer has already handled slot 1. Slot 2 is not due yet.
+    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 2) == null);
+    try std.testing.expectEqual(4, pending.len);
+    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 5) == &files[1]);
+    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 5) == &files[2]);
+    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 5) == null);
+    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 6) == null);
+    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 9) == &files[3]);
+    try std.testing.expect(EarlyCjsInit.takeBefore(&pending, 9) == null);
+    try std.testing.expectEqual(0, pending.len);
+}
+
+test "early CommonJS initialization runs once before later ESM effects in both emitters" {
+    const helper = @import("../../tests/test_helpers.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helper.writeFile(tmp.dir, "entry.mjs",
+        \\import './first.mjs';
+        \\import a from './a.cjs';
+        \\import b from './b.cjs';
+        \\import './between.mjs';
+        \\import './later.mjs';
+        \\console.log(a + b);
+    );
+    try helper.writeFile(tmp.dir, "first.mjs", "console.log('first');");
+    try helper.writeFile(tmp.dir, "a.cjs", "console.log('a'); module.exports = 1;");
+    try helper.writeFile(tmp.dir, "b.cjs", "console.log('b'); module.exports = 2;");
+    try helper.writeFile(tmp.dir, "between.mjs", "console.log('between');");
+    try helper.writeFile(tmp.dir, "later.mjs", "import a from './a.cjs'; console.log('later', a);");
+    const entry = try helper.absPath(&tmp, "entry.mjs");
+    defer std.testing.allocator.free(entry);
+    for ([_]bool{ false, true }) |split| {
+        var bundled: helper.GraphBundle = undefined;
+        const code = try bundled.build(.{ .entry_points = &.{entry}, .format = .esm, .code_splitting = split });
+        defer bundled.deinit();
+        const output = if (split) blk: {
+            const files = bundled.result.outputs orelse return error.MissingOutput;
+            try std.testing.expectEqual(1, files.len);
+            break :blk files[0].contents;
+        } else code;
+        try helper.expectOutputRuntime(output, "first\na\nb\nbetween\nlater 1\n3\n");
     }
 }
 
@@ -3286,6 +3352,7 @@ pub fn emitModuleWithHolderReservations(
         // 마킹하는 것은 출력 크기 최적화지 correctness 가 아니다 — 포함해도 런타임 의미 동일.
         // dev 번들은 크기 허용, speed 우선 (Metro/esbuild 관습).
         if (!options.dev_mode) {
+            var overwrites: dead_store.Overwrites = .{};
             // ESM 모듈(.none scope-hoisted, .esm wrapper) 또는 ESM 출력 번들에서는
             // 아래 statement-shake 게이트가 wrap_kind != .esm 경로만 타기 때문에
             // 함수 body 안 dead-store 가 누락된다. ESM 경로는 top-level write 를
@@ -3294,6 +3361,7 @@ pub fn emitModuleWithHolderReservations(
                 if (module.semantic) |sem| {
                     dead_store.markDeadOverwrittenFunctionBodiesOnly(
                         arena_alloc,
+                        &overwrites,
                         transformer.ast,
                         md.symbol_ids,
                         sem.references,
@@ -3347,6 +3415,14 @@ pub fn emitModuleWithHolderReservations(
                                             // 정확하다. 플러그인이 생성한 top-level 문장은 span이 0인
                                             // 경우가 많아 span fallback만 쓰면 첫 zero-span stmt를
                                             // 반복해서 매칭한다.
+                                            // An unchanged program retains its statement order. Avoid
+                                            // searching the whole list for every discarded statement.
+                                            if (si < new_stmt_indices.len and new_stmt_indices[si] == ts_stmt.node_idx and
+                                                ts_stmt.node_idx < transformer.ast.nodes.items.len)
+                                            {
+                                                md.skip_nodes.set(ts_stmt.node_idx);
+                                                continue;
+                                            }
                                             var matched = false;
                                             if (ts_stmt.node_idx < transformer.ast.nodes.items.len) {
                                                 for (new_stmt_indices) |raw_ni| {
@@ -3387,6 +3463,7 @@ pub fn emitModuleWithHolderReservations(
                                         if (options.minify_syntax) {
                                             dead_store.markDeadOverwrittenAssignments(
                                                 arena_alloc,
+                                                &overwrites,
                                                 transformer.ast,
                                                 md.symbol_ids,
                                                 sem.references,

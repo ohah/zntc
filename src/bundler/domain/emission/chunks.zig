@@ -720,6 +720,7 @@ const ChunkModuleEmitResult = struct {
     mappings: ?[]const SourceMap.Mapping = null,
     names: []const []const u8 = &.{},
     native_self_import: bool = false,
+    weight: u16 = 0,
     err: ?anyerror = null,
 
     fn deinit(self: *ChunkModuleEmitResult, allocator: std.mem.Allocator) void {
@@ -729,6 +730,48 @@ const ChunkModuleEmitResult = struct {
         if (self.names.len > 0) allocator.free(self.names);
     }
 };
+
+// Adjacent modules in execution order often belong to the same package.
+// Group by estimated printing work so a run of large modules isn't assigned
+// to just one worker. A floor accounts for setup and a cap prevents one huge
+// module from leaving the rest of the batch on a single worker.
+fn moduleWeight(graph: *const ModuleGraph, index: ModuleIndex) u16 {
+    const m = graph.getModule(index) orelse return 1;
+    const nodes = if (m.ast) |*ast| ast.nodes.items.len else 0;
+    return @intCast(64 + @min(nodes, 32768));
+}
+
+fn largeChunk(graph: *const ModuleGraph, modules: []const ModuleIndex) bool {
+    if (modules.len >= 32) return true;
+    if (modules.len < 2) return false;
+    var total: usize = 0;
+    for (modules) |index| {
+        total += moduleWeight(graph, index);
+        if (total >= 8192) return true;
+    }
+    return false;
+}
+
+fn rangeEnd(results: []const ChunkModuleEmitResult, start: usize, target: usize, limit: usize) usize {
+    var end = start + 1;
+    var work: usize = results[start].weight;
+    while (end < results.len and end - start < limit and work < target) : (end += 1) {
+        const next = results[end].weight;
+        if (next >= target) break;
+        work += next;
+    }
+    return end;
+}
+
+test "chunk work ranges isolate heavy modules without reordering the join" {
+    const results = [_]ChunkModuleEmitResult{
+        .{ .weight = 64 }, .{ .weight = 68 }, .{ .weight = 8000 }, .{ .weight = 72 }, .{ .weight = 64 },
+    };
+    try std.testing.expectEqual(2, rangeEnd(&results, 0, 500, 4));
+    try std.testing.expectEqual(3, rangeEnd(&results, 2, 500, 4));
+    try std.testing.expectEqual(5, rangeEnd(&results, 3, 500, 4));
+    try std.testing.expectEqual(1, rangeEnd(&results, 0, 500, 1));
+}
 
 /// Emit the independent module bodies in one chunk. The caller joins the
 /// results in sorted module order before rewriting imports and appending code.
@@ -2465,7 +2508,7 @@ fn emitChunksWithoutFacades(
     // 를 emitModule 에 전달해 emitter.zig 의 statement_shaker 게이트를 활성화한다.
     const shaker: ?*const Reachability = chunk_graph.reachability;
     const used_names_by_modidx: []const UsedNamesEntry = if (shaker) |s|
-        try collectUsedNames(allocator, .{ .split = .{ .chunks = chunk_graph, .only = options.restrict_to_chunk } }, graph, s)
+        try collectUsedNames(allocator, .{ .split = .{ .chunks = chunk_graph, .only = options.restrict_to_chunk, .for_emit = true } }, graph, s)
     else
         &.{};
     defer {
@@ -3857,18 +3900,23 @@ fn emitChunksWithoutFacades(
         var early_cjs_inits: std.ArrayList(parent.EarlyCjsInit) = .empty;
         defer early_cjs_inits.deinit(allocator);
         {
-            var in_chunk = try std.DynamicBitSet.initEmpty(allocator, module_count);
-            defer in_chunk.deinit();
-            for (sorted_mods) |mod_idx| {
-                const mi = @backingInt(mod_idx);
-                if (mi < module_count) in_chunk.set(mi);
-            }
+            // Only CJS targets are queried. Pure ESM chunks need neither a
+            // graph-sized membership set nor a second walk of all imports.
+            var in_chunk: ?std.DynamicBitSet = null;
+            defer if (in_chunk) |*set| set.deinit();
             for (sorted_mods) |mod_idx| {
                 const m = graph.getModule(mod_idx) orelse continue;
-                try parent.collectEarlyCjsInits(allocator, graph, linker, m, &in_chunk, &early_cjs_inits);
+                if (m.wrap_kind != .cjs) continue;
+                if (in_chunk == null) in_chunk = try std.DynamicBitSet.initEmpty(allocator, module_count);
+                in_chunk.?.set(@backingInt(mod_idx));
             }
+            if (in_chunk) |*set| for (sorted_mods) |mod_idx| {
+                const m = graph.getModule(mod_idx) orelse continue;
+                try parent.collectEarlyCjsInits(allocator, graph, linker, m, set, &early_cjs_inits);
+            };
             parent.sortEarlyCjsInits(&early_cjs_inits);
         }
+        var pending_cjs: []const parent.EarlyCjsInit = early_cjs_inits.items;
         var star_copies: @import("star_copies.zig").Pending = .{};
         defer star_copies.deinit(allocator);
         for (sorted_mods) |mod_idx| try star_copies.add(allocator, linker, graph.getModule(mod_idx) orelse continue);
@@ -4005,7 +4053,9 @@ fn emitChunksWithoutFacades(
         }
         const module_emit_options = &literal_emit_options;
         const parallelism = graph.runtime.parallelism(graph.max_threads);
-        const parallel_emit = io != null and sorted_mods.len >= 32 and graph.max_threads != 1 and parallelism > 1;
+        const parallel_emit = io != null and graph.max_threads != 1 and parallelism > 1 and
+            (sorted_mods.len >= 32 or (options.format == .esm and !options.dev_mode and !options.preserve_modules and
+                graph.native_async_module_members.count() == 0 and largeChunk(graph, sorted_mods)));
         // Four workers reduce a 5k-module chunk from five group/await rounds
         // (80 range tasks) to three (48); local paired median improved 1.035x.
         const emit_batch_size = if (parallel_emit)
@@ -4035,18 +4085,20 @@ fn emitChunksWithoutFacades(
                 if (parallel_emit) allocator.free(module_results);
             }
             if (parallel_emit) {
-                for (module_results) |*result| result.* = .{};
-            }
-
-            if (parallel_emit) {
+                var total: usize = 0;
+                for (module_results, batch_mods) |*result, index| {
+                    result.* = .{ .weight = moduleWeight(graph, index) };
+                    total += result.weight;
+                }
                 const emit_io = io.?;
                 if (linker) |l| @constCast(l).freeze();
                 defer if (linker) |l| @constCast(l).thaw();
                 var group: std.Io.Group = .init;
-                const range_size = util.chunkSize(batch_mods.len, parallelism);
+                const target = util.chunkSize(total, parallelism);
+                const limit = util.chunkSize(batch_mods.len, parallelism) * 2;
                 var start: usize = 0;
                 while (start < batch_mods.len) {
-                    const end = @min(start + range_size, batch_mods.len);
+                    const end = rangeEnd(module_results, start, target, limit);
                     group.async(emit_io, emitChunkModuleRange, .{
                         allocator,
                         null,
@@ -4145,8 +4197,8 @@ fn emitChunksWithoutFacades(
                     rbm_calls_emitted = true;
                 }
 
-                if (early_cjs_inits.items.len > 0)
-                    try parent.appendEarlyCjsInitsBefore(&chunk_output, allocator, early_cjs_inits.items, m, linker, options.minify_whitespace);
+                if (pending_cjs.len > 0)
+                    try parent.appendEarlyCjsInitsBefore(&chunk_output, allocator, &pending_cjs, m, linker, options.minify_whitespace);
                 try star_copies.writeBefore(&chunk_output, allocator, linker, m);
 
                 const module_start: TextPosition = if (module_mappings == null)
@@ -6915,6 +6967,7 @@ fn emitWrappedDynamicEntryExports(
 }
 
 fn chunkStrictness(allocator: std.mem.Allocator, graph: *const ModuleGraph, indices: []const ModuleIndex, format: types.Format, has_scripts: bool) !strict_output.Plan {
+    if (format == .esm) return .none;
     var modules: std.ArrayListUnmanaged(*const Module) = .empty;
     defer modules.deinit(allocator);
     for (indices) |index| try modules.append(allocator, graph.getModule(index) orelse return .none);
@@ -7400,7 +7453,7 @@ const ExportUses = struct {
 
 const UsedNamesOrder = union(enum) {
     sorted: []*const Module,
-    split: struct { chunks: *const ChunkGraph, only: ?usize },
+    split: struct { chunks: *const ChunkGraph, only: ?usize, for_emit: bool = false },
 };
 
 /// Single-file emission consumes names in module order.
@@ -7426,12 +7479,16 @@ fn collectUsedNames(
         .sorted => |sorted| sorted.len,
         .split => graph.moduleCount(),
     };
-    const list = try allocator.alloc(UsedNamesEntry, count);
+    // emitModuleWithHolderReservations uses statement reachability directly for
+    // semantic ESM. Only CJS, semantic-less fallbacks and native async bodies
+    // can consume these names. Single-file cache keys still need the full list.
+    const fallbacks_only = order == .split and order.split.for_emit and shaker != null and graph.native_async_module_members.count() == 0;
+    var list: []UsedNamesEntry = if (fallbacks_only) &.{} else try allocator.alloc(UsedNamesEntry, count);
     errdefer allocator.free(list);
     @memset(list, .{ .names = &.{}, .all_used = true });
     const s = shaker orelse return list;
-    const uses = try ExportUses.init(allocator, graph, s);
-    defer uses.deinit(allocator);
+    var reverse: ?ExportUses = null;
+    defer if (reverse) |uses| uses.deinit(allocator);
 
     const helper_modules = @import("../../../runtime_helper_modules.zig");
     for (0..count) |idx| {
@@ -7444,20 +7501,21 @@ fn collectUsedNames(
                 break :blk graph.getModule(id) orelse continue;
             },
         };
+        if (fallbacks_only and m.semantic != null and m.wrap_kind != .cjs) continue;
         const mod_idx = m.index.toU32();
         // #1961: ZNTC runtime helper virtual module 은 모든 export 가 항상 used.
         // tree_shaker 의 export-use 추적이 transformer 가 추가한 import_binding 을
         // 인식 못 하면 helper 정의가 statement_shaker 에 의해 dead 로 elide → 런타임
         // ReferenceError. helper module 은 작아서 over-include 안전.
-        if (helper_modules.isVirtualId(m.path)) {
-            list[idx] = .{ .names = &.{}, .all_used = true };
-            continue;
-        }
+        if (helper_modules.isVirtualId(m.path)) continue;
         // ALL_EXPORTS_SENTINEL 마킹이 있고 BFS reachable_stmts가 없으면 모든 export 사용
-        if (s.isExportUsed(mod_idx, ALL_EXPORTS_SENTINEL) and s.getModuleStmtInfos(mod_idx) == null) {
-            list[idx] = .{ .names = &.{}, .all_used = true };
-            continue;
+        if (s.isExportUsed(mod_idx, ALL_EXPORTS_SENTINEL) and s.getModuleStmtInfos(mod_idx) == null) continue;
+        if (list.len == 0) {
+            list = try allocator.alloc(UsedNamesEntry, count);
+            @memset(list, .{ .names = &.{}, .all_used = true });
         }
+        if (reverse == null) reverse = try ExportUses.init(allocator, graph, s);
+        const uses = reverse.?;
 
         var names_buf: std.ArrayListUnmanaged([]const u8) = .empty;
         var all_used = false;
@@ -7652,6 +7710,8 @@ test "used output export names distinguish same-spelled namespace re-exports acr
     }
     try std.testing.expect(!names[sources[0].toUsize()].all_used);
     try std.testing.expect(names[sources[1].toUsize()].all_used);
+    const emit = try collectUsedNames(std.testing.failing_allocator, .{ .split = .{ .chunks = &chunks, .only = @backingInt(ci), .for_emit = true } }, &graph, &view);
+    try std.testing.expectEqual(0, emit.len);
 }
 
 test "used output export names survive ten stale export SID carriers" {

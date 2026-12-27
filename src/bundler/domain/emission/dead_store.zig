@@ -73,11 +73,6 @@ const AssignmentInfo = struct {
     sym_idx: u32,
 };
 
-const RefKey = struct {
-    symbol_id: u32,
-    scope_id: u32,
-};
-
 const RefEvent = struct {
     ref_pos: u32,
     node_idx: u32,
@@ -108,17 +103,41 @@ const ReadUnits = struct {
     blocked: bool = false,
 };
 
-const DeadStoreRefIndex = struct {
-    const EventList = std.ArrayListUnmanaged(RefEvent);
+/// One module per instance. The two passes can change the output tree and
+/// skip bits, but both read the same immutable semantic references.
+pub const Overwrites = struct {
+    checked: bool = false,
+    index: ?DeadStoreRefIndex = null,
 
-    by_key: std.AutoHashMapUnmanaged(RefKey, EventList) = .empty,
-    all_events: std.ArrayListUnmanaged(RefEvent) = .empty,
-    declare_events: std.ArrayListUnmanaged(RefEvent) = .empty,
-    /// symbol id → read 실행 단위 요약. 길이 == symbols.len.
-    read_units: []ReadUnits = &.{},
-    /// `read_units` 를 만들 때 쓴 스코프 트리. 질의 때 다른 slice 를 넘겨 단위가 어긋나는 일이
-    /// 없도록 인덱스가 직접 들고 있는다.
-    scopes: []const Scope = &.{},
+    fn prepare(self: *Overwrites, arena: std.mem.Allocator, refs: []const Reference, scopes: []const Scope, symbols: usize) !?*const DeadStoreRefIndex {
+        if (!self.checked) {
+            // No store can be discarded without a second, plain write with
+            // a known node and statement. In particular, declarations alone
+            // or compound assignments do not justify walking the AST.
+            for (refs) |ref| {
+                if (!ref.flags.write or ref.flags.read or !ref.isValueUse() or
+                    ref.node_index.isNone() or ref.scope_stmt_idx == Reference.NO_STMT) continue;
+                self.index = try DeadStoreRefIndex.init(arena, refs, scopes, symbols);
+                break;
+            }
+            self.checked = true;
+        }
+        return if (self.index) |*index| index else null;
+    }
+};
+
+/// A symbol's declarations and uses in reference order. Keep just their
+/// positions, so a query never visits references to other symbols.
+const DeadStoreRefIndex = struct {
+    references: []const Reference,
+    offsets: []u32,
+    positions: []u32,
+    read_units: []ReadUnits,
+
+    fn hasEvent(ref: Reference) bool {
+        return ref.scope_stmt_idx != Reference.NO_STMT and
+            (ref.flags.declare or (ref.isValueUse() and !ref.node_index.isNone()));
+    }
 
     fn init(
         allocator: std.mem.Allocator,
@@ -126,20 +145,20 @@ const DeadStoreRefIndex = struct {
         scopes: []const Scope,
         symbol_count: usize,
     ) !DeadStoreRefIndex {
-        var index: DeadStoreRefIndex = .{ .scopes = scopes };
-        errdefer index.deinit(allocator);
+        const offsets = try allocator.alloc(u32, symbol_count + 1);
+        errdefer allocator.free(offsets);
+        @memset(offsets, 0);
+        const units = try allocator.alloc(ReadUnits, symbol_count);
+        errdefer allocator.free(units);
+        @memset(units, .{});
+        for (references) |ref| {
+            const id = @backingInt(ref.symbol_id);
+            if (id >= symbol_count) continue;
+            if (hasEvent(ref)) offsets[id + 1] += 1;
 
-        index.read_units = try allocator.alloc(ReadUnits, symbol_count);
-        @memset(index.read_units, .{});
-
-        for (references, 0..) |ref, ref_pos| {
-            const symbol_id: u32 = @backingInt(ref.symbol_id);
-            const scope_id: u32 = @backingInt(ref.scope_id);
-
-            // read 실행 단위 집계는 `scope_stmt_idx` 유무와 무관하게 **모든 참조** 를 본다.
-            // stmt 인덱스가 없는 read 도 클로저 read 일 수 있으므로 놓치면 안 된다 (#4503).
-            if (ref.flags.read and ref.isValueUse() and symbol_id < index.read_units.len) {
-                const ru = &index.read_units[symbol_id];
+            // Even a read without a statement can escape into a closure (#4503).
+            if (ref.flags.read and ref.isValueUse()) {
+                const ru = &units[id];
                 if (scope_mod.enclosingExecUnit(scopes, ref.scope_id)) |unit| {
                     if (ru.unit) |first| {
                         if (first != unit) ru.blocked = true;
@@ -150,45 +169,46 @@ const DeadStoreRefIndex = struct {
                     ru.blocked = true;
                 }
             }
-
-            if (ref.scope_stmt_idx == Reference.NO_STMT) continue;
-
-            const event: RefEvent = .{
-                .ref_pos = @intCast(ref_pos),
-                .node_idx = @backingInt(ref.node_index),
-                .stmt_idx = ref.scope_stmt_idx,
-                .symbol_id = symbol_id,
-                .scope_id = scope_id,
-                .flags = ref.flags,
-            };
-
-            if (ref.flags.declare) {
-                try index.declare_events.append(allocator, event);
-                continue;
-            }
-            if (!ref.isValueUse()) continue;
-            if (ref.node_index.isNone()) continue;
-
-            try index.all_events.append(allocator, event);
-            const key: RefKey = .{ .symbol_id = symbol_id, .scope_id = scope_id };
-            const gop = try index.by_key.getOrPut(allocator, key);
-            if (!gop.found_existing) gop.value_ptr.* = .empty;
-            try gop.value_ptr.append(allocator, event);
         }
 
-        return index;
+        var total: u32 = 0;
+        for (offsets[1..]) |*count| {
+            const length = count.*;
+            count.* = total;
+            total += length;
+        }
+        const positions = try allocator.alloc(u32, total);
+        for (references, 0..) |ref, pos| {
+            const id = @backingInt(ref.symbol_id);
+            if (id >= symbol_count or !hasEvent(ref)) continue;
+            const cursor = &offsets[id + 1];
+            positions[cursor.*] = @intCast(pos);
+            cursor.* += 1;
+        }
+        return .{ .references = references, .offsets = offsets, .positions = positions, .read_units = units };
     }
 
     fn deinit(self: *DeadStoreRefIndex, allocator: std.mem.Allocator) void {
-        var it = self.by_key.valueIterator();
-        while (it.next()) |events| {
-            events.deinit(allocator);
-        }
-        self.by_key.deinit(allocator);
-        self.all_events.deinit(allocator);
-        self.declare_events.deinit(allocator);
         allocator.free(self.read_units);
-        self.read_units = &.{};
+        allocator.free(self.positions);
+        allocator.free(self.offsets);
+    }
+
+    fn of(self: *const DeadStoreRefIndex, id: u32) []const u32 {
+        if (id >= self.read_units.len) return &.{};
+        return self.positions[self.offsets[id]..self.offsets[id + 1]];
+    }
+
+    fn at(self: *const DeadStoreRefIndex, pos: u32) RefEvent {
+        const ref = self.references[pos];
+        return .{
+            .ref_pos = pos,
+            .node_idx = @backingInt(ref.node_index),
+            .stmt_idx = ref.scope_stmt_idx,
+            .symbol_id = @backingInt(ref.symbol_id),
+            .scope_id = @backingInt(ref.scope_id),
+            .flags = ref.flags,
+        };
     }
 
     /// `write_unit` 밖에서 이 심볼을 읽는 곳이 하나라도 있는가? (#4503 핵심 가드)
@@ -205,16 +225,19 @@ const DeadStoreRefIndex = struct {
     }
 
     fn findWriteForNode(self: *const DeadStoreRefIndex, symbol_id: u32, node_idx: u32) ?RefEvent {
-        for (self.all_events.items) |event| {
-            if (event.symbol_id == symbol_id and event.node_idx == node_idx and event.isPureWrite()) return event;
+        for (self.of(symbol_id)) |pos| {
+            const event = self.at(pos);
+            if (event.flags.declare) continue;
+            if (event.node_idx == node_idx and event.isPureWrite()) return event;
         }
         return null;
     }
 
     fn findUniquePureWriteInStmt(self: *const DeadStoreRefIndex, symbol_id: u32, stmt_idx: u32) ?RefEvent {
         var found: ?RefEvent = null;
-        for (self.all_events.items) |event| {
-            if (event.symbol_id != symbol_id) continue;
+        for (self.of(symbol_id)) |pos| {
+            const event = self.at(pos);
+            if (event.flags.declare) continue;
             if (event.stmt_idx != stmt_idx) continue;
             if (!event.isPureWrite()) continue;
             if (found != null) return null;
@@ -228,16 +251,18 @@ const DeadStoreRefIndex = struct {
     }
 
     fn findDeclare(self: *const DeadStoreRefIndex, symbol_id: u32, scope_id: u32, stmt_idx: u32) ?RefEvent {
-        for (self.declare_events.items) |event| {
-            if (event.symbol_id == symbol_id and event.scope_id == scope_id and event.stmt_idx == stmt_idx) return event;
+        for (self.of(symbol_id)) |pos| {
+            const event = self.at(pos);
+            if (event.flags.declare and event.scope_id == scope_id and event.stmt_idx == stmt_idx) return event;
         }
         return null;
     }
 
     fn firstSameScopeEventAfter(self: *const DeadStoreRefIndex, event: RefEvent) ?RefEvent {
-        const events = self.by_key.get(.{ .symbol_id = event.symbol_id, .scope_id = event.scope_id }) orelse return null;
-        for (events.items) |candidate| {
-            if (candidate.ref_pos <= event.ref_pos) continue;
+        for (self.of(event.symbol_id)) |pos| {
+            if (pos <= event.ref_pos) continue;
+            const candidate = self.at(pos);
+            if (candidate.flags.declare or candidate.scope_id != event.scope_id) continue;
             if (candidate.stmt_idx < event.stmt_idx) continue;
             return candidate;
         }
@@ -256,8 +281,9 @@ const DeadStoreRefIndex = struct {
     }
 
     fn hasReadBetween(self: *const DeadStoreRefIndex, symbol_id: u32, start_ref_pos: u32, end_ref_pos: u32) bool {
-        for (self.all_events.items) |event| {
-            if (event.symbol_id != symbol_id) continue;
+        for (self.of(symbol_id)) |pos| {
+            const event = self.at(pos);
+            if (event.flags.declare) continue;
             if (event.ref_pos <= start_ref_pos or event.ref_pos >= end_ref_pos) continue;
             if (event.isRead()) return true;
         }
@@ -265,8 +291,9 @@ const DeadStoreRefIndex = struct {
     }
 
     fn hasReadInStmt(self: *const DeadStoreRefIndex, symbol_id: u32, stmt_idx: u32, except_ref_pos: u32) bool {
-        for (self.all_events.items) |event| {
-            if (event.symbol_id != symbol_id) continue;
+        for (self.of(symbol_id)) |pos| {
+            const event = self.at(pos);
+            if (event.flags.declare) continue;
             if (event.stmt_idx != stmt_idx) continue;
             if (event.ref_pos == except_ref_pos) continue;
             if (event.isRead()) return true;
@@ -280,6 +307,38 @@ const test_scopes = [_]Scope{
     .{ .parent = .none, .kind = .module, .is_strict = true },
     .{ .parent = @fromBackingInt(@intCast(0)), .kind = .function, .is_strict = true },
 };
+
+test "DeadStoreRefIndex shares a symbol index and preserves reads across scopes" {
+    const refs = [_]Reference{
+        .{ .node_index = .none, .scope_id = @fromBackingInt(0), .symbol_id = @fromBackingInt(1), .scope_stmt_idx = 0, .flags = .{ .declare = true } },
+        .{ .node_index = @fromBackingInt(10), .scope_id = @fromBackingInt(0), .symbol_id = @fromBackingInt(2), .scope_stmt_idx = 1, .flags = .{ .read = true, .write = true } },
+        .{ .node_index = @fromBackingInt(11), .scope_id = @fromBackingInt(1), .symbol_id = @fromBackingInt(1), .scope_stmt_idx = 1, .flags = .{ .read = true } },
+        .{ .node_index = @fromBackingInt(12), .scope_id = @fromBackingInt(0), .symbol_id = @fromBackingInt(1), .scope_stmt_idx = 2, .flags = .{ .write = true } },
+        .{ .node_index = @fromBackingInt(13), .scope_id = @fromBackingInt(0), .symbol_id = @fromBackingInt(1), .scope_stmt_idx = 3, .flags = .{ .write = true } },
+    };
+    var counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = counts.allocator();
+    var read_only: Overwrites = .{};
+    try std.testing.expect(try read_only.prepare(a, refs[0..3], &test_scopes, 4) == null);
+    try std.testing.expectEqual(0, counts.allocations);
+
+    var shared: Overwrites = .{};
+    const index = (try shared.prepare(a, &refs, &test_scopes, 4)).?;
+    defer shared.index.?.deinit(a);
+    const allocated = counts.allocations;
+    try std.testing.expect(index == (try shared.prepare(a, &refs, &test_scopes, 4)).?);
+    try std.testing.expectEqual(allocated, counts.allocations);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3, 4 }, index.of(1));
+    const decl = index.findDeclare(1, 0, 0).?;
+    try std.testing.expect(index.findOverwriteAfter(decl) == null);
+    try std.testing.expectEqual(4, index.findOverwriteAfter(index.findWriteForNode(1, 12).?).?.ref_pos);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn check(allocator: std.mem.Allocator, references: []const Reference) !void {
+            var result = try DeadStoreRefIndex.init(allocator, references, &test_scopes, 4);
+            defer result.deinit(allocator);
+        }
+    }.check, .{@as([]const Reference, &refs)});
+}
 
 test "DeadStoreRefIndex matches transformed assignment by unique same-statement write" {
     const allocator = std.testing.allocator;
@@ -600,6 +659,7 @@ const Pass = struct {
 
 pub fn markDeadOverwrittenAssignments(
     allocator: std.mem.Allocator,
+    overwrites: *Overwrites,
     ast: *Ast,
     symbol_ids: []const ?u32,
     references: []const Reference,
@@ -614,8 +674,7 @@ pub fn markDeadOverwrittenAssignments(
     if (list.start + list.len > ast.extra_data.items.len) return;
     const stmts = ast.extra_data.items[list.start .. list.start + list.len];
 
-    var ref_index = try DeadStoreRefIndex.init(allocator, references, scopes, symbols.len);
-    defer ref_index.deinit(allocator);
+    const ref_index = try overwrites.prepare(allocator, references, scopes, symbols.len) orelse return;
 
     const pass: Pass = .{
         .allocator = allocator,
@@ -623,7 +682,7 @@ pub fn markDeadOverwrittenAssignments(
         .symbol_ids = symbol_ids,
         .symbols = symbols,
         .scopes = scopes,
-        .ref_index = &ref_index,
+        .ref_index = ref_index,
         .unresolved_globals = unresolved_globals,
         .skip_nodes = skip_nodes,
         .module = module,
@@ -633,6 +692,7 @@ pub fn markDeadOverwrittenAssignments(
 
 pub fn markDeadOverwrittenFunctionBodiesOnly(
     allocator: std.mem.Allocator,
+    overwrites: *Overwrites,
     ast: *Ast,
     symbol_ids: []const ?u32,
     references: []const Reference,
@@ -644,8 +704,7 @@ pub fn markDeadOverwrittenFunctionBodiesOnly(
 ) !void {
     _ = ast.program() orelse return;
 
-    var ref_index = try DeadStoreRefIndex.init(allocator, references, scopes, symbols.len);
-    defer ref_index.deinit(allocator);
+    const ref_index = try overwrites.prepare(allocator, references, scopes, symbols.len) orelse return;
 
     const pass: Pass = .{
         .allocator = allocator,
@@ -653,7 +712,7 @@ pub fn markDeadOverwrittenFunctionBodiesOnly(
         .symbol_ids = symbol_ids,
         .symbols = symbols,
         .scopes = scopes,
-        .ref_index = &ref_index,
+        .ref_index = ref_index,
         .unresolved_globals = unresolved_globals,
         .skip_nodes = skip_nodes,
         .module = module,
