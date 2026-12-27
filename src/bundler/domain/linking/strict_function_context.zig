@@ -404,10 +404,11 @@ fn hasSimpleParameters(ast: *const ast_mod.Ast, node: ast_mod.Node) !bool {
     return true;
 }
 
-fn addStrictDirective(ast: *ast_mod.Ast, body_index: NodeIndex, allocator: std.mem.Allocator) !NodeIndex {
+fn addStrictDirective(ast: *ast_mod.Ast, body_index: NodeIndex) !NodeIndex {
     const body = try checkedNode(ast, body_index);
     if (body.tag != .block_statement and body.tag != .program) return error.InvalidStrictFunctionRole;
-    const original = try allocator.dupe(u32, try checkedExtras(ast, body.data.list.start, body.data.list.len));
+    const list = body.data.list;
+    const original = try checkedExtras(ast, list.start, list.len);
     var insertion: usize = 0;
     while (insertion < original.len) : (insertion += 1) {
         const node = try checkedNode(ast, @fromBackingInt(original[insertion]));
@@ -417,11 +418,15 @@ fn addStrictDirective(ast: *ast_mod.Ast, body_index: NodeIndex, allocator: std.m
     }
     const span = try ast.addString("\"use strict\"");
     const directive = try ast.addNode(.{ .tag = .directive, .span = span, .data = .{ .string_ref = span } });
-    var statements: std.ArrayList(NodeIndex) = .empty;
-    for (original[0..insertion]) |raw| try statements.append(allocator, @fromBackingInt(raw));
-    try statements.append(allocator, directive);
-    for (original[insertion..]) |raw| try statements.append(allocator, @fromBackingInt(raw));
-    ast.nodes.items[@backingInt(body_index)].data.list = try ast.addNodeList(statements.items);
+    // Reserve once, then read the old list by offset. Growing extra_data
+    // can invalidate the original slice. The appended list is disjoint.
+    const start: u32 = @intCast(ast.extra_data.items.len);
+    try ast.extra_data.ensureUnusedCapacity(ast.allocator, @as(usize, list.len) + 1);
+    const prior = ast.extra_data.items[list.start..][0..list.len];
+    ast.extra_data.appendSliceAssumeCapacity(prior[0..insertion]);
+    ast.extra_data.appendAssumeCapacity(@backingInt(directive));
+    ast.extra_data.appendSliceAssumeCapacity(prior[insertion..]);
+    ast.nodes.items[@backingInt(body_index)].data.list = .{ .start = start, .len = list.len + 1 };
     return directive;
 }
 
@@ -602,10 +607,14 @@ fn lowerProgram(module: *Module, shaker: ?Updates, added: []const NodeIndex) !?p
     const allocator = module.parse_arena.?.allocator();
     const root = ast.transformed_root orelse @as(NodeIndex, @fromBackingInt(@as(u32, @intCast(ast.nodes.items.len - 1))));
     const list = ast.getNode(root).data.list;
-    const statements = try allocator.dupe(u32, ast.extra_data.items[list.start .. list.start + list.len]);
+    // Only the edited tree, its binding data and the published statements
+    // survive this pass. The plans and ownership lookup tables are local.
+    var work = std.heap.ArenaAllocator.init(module.parse_arena.?.child_allocator);
+    defer work.deinit();
+    const scratch = work.allocator();
+    const statements = try checkedExtras(ast, list.start, list.len);
     var recorded: std.AutoHashMapUnmanaged(NodeIndex, void) = .empty;
-    defer recorded.deinit(allocator);
-    for (semantic.strict_output_context.functions) |role| try recorded.put(allocator, role.declaration, {});
+    for (semantic.strict_output_context.functions) |role| try recorded.put(scratch, role.declaration, {});
     const Plan = struct { declaration: NodeIndex, source_export: ?NodeIndex, symbol: u32, anonymous_default: bool };
     var plans: std.ArrayList(Plan) = .empty;
     for (statements) |raw| {
@@ -624,20 +633,18 @@ fn lowerProgram(module: *Module, shaker: ?Updates, added: []const NodeIndex) !?p
             if (node.tag != .export_default_declaration) return error.InvalidStrictFunctionRole;
             break :blk try @import("../symbol/default_facade_identity.zig").symbolAt(ast, statement, semantic.symbol_ids, semantic.symbols.items) orelse return error.InvalidStrictFunctionRole;
         } else semantic.symbol_ids[@backingInt(binding)] orelse return error.InvalidStrictFunctionRole;
-        try plans.append(allocator, .{ .declaration = declaration, .source_export = if (node.tag == .export_default_declaration) statement else null, .symbol = sid, .anonymous_default = anonymous });
+        try plans.append(scratch, .{ .declaration = declaration, .source_export = if (node.tag == .export_default_declaration) statement else null, .symbol = sid, .anonymous_default = anonymous });
     }
     var factory_groups: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    defer factory_groups.deinit(allocator);
     for (plans.items) |plan| {
         if (plan.anonymous_default or !try hasSimpleParameters(ast, ast.getNode(plan.declaration)))
-            try factory_groups.put(allocator, plan.symbol, {});
+            try factory_groups.put(scratch, plan.symbol, {});
     }
     var default_hoists: std.AutoHashMapUnmanaged(NodeIndex, NodeIndex) = .empty;
-    defer default_hoists.deinit(allocator);
     var editor = try semantic.beginEdit(allocator, ast);
     defer editor.deinit();
-    const module_directive = try addStrictDirective(ast, root, allocator);
-    const restored_imports = try restoreSourceImportDeclarations(module, &editor, root, allocator);
+    const module_directive = try addStrictDirective(ast, root);
+    const restored_imports = try restoreSourceImportDeclarations(module, &editor, root, scratch);
     var newly_live: std.ArrayList(NodeIndex) = .empty;
     var roles: std.ArrayList(Role) = .empty;
     try roles.appendSlice(allocator, semantic.strict_output_context.functions);
@@ -658,7 +665,7 @@ fn lowerProgram(module: *Module, shaker: ?Updates, added: []const NodeIndex) !?p
         const source_scope: ScopeId = @fromBackingInt(editor.scope_owner_map.get(@backingInt(declaration)) orelse return error.InvalidStrictFunctionRole);
         if (!factory_groups.contains(sid)) {
             const body_index = ast.readExtraNode(original.data.extra, 2);
-            const directive = try addStrictDirective(ast, body_index, allocator);
+            const directive = try addStrictDirective(ast, body_index);
             editor.symbols.items[sid].binding_instantiation.strict_output_function = true;
             try roles.append(allocator, .{ .kind = .body_directive, .declaration = declaration, .binding = binding, .symbol = @fromBackingInt(sid), .body = body_index, .directive = directive, .source_scope = source_scope, .lexical_root = source_scope });
             continue;
@@ -705,19 +712,19 @@ fn lowerProgram(module: *Module, shaker: ?Updates, added: []const NodeIndex) !?p
         try roles.append(allocator, .{ .name_role = if (plan.anonymous_default) .anonymous_default else .binding, .declaration = declaration, .binding = binding, .symbol = @fromBackingInt(sid), .returned_function = returned, .factory = factory, .factory_scope = factory_scope, .source_scope = source_scope, .lexical_root = lexical_root });
         if (plan.source_export) |source_export| {
             try rewriteDefaultAlias(module, &editor, source_export, binding, sid, allocator);
-            try default_hoists.put(allocator, source_export, declaration);
+            try default_hoists.put(scratch, source_export, declaration);
             // The declaration is a statement of its own now, and the export reads it.
-            try newly_live.append(allocator, declaration);
+            try newly_live.append(scratch, declaration);
         }
     }
     if (default_hoists.count() != 0) {
         const current_list = ast.getNode(root).data.list;
-        const current = try allocator.dupe(u32, try checkedExtras(ast, current_list.start, current_list.len));
+        const current = try checkedExtras(ast, current_list.start, current_list.len);
         var expanded: std.ArrayList(NodeIndex) = .empty;
         for (current) |raw| {
             const statement: NodeIndex = @fromBackingInt(raw);
-            if (default_hoists.get(statement)) |declaration| try expanded.append(allocator, declaration);
-            try expanded.append(allocator, statement);
+            if (default_hoists.get(statement)) |declaration| try expanded.append(scratch, declaration);
+            try expanded.append(scratch, statement);
         }
         ast.nodes.items[@backingInt(root)].data.list = try ast.addNodeList(expanded.items);
     }
@@ -732,15 +739,16 @@ fn lowerProgram(module: *Module, shaker: ?Updates, added: []const NodeIndex) !?p
     coordinate_input.scope_owner_map = editor.scope_owner_map;
     coordinate_input.symbol_ids = editor.symbol_ids.items;
     coordinate_input.references = editor.references.items;
-    const projected = (try projection.project(allocator, ast, root, &coordinate_input)) orelse return error.InvalidStrictFunctionRole;
+    const contexts = projection.collect(scratch, ast, root) catch return error.InvalidStrictFunctionRole;
+    const projected = (try projection.projectAt(allocator, ast, contexts, &coordinate_input)) orelse return error.InvalidStrictFunctionRole;
     editor.references.deinit(allocator);
     editor.references = .fromOwnedSlice(projected);
     semantic.applyEdit(try editor.finishTrusted());
     semantic.strict_output_context = .{ .program = root, .directive = module_directive, .functions = try roles.toOwnedSlice(allocator) };
     if (std.debug.runtime_safety) try validateContext(ast, semantic.*, allocator);
-    try newly_live.appendSlice(allocator, added);
-    try newly_live.append(allocator, module_directive);
-    try newly_live.appendSlice(allocator, restored_imports);
+    try newly_live.appendSlice(scratch, added);
+    try newly_live.append(scratch, module_directive);
+    try newly_live.appendSlice(scratch, restored_imports);
     if (module.transform_cache) |*cache| cache.symbol_ids = semantic.symbol_ids;
     return projection.rebuild(module, shaker, newly_live.items);
 }
