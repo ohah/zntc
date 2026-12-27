@@ -700,10 +700,10 @@ test "readiness helper paths retain real late hash slots without changing litera
     const a = std.testing.allocator;
     const slot = HASH_PLACEHOLDER_PREFIX ++ "0123456789abcdef";
     const path = "./quoted\"-\\u0000ZHliteral-한글-" ++ slot ++ ".js";
-    const quoted = try quoteChunkPath(a, path);
-    defer a.free(quoted);
-    const final = try replacePlaceholders(a, quoted, slot, "89abcdef");
+    var final: []const u8 = try quoteChunkPath(a, path);
     defer a.free(final);
+    const at = std.mem.indexOf(u8, final, slot) orelse return error.MissingHashSlot;
+    try writeHashes(a, &final, &.{.{ .at = at, .target = 0 }}, &.{.{ .placeholder = slot.*, .real_hash = "89abcdef".* }}, null);
     const parsed = try std.json.parseFromSlice([]const u8, a, final, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("./quoted\"-\\u0000ZHliteral-한글-89abcdef.js", parsed.value);
@@ -2464,40 +2464,13 @@ fn emitChunksWithoutFacades(
     // 런타임 크래시가 난다. chunk_graph.reachability와 per-module used_export_names
     // 를 emitModule 에 전달해 emitter.zig 의 statement_shaker 게이트를 활성화한다.
     const shaker: ?*const Reachability = chunk_graph.reachability;
-    var used_names_by_modidx: []UsedNamesEntry = &.{};
-    defer if (used_names_by_modidx.len > 0) {
+    const used_names_by_modidx: []const UsedNamesEntry = if (shaker) |s|
+        try collectUsedNames(allocator, .{ .split = .{ .chunks = chunk_graph, .only = options.restrict_to_chunk } }, graph, s)
+    else
+        &.{};
+    defer {
         for (used_names_by_modidx) |un| allocator.free(un.names);
         allocator.free(used_names_by_modidx);
-    };
-    if (shaker) |s| {
-        // module index → *const Module (희소 그래프 대비 별도 슬라이스로 dense 화).
-        var mod_ptrs: std.ArrayList(*const Module) = .empty;
-        defer mod_ptrs.deinit(allocator);
-        try mod_ptrs.ensureTotalCapacity(allocator, module_count);
-        var idx_it = graph.modulesIterator();
-        while (idx_it.next()) |m| try mod_ptrs.append(allocator, m);
-        const computed = try computeAllUsedNames(allocator, mod_ptrs.items, graph, s);
-        defer allocator.free(computed); // names 슬라이스는 by_modidx 로 이동
-        used_names_by_modidx = try allocator.alloc(UsedNamesEntry, module_count);
-        for (used_names_by_modidx) |*e| e.* = .{ .names = &.{}, .all_used = true };
-        for (mod_ptrs.items, 0..) |m, i| {
-            const mi = m.index.toU32();
-            if (mi >= module_count) {
-                allocator.free(computed[i].names);
-                continue;
-            }
-            // (#4120) CJS-wrapped 모듈인데 used export 이름이 *하나도* 수집 안 된 경우(re-export
-            // 로만 도달한 동적 import 청크의 CJS — BFS seed 안 됨)도 all_used. 그대로 두면 statement
-            // shaker 가 `__commonJS` 콜백 본문을 통째 비워 `__commonJS({…(empty)})` → require_X()=
-            // undefined (Bug B). names 가 *있는* CJS(직접 import 등)는 computed 그대로 써 statement/
-            // property DCE 를 유지하므로 일반 CJS shaking 회귀 없음(빈 names 만 좁게 보존).
-            if (m.wrap_kind == .cjs and computed[i].names.len == 0) {
-                allocator.free(computed[i].names);
-                used_names_by_modidx[mi] = .{ .names = &.{}, .all_used = true };
-            } else {
-                used_names_by_modidx[mi] = computed[i];
-            }
-        }
     }
 
     // 청크를 exec_order 순으로 정렬하여 결정론적 출력 순서 보장.
@@ -5006,14 +4979,14 @@ fn emitChunksWithoutFacades(
         // rolldown `chunk.moduleIds` 호환 — 이 chunk 에 포함된 모듈 경로 목록.
         // exec_index 순으로 정렬된 sorted_mods 에서 JS 모듈만 수집 (asset/CSS 제외).
         const module_ids = blk: {
-            var ids: std.ArrayList([]const u8) = .empty;
+            var ids = try std.ArrayList([]const u8).initCapacity(allocator, sorted_mods.len);
             errdefer {
                 for (ids.items) |p| allocator.free(p);
                 ids.deinit(allocator);
             }
             for (sorted_mods) |mod_idx| {
                 const m = graph.getModule(mod_idx) orelse continue;
-                try ids.append(allocator, try allocator.dupe(u8, m.path));
+                ids.appendAssumeCapacity(try allocator.dupe(u8, m.path));
             }
             break :blk try ids.toOwnedSlice(allocator);
         };
@@ -6599,9 +6572,6 @@ fn resolveContentHashes(
 
     var chunks_to_outputs = try allocator.alloc(usize, outputs.len);
     defer allocator.free(chunks_to_outputs);
-    const own_hashes = try allocator.alloc(u64, outputs.len);
-    defer allocator.free(own_hashes);
-
     var out_idx: usize = 0;
     for (sorted_indices) |ci| {
         if (out_idx >= outputs.len) break;
@@ -6627,42 +6597,30 @@ fn resolveContentHashes(
             }
         }
         buildPlaceholder(chunk, &infos[out_idx].placeholder);
-        own_hashes[out_idx] = hashWithoutNames(outputs[out_idx].contents);
-        if (entry_name_salt) |salt| {
-            if (isUserEntry(chunk)) own_hashes[out_idx] = std.hash.Wyhash.hash(salt, std.mem.asBytes(&own_hashes[out_idx]));
-        }
         chunks_to_outputs[out_idx] = ci;
         out_idx += 1;
     }
-    if (sheets) |lists| try separateEmptyChunks(allocator, own_hashes[0..out_idx], chunks_to_outputs[0..out_idx], lists);
-    try nameByReachable(allocator, outputs[0..out_idx], own_hashes[0..out_idx], infos[0..out_idx], chunks_to_outputs[0..out_idx], chunk_graph, graph);
 
-    // 2단계: 모든 출력에서 모든 placeholder를 content hash로 단일패스 치환.
-    // O(N*M) → O(M) (M=content 길이, N=청크 수).
-    // `infos[0..out_idx]` 슬라이스로 매칭 — 빈 청크 skip 으로 미초기화 trailing
-    // entry 가 생기는 경우(현재 invariant 상 미발생, 미래 predicate drift 가드)
-    // 가 replaceAllPlaceholders 의 byte-window 매칭에서 garbage 와 충돌해 silent
-    // corruption 을 일으키지 않게 한다. chunks_to_outputs[0..out_idx] 슬라이싱과
-    // 동형.
-    const ph_total = HASH_PLACEHOLDER_PREFIX.len + PLACEHOLDER_HASH_LEN;
-    const infos_init = infos[0..out_idx];
-    // A hash is shorter than its placeholder, so what follows on the line moves.
-    for (outputs) |*out| {
-        // contents: 모든 placeholder를 한 번의 스캔으로 치환
-        edits.clear();
-        const new_contents = try replaceAllPlaceholders(allocator, out.contents, infos_init, ph_total, if (out.sourcemap_builder != null or out.metafile_index != null) &edits else null);
-        allocator.free(out.contents);
-        out.contents = new_contents;
-        if (report) |r| if (r.get(out.metafile_index)) |file| file.rewrite(edits);
-        if (out.sourcemap_builder) |sm| edits.moveAll(&sm.mappings);
-
-        // path도 동일하게 치환
-        const new_path = try replaceAllPlaceholders(allocator, out.path, infos_init, ph_total, null);
-        allocator.free(out.path);
-        out.path = new_path;
-
-        // sourcemap 은 finalizeChunkSourceMaps 가 hash 치환 후 final filename 으로
-        // generate — 이 시점엔 builder 만 있고 generate 안 된 상태 (#2661).
+    // Collect physical hash locations while computing each file's hash.
+    // The source map and metafile both use the original byte positions.
+    {
+        var slots: std.ArrayList(HashSlot) = .empty;
+        defer slots.deinit(allocator);
+        const ranges = try allocator.alloc(HashSlot.Range, outputs.len);
+        defer allocator.free(ranges);
+        const known = infos[0..out_idx];
+        try nameByReachable(allocator, outputs, known, chunks_to_outputs[0..out_idx], chunk_graph, graph, sheets, entry_name_salt, &slots, ranges);
+        var start: usize = 0;
+        for (outputs, ranges) |*out, range| {
+            if (start != range.body_end) {
+                edits.clear();
+                try writeHashes(allocator, &out.contents, slots.items[start..range.body_end], known, if (out.sourcemap_builder != null or out.metafile_index != null) &edits else null);
+                if (report) |r| if (r.get(out.metafile_index)) |file| file.rewrite(edits);
+                if (out.sourcemap_builder) |sm| edits.moveAll(&sm.mappings);
+            }
+            try writeHashes(allocator, &out.path, slots.items[range.body_end..range.path_end], known, null);
+            start = range.path_end;
+        }
     }
 
     // 3단계: imports 메타 채우기 (rolldown `chunk.imports` 호환).
@@ -6686,14 +6644,14 @@ fn resolveContentHashes(
         const imports = physical_imports.get(ci) orelse chunk.cross_chunk_imports.items;
         if (imports.len == 0) continue;
 
-        var imps: std.ArrayList([]const u8) = .empty;
+        var imps = try std.ArrayList([]const u8).initCapacity(allocator, imports.len);
         errdefer {
             for (imps.items) |p| allocator.free(p);
             imps.deinit(allocator);
         }
         for (imports) |dep_ci| {
             const dep_out = chunk_to_out[@backingInt(dep_ci)] orelse continue;
-            try imps.append(allocator, try allocator.dupe(u8, outputs[dep_out].path));
+            imps.appendAssumeCapacity(try allocator.dupe(u8, outputs[dep_out].path));
         }
         outputs[oi].imports = try imps.toOwnedSlice(allocator);
     }
@@ -6704,7 +6662,7 @@ const HASH_PLACEHOLDER_LEN = 8;
 /// **중간** placeholder 의 hash 부분 길이 (16자리 hex = full u64 chunkIndexHash). 출력 전 content
 /// hash 로 치환되므로 사용자에게 안 보인다. content hash(8)보다 넓게 둬 chunkIndexHash 를 u32 로
 /// 절단하지 않는다 — 절단 시 두 청크가 low-32 충돌하면 같은 placeholder 가 돼 cross-chunk import
-/// 가 잘못 치환(silent mislink)됐다(#4353). replaceAllPlaceholders 는 이미 길이변경 치환 지원.
+/// 가 잘못 치환(silent mislink)됐다(#4353).
 const PLACEHOLDER_HASH_LEN = 16;
 /// placeholder 구분 문자열. 최종 출력에서 content hash로 치환된다.
 /// 다른 코드에서 절대 등장하지 않을 문자열을 사용.
@@ -7056,16 +7014,41 @@ const PLACEHOLDER_LEN = HASH_PLACEHOLDER_PREFIX.len + PLACEHOLDER_HASH_LEN;
 
 /// 다른 청크의 이름(placeholder)을 뺀 나머지 글자의 해시. 이름은 `chunk_hashes` 가 따로 넣는다.
 fn hashWithoutNames(content: []const u8) u64 {
-    var hasher = std.hash.Wyhash.init(0);
-    var start: usize = 0;
-    while (std.mem.indexOfPos(u8, content, start, HASH_PLACEHOLDER_PREFIX)) |at| {
-        if (at + PLACEHOLDER_LEN > content.len) break;
-        if (at > start) hasher.update(content[start..at]);
-        start = at + PLACEHOLDER_LEN;
-    }
-    if (content.len > start) hasher.update(content[start..]);
-    return hasher.final();
+    var scan: HashScan = .{ .text = content };
+    while (scan.next()) |_| {}
+    return scan.finish();
 }
+
+/// The same scan feeds the hash and records the offsets needed after all
+/// hashes are final. An unknown complete slot is still left out of the hash.
+const HashScan = struct {
+    text: []const u8,
+    start: usize = 0,
+    hash: std.hash.Wyhash = .init(0),
+
+    fn next(self: *HashScan) ?usize {
+        const at = std.mem.indexOfPos(u8, self.text, self.start, HASH_PLACEHOLDER_PREFIX) orelse return null;
+        if (self.text.len - at < PLACEHOLDER_LEN) return null;
+        if (at > self.start) self.hash.update(self.text[self.start..at]);
+        self.start = at + PLACEHOLDER_LEN;
+        return at;
+    }
+
+    fn finish(self: *HashScan) u64 {
+        if (self.start < self.text.len) self.hash.update(self.text[self.start..]);
+        return self.hash.final();
+    }
+};
+
+const HashSlot = struct {
+    at: usize,
+    target: u32,
+
+    const Range = struct { body_end: usize, path_end: usize };
+    // Preserve both original lookups in case two chunks have the same
+    // placeholder. The dependency map used the last, the writer the first.
+    const Targets = std.AutoHashMapUnmanaged([PLACEHOLDER_LEN]u8, struct { first: u32, last: u32 });
+};
 
 fn isUserEntry(chunk: *const Chunk) bool {
     return switch (chunk.kind) {
@@ -7099,17 +7082,25 @@ fn separateEmptyChunks(
 fn nameByReachable(
     allocator: std.mem.Allocator,
     outputs: []const OutputFile,
-    own: []const u64,
     infos: []PlaceholderInfo,
     chunks: []const usize,
     chunk_graph: *const ChunkGraph,
     graph: *const ModuleGraph,
+    sheets: ?[]const []const []const u8,
+    entry_name_salt: ?u64,
+    slots: *std.ArrayList(HashSlot),
+    ranges: []HashSlot.Range,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var by_name: std.AutoHashMapUnmanaged([PLACEHOLDER_LEN]u8, u32) = .empty;
-    for (infos, 0..) |info, i| try by_name.put(a, info.placeholder, @intCast(i));
+    var by_name: HashSlot.Targets = .empty;
+    try by_name.ensureTotalCapacity(a, @intCast(infos.len));
+    for (infos, 0..) |info, i| {
+        const entry = by_name.getOrPutAssumeCapacity(info.placeholder);
+        if (!entry.found_existing) entry.value_ptr.first = @intCast(i);
+        entry.value_ptr.last = @intCast(i);
+    }
 
     // federation container 는 이름이 정해진 뒤에 진입 파일에 붙고, 거기에 expose 청크의 이름이 들어간다.
     var exposed: std.ArrayListUnmanaged(u32) = .empty;
@@ -7120,104 +7111,123 @@ fn nameByReachable(
         .common, .manual => {},
     };
 
-    const refs = try a.alloc([]const u32, outputs.len);
-    for (outputs, refs, chunks) |file, *list, ci| {
+    const own = try a.alloc(u64, chunks.len);
+    const refs = try a.alloc([]const u32, chunks.len);
+    for (outputs, ranges, 0..) |file, *range, i| {
+        const entry = i < chunks.len and isUserEntry(&chunk_graph.chunks.items[chunks[i]]);
         var named: std.ArrayListUnmanaged(u32) = .empty;
-        if (isUserEntry(&chunk_graph.chunks.items[ci])) try named.appendSlice(a, exposed.items);
-        var start: usize = 0;
-        while (std.mem.indexOfPos(u8, file.contents, start, HASH_PLACEHOLDER_PREFIX)) |at| {
-            if (at + PLACEHOLDER_LEN > file.contents.len) break;
-            start = at + PLACEHOLDER_LEN;
-            if (by_name.get(file.contents[at..][0..PLACEHOLDER_LEN].*)) |target| try named.append(a, target);
+        // Federation contributes dependencies, without placeholders in the body.
+        if (entry) try named.appendSlice(a, exposed.items);
+        var scan: HashScan = .{ .text = file.contents };
+        while (scan.next()) |at| {
+            const target = by_name.get(file.contents[at..][0..PLACEHOLDER_LEN].*) orelse continue;
+            try named.append(a, target.last);
+            try slots.append(allocator, .{ .at = at, .target = target.first });
         }
-        list.* = named.items;
+        if (i < chunks.len) {
+            refs[i] = named.items;
+            own[i] = scan.finish();
+            if (entry) if (entry_name_salt) |salt| {
+                own[i] = std.hash.Wyhash.hash(salt, std.mem.asBytes(&own[i]));
+            };
+        }
+        range.body_end = slots.items.len;
+
+        // A name pattern can use [hash] more than once. These slots do not
+        // participate in the dependency graph or the hash of the file.
+        var start: usize = 0;
+        while (std.mem.indexOfPos(u8, file.path, start, HASH_PLACEHOLDER_PREFIX)) |at| {
+            if (file.path.len - at < PLACEHOLDER_LEN) break;
+            start = at + PLACEHOLDER_LEN;
+            const target = by_name.get(file.path[at..][0..PLACEHOLDER_LEN].*) orelse continue;
+            try slots.append(allocator, .{ .at = at, .target = target.first });
+        }
+        range.path_end = slots.items.len;
     }
+    if (sheets) |lists| try separateEmptyChunks(allocator, own, chunks, lists);
     const hashes = try @import("chunk_hashes.zig").combine(a, own, refs);
     for (hashes, infos) |hash, *info| formatHash(hash, &info.real_hash);
 }
 
-/// 모든 placeholder를 단일패스로 치환한다.
-/// input을 1회 스캔하면서 "\x00ZH" prefix를 만나면 infos에서 매칭하여 real_hash로 치환.
-fn replaceAllPlaceholders(allocator: std.mem.Allocator, input: []const u8, infos: []const PlaceholderInfo, ph_total: usize, edits: ?*text_moves.TextEdits) ![]const u8 {
-    // placeholder가 있는지 빠르게 확인 (없으면 복사만)
-    if (std.mem.indexOf(u8, input, HASH_PLACEHOLDER_PREFIX) == null) {
-        return try allocator.dupe(u8, input);
-    }
+/// Both strings in an OutputFile are owned. Each replacement is shorter
+/// than its slot, so the write cursor always stays behind unread bytes.
+fn writeHashes(allocator: std.mem.Allocator, owned: *[]const u8, slots: []const HashSlot, infos: []const PlaceholderInfo, edits: ?*text_moves.TextEdits) !void {
+    if (slots.len == 0) return;
+    if (edits) |list| for (slots) |slot| {
+        try list.replace(allocator, owned.*, slot.at, PLACEHOLDER_LEN, &infos[slot.target].real_hash);
+    };
 
-    // 최대 크기: 원본과 동일 (placeholder가 real_hash보다 길어서 줄어듦)
-    var result: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    var run_start: usize = 0;
-    while (i + ph_total <= input.len) {
-        if (std.mem.eql(u8, input[i..][0..HASH_PLACEHOLDER_PREFIX.len], HASH_PLACEHOLDER_PREFIX)) {
-            // run_start..i 까지의 일반 텍스트 복사
-            try result.appendSlice(allocator, input[run_start..i]);
-            // infos에서 매칭하는 placeholder 찾기
-            const ph_bytes = input[i..][0..ph_total];
-            var found = false;
-            for (infos) |info| {
-                if (std.mem.eql(u8, ph_bytes, &info.placeholder)) {
-                    if (edits) |list| try list.replace(allocator, input, i, ph_total, &info.real_hash);
-                    try result.appendSlice(allocator, &info.real_hash);
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                // 매칭 안 되면 원본 유지
-                try result.appendSlice(allocator, ph_bytes);
-            }
-            i += ph_total;
-            run_start = i;
-        } else {
-            i += 1;
-        }
+    const text = @constCast(owned.*);
+    var read: usize = 0;
+    var written: usize = 0;
+    for (slots) |slot| {
+        const kept = text[read..slot.at];
+        if (written != read) @memmove(text[written..][0..kept.len], kept);
+        written += kept.len;
+        @memcpy(text[written..][0..HASH_PLACEHOLDER_LEN], &infos[slot.target].real_hash);
+        written += HASH_PLACEHOLDER_LEN;
+        read = slot.at + PLACEHOLDER_LEN;
     }
-    // 나머지 복사
-    try result.appendSlice(allocator, input[run_start..]);
-    return result.toOwnedSlice(allocator);
+    @memmove(text[written..][0 .. text.len - read], text[read..]);
+    // Preserve the allocation length on failure for the output owner's cleanup.
+    owned.* = try allocator.realloc(text, written + (text.len - read));
 }
 
-/// 단일 placeholder를 실제 content hash로 치환한다.
-/// 반환값은 allocator 소유.
-fn replacePlaceholders(allocator: std.mem.Allocator, input: []const u8, placeholder_hash: []const u8, real_hash: []const u8) ![]const u8 {
-    // placeholder_hash는 "\x00ZH" + 16hex, real_hash는 8hex
-    // 치환 대상: placeholder_hash 전체 → real_hash
-    const ph_len = HASH_PLACEHOLDER_PREFIX.len + PLACEHOLDER_HASH_LEN;
-    if (placeholder_hash.len != ph_len) return try allocator.dupe(u8, input);
-
-    // 치환 횟수 카운트
-    var count: usize = 0;
-    var pos: usize = 0;
-    while (pos + ph_len <= input.len) {
-        if (std.mem.eql(u8, input[pos..][0..ph_len], placeholder_hash)) {
-            count += 1;
-            pos += ph_len;
-        } else {
-            pos += 1;
-        }
+test "chunk hash slots preserve repeated imports, unknown markers and source columns" {
+    const a = std.testing.allocator;
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{
+        .inputs = @import("../../tests/test_helpers.zig").inputs,
+    });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    var chunks = try ChunkGraph.init(a, 2);
+    defer chunks.deinit();
+    for (0..2) |i| {
+        const index = try chunks.addChunk(Chunk.init(.none, .common, .{ .entries = &.{} }));
+        try chunks.getChunkMut(index).addModule(a, ModuleIndex.fromUsize(i));
     }
-    if (count == 0) return try allocator.dupe(u8, input);
+    var slot: [PLACEHOLDER_LEN]u8 = undefined;
+    buildPlaceholder(&chunks.chunks.items[1], &slot);
+    const unknown = HASH_PLACEHOLDER_PREFIX ++ "unknown_slot_xxx";
+    const tail = "z" ++ unknown ++ HASH_PLACEHOLDER_PREFIX;
+    var files = [_]OutputFile{ .{ .path = "", .contents = "" }, .{ .path = "", .contents = "" } };
+    defer for (files) |file| file.deinit(a);
+    files[0].contents = try std.mem.concat(a, u8, &.{ "가", &slot, ".", &slot, tail });
+    files[0].path = try a.dupe(u8, "entry.js");
+    files[1].contents = try a.dupe(u8, "leaf");
+    files[1].path = try std.mem.concat(a, u8, &.{ &slot, "-", &slot });
+    const unchanged_body = files[1].contents.ptr;
+    const unchanged_path = files[0].path.ptr;
 
-    // 새 버퍼 할당 + 치환
-    const new_len = input.len - count * ph_len + count * real_hash.len;
-    const result = try allocator.alloc(u8, new_len);
-    var src: usize = 0;
-    var dst: usize = 0;
-    while (src < input.len) {
-        if (src + ph_len <= input.len and
-            std.mem.eql(u8, input[src..][0..ph_len], placeholder_hash))
-        {
-            @memcpy(result[dst..][0..real_hash.len], real_hash);
-            dst += real_hash.len;
-            src += ph_len;
-        } else {
-            result[dst] = input[src];
-            dst += 1;
-            src += 1;
-        }
-    }
-    return result;
+    const builder = try a.create(SourceMap.SourceMapBuilder);
+    builder.* = SourceMap.SourceMapBuilder.init(a);
+    files[0].sourcemap_builder = builder;
+    _ = try builder.addSource("input.js");
+    try builder.addMapping(.{ .generated_line = 0, .generated_column = 2 + PLACEHOLDER_LEN * 2, .original_line = 0, .original_column = 0 });
+    const physical: PhysicalImportsByChunk = .empty;
+    try resolveContentHashes(a, &files, &.{ 0, 1 }, &chunks, null, &physical, null, &graph, null, null, null);
+
+    var hash: [HASH_PLACEHOLDER_LEN]u8 = undefined;
+    contentHash("leaf", &hash);
+    const expected = try std.mem.concat(a, u8, &.{ "가", &hash, ".", &hash, tail });
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, files[0].contents);
+    const expected_path = try std.mem.concat(a, u8, &.{ &hash, "-", &hash });
+    defer a.free(expected_path);
+    try std.testing.expectEqualStrings(expected_path, files[1].path);
+    try std.testing.expectEqual(2 + HASH_PLACEHOLDER_LEN * 2, builder.mappings.items[0].generated_column);
+    try std.testing.expect(files[0].path.ptr == unchanged_path and files[1].contents.ptr == unchanged_body);
+}
+
+test "chunk hash slots keep the original allocation owned when shrinking fails" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+    const a = failing.allocator();
+    const slot = HASH_PLACEHOLDER_PREFIX ++ "0123456789abcdef";
+    var text: []const u8 = try a.dupe(u8, slot ++ "suffix");
+    defer a.free(text);
+    try std.testing.expectError(error.OutOfMemory, writeHashes(a, &text, &.{.{ .at = 0, .target = 0 }}, &.{.{ .placeholder = slot.*, .real_hash = "89abcdef".* }}, null));
+    try std.testing.expectEqual(slot.len + "suffix".len, text.len);
 }
 
 /// naming pattern을 적용한다.
@@ -7295,120 +7305,146 @@ pub const UsedNamesEntry = struct {
     all_used: bool, // true이면 emitModule에 null 전달 (모든 export 사용)
 };
 
-/// `export * as X from './src'` 재export 소비자가 모두 precise(namespace_used_properties 설정)이면 true.
-/// 하나라도 null(opaque)이거나 소비자 0명이면 false — 호출자가 전체 fallback 사용.
-fn areAllReExportNsConsumersPrecise(
-    graph: *const ModuleGraph,
-    reexporter_idx: u32,
-    reexport_name: []const u8,
-) bool {
-    var it = graph.modulesIterator();
-    while (it.next()) |consumer| {
-        for (consumer.import_bindings) |ib| {
-            if (!Linker.isReExportNsConsumer(consumer, ib, reexporter_idx, reexport_name)) continue;
-            if (ib.usedNames() == null) return false;
-        }
-    }
-    // 소비자 0명이면 기본 true — 아무도 안 쓰는 re-export이므로 markAll 불필요.
-    return true;
-}
+/// Reverse edges grouped by provider. Each entry needs just one spelling:
+/// the imported name, or the outward name of a namespace re-export.
+const ExportUses = struct {
+    const Kind = enum { import_binding_named, import_binding_other, re_export, re_export_star, re_export_namespace };
+    const Entry = struct {
+        name: []const u8,
+        importer_module_index: u32,
+        kind: Kind,
+        live: bool = true,
+        opaque_consumer: bool = false,
+    };
 
-/// 모든 모듈의 used_names를 사전 계산한다 (순차).
-/// tree-shaking의 used export names 로직을 emit 루프에서 분리.
+    offsets: []usize,
+    entries: []Entry,
+
+    fn init(allocator: std.mem.Allocator, graph: *const ModuleGraph, s: *const Reachability) !ExportUses {
+        const offsets = try allocator.alloc(usize, graph.moduleCount() + 1);
+        errdefer allocator.free(offsets);
+        @memset(offsets, 0);
+        var entries: []Entry = &.{};
+
+        // Count into the next slot. The second pass advances each start to
+        // its end, leaving adjacent offsets, in the original binding order.
+        inline for (.{ false, true }) |fill| {
+            var modules = graph.modulesIterator();
+            while (modules.next()) |importer| {
+                for (importer.export_bindings) |eb| {
+                    if (!eb.kind.isReExportAll() and eb.kind != .re_export) continue;
+                    const record = eb.import_record_index orelse continue;
+                    if (record >= importer.import_records.len) continue;
+                    const target = importer.import_records[record].resolved;
+                    if (target.isNone() or target.toUsize() >= graph.moduleCount()) continue;
+                    const cursor = &offsets[target.toUsize() + 1];
+                    if (fill) entries[cursor.*] = .{
+                        .importer_module_index = importer.index.toU32(),
+                        .name = if (eb.kind == .re_export_namespace) eb.exported_name else importer.exportBindingLocalName(eb),
+                        .kind = switch (eb.kind) {
+                            .re_export_star => .re_export_star,
+                            .re_export_namespace => .re_export_namespace,
+                            else => .re_export,
+                        },
+                    };
+                    cursor.* += 1;
+                }
+                for (importer.import_bindings) |ib| {
+                    if (ib.import_record_index >= importer.import_records.len) continue;
+                    const target = importer.import_records[ib.import_record_index].resolved;
+                    if (target.isNone() or target.toUsize() >= graph.moduleCount()) continue;
+                    const cursor = &offsets[target.toUsize() + 1];
+                    if (fill) entries[cursor.*] = .{
+                        .importer_module_index = importer.index.toU32(),
+                        .name = ib.imported_name,
+                        .kind = if (ib.kind == .named) .import_binding_named else .import_binding_other,
+                        .live = s.isImportBindingLive(importer, ib),
+                        .opaque_consumer = ib.kind == .named and ib.usedNames() == null,
+                    };
+                    cursor.* += 1;
+                }
+            }
+            if (!fill) {
+                var total: usize = 0;
+                for (offsets[1..]) |*count| {
+                    const size = count.*;
+                    count.* = total;
+                    total += size;
+                }
+                entries = try allocator.alloc(Entry, total);
+            }
+        }
+        return .{ .offsets = offsets, .entries = entries };
+    }
+
+    fn deinit(self: ExportUses, allocator: std.mem.Allocator) void {
+        allocator.free(self.entries);
+        allocator.free(self.offsets);
+    }
+
+    fn of(self: ExportUses, module: u32) []const Entry {
+        if (module >= self.offsets.len - 1) return &.{};
+        return self.entries[self.offsets[module]..self.offsets[module + 1]];
+    }
+
+    /// Linker.isReExportNsConsumer checks the resolved target, named kind
+    /// and imported name. Only the first is implicit in this slice. A dead
+    /// import with an opaque use still counts, as in the graph-wide check.
+    fn hasOpaqueConsumer(self: ExportUses, reexporter: u32, name: []const u8) bool {
+        for (self.of(reexporter)) |use| {
+            if (use.opaque_consumer and std.mem.eql(u8, use.name, name)) return true;
+        }
+        return false;
+    }
+};
+
+const UsedNamesOrder = union(enum) {
+    sorted: []*const Module,
+    split: struct { chunks: *const ChunkGraph, only: ?usize },
+};
+
+/// Single-file emission consumes names in module order.
 pub fn computeAllUsedNames(
     allocator: std.mem.Allocator,
     sorted: []*const Module,
     graph: *const ModuleGraph,
     shaker: ?*const Reachability,
 ) ![]UsedNamesEntry {
+    return collectUsedNames(allocator, .{ .sorted = sorted }, graph, shaker);
+}
+
+/// Split emission indexes the result directly by ModuleIndex. Importers
+/// still come from the entire graph, even for a single requested chunk.
+fn collectUsedNames(
+    allocator: std.mem.Allocator,
+    order: UsedNamesOrder,
+    graph: *const ModuleGraph,
+    shaker: ?*const Reachability,
+) ![]UsedNamesEntry {
     if (shaker) |view| try view.validateOwner(graph);
-    var list = try allocator.alloc(UsedNamesEntry, sorted.len);
-    for (list) |*e| e.* = .{ .names = &.{}, .all_used = true };
-
+    const count = switch (order) {
+        .sorted => |sorted| sorted.len,
+        .split => graph.moduleCount(),
+    };
+    const list = try allocator.alloc(UsedNamesEntry, count);
+    errdefer allocator.free(list);
+    @memset(list, .{ .names = &.{}, .all_used = true });
     const s = shaker orelse return list;
-
-    // ── 역방향 룩업 맵 사전 구축 ──
-    // target_module_index → 해당 모듈을 import하는 바인딩 목록
-    // 기존: 매 모듈의 export마다 모든 importer × 모든 binding을 순회 (O(n × e × i × b))
-    // 최적화: 맵을 한 번 구축하여 O(1) 룩업 (O(n × relevant_bindings))
-    const RevKind = enum {
-        import_binding_named,
-        import_binding_other,
-        re_export,
-        /// `export * from './m'` (alias 없음).
-        re_export_star,
-        /// `export * as ns from './m'` (named namespace).
-        re_export_namespace,
-    };
-    const RevEntry = struct {
-        importer_module_index: u32,
-        /// import_binding: imported_name / re_export: local_name (= 소스 모듈의 exported_name)
-        imported_name: []const u8,
-        /// Compute once from the actual binding instead of rediscovering a SID by name.
-        live: bool = true,
-        /// re_export_namespace의 노출 이름. 다른 kind에서는 사용되지 않음.
-        exported_name: []const u8,
-        kind: RevKind,
-    };
-
-    var reverse_map = std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(RevEntry)).empty;
-    defer {
-        var it = reverse_map.iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.deinit(allocator);
-        }
-        reverse_map.deinit(allocator);
-    }
-
-    // 모든 모듈의 import_bindings + export_bindings(re-export)를 순회하여 역방향 맵 구축
-    var mod_it = graph.modulesIterator();
-    while (mod_it.next()) |importer| {
-        const imp_i: u32 = importer.index.toU32();
-
-        // export_bindings 중 re_export / re_export_all → 타겟 모듈로 역매핑
-        for (importer.export_bindings) |ieb| {
-            if (!ieb.kind.isReExportAll() and ieb.kind != .re_export) continue;
-            const rec_idx = ieb.import_record_index orelse continue;
-            if (rec_idx >= importer.import_records.len) continue;
-            const target = importer.import_records[rec_idx].resolved;
-            if (target == .none) continue;
-            const target_i: u32 = @backingInt(target);
-            const gop = try reverse_map.getOrPut(allocator, target_i);
-            if (!gop.found_existing) gop.value_ptr.* = .empty;
-            const ieb_local = importer.exportBindingLocalName(ieb);
-            try gop.value_ptr.append(allocator, .{
-                .importer_module_index = imp_i,
-                .imported_name = ieb_local,
-                .exported_name = ieb.exported_name,
-                .kind = switch (ieb.kind) {
-                    .re_export_star => .re_export_star,
-                    .re_export_namespace => .re_export_namespace,
-                    else => .re_export,
-                },
-            });
-        }
-
-        // import_bindings → 타겟 모듈로 역매핑
-        for (importer.import_bindings) |ib| {
-            if (ib.import_record_index >= importer.import_records.len) continue;
-            const target = importer.import_records[ib.import_record_index].resolved;
-            if (target == .none) continue;
-            const target_i: u32 = @backingInt(target);
-            const gop = try reverse_map.getOrPut(allocator, target_i);
-            if (!gop.found_existing) gop.value_ptr.* = .empty;
-            try gop.value_ptr.append(allocator, .{
-                .importer_module_index = imp_i,
-                .imported_name = ib.imported_name,
-                .live = s.isImportBindingLive(importer, ib),
-                .exported_name = "",
-                .kind = if (ib.kind == .named) .import_binding_named else .import_binding_other,
-            });
-        }
-    }
+    const uses = try ExportUses.init(allocator, graph, s);
+    defer uses.deinit(allocator);
 
     const helper_modules = @import("../../../runtime_helper_modules.zig");
-    for (sorted, 0..) |m, idx| {
-        const mod_idx: u32 = m.index.toU32();
+    for (0..count) |idx| {
+        const m = switch (order) {
+            .sorted => |sorted| sorted[idx],
+            .split => |split| blk: {
+                const id = ModuleIndex.fromUsize(idx);
+                const ci = split.chunks.getModuleChunk(id);
+                if (ci.isNone() or chunkRestrictSkip(split.chunks.getChunk(ci), @backingInt(ci), split.only)) continue;
+                break :blk graph.getModule(id) orelse continue;
+            },
+        };
+        const mod_idx = m.index.toU32();
         // #1961: ZNTC runtime helper virtual module 은 모든 export 가 항상 used.
         // tree_shaker 의 export-use 추적이 transformer 가 추가한 import_binding 을
         // 인식 못 하면 helper 정의가 statement_shaker 에 의해 dead 로 elide → 런타임
@@ -7426,11 +7462,7 @@ pub fn computeAllUsedNames(
         var names_buf: std.ArrayListUnmanaged([]const u8) = .empty;
         var all_used = false;
 
-        // 현재 모듈을 타겟으로 하는 역방향 엔트리 (없으면 빈 슬라이스)
-        const rev_entries: []const RevEntry = if (reverse_map.getPtr(mod_idx)) |entries_list|
-            entries_list.items
-        else
-            &.{};
+        const rev_entries = uses.of(mod_idx);
 
         for (m.export_bindings) |eb| {
             if (eb.kind.isReExportAll()) continue;
@@ -7469,12 +7501,12 @@ pub fn computeAllUsedNames(
                             .re_export_star, .re_export_namespace => break :is_dead false,
                             // re_export: imported_name이 이 export의 exported_name과 같으면 dead 아님
                             .re_export => {
-                                if (std.mem.eql(u8, re.imported_name, eb.exported_name))
+                                if (std.mem.eql(u8, re.name, eb.exported_name))
                                     break :is_dead false;
                             },
                             // import_binding: imported_name이 이 export의 exported_name과 매칭
                             .import_binding_named, .import_binding_other => {
-                                if (!std.mem.eql(u8, re.imported_name, eb.exported_name)) continue;
+                                if (!std.mem.eql(u8, re.name, eb.exported_name)) continue;
                                 found_any = true;
                                 if (re.live)
                                     break :is_dead false;
@@ -7509,14 +7541,14 @@ pub fn computeAllUsedNames(
                         // #1603 Phase 1b: 모든 소비자가 precise member 접근(namespace_used_properties
                         // 설정됨)이면 subset은 이미 line 957 루프에서 `isExportUsed` 기준으로 반영됨.
                         // 하나라도 opaque(null)이면 source 모듈 전체 export fallback.
-                        if (!areAllReExportNsConsumersPrecise(graph, re.importer_module_index, re.exported_name)) {
+                        if (uses.hasOpaqueConsumer(re.importer_module_index, re.name)) {
                             all_used = true;
                         }
                     },
                     .re_export => {},
                     .import_binding_named => {
                         if (!re.live) continue;
-                        names_buf.append(allocator, re.imported_name) catch {
+                        names_buf.append(allocator, re.name) catch {
                             all_used = true;
                             break;
                         };
@@ -7526,19 +7558,17 @@ pub fn computeAllUsedNames(
             }
         }
 
-        if (all_used) {
+        // A CJS wrapper reached through a re-export may have no named uses
+        // (#4120). Keep its body. With named uses, retain normal property DCE.
+        if (all_used or (order == .split and m.wrap_kind == .cjs and names_buf.items.len == 0)) {
             names_buf.deinit(allocator);
-            list[idx] = .{ .names = &.{}, .all_used = true };
-        } else {
-            list[idx] = .{
-                .names = names_buf.toOwnedSlice(allocator) catch blk: {
-                    // OOM: 내부 버퍼 해제 후 all_used 처리 (불완전한 이름 목록 방지)
-                    names_buf.deinit(allocator);
-                    break :blk &.{};
-                },
-                .all_used = false,
-            };
+            continue;
         }
+        const names = names_buf.toOwnedSlice(allocator) catch {
+            names_buf.deinit(allocator);
+            continue; // As with append failure above, keep every export.
+        };
+        list[idx] = .{ .names = names, .all_used = false };
     }
 
     return list;
@@ -7558,6 +7588,70 @@ fn expectOutputNamesFailClosed(
     }
     try std.testing.expect(used_names[module_slot].all_used);
     try std.testing.expectEqual(@as(usize, 0), used_names[module_slot].names.len);
+}
+
+test "used output export names distinguish same-spelled namespace re-exports across chunks" {
+    const a = std.testing.allocator;
+    const helper = @import("../../tests/test_helpers.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helper.writeFile(tmp.dir, "one.mjs", "export const kept = 1, spare = 2;");
+    try helper.writeFile(tmp.dir, "two.mjs", "export const kept = 3, spare = 4;");
+    try helper.writeFile(tmp.dir, "left.mjs", "export * as M from './one.mjs';");
+    try helper.writeFile(tmp.dir, "right.mjs", "export * as M from './two.mjs';");
+    try helper.writeFile(tmp.dir, "entry.mjs",
+        \\import { M as left } from './left.mjs';
+        \\import { M as right } from './right.mjs';
+        \\console.log(left.kept, right);
+    );
+    const path = try helper.absPath(&tmp, "entry.mjs");
+    defer a.free(path);
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = helper.inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    try graph.build(std.testing.io, &.{path});
+    var linker = Linker.init(a, &graph, .esm);
+    defer linker.deinit();
+    try linker.link();
+    linker.populateImportSymbols();
+    linker.populateNamespaceAccesses();
+    var shaker = try @import("../tree_shaking/tree_shaker.zig").TreeShaker.init(a, &graph, linker.analysisLinks());
+    defer shaker.deinit();
+    try shaker.analyze(&.{path});
+    const view = try shaker.reachability(&graph);
+    try std.testing.checkAllAllocationFailures(a, struct {
+        fn check(allocator: std.mem.Allocator, g: *const ModuleGraph, s: *const Reachability) !void {
+            const uses = try ExportUses.init(allocator, g, s);
+            defer uses.deinit(allocator);
+        }
+    }.check, .{ &graph, &view });
+    const uses = try ExportUses.init(a, &graph, &view);
+    defer uses.deinit(a);
+    var chunks = try ChunkGraph.init(a, graph.moduleCount());
+    defer chunks.deinit();
+    const ci = try chunks.addChunk(Chunk.init(.none, .common, .{ .entries = &.{} }));
+    var sources: [2]ModuleIndex = .{ .none, .none };
+    for ([_][]const u8{ "one.mjs", "two.mjs" }, 0..) |name, i| {
+        const source_path = try helper.absPath(&tmp, name);
+        defer a.free(source_path);
+        const source = graph.findModuleByPath(source_path) orelse return error.MissingSource;
+        sources[i] = source.index;
+        try chunks.getChunkMut(ci).addModule(a, source.index);
+        chunks.assignModuleToChunk(source.index, ci);
+        const edges = uses.of(source.index.toU32());
+        try std.testing.expectEqual(1, edges.len);
+        try std.testing.expectEqualStrings("M", edges[0].name);
+        try std.testing.expectEqual(i == 1, uses.hasOpaqueConsumer(edges[0].importer_module_index, "M"));
+    }
+    // The importers aren't being emitted, yet the selected chunk needs their uses.
+    const names = try collectUsedNames(a, .{ .split = .{ .chunks = &chunks, .only = @backingInt(ci) } }, &graph, &view);
+    defer {
+        for (names) |entry| a.free(entry.names);
+        a.free(names);
+    }
+    try std.testing.expect(!names[sources[0].toUsize()].all_used);
+    try std.testing.expect(names[sources[1].toUsize()].all_used);
 }
 
 test "used output export names survive ten stale export SID carriers" {
