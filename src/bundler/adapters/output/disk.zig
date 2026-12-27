@@ -236,36 +236,100 @@ pub fn validate(self: *DiskOutput) !void {
                 self.report.?.failure = error.OutputPathCollision;
             };
         }
-        for (self.inputs.items) |input| {
-            if (input.len == 0 or std.mem.indexOfScalar(u8, input, 0) != null) continue;
-            const stat = try self.fileStat(input);
+        const check: InputCheck = .{
+            .paths = &paths,
+            .allow_overwrite = self.allow_overwrite,
+            .clean_root = clean_root,
+            .clean_name = clean_name,
+            .here = here,
+            .report_inode = report_inode,
+            .report_key = report_key,
+        };
+        try check.run(self);
+    }
+    if (escaped) return error.InvalidOutputPath;
+}
 
-            if (stat != null and paths.inodes.contains(stat.?.inode) and !self.allow_overwrite)
+/// Every input checks the same immutable output layout. Each range owns its
+/// path scratch and records only its first failure and any earlier report
+/// collision. Commit the results in input order before allowing a single write.
+const InputCheck = struct {
+    paths: *const Paths,
+    allow_overwrite: bool,
+    clean_root: ?[]const u8,
+    clean_name: []const u8,
+    here: []const u8,
+    report_inode: ?std.Io.File.INode,
+    report_key: ?[]const u8,
+
+    const Result = struct {
+        report_collision: bool = false,
+        failure: ?anyerror = null,
+    };
+
+    fn run(check: *const InputCheck, disk: *DiskOutput) !void {
+        const inputs = disk.inputs.items;
+        if (inputs.len == 0) return;
+        const limit = 8;
+        var results: [limit]Result = @splat(.{});
+        const workers = if (builtin.single_threaded or inputs.len < 1024) 1 else @min(limit, inputs.len / 512, std.Thread.getCpuCount() catch 1);
+        const count = std.math.divCeil(usize, inputs.len, workers) catch unreachable;
+        var group: std.Io.Group = .init;
+        for (results[0..workers], 0..) |*result, i| {
+            const range = inputs[i * count .. @min(inputs.len, (i + 1) * count)];
+            if (i + 1 == workers) {
+                check.worker(disk.io, range, result);
+            } else {
+                group.async(disk.io, worker, .{ check, disk.io, range, result });
+            }
+        }
+        if (workers > 1) try group.await(disk.io);
+        for (results[0..workers]) |result| {
+            if (result.report_collision) disk.report.?.failure = error.OutputPathCollision;
+            if (result.failure) |err| return err;
+        }
+    }
+
+    fn worker(check: *const InputCheck, io: std.Io, inputs: []const []const u8, result: *Result) void {
+        var reader = DiskOutput.init(std.heap.page_allocator, io, "");
+        defer reader.deinit();
+        check.inspect(&reader, inputs, result) catch |err| {
+            result.failure = err;
+        };
+    }
+
+    fn inspect(check: *const InputCheck, reader: *DiskOutput, inputs: []const []const u8, result: *Result) !void {
+        const a = reader.arena.allocator();
+        for (inputs) |input| {
+            if (input.len == 0 or std.mem.indexOfScalar(u8, input, 0) != null) continue;
+            const stat = try reader.fileStat(input);
+
+            if (stat != null and check.paths.inodes.contains(stat.?.inode) and !check.allow_overwrite)
                 return error.WouldOverwriteInput;
             if (stat) |info| {
-                if (report_inode == info.inode) self.report.?.failure = error.OutputPathCollision;
-                if (!self.clean) continue;
+                if (check.report_inode == info.inode) result.report_collision = true;
+                if (check.clean_root == null) continue;
             }
-            const protected = self.canonical(input) catch |err| switch (err) {
+            defer _ = reader.arena.reset(.retain_capacity);
+            const protected = reader.canonical(input) catch |err| switch (err) {
                 // The lookups of a linked file include names below that file
                 // (`linked.js/package.json`). Nothing can exist or be written there.
                 error.NotDir => continue,
                 else => return err,
             };
-            if (!self.allow_overwrite and paths.names.contains(protected)) return error.WouldOverwriteInput;
-            if (clean_root) |root| {
+            if (!check.allow_overwrite and check.paths.names.contains(protected)) return error.WouldOverwriteInput;
+            if (check.clean_root) |root| {
                 // Deleting a symlink inside the output tree can also remove a
                 // caller's input path, even if its target lives elsewhere.
-                const original = try key(a, try fs_path.resolve(a, &.{ here, input }));
-                if (within(root, protected) or within(clean_name, original)) return error.UnsafeCleanDirectory;
+                const original = try key(a, try fs_path.resolve(a, &.{ check.here, input }));
+                if (within(root, protected) or within(check.clean_name, original)) return error.UnsafeCleanDirectory;
             }
-            if (report_key) |target| {
-                if (std.mem.eql(u8, protected, target)) self.report.?.failure = error.OutputPathCollision;
+            if (check.report_key) |target| {
+                if (std.mem.eql(u8, protected, target)) result.report_collision = true;
             }
         }
     }
-    if (escaped) return error.InvalidOutputPath;
-}
+};
 
 /// The files a watch session has written. A hot update stages every asset again,
 /// and checking that none of them replaces an input reads the state of every input.

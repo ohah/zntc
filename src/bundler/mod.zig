@@ -226,6 +226,7 @@ test {
     _ = @import("tests/incremental_test.zig");
     _ = @import("tests/hmr_session_test.zig");
     _ = @import("adapters/output/disk.zig");
+    _ = @import("adapters/output/disk_test.zig");
     _ = @import("tests/fs_test.zig");
     _ = @import("tests/filesystem_port_test.zig");
 }
