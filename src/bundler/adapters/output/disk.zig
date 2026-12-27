@@ -143,6 +143,39 @@ fn fileStat(self: *DiskOutput, name: []const u8) !?std.Io.File.Stat {
     };
 }
 
+fn outputStat(io: std.Io, name: []const u8, options: struct {
+    follow_symlinks: bool = true,
+    allow_device: bool = false,
+}) !std.Io.File.Stat {
+    const is_windows = builtin.os.tag == .windows;
+    const file = if (is_windows)
+        try cwd().openFile(io, name, .{ .follow_symlinks = options.follow_symlinks })
+    else {};
+    defer if (is_windows) file.close(io);
+    const stat = if (is_windows)
+        try file.stat(io)
+    else
+        try cwd().statFile(io, name, .{ .follow_symlinks = options.follow_symlinks });
+    if (stat.kind != .file and !(options.allow_device and stat.kind == .character_device)) return error.InvalidOutputPath;
+
+    if (is_windows) {
+        // Zig 0.17.1 drops Windows attributes in stat and its readOnly() uses a
+        // removed constant. Query the same handle so link handling stays intact.
+        if (stat.kind == .file) {
+            const windows = std.os.windows;
+            var status: windows.IO_STATUS_BLOCK = undefined;
+            var info: windows.FILE.BASIC_INFORMATION = undefined;
+            switch (windows.ntdll.NtQueryInformationFile(file.handle, &status, &info, @sizeOf(@TypeOf(info)), .Basic)) {
+                .SUCCESS => if (info.FileAttributes.READONLY) return error.AccessDenied,
+                .ACCESS_DENIED => return error.AccessDenied,
+                .CANCELLED => return error.Canceled,
+                else => |err| return windows.unexpectedStatus(err),
+            }
+        }
+    } else if (stat.permissions.readOnly()) return error.AccessDenied;
+    return stat;
+}
+
 /// No directories are created and --clean is not executed during validation.
 pub fn validate(self: *DiskOutput) !void {
     const a = self.arena.allocator();
@@ -151,12 +184,12 @@ pub fn validate(self: *DiskOutput) !void {
     var has_hard_links = false;
     for (self.files.items) |file| {
         const target = try self.canonical(file.name);
-        const stat = try self.fileStat(file.name);
+        // 직접 적은 경로는 `/dev/null` 같은 장치여도 된다. 결과를 버리고 시간이나 오류만 볼 때 쓴다.
+        const stat = outputStat(self.io, file.name, .{ .allow_device = file.root == null }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
         if (stat) |s| {
-            // 직접 적은 경로는 `/dev/null` 같은 장치여도 된다. 결과를 버리고 시간이나 오류만 볼 때 쓴다.
-            const is_device = s.kind == .character_device and file.root == null;
-            if (s.kind != .file and !is_device) return error.InvalidOutputPath;
-            if (s.permissions.readOnly()) return error.AccessDenied;
             if (builtin.os.tag == .windows or s.nlink > 1) has_hard_links = true;
         }
         paths.insert(a, target, stat) catch |err| {
@@ -290,6 +323,39 @@ pub fn flush(self: *DiskOutput) !void {
     }
 }
 
+test "read-only files block output before the first write and prevent report replacement" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    var disk = init(allocator, io, root);
+    defer disk.deinit();
+    try disk.writeFile("first.js", "first");
+    try disk.writeFile("existing.json", "replacement");
+    const report: Report = .{ .path = disk.files.items[1].name };
+
+    const file = try tmp.dir.createFile(io, "existing.json", .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, "original");
+    const Permissions = std.Io.File.Permissions;
+    // Keep ARCHIVE (0x20) set while toggling READONLY (0x01).
+    const writable: Permissions = if (builtin.os.tag == .windows) @fromBackingInt(0x20) else .fromMode(0o644);
+    const readonly: Permissions = if (builtin.os.tag == .windows) @fromBackingInt(0x21) else .fromMode(0o444);
+    try file.setPermissions(io, readonly);
+    errdefer file.setPermissions(io, writable) catch {};
+    try std.testing.expectError(error.AccessDenied, disk.flush());
+    try std.testing.expectEqual(0, disk.written_count);
+    try std.testing.expectError(error.AccessDenied, report.replace(io, "replacement"));
+    const actual = try tmp.dir.readFileAlloc(io, "existing.json", allocator, .limited(64));
+    defer allocator.free(actual);
+    try std.testing.expectEqualStrings("original", actual);
+
+    try file.setPermissions(io, writable);
+    try disk.validate();
+}
+
 test "a session leaves unchanged files alone and restores the ones that differ" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -369,14 +435,10 @@ pub const Report = struct {
     pub fn replace(self: Report, io: std.Io, json: []const u8) !void {
         if (self.failure) |err| return err;
         if (self.path.len == 0 or fs_path.isSep(self.path[self.path.len - 1])) return error.InvalidOutputPath;
-        const previous = cwd().statFile(io, self.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        const previous = outputStat(io, self.path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
         };
-        if (previous) |stat| {
-            if (stat.kind != .file) return error.InvalidOutputPath;
-            if (stat.permissions.readOnly()) return error.AccessDenied;
-        }
         var tmp = try cwd().createFileAtomic(io, self.path, .{
             .replace = true,
             .permissions = if (previous) |stat| stat.permissions else .default_file,
