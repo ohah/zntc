@@ -163,6 +163,34 @@ test "resolved export local cannot borrow an unexported lexical binding" {
     try std.testing.expect(missing_local == null);
 }
 
+test "canonical export receipts store one dense row per eligible binding across a barrel" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "source.mjs", "export const a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8,i=9,j=10,k=11,l=12,m=13;");
+    try writeFile(tmp.dir, "entry.mjs", "export * from './source.mjs'; export {a as alias} from './source.mjs';");
+    var r = try buildAndLink(std.testing.allocator, &tmp, "entry.mjs");
+    defer r.linker.deinit();
+    defer r.destroyGraph();
+    defer r.cache.deinit();
+
+    const receipts = &r.linker.canonical_export_receipts;
+    try std.testing.expectEqual(14, receipts.count());
+    try std.testing.expectEqual(receipts.count(), receipts.entries.capacity);
+    var it = r.graph.modulesIterator();
+    while (it.next()) |module| {
+        for (module.export_bindings) |*binding| {
+            const captured = receipts.getPtr(@intFromPtr(binding));
+            if (std.mem.eql(u8, binding.exported_name, "*")) {
+                try std.testing.expect(captured == null);
+            } else {
+                const row = captured orelse return error.MissingReceipt;
+                try std.testing.expect(row.owner == module and row.binding == binding);
+                try std.testing.expectEqualStrings(binding.exported_name, row.before.exported_name);
+            }
+        }
+    }
+}
+
 test "canonical export authority preserves actual imported source aliases" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -330,8 +358,7 @@ test "canonical export strict anonymous default preserves the source facade hand
     const Snapshot = struct { target: *Receipt, before: Receipt };
     var snapshots: std.ArrayList(Snapshot) = .empty;
     defer snapshots.deinit(std.testing.allocator);
-    var receipts = linker.canonical_export_receipts.valueIterator();
-    while (receipts.next()) |target| try snapshots.append(std.testing.allocator, .{ .target = target, .before = target.* });
+    for (linker.canonical_export_receipts.values()) |*target| try snapshots.append(std.testing.allocator, .{ .target = target, .before = target.* });
     const output_binding = binding.*;
     const actual_symbol = owner.semantic.?.symbols.items[original_sid];
     const role_before = role.*;
@@ -12594,11 +12621,13 @@ test "canonical export COW publication preserves actual source receipts and reje
     var editor = try source.semantic.?.beginEdit(a, &candidate.ast.?);
     candidate.semantic.?.applyEdit(try editor.finish());
     const receipt_capacity = r.linker.canonical_export_receipts.capacity();
-    const receipt_backing = r.linker.canonical_export_receipts.metadata;
+    const receipt_backing = r.linker.canonical_export_receipts.entries.bytes;
+    const receipt_index = r.linker.canonical_export_receipts.index_header;
     var prepared = try r.linker.prepareCanonicalModulePublication(source, candidate);
     defer prepared.deinit();
     try std.testing.expectEqual(receipt_capacity, r.linker.canonical_export_receipts.capacity());
-    try std.testing.expect(receipt_backing == r.linker.canonical_export_receipts.metadata);
+    try std.testing.expect(receipt_backing == r.linker.canonical_export_receipts.entries.bytes);
+    try std.testing.expect(receipt_index == r.linker.canonical_export_receipts.index_header);
     try std.testing.expectEqual(source.export_bindings.len, prepared.count);
     try std.testing.expect(prepared.isCurrent());
     for (source.export_bindings, candidate.export_bindings) |*old, *next| {
@@ -12683,7 +12712,8 @@ test "canonical export COW publication preserves actual source receipts and reje
     prepared.publishAssumePrepared();
     try std.testing.expectEqual(before_count, r.linker.canonical_export_receipts.count());
     try std.testing.expectEqual(receipt_capacity, r.linker.canonical_export_receipts.capacity());
-    try std.testing.expect(receipt_backing == r.linker.canonical_export_receipts.metadata);
+    try std.testing.expect(receipt_backing == r.linker.canonical_export_receipts.entries.bytes);
+    try std.testing.expect(receipt_index == r.linker.canonical_export_receipts.index_header);
     for (original.export_bindings, source.export_bindings) |*old, *next| {
         try std.testing.expect(!r.linker.canonical_export_receipts.contains(@intFromPtr(old)));
         const receipt = r.linker.canonical_export_receipts.get(@intFromPtr(next)).?;

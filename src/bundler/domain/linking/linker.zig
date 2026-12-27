@@ -191,6 +191,7 @@ pub const ResolvedBinding = struct {
     canonical: SymbolRef,
 };
 
+const ExportReceipt = @import("../symbol/canonical_export.zig").Receipt;
 const ExportKey = @import("../symbol/symbol.zig").ExportKey;
 const ExportKeyContext = @import("../symbol/symbol.zig").ExportKeyContext;
 
@@ -229,7 +230,9 @@ pub const Linker = struct {
     export_map: std.HashMapUnmanaged(ExportKey, ExportEntry, ExportKeyContext, 80) = .empty,
     /// The exports of each file that `export_map` was made from.
     mapped_exports: std.ArrayListUnmanaged([]const ExportBinding) = .empty,
-    canonical_export_receipts: std.AutoHashMapUnmanaged(usize, @import("../symbol/canonical_export.zig").Receipt) = .empty,
+    /// Receipts carry complete binding and provider snapshots. Keep them in
+    /// dense rows so empty address buckets never reserve a snapshot.
+    canonical_export_receipts: std.AutoArrayHashMapUnmanaged(usize, ExportReceipt) = .empty,
 
     /// import→export 바인딩 결과: (module_index, local_span_key) → ResolvedBinding
     resolved_bindings: std.AutoHashMapUnmanaged(BindingKey, ResolvedBinding) = .empty,
@@ -6488,8 +6491,27 @@ pub const Linker = struct {
     fn buildExportMap(self: *Linker) !void {
         var scope = profile.begin(.link_build_export_map);
         defer scope.end();
-        self.canonical_export_receipts.clearRetainingCapacity();
+        const receipts = &self.canonical_export_receipts;
+        receipts.clearRetainingCapacity();
         self.export_map.clearRetainingCapacity();
+
+        // Count the immutable inputs before taking any pointers into the
+        // table. A star contributes no public name and a type has no receipt.
+        var receipt_count: usize = 0;
+        var export_count: u32 = 0;
+        for (0..self.graph.moduleCount()) |i| {
+            const m = self.getModule(@intCast(i)) orelse continue;
+            for (m.export_bindings) |*binding| {
+                if (std.mem.eql(u8, binding.exported_name, "*")) continue;
+                export_count = std.math.add(u32, export_count, 1) catch return error.OutOfMemory;
+                if (ExportReceipt.required(m, binding)) receipt_count += 1;
+            }
+        }
+        if (receipts.entries.capacity < receipt_count)
+            try receipts.entries.setCapacity(self.canonical_export_allocator, receipt_count);
+        try receipts.ensureTotalCapacity(self.canonical_export_allocator, receipt_count);
+        try self.export_map.ensureTotalCapacity(self.allocator, export_count);
+
         self.mapped_exports.clearRetainingCapacity();
         try self.mapped_exports.appendNTimes(self.allocator, &.{}, self.graph.moduleCount());
 
@@ -6500,7 +6522,7 @@ pub const Linker = struct {
             if (actual != m) return error.InvalidCrossChunkExport;
             if (actual.semantic) |*sem| _ = sem.captureOwnerToken();
             self.mapped_exports.items[i] = m.export_bindings;
-            try @import("../symbol/canonical_export.zig").Receipt.captureModule(self, m);
+            try ExportReceipt.captureModule(self, m);
             for (m.export_bindings, 0..) |*binding, position| {
                 const eb = binding.*;
                 if (std.mem.eql(u8, eb.exported_name, "*")) continue;
@@ -6544,7 +6566,7 @@ pub const Linker = struct {
         }
         /// Module publication has installed these exact prepared target rows.
         pub fn publishAssumePrepared(self: *const PreparedCanonicalExports) void {
-            for (self.storage[0..self.count]) |update| std.debug.assert(self.linker.canonical_export_receipts.remove(update.old_key));
+            for (self.storage[0..self.count]) |update| std.debug.assert(self.linker.canonical_export_receipts.swapRemove(update.old_key));
             for (self.storage[0..self.count]) |update| {
                 std.debug.assert(@import("../chunk/cross_chunk_export.zig").registered(self.source, update.value.binding));
                 self.linker.canonical_export_receipts.putAssumeCapacity(@intFromPtr(update.value.binding), update.value);
@@ -6566,7 +6588,7 @@ pub const Linker = struct {
         for (source.export_bindings, candidate.export_bindings) |*before, *after| {
             const key = @intFromPtr(before);
             const receipt = self.canonical_export_receipts.get(key) orelse {
-                if (std.mem.eql(u8, before.exported_name, "*") or source.ts_type_export_names.contains(before.exported_name)) continue;
+                if (!ExportReceipt.required(source, before)) continue;
                 return error.InvalidCrossChunkExport;
             };
             if (receipt.owner != source or receipt.binding != before) return error.InvalidCrossChunkExport;

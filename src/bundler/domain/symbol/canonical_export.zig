@@ -28,6 +28,11 @@ pub const Receipt = struct {
         return captureChecked(l, owner, binding, null);
     }
 
+    pub fn required(owner: *const Module, binding: *const Binding) bool {
+        return !std.mem.eql(u8, binding.exported_name, "*") and
+            !owner.ts_type_export_names.contains(binding.exported_name);
+    }
+
     /// The linker visits every binding of one immutable module here. Count
     /// owners once for large barrels, including stars and type-only entries
     /// that don't themselves receive a receipt. Never reuse counts across
@@ -39,7 +44,7 @@ pub const Receipt = struct {
         defer if (size > local.len) l.allocator.free(counts);
         if (size != 0) countAliasOwners(owner.index, owner.export_bindings, counts);
         for (owner.export_bindings) |*binding| {
-            if (std.mem.eql(u8, binding.exported_name, "*") or owner.ts_type_export_names.contains(binding.exported_name)) continue;
+            if (!required(owner, binding)) continue;
             const receipt = try captureChecked(l, owner, binding, counts);
             try l.canonical_export_receipts.put(l.canonical_export_allocator, @intFromPtr(binding), receipt);
         }
