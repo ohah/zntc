@@ -47,6 +47,8 @@ export interface HmrCssUpdateMessage {
    * (`packages/core/bin/zntc.mjs`)이 순수 JS 라 검사에 걸리지 않았다.
    */
   href?: string | null;
+  /** Only tabs that already loaded this dynamic import have a link to swap. */
+  lazy?: boolean;
   timestamp: number;
 }
 

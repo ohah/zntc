@@ -59,6 +59,23 @@ test('lazy dev keeps the entry cascade and loads a route stylesheet without relo
     await expect(body).toHaveCSS('background-color', 'rgb(255, 165, 0)');
     await expect(body).toHaveAttribute('data-visited', 'yes');
     await expect(page.locator('link[rel=stylesheet]')).toHaveCount(2);
+
+    // Another tab has not loaded this route. It should neither get its styles
+    // in the HTML nor have to reload when an update for that link arrives.
+    const other = await page.context().newPage();
+    await other.goto(`http://localhost:${port}/`);
+    const home = other.locator('body');
+    await expect(home).toHaveAttribute('data-ready', 'yes');
+    await expect(home).toHaveCSS('background-color', 'rgb(255, 255, 0)');
+    await expect(other.locator('link[rel=stylesheet]')).toHaveCount(1);
+    await home.evaluate((el) => el.setAttribute('data-state', 'keep'));
+    await put('later.css', 'body { background: purple }');
+    await expect(body).toHaveCSS('background-color', 'rgb(128, 0, 128)');
+    await put('own.css', 'body { color: red; background: silver }');
+    await expect(home).toHaveCSS('background-color', 'rgb(192, 192, 192)');
+    await expect(home).toHaveAttribute('data-state', 'keep');
+    await expect(body).toHaveCSS('background-color', 'rgb(128, 0, 128)');
+    await expect(body).toHaveAttribute('data-visited', 'yes');
   } finally {
     if (server.exitCode === null && server.kill()) await once(server, 'close');
     await rm(dir, { recursive: true, force: true });

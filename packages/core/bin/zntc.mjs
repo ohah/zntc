@@ -2597,10 +2597,15 @@ async function runServe(opts, config, { appDev = null } = {}) {
           // 가 신규 add event 받아 처리 — native 의 cssChanges 분기 redundant.
           // The full pipeline writes unprocessed styles first and publishes its own
           // result, so what the watcher sees in the meantime is not shown.
+          const loadingChunk = lazyMode && event?.changed?.length === 0;
           let css = null;
           if (event?.success && !fullRebuild) {
             try {
-              css = appDev.publishBundleCss(event.assets ?? [], event.cssModules ?? []);
+              css = appDev.publishBundleCss(
+                event.assets ?? [],
+                event.cssModules ?? [],
+                loadingChunk ? 'request' : 'edit',
+              );
             } catch (cssErr) {
               console.error('[serve] css update failed:', cssErr);
             }
@@ -2608,7 +2613,7 @@ async function runServe(opts, config, { appDev = null } = {}) {
           // The watcher's only build without changed files is a requested lazy chunk.
           // Keep its modules and styles on record for later edits, but the browser
           // already loads both with import(). Even a new CSS link needs no reload.
-          if (lazyMode && event.success && event.changed?.length === 0 && !event.errors?.length) {
+          if (loadingChunk && event.success && !event.errors?.length) {
             hmr.clearError();
             return;
           }
@@ -2616,7 +2621,12 @@ async function runServe(opts, config, { appDev = null } = {}) {
           // the overlay, which must stay open for the errors reported below.
           if (css?.hrefs.length && !css.linksChanged && (!event.graphChanged || event.updates)) {
             for (const href of css.hrefs) {
-              hmr.broadcast({ type: web.HMR_MSG.CssUpdate, href, timestamp: Date.now() });
+              hmr.broadcast({
+                type: web.HMR_MSG.CssUpdate,
+                href,
+                ...(css.lazyHrefs?.has(href) ? { lazy: true } : {}),
+                timestamp: Date.now(),
+              });
             }
             if (opts.logLevel !== 'silent') console.error('[serve] css updated');
           }
