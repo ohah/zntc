@@ -24,6 +24,19 @@ describe('CSS code splitting (per-chunk CSS)', () => {
     }
   });
 
+  test('production omits empty stylesheets with or without splitting', async () => {
+    const fixture = await createFixture({
+      'entry.ts': `import './empty.css'; console.log('loaded');`,
+      'empty.css': '',
+    });
+    cleanup = fixture.cleanup;
+    for (const splitting of [false, true]) {
+      const result = await build({ entryPoints: [join(fixture.dir, 'entry.ts')], splitting });
+      expect(result.errors).toEqual([]);
+      expect(cssFiles(result.outputFiles!)).toEqual([]);
+    }
+  });
+
   test('동적 import 청크마다 자기 CSS 만 분리된다', async () => {
     const fixture = await createFixture({
       'entry.ts': `

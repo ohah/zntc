@@ -80,7 +80,9 @@ pub fn emitCssBundle(
 
     appendCssModules(allocator, &output, graph, css_modules.items, css_dir) catch return null;
 
-    if (output.items.len == 0) return null;
+    // In development an existing import needs a stable link even with no rules.
+    // Adding the first rule or clearing the last then swaps only the stylesheet.
+    if (output.items.len == 0 and !graph.dev_mode) return null;
 
     const legal_text = finishLegalComments(allocator, &output, legal_mode) catch return null;
     const contents = output.toOwnedSlice(allocator) catch {
@@ -742,7 +744,8 @@ pub fn planCssChunks(
         for (list.items) |mod| {
             try emitCssModuleTree(allocator, graph, mod.index, &buf, &emit_visited, css_dir);
         }
-        if (buf.items.len == 0) continue;
+        // Keep the same link for an empty imported stylesheet in lazy dev too.
+        if (buf.items.len == 0 and !graph.dev_mode) continue;
 
         const legal_text = try finishLegalComments(allocator, &buf, legal_mode);
         errdefer if (legal_text) |text| allocator.free(text);

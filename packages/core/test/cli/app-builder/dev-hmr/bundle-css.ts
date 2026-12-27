@@ -87,6 +87,30 @@ import "../../shared/outside.css"; import "./own.css"; import("./later.js");`,
     }, 25000);
   }
 
+  for (const lazy of [false, true]) {
+    test(`${lazy ? 'lazy' : 'plain'}: adding the first CSS rule and clearing the last preserve the page`, async () => {
+      await withDevApp(
+        {
+          'index.html': page(),
+          'src/main.js': 'import "./own.css";',
+          'src/own.css': '',
+        },
+        async (app) => {
+          const href = lazy ? '/__zntc_bundle-main.css' : BUNDLE;
+          expect(links(await app.get('/'))).toEqual([href]);
+          expect(await app.get(href)).toBe('');
+          for (const text of ['.one {color:red}', '', '.two {color:blue}']) {
+            const message = await app.edit(() => app.put('src/own.css', text), 'css-update');
+            expect(message?.href).toBe(href);
+            expect((await app.get(href)).trim()).toBe(text);
+            expect(links(await app.get('/'))).toEqual([href]);
+          }
+        },
+        { args: lazy ? ['--lazy'] : [] },
+      );
+    }, 25000);
+  }
+
   test('the first stylesheet import adds the link and the last one removes it', async () => {
     const files = { 'index.html': page(), 'src/main.js': '', 'src/own.css': '.own {color:red}' };
     await withDevApp(files, async (app) => {
