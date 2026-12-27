@@ -145,8 +145,11 @@ const EXACT_MATRIX_REPORT_PREFIX_BY_KIND = {
 // 파서가 Flow match를 바로 JavaScript로 바꾸면서 flow-match-symbols.flow.mjs의 18셀에서
 // 합성 이름 6개, 참조 16개, 범위 8개씩 줄었다. 다른 fixture의 값은 그대로다.
 // 이름 없는 함수의 이름을 헬퍼 대신 객체 속성으로 지키면서 헬퍼와 그 참조가 87개 줄었다.
+// ES5의 JSX spread 호출에서 createElement.apply 대신 호출 헬퍼를 쓴다.
+// 4819-jsx-signed-numeric-spread의 TSX와 참조 MJS에서 압축 3모드마다 헬퍼 참조가 하나 늘었다.
+// 나머지 5,844개 행은 동일하고, 변경된 6개 행의 전후 출력은 모두 Node 참조값과 일치한다.
 const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
-  'c1811aa4483d327e71c6d4c19b88ddc76ed1b4eecf5b15ff98d608ba159f3afc';
+  '8c3abc86fec41d06fd4d75261b67fae1fc41a71f0b572cd3fccead4db1d21f7b';
 // Qualified 325-fixture observations retain all invariant and field checks.
 // The original 321 inputs are unchanged; four suspension/class-key fixtures
 // add 72 cells. ES5 switch discriminants now have exact frozen producers,
@@ -154,20 +157,20 @@ const EXACT_MATRIX_OBSERVATION_FINGERPRINT =
 // Refresh only with the row-level baseline/candidate attribution retained.
 const EXACT_MATRIX_OBSERVATION_TOTALS = {
   'exact.generated_bindings': 15279,
-  'exact.generated_references': 48921,
+  'exact.generated_references': 48927,
   'exact.generated_scope_owners_checked': 13134,
   'exact.external': 14298,
   'exact.declaration_anchors_checked': 50229,
   'exact.namespace_iife_params': 270,
   'exact.enum_iife_params': 36,
   'coverage.new_user_idents': 8385,
-  'strict.bound': 63357,
+  'strict.bound': 63363,
   'strict.external': 714,
-  'strict.marked_synthetic': 55149,
+  'strict.marked_synthetic': 55155,
   'post.bindings': 51830,
-  'post.references': 118849,
+  'post.references': 118855,
   'post.external': 14298,
-  'post.helpers': 9228,
+  'post.helpers': 9234,
   'post.preserved_transform_refs': 495,
 } as const;
 // These module entries intentionally contain top-level await. The identity
