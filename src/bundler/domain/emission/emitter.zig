@@ -2055,6 +2055,7 @@ fn tdzName(linker: *const Linker) ?[]const u8 {
 /// behind the aliases of `wrapDevModuleCode`. The code is final here, so it tells which ones it
 /// reads, whoever wrote the reference.
 pub const UpdateImports = struct {
+    factories: ModuleScratch.FactoryNames = .{},
     by_name: std.StringHashMapUnmanaged(*const Module) = .empty,
     /// The wrapped modules by `Module.dev_number`.
     by_number: std.AutoHashMapUnmanaged(u32, *const Module) = .empty,
@@ -2102,8 +2103,8 @@ pub const UpdateImports = struct {
         // Minified code calls the helpers something else.
         const interop = try linked.currentEsmInteropRuntimeNames();
         for ([_][2][]const u8{
-            .{ "__commonJS", try linked.cjsFactoryRuntimeName() },
-            .{ "__esm", try linked.esmFactoryRuntimeName() },
+            .{ "__commonJS", try self.factories.cjsName(linked) },
+            .{ "__esm", try self.factories.esmName(linked) },
             .{ "__defProp", interop.get(.def_prop) },
             .{ "__copyProps", interop.get(.copy_props) },
             .{ "__toESM", interop.get(.to_esm) },
@@ -2961,7 +2962,7 @@ pub fn emitModuleWithHolderReservations(
     // esbuild 호환: var require_X = __commonJS({ "(disabled)"(exports, module) {} });
     if (module.is_disabled) {
         const factory_name = if (linker) |l|
-            try l.cjsFactoryRuntimeName()
+            try scratch.factories.cjsName(l)
         else if (options.minify_whitespace)
             rt.NAMES.CJS_FACTORY_MIN
         else
@@ -2984,7 +2985,7 @@ pub fn emitModuleWithHolderReservations(
             if (helpers_out) |h| h.to_binary = true;
         }
         const factory_name = if (linker) |l|
-            try l.cjsFactoryRuntimeName()
+            try scratch.factories.cjsName(l)
         else if (options.minify_whitespace)
             rt.NAMES.CJS_FACTORY_MIN
         else
@@ -3534,6 +3535,7 @@ pub fn emitModuleWithHolderReservations(
         } else try emitEsmWrappedModule(
             allocator,
             arena_alloc,
+            &scratch.factories,
             transformer.ast,
             root,
             module,
@@ -3921,7 +3923,7 @@ pub fn emitModuleWithHolderReservations(
     if (module.wrap_kind == .cjs) {
         const preamble_code = if (metadata) |md| md.cjs_import_preamble else null;
         const cjs_factory_name = if (linker) |l|
-            try l.cjsFactoryRuntimeName()
+            try scratch.factories.cjsName(l)
         else if (options.minify_whitespace)
             rt.NAMES.CJS_FACTORY_MIN
         else

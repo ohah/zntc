@@ -734,6 +734,7 @@ const ChunkModuleEmitResult = struct {
 /// results in sorted module order before rewriting imports and appending code.
 fn emitChunkModuleRange(
     allocator: std.mem.Allocator,
+    serial: ?*parent.ModuleScratch,
     sorted_mods: []const ModuleIndex,
     graph: *const ModuleGraph,
     options: *const EmitOptions,
@@ -749,8 +750,9 @@ fn emitChunkModuleRange(
     lo: usize,
     hi: usize,
 ) void {
-    var scratch = parent.ModuleScratch.init(allocator);
-    defer scratch.deinit();
+    var worker = parent.ModuleScratch.init(allocator);
+    defer worker.deinit();
+    const scratch = serial orelse &worker;
     var i = lo;
     while (i < hi) : (i += 1) {
         const mod_idx = sorted_mods[i];
@@ -777,7 +779,7 @@ fn emitChunkModuleRange(
         }
         results[i].code = parent.emitModuleWithHolderReservations(
             allocator,
-            &scratch,
+            scratch,
             module,
             &module_options,
             linker,
@@ -4037,6 +4039,12 @@ fn emitChunksWithoutFacades(
             @min(sorted_mods.len, @min(@as(usize, 2048), @max(@as(usize, 1024), parallelism *| @as(usize, 512))))
         else
             1;
+        // A serial batch contains one module. Keep its scratch and the
+        // update writer for this chunk only, before renaming the next one.
+        var serial = parent.ModuleScratch.init(allocator);
+        defer serial.deinit();
+        var update_imports: parent.UpdateImports = .{};
+        defer update_imports.deinit(allocator);
         var batch_start: usize = 0;
         while (batch_start < sorted_mods.len) {
             const batch_end = @min(batch_start + emit_batch_size, sorted_mods.len);
@@ -4065,6 +4073,7 @@ fn emitChunksWithoutFacades(
                     const end = @min(start + range_size, batch_mods.len);
                     group.async(emit_io, emitChunkModuleRange, .{
                         allocator,
+                        null,
                         batch_mods,
                         graph,
                         module_emit_options,
@@ -4086,6 +4095,7 @@ fn emitChunksWithoutFacades(
             } else {
                 emitChunkModuleRange(
                     allocator,
+                    &serial,
                     batch_mods,
                     graph,
                     module_emit_options,
@@ -4213,8 +4223,6 @@ fn emitChunksWithoutFacades(
                 // 레지스트리 부트스트랩/클라이언트 적용은 후속 PR. sourcemap 은 후속(PR 범위 축소).
                 if (collect_dev_codes) {
                     const mod_id = parent.makeModuleId(m.path, options.root_dir);
-                    var update_imports: parent.UpdateImports = .{};
-                    defer update_imports.deinit(allocator);
                     const imports = try update_imports.declare(allocator, linker, m, code, browser_worker_base, hmr_runtime_names);
                     defer allocator.free(imports);
                     const hmr_code = try parent.wrapDevModuleCode(allocator, code, mod_id, imports, options.sourcemap.enable, hmr_runtime_names);

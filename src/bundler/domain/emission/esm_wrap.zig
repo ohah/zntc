@@ -261,6 +261,7 @@ pub const EsmEmitResult = struct {
 pub fn emitEsmWrappedModule(
     allocator: std.mem.Allocator,
     arena_alloc: std.mem.Allocator,
+    factories: *@import("module_scratch.zig").FactoryNames,
     esm_ast: *const Ast,
     root: NodeIndex,
     module: *const Module,
@@ -278,7 +279,7 @@ pub fn emitEsmWrappedModule(
     // RFC #3940 L.4c-2a-ii: wrapper-name 을 build-scope rename_table 경유로. parity 로 byte-identical.
     const rename_tbl: ?*const RenameTable = if (linker) |l| &l.rename_table else null;
     const esm_factory_name = if (linker) |l|
-        try l.esmFactoryRuntimeName()
+        try factories.esmName(l)
     else if (options.minify_whitespace)
         rt.NAMES.ESM_FACTORY_MIN
     else

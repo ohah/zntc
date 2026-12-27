@@ -2458,12 +2458,22 @@ test "linker: ESM raw runtime locals recover by exact IDs and fail closed" {
     const original_factory_linker_id = r.linker.esm_factory_runtime_symbol_id;
     const saved_esm_factory_name = try std.testing.allocator.dupe(u8, try r.linker.esmFactoryRuntimeName());
     defer std.testing.allocator.free(saved_esm_factory_name);
+    const FactoryNames = @import("../domain/emission/module_scratch.zig").FactoryNames;
+    {
+        var factories: FactoryNames = .{};
+        try std.testing.expectEqualStrings(saved_esm_factory_name, try factories.esmName(&r.linker));
+        try std.testing.expectEqualStrings(saved_esm_factory_name, try factories.esmName(&r.linker));
+    }
 
     const duplicate_index = try r.graph.addDisabledModule("runtime-helper-decoy");
     const duplicate_module = r.graph.moduleAtMut(duplicate_index) orelse return error.TestUnexpectedResult;
     const duplicate_factory_inner = try addGraphRuntimeHelperIdentity(duplicate_module, "__esm");
     duplicate_module.esm_runtime_factory_symbol = duplicate_factory_inner;
     try std.testing.expectError(error.EsmRuntimeFactoryIdentityInvalid, r.linker.esmFactoryRuntimeName());
+    {
+        var next: FactoryNames = .{};
+        try std.testing.expectError(error.EsmRuntimeFactoryIdentityInvalid, next.esmName(&r.linker));
+    }
     duplicate_module.esm_runtime_factory_symbol = null;
 
     // The semantic row remains present, but dropping both exact handles must
