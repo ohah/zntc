@@ -74,7 +74,9 @@ pub fn build(
     // 좁아 `msvcprt` 만으로 충족.
     const is_windows_msvc = target.result.os.tag == .windows and target.result.abi == .msvc;
     if (is_windows_msvc) {
-        mod.linkSystemLibrary("msvcprt", .{});
+        // MSVC and Windows SDK import libraries are resolved by the linker.
+        // Do not invoke an unrelated pkg-config.bat installed on the runner.
+        mod.linkSystemLibrary("msvcprt", .{ .use_pkg_config = .no });
     } else {
         mod.link_libcpp = true;
     }
@@ -150,11 +152,11 @@ pub fn build(
     // include 하고 Win32 socket API (socket/recv/WSAGetLastError) 호출. 시스템
     // ws2_32 link 가 없으면 cross-Windows build 가 undefined symbol.
     if (target.result.os.tag == .windows) {
-        mod.linkSystemLibrary("ws2_32", .{});
+        mod.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
         // 0.16: Zig std (std.process.spawn / Threaded 등)가 Windows 에서 토큰/권한
         // API(OpenProcessToken/LookupPrivilegeValue/AdjustTokenPrivileges, advapi32)를
         // 참조. mingw(gnu)는 자동 제공하지만 msvc(lld-link)는 명시 link 필요.
-        mod.linkSystemLibrary("advapi32", .{});
+        mod.linkSystemLibrary("advapi32", .{ .use_pkg_config = .no });
     }
 
     return lib;
