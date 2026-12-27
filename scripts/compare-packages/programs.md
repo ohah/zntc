@@ -727,20 +727,28 @@ setTimeout(() => {
 ### react-query (document, no native)
 
 ```js
-import { createElement as h } from 'react';
+import { createElement as h, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 const root = document.getElementById('root');
+const app = createRoot(root);
+const client = new QueryClient();
 function View() {
   const { data, status } = useQuery({ queryKey: ['a'], queryFn: async () => 'loaded' });
+  useEffect(() => {
+    if (status === 'pending') return;
+    // Wait for React to finish committing. Removing the observer can schedule a cache timer.
+    queueMicrotask(() => {
+      const html = root.innerHTML;
+      app.unmount();
+      client.clear();
+      if (status !== 'success') throw new Error('query failed');
+      console.log(html);
+    });
+  }, [status]);
   return h('b', null, status, data);
 }
-const client = new QueryClient();
-createRoot(root).render(h(QueryClientProvider, { client }, h(View)));
-setTimeout(() => {
-  console.log(root.innerHTML);
-  client.clear();
-}, 100);
+app.render(h(QueryClientProvider, { client }, h(View)));
 ```
 
 ### react-table (no native)

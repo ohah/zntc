@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
+import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { idOf, reportBehaviour } from './compare-packages/behaviour.mjs';
+import {
+  entryOf,
+  idOf,
+  openPackages,
+  reportBehaviour,
+  runProgram,
+  writePrograms,
+} from './compare-packages/behaviour.mjs';
 
 const mode = { platform: 'react-native', format: 'iife', minify: true };
 const configured = { ...mode, conditions: ['module'] };
@@ -38,4 +48,18 @@ test('a configured build must match Node even if its default error is expected',
     runs.ours[idOf('part', configured, true)] = result;
     assert.equal(reportBehaviour(all, runs, { expected }), false);
   }
+});
+
+test('react-query prints the committed result and exits after a delayed first render', async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'delayed-query-'));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const find = openPackages(undefined, join(import.meta.dirname, '..'));
+  const [program] = writePrograms(folder, find, ['react-query']);
+  const [[, dom]] = find(['jsdom'], folder);
+  const entry = entryOf(program);
+  // Hold the same turn past the old 100 ms deadline before React can start rendering.
+  appendFileSync(entry, '\nAtomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);\n');
+  assert.deepEqual(await runProgram(folder, entry, undefined, dom), {
+    output: '<b>successloaded</b>',
+  });
 });
