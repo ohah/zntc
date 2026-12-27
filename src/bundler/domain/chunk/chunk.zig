@@ -2153,6 +2153,11 @@ fn planLazyEntryKeys(
         }
     }
     std.mem.sort(*const Module, modules.items, {}, Module.bundleOrderLessThan);
+    // This plan only adds to used, and free_globals is fixed. Every suffix
+    // rejected or assigned earlier for a given stem is still unavailable.
+    // Stems borrow the modules' local names for this call only.
+    var suffixes: std.StringHashMapUnmanaged(u32) = .empty;
+    defer suffixes.deinit(allocator);
     for (modules.items) |module| {
         for (module.export_bindings) |binding| {
             if (binding.kind != .local) continue;
@@ -2160,7 +2165,7 @@ fn planLazyEntryKeys(
             const id = SymbolID.make(module.index, sid);
             if (lnk.lazy_entry_keys.contains(id)) continue;
             const preferred = module.exportBindingLocalName(binding);
-            const key = try deconflictGlobalNameAvoiding(lnk.allocator, used, free_globals, preferred);
+            const key = try nextLazyEntryKey(allocator, lnk.allocator, &suffixes, used, free_globals, preferred);
             lnk.lazy_entry_keys.put(lnk.allocator, id, key) catch |err| {
                 lnk.allocator.free(key);
                 return err;
@@ -2402,16 +2407,93 @@ pub fn deconflictGlobalNameAvoiding(
     free_globals: ?*const std.StringHashMapUnmanaged(void),
     preferred: []const u8,
 ) ![]const u8 {
-    var candidate = try allocator.dupe(u8, preferred);
+    if (globalNameAvailable(used, free_globals, preferred)) return allocator.dupe(u8, preferred);
     var suffix: u32 = 0;
-    while (used.contains(candidate) or Linker.isReservedName(candidate) or
-        (if (free_globals) |g| g.contains(candidate) else false))
-    {
-        allocator.free(candidate);
+    return suffixedGlobalName(allocator, used, free_globals, preferred, &suffix);
+}
+
+fn nextLazyEntryKey(
+    scratch: std.mem.Allocator,
+    output: std.mem.Allocator,
+    suffixes: *std.StringHashMapUnmanaged(u32),
+    used: *const std.StringHashMapUnmanaged(void),
+    free_globals: *const std.StringHashMapUnmanaged(void),
+    preferred: []const u8,
+) ![]const u8 {
+    if (globalNameAvailable(used, free_globals, preferred)) return output.dupe(u8, preferred);
+    const entry = try suffixes.getOrPut(scratch, preferred);
+    if (!entry.found_existing) entry.value_ptr.* = 0;
+    return suffixedGlobalName(output, used, free_globals, preferred, entry.value_ptr);
+}
+
+fn globalNameAvailable(
+    used: *const std.StringHashMapUnmanaged(void),
+    free_globals: ?*const std.StringHashMapUnmanaged(void),
+    name: []const u8,
+) bool {
+    return !used.contains(name) and !Linker.isReservedName(name) and
+        (if (free_globals) |g| !g.contains(name) else true);
+}
+
+fn suffixedGlobalName(
+    allocator: std.mem.Allocator,
+    used: *const std.StringHashMapUnmanaged(void),
+    free_globals: ?*const std.StringHashMapUnmanaged(void),
+    preferred: []const u8,
+    last: *u32,
+) ![]const u8 {
+    var suffix = last.*;
+    while (true) {
         suffix += 1;
-        candidate = try std.fmt.allocPrint(allocator, "{s}${d}", .{ preferred, suffix });
+        const candidate = try std.fmt.allocPrint(allocator, "{s}${d}", .{ preferred, suffix });
+        // A natural name or a free global may still occupy this exact suffix.
+        if (globalNameAvailable(used, free_globals, candidate)) {
+            last.* = suffix;
+            return candidate;
+        }
+        allocator.free(candidate);
     }
-    return candidate;
+}
+
+test "lazy entry keys retain first-free order across reserved, natural and nested suffixes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var used: std.StringHashMapUnmanaged(void) = .empty;
+    var globals: std.StringHashMapUnmanaged(void) = .empty;
+    var suffixes: std.StringHashMapUnmanaged(u32) = .empty;
+    try globals.put(a, "foo$2", {});
+    try globals.put(a, "default$1", {});
+    const stems = [_][]const u8{ "foo", "foo", "foo$4", "foo", "foo", "foo$4", "default", "default", "foo$2" };
+    const names = [_][]const u8{ "foo", "foo$1", "foo$4", "foo$3", "foo$5", "foo$4$1", "default$2", "default$3", "foo$2$1" };
+    for (stems, names) |stem, expected| {
+        const key = try nextLazyEntryKey(a, a, &suffixes, &used, &globals, stem);
+        try std.testing.expectEqualStrings(expected, key);
+        try std.testing.expectEqualStrings(try deconflictGlobalNameAvoiding(a, &used, &globals, stem), key);
+        try used.put(a, key, {});
+    }
+}
+
+test "lazy entry keys only allocate the next free suffix for repeated names" {
+    const a = std.testing.allocator;
+    var used: std.StringHashMapUnmanaged(void) = .empty;
+    defer used.deinit(a);
+    const globals: std.StringHashMapUnmanaged(void) = .empty;
+    var suffixes: std.StringHashMapUnmanaged(u32) = .empty;
+    defer suffixes.deinit(a);
+    var storage = std.heap.ArenaAllocator.init(a);
+    defer storage.deinit();
+    for (0..512) |_| {
+        const key = try nextLazyEntryKey(a, storage.allocator(), &suffixes, &used, &globals, "item");
+        try used.put(a, key, {});
+    }
+    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, nextLazyEntryKey(a, fail.allocator(), &suffixes, &used, &globals, "item"));
+    try std.testing.expectEqual(@as(u32, 511), suffixes.get("item").?);
+    var one = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+    const key = try nextLazyEntryKey(a, one.allocator(), &suffixes, &used, &globals, "item");
+    defer one.allocator().free(key);
+    try std.testing.expectEqualStrings("item$512", key);
 }
 
 /// (#4494) **직접 CJS import** 바인딩이 cross-chunk 배선 대상이면 그 canonical 을 반환.
