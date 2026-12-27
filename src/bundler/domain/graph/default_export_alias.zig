@@ -37,7 +37,10 @@ fn applyTo(module: *Module) !void {
     const copy = binding.symbol.semanticIndex() orelse symbolAt(semantic.symbol_ids, exported) orelse return;
     const source = keepsValue(semantic, tree, read, exported) orelse return;
 
-    var editor = try semantic.beginEdit(module.parse_arena.?.allocator(), tree);
+    const arena = module.parse_arena.?;
+    var scratch = std.heap.ArenaAllocator.init(arena.child_allocator);
+    defer scratch.deinit();
+    var editor = try semantic.beginEdit(scratch.allocator(), tree);
     defer editor.deinit();
     const root = &editor.scope_maps.items[0];
     if (root.get("_default")) |known| if (known == copy) {
@@ -47,12 +50,17 @@ fn applyTo(module: *Module) !void {
     editor.symbols.items[source].decl_flags.is_exported = true;
     editor.symbols.items[source].decl_flags.is_default_export = true;
     editor.symbol_ids.items[@backingInt(exported)] = null;
+    const original = binding.*;
+    errdefer {
+        binding.* = original;
+        tree.nodes.items[@backingInt(exported)] = statement;
+    }
     tree.nodes.items[@backingInt(exported)].data.unary.flags = @import("../../../parser/module.zig").EXPORT_DEFAULT_NAMED_DECLARATION;
     binding.has_default_export_facade = false;
     binding.local_symbol_node = read;
     binding.local_name = tree.identifierNameText(tree.getNode(read));
     binding.symbol = SymbolRef.makeSemantic(module.index, source);
-    try publish(module, &editor);
+    try publish(module, &editor, &scratch);
 }
 
 /// An ES5 file has the copy as a variable: `var _default = x; export { _default as default }`.
@@ -76,9 +84,20 @@ fn readThrough(module: *Module, binding: anytype) !void {
     if (value.isNone() or tree.getNode(value).tag != .identifier_reference) return;
     const source = keepsValue(semantic, tree, value, statement) orelse return;
 
-    var editor = try semantic.beginEdit(module.parse_arena.?.allocator(), tree);
+    const arena = module.parse_arena.?;
+    var scratch = std.heap.ArenaAllocator.init(arena.child_allocator);
+    defer scratch.deinit();
+    var editor = try semantic.beginEdit(scratch.allocator(), tree);
     defer editor.deinit();
     try editor.removeReferences(&.{read});
+    const original = binding.*;
+    const old_read = tree.getNode(read);
+    const old_statement = tree.getNode(statement);
+    errdefer {
+        binding.* = original;
+        tree.nodes.items[@backingInt(read)] = old_read;
+        tree.nodes.items[@backingInt(statement)] = old_statement;
+    }
     tree.nodes.items[@backingInt(read)].data = tree.getNode(value).data;
     tree.nodes.items[@backingInt(read)].span = tree.getNode(value).span;
     try editor.cloneReferenceAtSameLocation(value, read);
@@ -89,15 +108,29 @@ fn readThrough(module: *Module, binding: anytype) !void {
     editor.symbols.items[source].decl_flags.is_exported = true;
     binding.local_name = tree.identifierNameText(tree.getNode(read));
     binding.symbol = SymbolRef.makeSemantic(module.index, source);
-    try publish(module, &editor);
+    try publish(module, &editor, &scratch);
 }
 
-fn publish(module: *Module, editor: anytype) !void {
-    const tree = &module.ast.?;
+fn publish(module: *Module, editor: anytype, scratch: *std.heap.ArenaAllocator) !void {
     const semantic = &module.semantic.?;
-    semantic.applyEdit(try editor.finish());
+    const result = try editor.finish();
+    const statements = try @import("../analysis/stmt_info.zig").buildFromSemantic(
+        scratch.allocator(),
+        &module.ast.?,
+        result.symbols.items,
+        result.scopes,
+        result.references,
+        &semantic.unresolved_references,
+        false,
+        false,
+    );
+    // Editor work tables and temporary statement buckets expire together.
+    // Move the final views in one pass so shared pointers stay shared.
+    var staged = .{ .edit = result, .statements = statements };
+    try @import("../../../util/relocation.zig").Relocation.publish(scratch, module.parse_arena.?, &staged);
+    semantic.applyEdit(staged.edit);
     if (module.transform_cache) |*cache| cache.symbol_ids = semantic.symbol_ids;
-    module.prebuilt_stmt_info = try @import("../analysis/stmt_info.zig").buildFromSemantic(module.parse_arena.?.allocator(), tree, semantic.symbols.items, semantic.scopes, semantic.references, &semantic.unresolved_references, false, false);
+    module.prebuilt_stmt_info = staged.statements;
 }
 
 /// The variable that `read` names, if it has its last value when `at` runs.

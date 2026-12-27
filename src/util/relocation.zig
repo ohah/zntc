@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 pub const Relocation = struct {
     from: *std.heap.ArenaAllocator,
     to: Allocator,
+    owner: Allocator,
     /// What `from` held at the start.
     ranges: []const Range,
     /// Two fields can hold the same list, and some code compares addresses to see that. They get
@@ -33,7 +34,21 @@ pub const Relocation = struct {
             range.* = .{ .start = @intFromPtr(used), .end = @intFromPtr(used) + size };
             node = used.next;
         }
-        return .{ .from = from, .to = to, .ranges = ranges };
+        return .{ .from = from, .to = to, .owner = to, .ranges = ranges };
+    }
+
+    /// Copy a finished edit into its own blocks. Growing the module's last
+    /// block for a small edit can reserve space proportional to the entire
+    /// module. Only publish the new blocks on success. Any stored allocator
+    /// must refer to the long-lived owner, never the temporary arena header.
+    /// As with value(), discard the staged value on failure.
+    pub fn publish(from: *std.heap.ArenaAllocator, owner: *std.heap.ArenaAllocator, staged: anytype) Allocator.Error!void {
+        var blocks = std.heap.ArenaAllocator.init(owner.child_allocator);
+        defer blocks.deinit();
+        var move = try init(from, blocks.allocator());
+        move.owner = owner.allocator();
+        try move.value(staged);
+        adopt(owner, &blocks);
     }
 
     /// Moves everything that `at`, a pointer to the value, reaches in the arena. What lies
@@ -43,7 +58,7 @@ pub const Relocation = struct {
         const T = @typeInfo(@TypeOf(at)).pointer.child;
         if (comptime !holdsPointer(T)) return;
         if (T == Allocator) {
-            if (at.ptr == @as(*anyopaque, @ptrCast(self.from))) at.* = self.to;
+            if (at.ptr == @as(*anyopaque, @ptrCast(self.from))) at.* = self.owner;
             return;
         }
         if (T == std.DynamicBitSetUnmanaged) {
@@ -263,6 +278,43 @@ fn holdsPointer(comptime T: type) bool {
         } else false,
         else => false,
     };
+}
+
+test "published edits keep the owner allocator and shared data after scratch is released" {
+    var retained = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer retained.deinit();
+    const source = try retained.allocator().dupe(u8, "previous");
+    const Output = struct { allocator: Allocator, text: []u8, same: []const u8 };
+    var result: Output = undefined;
+    {
+        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer scratch.deinit();
+        const value = try scratch.allocator().dupe(u8, "current");
+        result = .{ .allocator = scratch.allocator(), .text = value, .same = value };
+        try Relocation.publish(&scratch, &retained, &result);
+        try std.testing.expect(result.text.ptr != value.ptr);
+    }
+    try std.testing.expect(result.allocator.ptr == retained.allocator().ptr);
+    const more = try result.allocator.dupe(u8, "later");
+    result.text[0] = 'C';
+    try std.testing.expectEqualStrings("Current", result.same);
+    try std.testing.expectEqualStrings("previous", source);
+    try std.testing.expectEqualStrings("later", more);
+}
+
+test "published edits leave the owner untouched on partial allocation failure" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+    var retained = std.heap.ArenaAllocator.init(failing.allocator());
+    defer retained.deinit();
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    var staged = .{
+        .first = try scratch.allocator().dupe(u8, "first"),
+        .second = try scratch.allocator().alloc(u8, 4096),
+    };
+    @memset(staged.second, 1);
+    try std.testing.expectError(error.OutOfMemory, Relocation.publish(&scratch, &retained, &staged));
+    try std.testing.expectEqual(0, retained.queryCapacity());
 }
 
 test "reserving space during relocation preserves aliases and the next append" {
