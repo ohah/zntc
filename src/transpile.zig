@@ -4175,16 +4175,29 @@ fn reserveFlowEnumCodegenNames(
 /// plan, including its diagnostics and exact declaration anchors. Only accept
 /// syntax for which the default transformer has no edits to make. New syntax
 /// and all lowering options must go through the editor until proven inert.
-fn canEmitUnchangedJavaScript(options: TranspileOptions, parser: *const Parser, analyzer: *const SemanticAnalyzer, flags: runtime_port.Flags) bool {
-    if (flags.transpile_fast_path_disabled or flags.debug_symbol_coverage or
-        flags.debug_synthetic_coverage or options.stop_after != null or
-        optionsRequireTransformSemantic(options) or options.unsupported.hasAny() or
-        options.es_target != null or options.module_format != .esm or
-        parser.source_mode != .js_strict or parser.is_flow or parser.ast.has_jsx or parser.ast.has_decorator or
-        analyzer.errors.items.len != 0 or analyzer.scopes.items.len == 0 or analyzer.scopes.items[0].blocksMangling()) return false;
+fn isUnchangedJavaScriptCandidate(options: TranspileOptions, parser: *const Parser, analyzer: *const SemanticAnalyzer, flags: runtime_port.Flags) bool {
+    return !flags.transpile_fast_path_disabled and !flags.debug_symbol_coverage and
+        !flags.debug_synthetic_coverage and options.stop_after == null and
+        !optionsRequireTransformSemantic(options) and !options.unsupported.hasAny() and
+        options.es_target == null and options.module_format == .esm and
+        parser.source_mode == .js_strict and !parser.is_flow and !parser.ast.has_jsx and !parser.ast.has_decorator and
+        analyzer.errors.items.len == 0 and analyzer.scopes.items.len != 0 and !analyzer.scopes.items[0].blocksMangling();
+}
 
-    const ast = &parser.ast;
-    for (ast.nodes.items) |node| switch (node.tag) {
+fn unchangedJavaScriptSyntax(
+    allocator: std.mem.Allocator,
+    ast: *const Ast,
+    root: ast_mod.NodeIndex,
+    reachable: *ast_walk.NodeMap(void),
+) error{OutOfMemory}!bool {
+    for (ast.nodes.items, 0..) |node, raw| switch (node.tag) {
+        // Parsing a ? (b = f()) : c speculatively tries a typed arrow.
+        // Its parameter and return type can stay in the arena after rollback.
+        // Ignore only discarded nodes, never the same syntax in the program.
+        .assignment_pattern, .ts_type_reference, .ts_parenthesized_type, .ts_literal_type, .ts_null_keyword, .ts_void_keyword => {
+            if (reachable.values.len == 0) reachable.* = try ast_walk.reachableSet(allocator, ast, root);
+            if (reachable.contains(@intCast(raw))) return false;
+        },
         .variable_declaration => if (ast.variableDeclarationKind(node).isUsing()) return false,
         .function_expression, .function_declaration => if (ast.functionBodyBlock(node) == null or
             ast.readExtra(node.data.extra, ast_mod.FunctionExtra.flags) != 0) return false,
@@ -5032,16 +5045,23 @@ fn requireStandaloneOutputNormalForm(
     return error.TransformError;
 }
 
-/// Check the source before any edits. A rejected graph can still need
-/// normalization by the editor. Only identity failure permits that fallback.
-fn sourceHasOutputIdentity(
+/// The output check sees exactly the source program inspected above. Leave
+/// no reachability cache behind if the editor needs to normalize that graph.
+fn canEmitUnchangedJavaScript(
     allocator: std.mem.Allocator,
     file_path: []const u8,
-    transformer: *const Transformer,
+    transformer: *Transformer,
     analyzer: *const SemanticAnalyzer,
     source_root: ast_mod.NodeIndex,
 ) error{OutOfMemory}!bool {
     transformer.ast.assertInvariants();
+    var reachable: ast_walk.NodeMap(void) = .empty;
+    defer reachable.deinit(allocator);
+    if (!try unchangedJavaScriptSyntax(allocator, transformer.ast, source_root, &reachable)) return false;
+
+    const previous = transformer.output_reachable;
+    transformer.output_reachable = if (reachable.values.len == 0) null else &reachable;
+    defer transformer.output_reachable = previous;
     requireStandaloneOutputNormalForm(
         allocator,
         file_path,
@@ -5342,8 +5362,8 @@ fn transpileConfigured(
     // The original graph can go straight to codegen only after the same
     // output check as an edited graph. No diagnostic callback is repeated.
     const emit_source = if (analyzer_storage) |*analyzer|
-        canEmitUnchangedJavaScript(options, &parser, analyzer, snapshot.flags) and
-            try sourceHasOutputIdentity(allocator, file_path, &transformer, analyzer, source_root)
+        isUnchangedJavaScriptCandidate(options, &parser, analyzer, snapshot.flags) and
+            try canEmitUnchangedJavaScript(allocator, file_path, &transformer, analyzer, source_root)
     else
         false;
     const root = if (emit_source) source_root else transformer.transform() catch |err| return loweringError(&transformer, err, arena_alloc, on_error, source, file_path, &scanner);
@@ -17533,7 +17553,7 @@ test "unchanged JavaScript: missing source binding identity requires the editor"
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var scanner = try Scanner.init(a, "var value = 3; consume(value);");
+    var scanner = try Scanner.init(a, "var value; flag ? (value = read()) : fallback; consume(value);");
     var parser = Parser.init(a, &scanner);
     parser.configureFromExtension(".js");
     const root = try parser.parse();
@@ -17544,16 +17564,18 @@ test "unchanged JavaScript: missing source binding identity requires the editor"
     analyzer.enable_exact_declaration_anchors = true;
     analyzer.enable_source_external_origins = true;
     try analyzer.analyze();
-    try std.testing.expect(canEmitUnchangedJavaScript(.{}, &parser, &analyzer, .{}));
+    try std.testing.expect(isUnchangedJavaScriptCandidate(.{}, &parser, &analyzer, .{}));
 
     var transformer = try Transformer.initFromOwnedAst(a, &parser.ast, .{});
     try transformer.initSymbolIdsOwned(analyzer.ast, analyzer.symbol_ids.items);
-    try std.testing.expect(try sourceHasOutputIdentity(a, "input.js", &transformer, &analyzer, root));
+    try std.testing.expect(try canEmitUnchangedJavaScript(a, "input.js", &transformer, &analyzer, root));
+    try std.testing.expect(transformer.output_reachable == null);
     for (parser.ast.nodes.items, 0..) |node, raw| {
         if (node.tag != .binding_identifier) continue;
         try std.testing.expect(transformer.symbol_ids.items[raw] != null);
         transformer.symbol_ids.items[raw] = null;
-        try std.testing.expect(!try sourceHasOutputIdentity(a, "input.js", &transformer, &analyzer, root));
+        try std.testing.expect(!try canEmitUnchangedJavaScript(a, "input.js", &transformer, &analyzer, root));
+        try std.testing.expect(transformer.output_reachable == null);
         return;
     }
     return error.MissingSourceBinding;
@@ -17571,6 +17593,15 @@ test "unchanged JavaScript: checked source output agrees with lowering and sourc
         \\  module.exports = values;
         \\})();
     , "input.js", .{ .sourcemap = true, .sourcemap_output_filename = "out.js" }, true, false);
+}
+
+test "unchanged JavaScript: discarded typed arrow nodes do not exclude ordinary ternaries" {
+    const source = "var value; var result = flag ? (value = read()) : fallback; consume(result, value);";
+    try expectUnchangedJavaScriptParity(source, "ternary.js", .{ .sourcemap = true }, true, false);
+
+    // A real default parameter after the same ternary is reachable, even
+    // though it has the same tag as the discarded parameter before it.
+    try expectUnchangedJavaScriptParity(source ++ " function use(x = read()) { return x; }", "defaults.js", .{ .sourcemap = true }, false, false);
 }
 
 test "unchanged JavaScript: lowering options, dynamic scope and diagnostics keep the editor" {
