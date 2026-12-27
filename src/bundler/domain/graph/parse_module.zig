@@ -221,6 +221,40 @@ fn reserveResultStorage(arena: *std.heap.ArenaAllocator, bytes: usize) void {
     a.rawFree(ptr[0..bytes], .of(u8), @returnAddress());
 }
 
+/// A single-use block for the arrays copied out of the parser. Keep subsequent
+/// small allocations in the original arena, so its next growth is independent
+/// of the size of the AST. No stored allocator refers to this cursor.
+const ResultStorage = struct {
+    block: std.heap.FixedBufferAllocator,
+    overflow: std.mem.Allocator,
+
+    fn init(owner: *std.heap.ArenaAllocator, estimate: usize) ResultStorage {
+        var blocks = std.heap.ArenaAllocator.init(owner.child_allocator);
+        defer @import("../../../util/relocation.zig").adopt(owner, &blocks);
+        // Arena growth adds half the request. Asking for four fifths
+        // leaves about 20% on top of the large arrays for smaller rows
+        // and alignment. A miss simply falls through to the owner.
+        reserveResultStorage(&blocks, estimate - estimate / 5);
+        const buffer: []u8 = blocks.allocator().alloc(u8, blocks.queryCapacity()) catch &.{};
+        return .{ .block = .init(buffer), .overflow = owner.allocator() };
+    }
+
+    fn allocator(self: *ResultStorage) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = std.mem.Allocator.noFree,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, size: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *ResultStorage = @ptrCast(@alignCast(ctx));
+        return self.block.allocator().rawAlloc(size, alignment, ret_addr) orelse
+            self.overflow.rawAlloc(size, alignment, ret_addr);
+    }
+};
+
 fn resultArrayBytes(module: *const module_mod.Module) usize {
     const ast = if (module.ast) |*tree| tree else return 0;
     const sem = if (module.semantic) |*data| data else return 0;
@@ -236,9 +270,13 @@ fn resultArrayBytes(module: *const module_mod.Module) usize {
 fn keepResult(module: *module_mod.Module, step: *std.heap.ArenaAllocator) void {
     const relocation = @import("../../../util/relocation.zig");
     var move = relocation.Relocation.init(step, module.parse_arena.?.allocator()) catch return relocation.adopt(module.parse_arena.?, step);
+    var storage: ResultStorage = undefined;
     if (module.ast) |*ast| {
-        if (ast.nodes.items.len != 0 and move.holds(@intFromPtr(ast.nodes.items.ptr)))
-            reserveResultStorage(module.parse_arena.?, resultArrayBytes(module));
+        if (ast.nodes.items.len != 0 and move.holds(@intFromPtr(ast.nodes.items.ptr))) {
+            storage = .init(module.parse_arena.?, resultArrayBytes(module));
+            // Keep move.owner pointing at the module for all subsequent edits.
+            move.to = storage.allocator();
+        }
     }
     module.relocate(&move) catch relocation.adopt(module.parse_arena.?, step);
 }
@@ -803,4 +841,49 @@ test "cold parse indexes the installed statements after skipped, published and r
             try std.testing.expectEqual(@as(u32, @intCast(ast.extra_data.items[list.start + i])), stmt.node_idx);
         }
     }
+}
+
+test "parse result storage spills to the owner and keeps the parser allocator out of published values" {
+    const relocation = @import("../../../util/relocation.zig");
+    const a = std.testing.allocator;
+    var owner = std.heap.ArenaAllocator.init(a);
+    defer owner.deinit();
+    const source = try owner.allocator().dupe(u8, "retained source");
+    const initial = owner.state.used_list;
+    var published: struct { allocator: std.mem.Allocator, numbers: []u64, alias: []u64, overflow: []u8 } = undefined;
+    {
+        var step = std.heap.ArenaAllocator.init(a);
+        defer step.deinit();
+        const numbers = try step.allocator().alloc(u64, 256);
+        @memset(numbers, 123);
+        const extra = try step.allocator().alloc(u8, 8192);
+        @memset(extra, 'z');
+        published = .{ .allocator = step.allocator(), .numbers = numbers, .alias = numbers, .overflow = extra };
+        var storage = ResultStorage.init(&owner, 3072);
+        try std.testing.expect(owner.state.used_list == initial);
+        var move = try relocation.Relocation.init(&step, owner.allocator());
+        move.to = storage.allocator();
+        try move.value(&published);
+        try std.testing.expect(storage.block.ownsPtr(@ptrCast(published.numbers.ptr)));
+        try std.testing.expect(!storage.block.ownsPtr(published.overflow.ptr));
+    }
+    try std.testing.expect(published.allocator.ptr == owner.allocator().ptr);
+    try std.testing.expect(published.numbers.ptr == published.alias.ptr);
+    try std.testing.expectEqual(123, published.alias[255]);
+    try std.testing.expectEqual('z', published.overflow[8191]);
+    try std.testing.expectEqualStrings("retained source", source);
+    const more = try published.allocator.dupe(u8, "published");
+    try std.testing.expectEqualStrings("published", more);
+}
+
+test "parse result storage tolerates an unavailable block and a failed spill" {
+    var buf: [512]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buf);
+    var owner = std.heap.ArenaAllocator.init(fixed.allocator());
+    defer owner.deinit();
+    var storage = ResultStorage.init(&owner, 4096);
+    try std.testing.expectEqual(0, storage.block.buffer.len);
+    const alias = try storage.allocator().dupe(u8, "a");
+    try std.testing.expectError(error.OutOfMemory, storage.allocator().alloc(u8, 4096));
+    try std.testing.expectEqualStrings("a", alias);
 }
