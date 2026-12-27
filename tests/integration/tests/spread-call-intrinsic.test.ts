@@ -71,3 +71,48 @@ for (const [name, code] of Object.entries(programs)) {
     }
   });
 }
+
+for (const runtime of ['classic', 'automatic']) {
+  test('ES5 JSX spread children: ' + runtime + ' preserves the receiver and order', async () => {
+    const factory = `
+      function createElement(tag, props, first, second, third, last) {
+        'use strict';
+        console.log(this === ${runtime === 'classic' ? 'React' : 'undefined'}, tag, first, second, third, last);
+      }
+      Object.defineProperty(createElement, 'apply', { get() { throw Error('read apply'); } });
+    `;
+    const fixture = await createFixture({
+      'entry.jsx': `
+        ${runtime === 'classic' ? factory + 'const React = {createElement};' : ''}
+        const props = {id: 'p'};
+        const items = [2, 3];
+        const result = <div {...props} key="k">{1}{...items}{4}</div>;
+      `,
+      'node_modules/react/package.json': '{"name":"react","type":"module","main":"index.js"}',
+      'node_modules/react/index.js': factory + 'export {createElement};',
+      'node_modules/react/jsx-runtime.js':
+        'export const jsxs = () => { throw Error("fallback"); };',
+    });
+    try {
+      const out = join(fixture.dir, 'out.cjs');
+      for (const flags of [[], ['--minify']]) {
+        const built = await runZntcInDir(fixture.dir, [
+          'entry.jsx',
+          '--bundle',
+          '--format=iife',
+          '--target=es5',
+          '--jsx=' + runtime,
+          ...flags,
+          '-o',
+          out,
+        ]);
+        expect(built.exitCode, built.stderr).toBe(0);
+        const result = await runNode(out);
+        expect(result.stderr).toBe('');
+        expect(result.stdout.trim()).toBe('true div 1 2 3 4');
+      }
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+}

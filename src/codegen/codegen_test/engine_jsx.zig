@@ -543,7 +543,7 @@ test "JSX automatic: key-after-spread fallback downlevels spread child for ES5" 
     defer r.deinit();
     try std.testing.expect(std.mem.indexOf(u8, r.output, "...props") == null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "...items") == null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "_createElement.apply") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "__suspensionInvoke(_createElement,void 0,[].concat(") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "__toConsumableArray(items)") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "<span") == null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "<i") == null);
@@ -599,7 +599,7 @@ test "JSX automatic dev and fragment downlevel spread children" {
     );
     defer dev_key_fallback.deinit();
     try std.testing.expect(std.mem.indexOf(u8, dev_key_fallback.output, "...items") == null);
-    try std.testing.expect(std.mem.indexOf(u8, dev_key_fallback.output, "_createElement.apply") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dev_key_fallback.output, "__suspensionInvoke(_createElement,void 0,[].concat(") != null);
     try std.testing.expect(std.mem.indexOf(u8, dev_key_fallback.output, "__toConsumableArray(items)") != null);
     try std.testing.expect(std.mem.indexOf(u8, dev_key_fallback.output, "<span") == null);
     try std.testing.expect(std.mem.indexOf(u8, dev_key_fallback.output, "_jsxDEV(\"span\"") != null);
@@ -632,7 +632,7 @@ test "JSX classic: downlevels spread child call arguments for ES5" {
     );
     defer r.deinit();
     try std.testing.expect(std.mem.indexOf(u8, r.output, "...arr") == null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "React.createElement.apply") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "__suspensionInvoke((_a=React).createElement,_a,[].concat(") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "__toConsumableArray(arr)") != null);
 }
 
@@ -646,7 +646,7 @@ test "JSX classic: downlevels spread props and child in the same element" {
     try std.testing.expect(std.mem.indexOf(u8, r.output, "...props") == null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "...arr") == null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "__spreadValues({},props)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "React.createElement.apply") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "__suspensionInvoke((_a=React).createElement,_a,[].concat(") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "__toConsumableArray(arr)") != null);
 }
 
@@ -658,7 +658,7 @@ test "JSX classic: downlevels static literal spread props with spread child" {
     );
     defer r.deinit();
     try std.testing.expect(std.mem.indexOf(u8, r.output, "...arr") == null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "React.createElement.apply") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "__suspensionInvoke((_a=React).createElement,_a,[].concat(") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "__toConsumableArray(arr)") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "__spreadValues") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "id:label") != null);
@@ -681,7 +681,7 @@ test "JSX classic: retains detached spread props with a different spread child" 
     );
     defer r.deinit();
     try std.testing.expect(std.mem.indexOf(u8, r.output, "...items") == null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "React.createElement.apply") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "__suspensionInvoke((_a=React).createElement,_a,[].concat(") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "__toConsumableArray(items)") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "__spreadValues") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "id:\"literal\"") != null);
@@ -704,7 +704,7 @@ test "JSX classic: spread child call preserves surrounding arguments and fragmen
     );
     defer fragment.deinit();
     try std.testing.expect(std.mem.indexOf(u8, fragment.output, "...arr") == null);
-    try std.testing.expect(std.mem.indexOf(u8, fragment.output, "React.createElement.apply") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fragment.output, "__suspensionInvoke((_a=React).createElement,_a,[].concat(") != null);
     try std.testing.expect(std.mem.indexOf(u8, fragment.output, "React.Fragment") != null);
 }
 
