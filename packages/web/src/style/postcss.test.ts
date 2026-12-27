@@ -8,6 +8,7 @@ import {
   findPostcssConfig,
   isCssFile,
   isPostcssConfigFile,
+  loadAppPostcss,
   logPostcssProcessed,
   POSTCSS_CONFIG_NAMES,
 } from './postcss.ts';
@@ -96,6 +97,46 @@ describe('findPostcssConfig', () => {
 
   test('config 없으면 null', () => {
     expect(findPostcssConfig(dir)).toBe(null);
+  });
+});
+
+describe('loadAppPostcss', () => {
+  function load() {
+    return loadAppPostcss(dir, { mode: 'production' }, undefined, (name) => {
+      throw new Error(`unexpected fallback for ${name}`);
+    });
+  }
+
+  test('loads no PostCSS runtime without a config or plugins', async () => {
+    touch('node_modules/postcss/index.js', 'throw new Error("unexpected PostCSS load");');
+    touch(
+      'node_modules/postcss-load-config/index.js',
+      `module.exports = async () => {
+        if (!require('node:fs').existsSync(__dirname + '/../../.postcssrc'))
+          throw new Error('No PostCSS Config found');
+        return { plugins: [] };
+      };`,
+    );
+    expect(await load()).toBeNull();
+    touch('.postcssrc', '{}');
+    expect(await load()).toBeNull();
+  });
+
+  test('keeps app-first resolution for plugins discovered by the config loader', async () => {
+    touch(
+      'node_modules/postcss/index.js',
+      `module.exports = { default: () => ({ process: async css => ({ css: 'app:' + css }) }) };`,
+    );
+    touch(
+      'node_modules/postcss-load-config/index.js',
+      `module.exports = async () => ({ plugins: ['plugin'], file: 'package.json' });`,
+    );
+    const config = await load();
+    expect(config?.plugins).toEqual(['plugin']);
+    expect(config?.configFile).toBe('package.json');
+    expect(await config?.postcss(config.plugins).process('body{}', {})).toEqual({
+      css: 'app:body{}',
+    });
   });
 });
 

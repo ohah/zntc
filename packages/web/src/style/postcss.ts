@@ -123,10 +123,6 @@ export async function loadPostcssConfig(
     root: string,
     options?: { stopDir: string },
   ) => Promise<PostcssrcConfig>;
-  const postcssModule = requireFromAppRoot(reqBase, fallbackRequire, 'postcss') as {
-    default?: LoadedPostcss['postcss'];
-  } & LoadedPostcss['postcss'];
-  const postcss = (postcssModule.default ?? postcssModule) as LoadedPostcss['postcss'];
   const search = stopDir === undefined ? undefined : { stopDir };
   const config = await postcssrc({ cwd: root, env: configEnv.mode }, root, search).catch((err) => {
     if ((err as { message?: string })?.message?.includes('No PostCSS Config found')) return null;
@@ -135,6 +131,11 @@ export async function loadPostcssConfig(
   if (!config) return null;
   const plugins = config.plugins ?? [];
   if (plugins.length === 0) return null;
+  // CSS Modules and Sass also reach this path in apps with no PostCSS plugins.
+  const postcssModule = requireFromAppRoot(reqBase, fallbackRequire, 'postcss') as {
+    default?: LoadedPostcss['postcss'];
+  } & LoadedPostcss['postcss'];
+  const postcss = (postcssModule.default ?? postcssModule) as LoadedPostcss['postcss'];
   return {
     postcss,
     plugins,
