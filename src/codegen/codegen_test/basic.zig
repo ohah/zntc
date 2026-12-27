@@ -2028,10 +2028,10 @@ test "Codegen #3095: assignment cond 는 변환 안 함 (paren 필요)" {
     try std.testing.expectEqualStrings("function h(){if(a=b)return x;else return y}", r.output);
 }
 
-test "Codegen #3095: 한쪽이 return 아니면 변환 안 함" {
+test "Codegen #3095: return 뒤의 표현식은 else 없이 실행" {
     var r = try e2eMinAll(std.testing.allocator, "function h(){ if (c) { return 1; } else { f(); } }");
     defer r.deinit();
-    try std.testing.expectEqualStrings("function h(){if(c)return 1;else f()}", r.output);
+    try std.testing.expectEqualStrings("function h(){if(c)return 1;f()}", r.output);
 }
 
 test "Codegen #3095: return 인자 없으면 변환 안 함" {
@@ -2274,10 +2274,10 @@ test "Codegen #3110: then-branch 2개 statement 면 변환 안 함" {
     try std.testing.expectEqualStrings("function h(){if(c){return a;x()}return b}", r.output);
 }
 
-test "Codegen #3110: if 에 else 가 있으면 list-level 변환 안 함" {
+test "Codegen #3110: else의 호출이 거짓 분기에서만 다음 return보다 먼저 실행" {
     var r = try e2eMinAll(std.testing.allocator, "function h(){ if (c) return a; else d(); return b; }");
     defer r.deinit();
-    try std.testing.expectEqualStrings("function h(){if(c)return a;else d();return b}", r.output);
+    try std.testing.expectEqualStrings("function h(){return c?a:(d(),b)}", r.output);
 }
 
 test "Codegen #3110: return; (인자 없음) 은 변환 안 함" {

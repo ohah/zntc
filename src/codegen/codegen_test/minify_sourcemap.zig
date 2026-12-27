@@ -356,7 +356,7 @@ test "#4481 minify: shorthand destructuring / 부정 조건도 동일" {
         \\function f(c, o) { let a; if (!c) ({ a } = o); return a; }
     );
     defer r.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "!c&&({a}=o)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "c||({a}=o)") != null);
 }
 
 test "#4481 minify: if test 의 할당(`no-cond-assign: except-parens`)에 괄호 유지" {
@@ -403,7 +403,7 @@ test "#4481 minify: 괄호가 필요없는 폴딩은 그대로 (과잉 괄호 �
     defer r.deinit();
     try std.testing.expect(std.mem.indexOf(u8, r.output, "c&&g(a)") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "a.b&&g(1)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "!c&&g(2)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "c||g(2)") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "c?g(3):g(4)") != null);
 }
 

@@ -533,6 +533,9 @@ pub fn emitBracedList(self: anytype, node: Node) !void {
                     i = consumed_j; // loop 의 `: (i += 1)` 가 소비된 `return B;` 슬롯을 지나감
                     continue;
                 }
+                // A function body discards statement completion values. Elsewhere
+                // a script (including direct eval) can observe its last value.
+                if (is_function_body and self.options.minify_whitespace and try emitShortFunctionIf(self, self.ast.getNode(idx))) continue;
             }
             try self.emitNode(idx);
         }
@@ -977,7 +980,8 @@ fn tryEmitReturnFallthrough(self: anytype, indices: []const u32, i: usize) !?usi
     const if_node = self.ast.getNode(@fromBackingInt(@intCast(indices[i])));
     if (if_node.tag != .if_statement) return null;
     const t = if_node.data.ternary;
-    if (!t.c.isNone() and !isElidedAlternate(self, t.c)) return null; // else 가 있으면 #3095 가 처리
+    const has_else = !t.c.isNone() and !isElidedAlternate(self, t.c);
+    if (has_else and (!self.options.minify_whitespace or !canEmitTernaryBranch(self, t.c))) return null;
     if (evalBooleanCondition(self, t.a) != null) return null; // 상수 조건은 DCE 가 처리 (더 작음)
     if (!isSafeTernaryTest(self.ast.getNode(t.a).tag)) return null;
     const a_arg = singleReturnArg(self, t.b) orelse return null;
@@ -1000,7 +1004,15 @@ fn tryEmitReturnFallthrough(self: anytype, indices: []const u32, i: usize) !?usi
     try writeSpace(self);
     try self.writeByte(':');
     try writeSpace(self);
+    // if (c) return a; else effect(); return b;
+    // The effect belongs exclusively to the false arm.
+    if (has_else) {
+        try self.writeByte('(');
+        if (singleExprStmt(self, t.c)) |value| try self.emitExpr(value, .yield, .{}) else try emitMultiExprBlockSeqInner(self, t.c);
+        try self.writeByte(',');
+    }
     try self.emitExpr(b_arg, .yield, .{});
+    if (has_else) try self.writeByte(')');
     try self.writeByte(';');
     return j;
 }
@@ -1025,6 +1037,62 @@ fn singleExprStmt(self: anytype, idx_in: NodeIndex) ?NodeIndex {
 /// `isSafeTernaryTest` 와 마찬가지로 적격성 판단이며, 괄호 안전성은 precedence 가 담당한다.
 fn isSafeAndOperand(tag: ast_mod.Node.Tag) bool {
     return isSafeTernaryTest(tag) and tag != .logical_expression;
+}
+
+/// These substitutions need a statement list. Removing an `else` in
+/// a single-statement context can change which outer `if` owns the branch.
+fn emitShortFunctionIf(self: anytype, node: Node) !bool {
+    if (node.tag != .if_statement) return false;
+    const t = node.data.ternary;
+    if (evalBooleanCondition(self, t.a) != null) return false;
+    if (!t.c.isNone()) {
+        if (singleReturnArg(self, t.b) == null or !canEmitTernaryBranch(self, t.c)) return false;
+        try self.addSourceMapping(node.span);
+        var guard = t;
+        guard.c = .none;
+        try emitIfVerbatim(self, guard);
+        try emitStatementBody(self, t.c);
+        return true;
+    }
+    const test_node = self.ast.getNode(t.a);
+    const body_node = self.ast.getNode(t.b);
+    const statement = if (body_node.tag == .block_statement) singleNonElidedStmt(self, body_node) else t.b;
+    const nested = if (statement) |idx| self.ast.getNode(idx).tag == .if_statement else false;
+    var test_idx = t.a;
+    var body = t.b;
+    var second: NodeIndex = .none;
+    if (nested) {
+        // if (a) { if (b) effect(); }
+        const inner = self.ast.getNode(statement.?).data.ternary;
+        if (!inner.c.isNone() or !isSafeAndOperand(self.ast.getNode(inner.a).tag)) return false;
+        second = inner.a;
+        body = inner.b;
+    } else {
+        // if (!a) effect();
+        if (test_node.tag != .unary_expression) return false;
+        const op: Kind = @fromBackingInt(@intCast(@as(u8, @truncate(self.ast.readExtra(test_node.data.extra, 1)))));
+        if (op != .bang) return false;
+        test_idx = self.ast.readExtraNode(test_node.data.extra, 0);
+    }
+    if (!isSafeAndOperand(self.ast.getNode(test_idx).tag) or startsWithLetIdentifier(self, test_idx)) return false;
+    const single = singleExprStmt(self, body);
+    if (single) |expr| {
+        const tag = self.ast.getNode(expr).tag;
+        if (!isSafeAndOperand(tag) and tag != .assignment_expression) return false;
+    } else if (!canEmitMultiExprBlockAsSequence(self, body)) return false;
+
+    try self.addSourceMapping(node.span);
+    markFoldedStmtStart(self);
+    const level: Level = if (nested) .logical_and else .logical_or;
+    try self.emitExpr(test_idx, level.lower(), .{});
+    if (nested) {
+        try self.write("&&");
+        try self.emitExpr(second, .logical_and, .{});
+    }
+    try self.write(if (nested) "&&" else "||");
+    if (single) |expr| try self.emitExpr(expr, level, .{}) else try emitTernaryBranch(self, body);
+    try self.writeByte(';');
+    return true;
 }
 
 /// `if(c){a()}else{b()}` → `c?a():b();`, `if(c){a()}` (else 없음/elided) → `c&&a();`.
