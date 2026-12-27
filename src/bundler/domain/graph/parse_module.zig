@@ -208,11 +208,38 @@ fn buildSourceStatements(module: *module_mod.Module, arena_alloc: std.mem.Alloca
     ) catch null;
 }
 
+/// The parsed arrays are all live when the module publishes its result. Let
+/// the arena grow for them together instead of growing again at each array.
+/// Returning the last reservation leaves its block available to relocation.
+/// The bytes are uninitialized and never read or written here.
+fn reserveResultStorage(arena: *std.heap.ArenaAllocator, bytes: usize) void {
+    // Skip the extra allocation round trip for tiny results.
+    // Leave room for the arena's growth arithmetic on 32-bit targets.
+    if (bytes <= 128 or bytes > std.math.maxInt(usize) / 4) return;
+    const a = arena.allocator();
+    const ptr = a.rawAlloc(bytes, .of(u8), @returnAddress()) orelse return;
+    a.rawFree(ptr[0..bytes], .of(u8), @returnAddress());
+}
+
+fn resultArrayBytes(module: *const module_mod.Module) usize {
+    const ast = if (module.ast) |*tree| tree else return 0;
+    const sem = if (module.semantic) |*data| data else return 0;
+    var total: usize = 0;
+    inline for (.{ ast.nodes.items, ast.extra_data.items, sem.symbols.items, sem.references, sem.symbol_ids, module.import_bindings, module.import_records, module.export_bindings, module.line_offsets }) |items| {
+        total +|= std.mem.sliceAsBytes(items).len;
+    }
+    return total;
+}
+
 /// The module keeps what it holds at the end of the step. If there is no memory for a copy, it keeps
 /// everything.
 fn keepResult(module: *module_mod.Module, step: *std.heap.ArenaAllocator) void {
     const relocation = @import("../../../util/relocation.zig");
     var move = relocation.Relocation.init(step, module.parse_arena.?.allocator()) catch return relocation.adopt(module.parse_arena.?, step);
+    if (module.ast) |*ast| {
+        if (ast.nodes.items.len != 0 and move.holds(@intFromPtr(ast.nodes.items.ptr)))
+            reserveResultStorage(module.parse_arena.?, resultArrayBytes(module));
+    }
     module.relocate(&move) catch relocation.adopt(module.parse_arena.?, step);
 }
 
@@ -711,6 +738,27 @@ fn tryDiskLoadHit(
     module.state = .parsed;
     _ = self.disk_load_hits.fetchAdd(1, .monotonic);
     return true;
+}
+
+test "module result storage reuses reserved bytes and tolerates a failed reservation" {
+    var backing: [8192]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&backing);
+    var arena = std.heap.ArenaAllocator.init(fixed.allocator());
+    defer arena.deinit();
+    const previous = try arena.allocator().dupe(u8, "retained source");
+    reserveResultStorage(&arena, 3072);
+    const capacity = arena.queryCapacity();
+    try std.testing.expect(capacity >= 3072);
+    const nodes = try arena.allocator().alloc(u32, 512);
+    const rows = try arena.allocator().alloc(u32, 256);
+    @memset(nodes, 42);
+    @memset(rows, 19);
+    try std.testing.expectEqual(capacity, arena.queryCapacity());
+    reserveResultStorage(&arena, 65536);
+    reserveResultStorage(&arena, std.math.maxInt(usize));
+    try std.testing.expectEqualStrings("retained source", previous);
+    try std.testing.expectEqual(42, nodes[nodes.len - 1]);
+    try std.testing.expectEqual(19, rows[0]);
 }
 
 test "cold parse indexes the installed statements after skipped, published and rejected prepasses" {
