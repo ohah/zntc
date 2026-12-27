@@ -5076,6 +5076,7 @@ fn checkExactImpl(
             if (report.first_invalid_ast_layout == null) report.first_invalid_ast_layout = finding;
             continue;
         }
+        if (ast.nodes.items[raw].tag.dataKind() == .leaf) continue;
         const owned_scope = if (scope_owners.contains(raw)) scope_owner_map.get(raw) else null;
         const above = scope_above.get(raw);
         const statement = statement_of.get(raw);
@@ -7998,19 +7999,19 @@ fn collectTraces(
             trace.ambiguous = true;
         } else known.value_ptr.* = .{ .scope_id = effective.scope_id, .valid = effective.valid };
         if (isOutsideOfProgram(parent)) seen.has_types = true;
-        if (parents) |known_parents| if (!known.found_existing) {
-            const key: NodeIndex = if (hasStaticPatternKey(ast, parent) and !parent.data.binary.right.isNone()) parent.data.binary.left else .none;
-            var edges = ast_walk.children(ast, parent);
-            while (edges.next()) |child| {
-                if (child.isNone() or child == key or @backingInt(child) >= ast.nodes.items.len) continue;
-                const edge = try known_parents.getOrPut(allocator, @backingInt(child));
+        if (parent.tag.dataKind() == .leaf) continue;
+        children.clearRetainingCapacity();
+        // pushChildren lists the same edges as children() in reverse order.
+        // Parent ambiguity only depends on distinct parent IDs, so record it
+        // in that order too, keeping the scope stack's traversal unchanged.
+        try ast_walk.pushChildren(allocator, ast, parent, &children);
+        const record_parent = parents != null and !known.found_existing;
+        const key: NodeIndex = if (record_parent and hasStaticPatternKey(ast, parent) and !parent.data.binary.right.isNone()) parent.data.binary.left else .none;
+        for (children.items) |child| {
+            if (record_parent and !child.isNone() and child != key and @backingInt(child) < ast.nodes.items.len) {
+                const edge = try parents.?.getOrPut(allocator, @backingInt(child));
                 if (!edge.found_existing) edge.value_ptr.* = .{ .parent = raw } else if (edge.value_ptr.parent != raw) edge.value_ptr.ambiguous = true;
             }
-        };
-        children.clearRetainingCapacity();
-        // The last child comes first here, and first on the stack.
-        try ast_walk.pushChildren(allocator, ast, parent, &children);
-        for (children.items) |child| {
             const child_scope = childScope(ast, symbol_ids, symbols, scopes, scope_owner_map, raw, child, scope_visit.incoming, effective);
             try stack.append(allocator, .{ .node = child, .incoming = child_scope });
         }
