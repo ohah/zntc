@@ -4893,3 +4893,60 @@ test "live watch reuses names while preserving full output for a new tab" {
         try t.expectEqualStrings(cold.output, result.output);
     }
 }
+
+test "lazy watch reuses strict functions of unchanged modules and replaces edited declarations" {
+    const Session = @import("../composition.zig").incremental.IncrementalBundler;
+    const h = @import("../tests/test_helpers.zig");
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const entry = try h.absPath(&tmp, "entry.js");
+    defer t.allocator.free(entry);
+    const dep = try h.absPath(&tmp, "dep.js");
+    defer t.allocator.free(dep);
+    const route = try h.absPath(&tmp, "route.js");
+    defer t.allocator.free(route);
+    try h.writeFile(tmp.dir, "entry.js", "import './sloppy.cjs'; import('./route.js').then(m=>console.log(m.page));");
+    try h.writeFile(tmp.dir, "sloppy.cjs", "module.exports=function(){return this}");
+    try h.writeFile(tmp.dir, "dep.js", "export function read(v=1){return this || 'BEFORE' + v}");
+    const options: @import("../composition.zig").BundleOptions = .{
+        .entry_points = &.{entry},
+        .dev_mode = true,
+        .format = .iife,
+        .lazy_compilation = true,
+        .code_splitting = true,
+        .lazy_force_parse = &.{route},
+    };
+    var session = Session.initWatch(t.allocator, options, .live);
+    defer session.deinit();
+    var changes: std.StringHashMapUnmanaged(void) = .empty;
+    defer changes.deinit(t.allocator);
+    var symbols: ?*const anyopaque = null;
+    for (0..6) |i| {
+        var buffer: [150]u8 = undefined;
+        const replacing = i == 4;
+        if (replacing) {
+            try h.writeFile(tmp.dir, "dep.js", "export function read(v=2){return this || 'AFTER' + v}");
+        } else {
+            try h.writeFile(tmp.dir, "route.js", try std.fmt.bufPrint(&buffer, "import {{ read }} from './dep.js';export const page = read({d});", .{i}));
+        }
+        const path = if (replacing) dep else route;
+        changes.clearRetainingCapacity();
+        try changes.put(t.allocator, path, {});
+        const result = try session.build(t.io, .{ .changed_files = &changes, .changed_paths = &.{path} });
+        defer result.deinit(t.allocator);
+        try t.expect(!result.hasErrors());
+        const graph = &session.persistent_graph.?;
+        const module = graph.moduleAtMut(graph.path_to_module.get(dep).?).?;
+        try t.expect(module.strict_dev_program != null);
+        const now: *const anyopaque = module.semantic.?.symbol_ids.ptr;
+        if (symbols != null and !replacing) try t.expect(symbols == now);
+        symbols = now;
+        var matches: usize = 0;
+        for (result.outputs.?) |file| {
+            if (std.mem.indexOf(u8, file.contents, if (i < 4) "BEFORE" else "AFTER") != null) matches += 1;
+        }
+        try t.expectEqual(@as(usize, 1), matches);
+        session.settle(&result, true);
+    }
+}

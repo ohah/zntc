@@ -283,6 +283,56 @@ pub fn changes(module: *const Module) bool {
     return semantic.scopes.len != 0 and semantic.scopes[0].is_strict;
 }
 
+/// A watch rebuild can move the same parsed program to another module index.
+/// Lowering it again copies all scopes and references into its long-lived
+/// arena. Reuse only the completed edit of this exact program and semantic
+/// owner. A new parse, another semantic edit or a replaced statement list
+/// requires a new projection. Shaken builds have their own liveness decisions.
+pub const PreparedProgram = struct {
+    owner: @import("../graph/module.zig").SemanticOwnerToken,
+    root: NodeIndex,
+    start: u32,
+    len: u32,
+    nodes: usize,
+    extras: usize,
+    symbols: usize,
+    ids: usize,
+    references: usize,
+    scopes: usize,
+
+    fn capture(module: *Module) PreparedProgram {
+        const semantic = &module.semantic.?;
+        const ast = &module.ast.?;
+        const root = ast.transformed_root.?;
+        const list = ast.getNode(root).data.list;
+        return .{
+            .owner = semantic.captureOwnerToken(),
+            .root = root,
+            .start = list.start,
+            .len = list.len,
+            .nodes = ast.nodes.items.len,
+            .extras = ast.extra_data.items.len,
+            .symbols = @intFromPtr(semantic.symbols.items.ptr),
+            .ids = @intFromPtr(semantic.symbol_ids.ptr),
+            .references = @intFromPtr(semantic.references.ptr),
+            .scopes = @intFromPtr(semantic.scopes.ptr),
+        };
+    }
+
+    fn current(module: *Module) bool {
+        const prior = module.strict_dev_program orelse return false;
+        const ast = &module.ast.?;
+        if (ast.transformed_root != prior.root or module.semantic.?.strict_output_context.program != prior.root) return false;
+        return std.meta.eql(prior.*, capture(module));
+    }
+
+    fn remember(module: *Module) !void {
+        const prior = module.strict_dev_program orelse try module.parse_arena.?.allocator().create(PreparedProgram);
+        prior.* = capture(module);
+        module.strict_dev_program = prior;
+    }
+};
+
 /// A module is lowered from its own data alone, so the threads of `io` share the modules.
 /// What the shaker knows about the statements is replaced after all of them.
 pub fn lower(io: ?std.Io, graph: *@import("../graph/graph.zig").ModuleGraph, shaker: ?Updates, added: AddedStatements) !bool {
@@ -292,7 +342,9 @@ pub fn lower(io: ?std.Io, graph: *@import("../graph/graph.zig").ModuleGraph, sha
     for (0..graph.moduleCount()) |index| {
         const module = graph.moduleAtMut(@import("../types.zig").ModuleIndex.fromUsize(index)) orelse continue;
         if (std.debug.runtime_safety and module.is_included) try proveContext(module);
-        if (changes(module)) try modules.append(a, module);
+        if (!changes(module)) continue;
+        if (graph.dev_mode and shaker == null and added.by_module[index] == null and PreparedProgram.current(module)) continue;
+        try modules.append(a, module);
     }
     const Work = struct {
         modules: []const *Module,
@@ -323,6 +375,7 @@ pub fn lower(io: ?std.Io, graph: *@import("../graph/graph.zig").ModuleGraph, sha
             continue;
         }) orelse continue;
         try projection.publish(module, shaker, statements);
+        if (graph.dev_mode and shaker == null) try PreparedProgram.remember(module);
     }
     if (failure) |err| return err;
     return changed;
@@ -337,7 +390,9 @@ fn treeSize(module: *const Module) usize {
 fn proveContext(module: *const Module) !void {
     const ast = if (module.ast) |*value| value else return;
     const semantic = if (module.semantic) |*value| value else return;
-    try validateContext(ast, semantic.*, module.parse_arena.?.allocator());
+    var scratch = std.heap.ArenaAllocator.init(module.parse_arena.?.child_allocator);
+    defer scratch.deinit();
+    try validateContext(ast, semantic.*, scratch.allocator());
 }
 
 fn hasSimpleParameters(ast: *const ast_mod.Ast, node: ast_mod.Node) !bool {

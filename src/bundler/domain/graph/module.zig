@@ -859,6 +859,8 @@ pub const Module = struct {
     /// 다시 등록하지 않도록 한다. 등록은 모듈의 의미 정보를 통째로 복사하므로, 매번 하면
     /// 시간뿐 아니라 parse_arena 도 저장할 때마다 커진다.
     cjs_wrapper_registration: ?CjsWrapperRegistration = null,
+    /// Owned by the parse arena. Only unshaken development builds reuse this projection.
+    strict_dev_program: ?*@import("../linking/strict_function_context.zig").PreparedProgram = null,
     holder_names: ?HolderNames = null,
     /// Synthetic identity for the graph-level `__commonJS`/`$cj` runtime
     /// factory preamble. The linker keeps this ID as the shared output binding
