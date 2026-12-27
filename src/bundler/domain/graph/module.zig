@@ -2265,11 +2265,13 @@ test "semantic owner tokens are unique and saturate without ABA reuse" {
     var sequence = std.atomic.Value(u64).init(1);
     try std.testing.expectEqual(@as(u64, 1), @backingInt(nextSemanticOwnerToken(&sequence)));
     try std.testing.expectEqual(@as(u64, 2), @backingInt(nextSemanticOwnerToken(&sequence)));
-    sequence.store(std.math.maxInt(u64) - 1, .monotonic);
+    // Only this thread accesses the local counter. A 32-bit target cannot
+    // use a 64-bit atomic just to arrange or inspect the saturation case.
+    sequence.raw = std.math.maxInt(u64) - 1;
     try std.testing.expectEqual(std.math.maxInt(u64) - 1, @backingInt(nextSemanticOwnerToken(&sequence)));
     try std.testing.expectEqual(SemanticOwnerToken.unassigned, nextSemanticOwnerToken(&sequence));
     try std.testing.expectEqual(SemanticOwnerToken.unassigned, nextSemanticOwnerToken(&sequence));
-    try std.testing.expectEqual(std.math.maxInt(u64), sequence.load(.monotonic));
+    try std.testing.expectEqual(std.math.maxInt(u64), sequence.raw);
 }
 
 test "escaped mutable storage retains exact export identity and existing eligibility guards" {
