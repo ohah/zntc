@@ -295,6 +295,26 @@ fn movePrivateStorageRead(self: anytype, source_scope: Scope.ScopeId, read: Ast.
     };
 }
 
+/// A generator body or a field initializer may already have moved the whole
+/// class into a generated function. Require the editor's exact class edge and
+/// its original owner before composing that move with the class-key transfer.
+fn movedWithEnclosingBody(history: *const H.Recorder, scopes: []const Scope.Scope, source: H.ClassKeySource, parent: Scope.ScopeId, target: Scope.ScopeId) bool {
+    if (parent == target or parent.toIndex() >= history.source_scopes.len or source.scope.toIndex() >= history.source_scopes.len or
+        target.toIndex() < history.source_scopes.len or target.toIndex() >= scopes.len or
+        scopes[source.scope.toIndex()].parent != target or scopes[target.toIndex()].kind != .function or
+        scopes[target.toIndex()].parent != parent) return false;
+    for (history.events.items) |event| {
+        if (event.kind != .frame or event.scope != source.scope or event.trigger_scope != source.scope) continue;
+        const before = event.before orelse return false;
+        if (before.parent == event.after.parent) continue;
+        const owner = event.owner_before orelse return false;
+        return event.actor.role == .editor and event.actor.module_index == null and
+            before.parent == parent and event.trigger_parent == target and event.after.parent == target and
+            std.meta.eql(owner, source.class_owner);
+    }
+    return false;
+}
+
 /// Move one read of a computed key or a member decorator out of `source_scope`,
 /// its class scope. Reads that belong to other scopes stay where they are.
 pub fn moveRead(self: anytype, source_scope: Scope.ScopeId, read: Ast.NodeIndex, target: Scope.ScopeId) @import("../transformer/failure.zig").Error!void {
@@ -311,8 +331,19 @@ pub fn moveRead(self: anytype, source_scope: Scope.ScopeId, read: Ast.NodeIndex,
         selected = @intCast(index);
     }
     const index = selected orelse return giveUp(self, "class-key hoist lost its exact source authority", .{});
+    const External = @import("source_external_origin.zig");
+    const history = &editor.scope_history;
+    const parent = origin.source_frame.parent;
+    const epoch = history.epoch();
     entry.scope = target;
-    entry.source_external = try @import("source_external_origin.zig").classKey(self.allocator, origin, read, entry.source_node, source_scope, target, editor.scopes.items, editor.scope_history.epoch(), .{ .source_index = index, .evaluation_scope = target, .capture_epoch = editor.scope_history.epoch() });
+    if (origin.scope_moves.len == 0 and movedWithEnclosingBody(history, editor.scopes.items, history.source_class_keys[index], parent, target)) {
+        // The original key is evaluated in the source parent (epoch zero).
+        // Its use now follows the enclosing body into its actual function.
+        const key = try External.classKey(self.allocator, origin, read, entry.source_node, source_scope, parent, history.source_scopes, 0, .{ .source_index = index, .evaluation_scope = parent, .capture_epoch = 0 });
+        entry.source_external = try External.moved(self.allocator, key, read, entry.source_node, parent, target, editor.scopes.items, epoch);
+    } else {
+        entry.source_external = try External.classKey(self.allocator, origin, read, entry.source_node, source_scope, target, editor.scopes.items, epoch, .{ .source_index = index, .evaluation_scope = target, .capture_epoch = epoch });
+    }
     try editor.node_scope_provenance.put(self.allocator, read, entry);
     try self.transformed_node_scope_provenance.put(self.allocator, read, entry);
     self.node_scope_provenance_changed = true;
