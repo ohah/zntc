@@ -562,30 +562,41 @@ describe('Bundler (minimal)', () => {
     bundlerFixtureVfs.set(`${pkg}/index.js`, 'export default "missing-manifest";');
     expect(build(entry)?.code).toContain('missing-manifest');
     const manifest = `${pkg}/package.json`;
-    const bytes = 1024 * 1024;
+    // The package reader has an exclusive limit. Put the object last to catch truncation.
+    const bytes = new Uint8Array(100 * 1024 * 1024).fill(0x20);
+    const object = new TextEncoder().encode('{"module":"./esm.js"}');
+    bytes.set(object, bytes.length - object.length);
     try {
-      bundlerFixtureVfs.set(manifest, '{"module":"./esm.js"}'.padEnd(bytes - 1));
+      bundlerFixtureVfs.set(manifest, bytes.subarray(1));
       expect(build(entry)?.code).toContain('selected-module');
-      bundlerFixtureVfs.set(manifest, '{"module":"./esm.js"}'.padEnd(bytes));
-      expect(build(entry)?.code).toContain('from "pkg"');
-      expect(bundlerLastErrorMessage()).toContain('ZNTC0100');
+      bundlerFixtureVfs.set(manifest, bytes);
+      expect(build(entry)).toBeNull();
+      const error = bundlerLastErrorMessage();
+      expect(error).toContain(manifest);
+      expect(error).toContain('ZNTC0200');
     } finally {
       bundlerFixtureVfs.delete(manifest);
     }
   });
 
-  test('build: JSON source reads accept the exact 10 MiB reader limit without truncating', () => {
+  test('build: JSON source reads accept the exact 100 MiB reader limit without truncating', () => {
     const entry = '/source-limit/entry.js';
     const json = '/source-limit/data.json';
     bundlerFixtureVfs.set(entry, 'import value from "./data.json"; record(value);');
-    const bytes = new Uint8Array(10 * 1024 * 1024 + 1).fill(0x20);
-    bytes.set(new TextEncoder().encode('"json-source"'));
+    const bytes = new Uint8Array(100 * 1024 * 1024 + 1).fill(0x20);
+    const value = new TextEncoder().encode('"json-source"');
+    bytes.set(value, bytes.length - value.length);
     try {
-      bundlerFixtureVfs.set(json, bytes.subarray(0, -1));
+      bundlerFixtureVfs.set(json, bytes.subarray(1));
       expect(build(entry)?.code).toContain('json-source');
       bundlerFixtureVfs.set(json, bytes);
       expect(build(entry)).toBeNull();
       expect(bundlerLastErrorMessage()).toContain('ZNTC0200');
+
+      // A large read can push later allocations past the 2 GiB mark.
+      bundlerFixtureVfs.set(json, '"small"');
+      expect(buildChunks(entry, { minify: true })?.[0].code).toContain('small');
+      expect(bundlerLastErrorMessage()).toBe('');
     } finally {
       bundlerFixtureVfs.delete(json);
     }

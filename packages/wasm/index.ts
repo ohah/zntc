@@ -36,6 +36,12 @@ let wasm: WasmExports | null = null;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+// WebAssembly exposes i32 and i64 as signed values. A wasm32 address in the
+// upper half of the 4 GiB memory must be unsigned before JS uses it as an offset.
+function unpackResult(packed: bigint): { ptr: number; len: number } {
+  return { ptr: Number(packed >> 32n) >>> 0, len: Number(packed & 0xffffffffn) };
+}
+
 // ─── 최소 WASI shim ───
 
 function createWasiImports(memory: () => WebAssembly.Memory) {
@@ -49,15 +55,16 @@ function createWasiImports(memory: () => WebAssembly.Memory) {
       fd_write(fd: number, iovs_ptr: number, iovs_len: number, nwritten_ptr: number): number {
         const mem = new DataView(memory().buffer);
         const bytes = new Uint8Array(memory().buffer);
+        const iovs = iovs_ptr >>> 0;
         let written = 0;
         for (let i = 0; i < iovs_len; i++) {
-          const ptr = mem.getUint32(iovs_ptr + i * 8, true);
-          const len = mem.getUint32(iovs_ptr + i * 8 + 4, true);
+          const ptr = mem.getUint32(iovs + i * 8, true);
+          const len = mem.getUint32(iovs + i * 8 + 4, true);
           const chunk = bytes.slice(ptr, ptr + len);
           if (fd === 2) console.error(decoder.decode(chunk));
           written += len;
         }
-        mem.setUint32(nwritten_ptr, written, true);
+        mem.setUint32(nwritten_ptr >>> 0, written, true);
         return 0;
       },
       fd_read: ok,
@@ -79,7 +86,7 @@ function createWasiImports(memory: () => WebAssembly.Memory) {
       fd_prestat_dir_name: ok,
       fd_sync: ok,
       random_get(buf_ptr: number, buf_len: number): number {
-        const bytes = new Uint8Array(memory().buffer, buf_ptr, buf_len);
+        const bytes = new Uint8Array(memory().buffer, buf_ptr >>> 0, buf_len >>> 0);
         if (typeof globalThis.crypto !== 'undefined') {
           crypto.getRandomValues(bytes);
         } else {
@@ -96,26 +103,26 @@ function createWasiImports(memory: () => WebAssembly.Memory) {
           clock_id === 0
             ? BigInt(Date.now()) * 1_000_000n
             : BigInt(Math.floor(performance.now() * 1_000_000));
-        mem.setBigUint64(ts_ptr, ns, true);
+        mem.setBigUint64(ts_ptr >>> 0, ns, true);
         return 0;
       },
       clock_res_get(_clock_id: number, ts_ptr: number): number {
         const mem = new DataView(memory().buffer);
-        mem.setBigUint64(ts_ptr, 1_000_000n, true); // 1 ms resolution
+        mem.setBigUint64(ts_ptr >>> 0, 1_000_000n, true); // 1 ms resolution
         return 0;
       },
       // args/environ — bundler 는 명시적 옵션 전달, args/env 미사용.
       args_sizes_get(argc_ptr: number, argv_buf_size_ptr: number): number {
         const mem = new DataView(memory().buffer);
-        mem.setUint32(argc_ptr, 0, true);
-        mem.setUint32(argv_buf_size_ptr, 0, true);
+        mem.setUint32(argc_ptr >>> 0, 0, true);
+        mem.setUint32(argv_buf_size_ptr >>> 0, 0, true);
         return 0;
       },
       args_get: ok,
       environ_sizes_get(envc_ptr: number, env_buf_size_ptr: number): number {
         const mem = new DataView(memory().buffer);
-        mem.setUint32(envc_ptr, 0, true);
-        mem.setUint32(env_buf_size_ptr, 0, true);
+        mem.setUint32(envc_ptr >>> 0, 0, true);
+        mem.setUint32(env_buf_size_ptr >>> 0, 0, true);
         return 0;
       },
       environ_get: ok,
@@ -151,14 +158,14 @@ function createWasiImports(memory: () => WebAssembly.Memory) {
 
 function writeString(s: string): [number, number] {
   const bytes = encoder.encode(s);
-  const ptr = wasm!.alloc(bytes.length);
+  const ptr = wasm!.alloc(bytes.length) >>> 0;
   if (ptr === 0) throw new Error('zntc-wasm: alloc failed');
   new Uint8Array(wasm!.memory.buffer, ptr, bytes.length).set(bytes);
   return [ptr, bytes.length];
 }
 
 function readString(ptr: number, len: number): string {
-  return decoder.decode(new Uint8Array(wasm!.memory.buffer, ptr, len));
+  return decoder.decode(new Uint8Array(wasm!.memory.buffer, ptr >>> 0, len >>> 0));
 }
 
 // ─── Public API ───
@@ -251,8 +258,7 @@ export function transpile(source: string, options: TranspileOptions = {}): Trans
   try {
     const packed = wasm.transpile(srcPtr, srcLen, filePtr, fileLen, optsPtr, optsLen);
 
-    const outPtr = Number(packed >> 32n);
-    const outLen = Number(packed & 0xffffffffn);
+    const { ptr: outPtr, len: outLen } = unpackResult(packed);
 
     // tsc 호환: 시맨틱 에러는 code와 함께 반환되므로 성공 경로에서도 확인.
     // 핫패스(에러 없음)에서는 get_error_len 한 번만 호출 — 0이면 ptr/readString 스킵.
@@ -411,7 +417,7 @@ let bundlerVfs: VirtualFileSystem | null = null;
 function readBundlerString(ptr: number, len: number): string {
   // 0.16: single-threaded wasm 이라 bundlerMemory 는 일반 ArrayBuffer. .slice() 는
   // shared/non-shared 무관하게 안전(복사본 decode) — 기존 동작 유지.
-  const view = new Uint8Array(bundlerMemory!.buffer, ptr, len);
+  const view = new Uint8Array(bundlerMemory!.buffer, ptr >>> 0, len >>> 0);
   return decoder.decode(view.slice());
 }
 
@@ -419,7 +425,7 @@ function readBundlerString(ptr: number, len: number): string {
 /// 0 = error sentinel (alloc 실패 또는 미존재).
 function packBytes(data: Uint8Array): bigint {
   if (!bundler || !bundlerMemory) return 0n;
-  const ptr = bundler.alloc(data.length);
+  const ptr = bundler.alloc(data.length) >>> 0;
   if (ptr === 0) return 0n;
   new Uint8Array(bundlerMemory.buffer, ptr, data.length).set(data);
   return (BigInt(ptr) << 32n) | BigInt(data.length);
@@ -454,12 +460,12 @@ function createBundlerImports(memory: () => WebAssembly.Memory) {
         const isDir = !data && (bundlerVfs?.isDir(path) ?? false);
         if (!data && !isDir) return 1; // NotFound
         const view = new DataView(bundlerMemory!.buffer);
-        view.setBigUint64(outSize, BigInt(data?.length ?? 0), true);
-        new Uint8Array(bundlerMemory!.buffer, outKind, 1)[0] = isDir
+        view.setBigUint64(outSize >>> 0, BigInt(data?.length ?? 0), true);
+        new Uint8Array(bundlerMemory!.buffer, outKind >>> 0, 1)[0] = isDir
           ? VFS_KIND_DIRECTORY
           : VFS_KIND_FILE;
-        view.setBigUint64(outMtimeLo, 0n, true);
-        view.setBigUint64(outMtimeHi, 0n, true);
+        view.setBigUint64(outMtimeLo >>> 0, 0n, true);
+        view.setBigUint64(outMtimeHi >>> 0, 0n, true);
         return 0; // ok
       },
 
@@ -603,7 +609,7 @@ function encodeBundleOptions(options?: BundleOptionsInput): { ptr: number; len: 
   }
   delete expanded.target;
   const optsBytes = encoder.encode(JSON.stringify(expanded));
-  const ptr = bundler!.alloc(optsBytes.length);
+  const ptr = bundler!.alloc(optsBytes.length) >>> 0;
   if (ptr === 0) throw new Error('zntc-wasm: bundler alloc failed');
   new Uint8Array(bundlerMemory!.buffer, ptr, optsBytes.length).set(optsBytes);
   return { ptr, len: optsBytes.length };
@@ -617,11 +623,8 @@ export function bundlerLastErrorMessage(): string {
   if (!bundler || !bundlerMemory) return '';
   const packed = bundler.last_error_message_get();
   if (packed === 0n) return '';
-  const ptr = Number(packed >> 32n);
-  const len = Number(packed & 0xffffffffn);
-  // 결과 buffer 는 wasm 내부 소유 — dealloc 안 함. SharedArrayBuffer 라 .slice() 복사.
-  const view = new Uint8Array(bundlerMemory.buffer, ptr, len);
-  return decoder.decode(view.slice());
+  const { ptr, len } = unpackResult(packed);
+  return readBundlerString(ptr, len);
 }
 
 /// 단일 진입 코드와 부속 파일을 반환한다. 코드 분할·모듈 보존은 buildChunks() 전용.
@@ -670,7 +673,7 @@ function invokeBundler(
   }
 
   const entryBytes = encoder.encode(entryPath);
-  const entryPtr = bundler.alloc(entryBytes.length);
+  const entryPtr = bundler.alloc(entryBytes.length) >>> 0;
   if (entryPtr === 0) throw new Error('zntc-wasm: bundler alloc failed');
   new Uint8Array(bundlerMemory.buffer, entryPtr, entryBytes.length).set(entryBytes);
 
@@ -681,8 +684,7 @@ function invokeBundler(
     const packed = bundler[mode](entryPtr, entryBytes.length, optsPtr, optsLen);
     if (packed === 0n) return null;
 
-    const outPtr = Number(packed >> 32n);
-    const outLen = Number(packed & 0xffffffffn);
+    const { ptr: outPtr, len: outLen } = unpackResult(packed);
     try {
       return readBundlerString(outPtr, outLen);
     } finally {
