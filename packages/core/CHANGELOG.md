@@ -110,6 +110,22 @@ Check native CLI module formats, output paths, plugin errors and host allowlists
 
 ### Patch Changes
 
+- 4b3d7af: Check the read-only attribute on the open Windows output file before writing to it.
+- 27132cc: Keep full 64-bit module owner IDs and warning hashes on 32-bit Windows. Resolve Windows SDK libraries without invoking pkg-config.
+- Avoid repeated scans when linking exports and writing compressed output. Write JavaScript directly when no output transformation is needed.
+- 077f15e: Reduce memory use when bundling CommonJS dependencies. A wrapper now copies the reference table only when it binds a previously unresolved reference. Earlier snapshots keep their original information.
+- 03e9713: Reduce peak memory when bundling with source maps. Reuse source text while the bundle is being written, release module output as it is joined and avoid copying the finished map. Fix cleanup if source map allocation fails.
+- 21ed0a2: Keep route styles out of other tabs when the dev server compiles a first visit and a CSS edit together. The open page receives the edited stylesheet without losing its state.
+- c40961b: In `zntc dev --lazy`, opening a route in one tab no longer adds its styles to the initial page in other tabs. Editing those styles updates only tabs that loaded the route.
+- 2304244: Reduce work in minified ES module bundles when many files use a few members each from a large namespace. Resolve only those members when all reads are known.
+- 304e890: Reuse up to 256 KiB of temporary space per worker when emitting bundles. Avoid copying source files into temporary source maps that only contribute mappings and names.
+- e798c7d: Bundling reuses temporary parser memory across files in each worker batch. The scanner also skips redundant file metadata reads, AST visits for inactive plugins, and disk cache writes for modules whose license comments or Unicode line breaks require a fresh parse.
+- e99236a: Speed up bundles with many lazy modules by validating runtime factory names once per emission range and hot update writer.
+- cf2bde4: The development server reuses the module graph for edits to already requested lazy routes when the requested paths and dependencies stay the same. It rediscovers the graph when another route loads or an import changes. Repeated builds also reuse identical namespace reads.
+- cf2bde4: Standalone transpilation reuses the set of nodes in the finished program while checking symbol identities and releases temporary tables before generating code. Bundling reserves room for strict mode directives when moving syntax trees out of parser memory.
+- 6689605: The first request for a lazy route now waits for the file watcher to finish writing the chunk and its CSS. Concurrent visits share that build. A stale chunk on disk cannot satisfy the request before the new build finishes.
+- 945aa0e: In a live development build, an unchanged ES module keeps its prepared strict functions across edits. The watcher no longer copies its scopes and references into the same module's memory with each save.
+
 - Prevent macOS dev servers from stalling after a config or environment edit when the system is busy closing a recursive file watcher.
 - Keep shared CommonJS imports defined in split bundles when a side-effect-free file only re-exports an import. This fixes a missing `useId` binding in `@headlessui/react` menus.
 

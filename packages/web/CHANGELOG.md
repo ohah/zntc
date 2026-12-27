@@ -38,6 +38,10 @@ Read hashed script and stylesheet names from the generated HTML and remove calls
 
 ### Patch Changes
 
+- 91d0ce8: Reduce startup time and memory use in `zntc dev` for large projects. The server now checks each file once per scan while still catching changes made during startup.
+- 21ed0a2: Keep route styles out of other tabs when the dev server compiles a first visit and a CSS edit together. The open page receives the edited stylesheet without losing its state.
+- c40961b: In `zntc dev --lazy`, opening a route in one tab no longer adds its styles to the initial page in other tabs. Editing those styles updates only tabs that loaded the route.
+
 - 9f2358d: `zntc dev` no longer misses changes to files outside the app folder, like a stylesheet of the monorepo that the app imports. It relied on events of the system alone, which macOS drops when it is busy and does not send at all right after the server has started. The server now compares these files every second as well. A file that was saved while the server was reading it is read again.
 - a321946: Accept the documented `zntc bundle <entry>` command, and report build errors as `file:line:column: reason` in the terminal, the overlay and the React Native error screen instead of `BundleFailed`.
 - 0599c14: Find files with spaces, Korean or other non-ASCII characters and `%` in their names, in `dev`, `preview` and `--serve`, and write addresses that lead to them into HTML, CSS and bundles.
