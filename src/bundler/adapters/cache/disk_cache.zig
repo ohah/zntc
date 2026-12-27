@@ -128,7 +128,7 @@ pub const ModulePacks = struct {
     }
 
     fn acquire(self: *Packs, io: Io, key: u64) *Bucket {
-        const number = key % bucket_count;
+        const number: usize = @intCast(key % bucket_count);
         const bucket = &self.buckets[number];
         bucket.mutex.lockUncancelable(io);
         if (!bucket.opened) {
