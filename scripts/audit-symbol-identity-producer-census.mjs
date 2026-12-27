@@ -34,19 +34,19 @@ const testOnlyHelpers = new Set([
 const constructorHelpers = new Set(constructors);
 
 const expected = {
-  revision: 'objects of super in loops',
-  total: 156,
+  revision: 'private computed keys per class evaluation',
+  total: 157,
   files: 50,
-  functions: 104,
+  functions: 105,
   byConstructor: {
-    makeSyntheticBinding: 54,
+    makeSyntheticBinding: 55,
     makeExactSyntheticBinding: 48,
     makeExactSyntheticBindingFromSpan: 39,
     createSyntheticTempBinding: 9,
     makeUsingBinding: 4,
     createSyntheticTempBindingWithIdentity: 2,
   },
-  fingerprint: '3f3890f755f8f6bcb37732b2ea923391bbc08401cca4764a25ac016e214ad996',
+  fingerprint: '9c525600ccccaa6722dbba7f3a7e78ce47ec3b7a475df2ee04a3fc7794d497be',
 };
 
 const historicalBaseline = {

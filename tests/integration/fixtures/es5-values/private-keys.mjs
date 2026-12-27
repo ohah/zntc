@@ -69,3 +69,30 @@ const E = class Local {
   [((self = () => Local.value), 'field')] = 8;
 };
 console.log(self(), new E().field);
+
+// All constructors run after the last iteration. Each one keeps the field
+// name and the private binding from its own class evaluation.
+const reads = [];
+const classes = [];
+let index = 0;
+while (++index <= 3) {
+  class Declared {
+    #x = 'd';
+    [(reads.push((o) => o.#x), 'd' + index)] = 10;
+  }
+  classes.push(Declared);
+  classes.push(
+    class {
+      #x = 'e';
+      [(reads.push((o) => o.#x), 'e' + index)] = 20;
+    },
+  );
+}
+console.log(
+  JSON.stringify(
+    classes.map((Type, i) => {
+      const value = new Type();
+      return [reads[i](value), Object.keys(value)];
+    }),
+  ),
+);

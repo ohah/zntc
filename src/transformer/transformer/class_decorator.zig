@@ -1340,7 +1340,27 @@ pub const PrivateKeys = struct {
     lexical_this: bool = false,
     items: std.ArrayList(Key) = .empty,
 
-    const Key = struct { assign: NodeIndex, field: bool, span: Span };
+    const Key = struct {
+        expr: NodeIndex,
+        field: bool,
+        span: Span,
+        name: Span,
+        producer: u64,
+    };
+
+    fn reserve(plan: *PrivateKeys, self: *Transformer, expr: NodeIndex, field: bool, span: Span) Error!NodeIndex {
+        // Each evaluation of a class needs a new binding. An assignment to a
+        // hoisted var would leave all earlier constructors reading the last key.
+        const name = try es_helpers.makeTempVarSpan(self);
+        const producer = self.temp_producer_id_by_counter.get(self.temp_var_counter - 1) orelse
+            return giveUp(self, "private computed key has no allocator producer ID", .{});
+        const read = try es_helpers.makeTempVarRef(self, name, span);
+        if (self.semantic_edit_enabled)
+            try self.trackDeferredTempProducerReference(producer, name, read, self.current_scope, .{ .read = true });
+        es_helpers.consumeTempVarProducer(self, producer, name);
+        try plan.items.append(self.allocator, .{ .expr = expr, .field = field, .span = span, .name = name, .producer = producer });
+        return read;
+    }
 
     pub fn emit(plan: *const PrivateKeys, self: *Transformer, out: *std.ArrayList(NodeIndex), scope: ScopeId, es5: bool) Error!void {
         // A class IIFE is a generated function, so a key keeps the enclosing
@@ -1354,16 +1374,24 @@ pub const PrivateKeys = struct {
             self.in_extracted_fn_body = true;
         }
         for (plan.items.items) |key| {
-            const expr = self.ast.getNode(key.assign).data.binary.right;
-            const visited = try self.visitNode(expr);
+            const binding = try es_helpers.makeSyntheticBinding(self, key.name);
+            if (self.semantic_edit_enabled) {
+                const id = (try self.declareSyntheticInScope(binding, key.span, if (es5) .variable_var else .variable_let, scope)) orelse
+                    return giveUp(self, "private computed key lost its binding", .{});
+                try self.recordTempProducerSymbolId(key.producer, id);
+                try self.registerHoistedTempProducerBinding(binding, key.producer);
+                try self.bindPendingTempProducerReferencesInScope(key.producer, id, key.name, scope);
+            }
+            const visited = try self.visitNode(key.expr);
             const value = if (key.field) try es_helpers.makeToPropertyKey(self, visited, key.span) else visited;
-            self.ast.nodes.items[@backingInt(key.assign)].data.binary.right = value;
+            const item = try es_helpers.makeDeclarator(self, binding, value, key.span);
+            const decl = try es_helpers.makeVarDeclaration(self, &.{item}, if (es5) .@"var" else .let, key.span);
             if (self.semantic_edit_enabled and !es5) {
                 const class_scope = self.outputOwnedScope(plan.source) orelse return giveUp(self, "private computed key lost its class", .{});
-                try @import("../class_strict_context.zig").moveGeneratedKeyScopes(self, key.assign, class_scope, scope);
-                try @import("../../semantic/class_key_evaluation.zig").apply(self, plan.source, key.assign, scope);
+                try @import("../class_strict_context.zig").moveGeneratedKeyScopes(self, decl, class_scope, scope);
+                try @import("../../semantic/class_key_evaluation.zig").apply(self, plan.source, decl, scope);
             }
-            try out.append(self.allocator, try es_helpers.makeExprStmt(self, key.assign, key.span));
+            try out.append(self.allocator, decl);
         }
     }
 };
@@ -1439,17 +1467,13 @@ fn hoistAllComputedKeys(self: *Transformer, source_idx: NodeIndex, tag: Node.Tag
         const key_node = self.ast.getNode(key_idx);
         const evaluated_key = selectLiteralClassKeyBranch(self, key_node.data.unary.operand);
         try guardClassName(self, self.ast.getNode(source_idx), evaluated_key);
-        const visited_key = if (deferred != null) evaluated_key else try self.visitNode(evaluated_key);
-        // Field keys move into the constructor or after the class (#5553).
-        const value = if (deferred == null and member.tag == .property_definition)
-            try es_helpers.makeToPropertyKey(self, visited_key, key_node.span)
-        else
-            visited_key;
-        const captured = try captureHoistedClassComputedKey(self, value, key_node.span);
-        const assign = captured.paren_assign;
-        if (deferred) |plan| {
-            try plan.items.append(self.allocator, .{ .assign = assign, .field = member.tag == .property_definition, .span = key_node.span });
-        } else {
+        const field = member.tag == .property_definition;
+        const read = if (deferred) |plan| try plan.reserve(self, evaluated_key, field, key_node.span) else blk: {
+            const visited = try self.visitNode(evaluated_key);
+            // Field keys move into the constructor or after the class (#5553).
+            const value = if (field) try es_helpers.makeToPropertyKey(self, visited, key_node.span) else visited;
+            const captured = try captureHoistedClassComputedKey(self, value, key_node.span);
+            const assign = captured.paren_assign;
             if (self.semantic_edit_enabled) {
                 const class_scope = self.outputOwnedScope(source_idx) orelse return giveUp(self, "prehoisted class key has no source environment", .{});
                 try @import("../class_strict_context.zig").moveGeneratedKeyScopes(self, assign, class_scope, self.outputScopeParent(class_scope));
@@ -1460,11 +1484,12 @@ fn hoistAllComputedKeys(self: *Transformer, source_idx: NodeIndex, tag: Node.Tag
             } else {
                 try self.pending_nodes.append(self.allocator, try es_helpers.makeExprStmt(self, assign, key_node.span));
             }
-        }
+            break :blk try makeClassComputedKeyRead(self, captured, key_node.span);
+        };
         const new_key = try self.ast.addNode(.{
             .tag = .computed_property_key,
             .span = key_node.span,
-            .data = .{ .unary = .{ .operand = try makeClassComputedKeyRead(self, captured, key_node.span), .flags = key_node.data.unary.flags } },
+            .data = .{ .unary = .{ .operand = read, .flags = key_node.data.unary.flags } },
         });
         var slots: [6]u32 = undefined;
         for (0..slot_count) |k| slots[k] = self.ast.extra_data.items[me + k];
