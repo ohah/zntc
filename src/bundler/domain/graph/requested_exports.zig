@@ -255,6 +255,21 @@ pub fn requestedExportsForReExportRecord(
     // PR-Y2: 기존 cross-product O(N×M) 를 O(N) 으로. ECMAScript spec 의 non-star unique
     // 보장으로 (name → idx) HashMap lookup 1회 (M4 결과: 47ms warm 의 66% 차지하는 inner
     // loop). re_export_star 의 rec_i 매치는 outer 진입 전 1회 캐싱 후 outer 마다 boolean.
+    // A default wrapper links its named re-exports unconditionally. Ask
+    // for those names even when the caller only requested the default.
+    // Otherwise an absent request means "all" until a second importer asks
+    // for one name, so the chosen edges depend on the scan schedule.
+    if (importer.is_wrapper_barrel) {
+        var forwarded = false;
+        for (importer.export_bindings) |eb| {
+            if (eb.kind != .re_export or (eb.import_record_index orelse continue) != rec_i) continue;
+            if (!forwarded) s_entry.end();
+            forwarded = true;
+            changed = (try requestNamed(self, dep_idx, eb.local_name)) or changed;
+        }
+        if (forwarded) return changed;
+    }
+
     var s_star = profile.begin(.graph_discover_incr_re_export_entry_star_scan);
     const has_star_for_rec = blk: {
         for (importer.export_bindings) |eb| {

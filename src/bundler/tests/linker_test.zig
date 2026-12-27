@@ -12895,3 +12895,30 @@ test "default export facade publication borrows the module's references and scop
     try t.expect(module.prebuilt_stmt_info != null);
     if (module.transform_cache) |transform| try t.expect(transform.symbol_ids.ptr == semantic.symbol_ids.ptr);
 }
+
+test "wrapper re-export order stays stable when a second importer asks for a name first" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "package.json", "{\"sideEffects\":false}");
+    try writeFile(tmp.dir, "entry.mjs", "import view from './view.mjs'; import {render} from './shared.mjs'; console.log(view, render);");
+    try writeFile(tmp.dir, "view.mjs", "export {handlers as defaults} from './shared.mjs'; export {default} from './component.mjs';");
+    try writeFile(tmp.dir, "component.mjs", "export default 1;");
+    try writeFile(tmp.dir, "shared.mjs", "export {handlers} from './handlers.mjs'; export {render} from './render.mjs';");
+    try writeFile(tmp.dir, "handlers.mjs", "export const handlers = [1];");
+    try writeFile(tmp.dir, "render.mjs", "import {base} from './base.mjs'; import {handlers} from './handlers.mjs'; export const render = () => base + handlers[0];");
+    try writeFile(tmp.dir, "base.mjs", "export const base = 2;");
+    const path = try @import("test_helpers.zig").absPath(&tmp, "entry.mjs");
+    defer t.allocator.free(path);
+    var cache = resolve_cache_mod.ResolveCache.init(t.allocator, .{ .inputs = @import("test_helpers.zig").inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(t.allocator, &cache);
+    defer graph.deinit();
+    try graph.build(t.io, &.{path});
+    const shared = graph.getModule(findModuleIdx(&graph, "shared.mjs").?).?;
+    const handlers = findModuleIdx(&graph, "handlers.mjs").?;
+    const render = findModuleIdx(&graph, "render.mjs").?;
+    const base = findModuleIdx(&graph, "base.mjs").?;
+    try t.expectEqualSlices(ModuleIndex, &.{ handlers, render }, shared.dependencies.items);
+    try t.expect(graph.getModule(handlers).?.exec_index < graph.getModule(base).?.exec_index);
+}
