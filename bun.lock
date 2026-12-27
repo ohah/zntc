@@ -3148,6 +3148,24 @@
 
     "@zntc/core": ["@zntc/core@workspace:packages/core"],
 
+    "@zntc/core-darwin-arm64": ["@zntc/core-darwin-arm64@0.2.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-J8FgxRtlaNdHhxrU1CwYPBn3fwR4ECI2uSw0fH+fefmc4Ji8bbOHLY3DJdDoHrKTCUdGOc+2R3F+nXD++D/vtQ=="],
+
+    "@zntc/core-darwin-x64": ["@zntc/core-darwin-x64@0.2.0", "", { "os": "darwin", "cpu": "x64" }, "sha512-+p2KMHa6CozdMM0rSVCDBC7oh3xWC3qqIqGFgnNfZnudTdjiCWN8hDSHalOjWekakzLI5ftzh0omYaLNL2ASmg=="],
+
+    "@zntc/core-linux-arm64-gnu": ["@zntc/core-linux-arm64-gnu@0.2.0", "", { "os": "linux", "cpu": "arm64" }, "sha512-aPc1KPLzRTDP9nVpEbXpOAzZxveaCQi+NmUhCxF32heA5QCRNd5yJks2wGlT8NTHjbuu/BlUqICAKnZk3hL8OQ=="],
+
+    "@zntc/core-linux-arm64-musl": ["@zntc/core-linux-arm64-musl@0.2.0", "", { "os": "linux", "cpu": "arm64" }, "sha512-afrV4EpltQ/+O7K4P/TCqdXffryxLBQUJHXHV0EjtZoDqBaEn/wiJdV2oF6KV2L3CBC4lic7YP8lNLSv33WaYg=="],
+
+    "@zntc/core-linux-x64-gnu": ["@zntc/core-linux-x64-gnu@0.2.0", "", { "os": "linux", "cpu": "x64" }, "sha512-Y+uD5E+96rQgcfXtfHtMt+POnrqdC6pGt9eMsyGiyN8hI7QlZ6luUMwFuftqHx/vcU9FgLQ9M71Tlm0dpFLV1Q=="],
+
+    "@zntc/core-linux-x64-musl": ["@zntc/core-linux-x64-musl@0.2.0", "", { "os": "linux", "cpu": "x64" }, "sha512-Pu3GH9G1ng5WT/8RHmEQWDxyk8ImQLh5EIpxD1gOJpq9n44g1zxXjMDZWsCTuSKMKHc9eMlHVPxdf8yjemc7eg=="],
+
+    "@zntc/core-win32-arm64-msvc": ["@zntc/core-win32-arm64-msvc@0.2.0", "", { "os": "win32", "cpu": "arm64" }, "sha512-UkGLzeliSV6P/UgpbNvfVQCGl87Y0RWigoDaFGQMeb8mHOp82hm+b5TS21IdvUHUoI+9n9VWOR+aNRbDJ3xy5w=="],
+
+    "@zntc/core-win32-ia32-msvc": ["@zntc/core-win32-ia32-msvc@0.2.0", "", { "os": "win32", "cpu": "ia32" }, "sha512-keSvw0URiAoHKupHKyrDSrsCX//oSsEuj92FSTBtetFcmCkmMwQLdIBpuEllexo2If9wPHd9xvK12OAV5+Bwkw=="],
+
+    "@zntc/core-win32-x64-msvc": ["@zntc/core-win32-x64-msvc@0.2.0", "", { "os": "win32", "cpu": "x64" }, "sha512-gtN0h+7TbnRMoC8jK09+pa3VXsBvWzeh+VHTNtUJaXRlsIp96hEzrZPj+Jyw9AnPA+lQ6jw+bD+oB33hmsfZ6A=="],
+
     "@zntc/e2e": ["@zntc/e2e@workspace:tests/e2e"],
 
     "@zntc/example-module-federation": ["@zntc/example-module-federation@workspace:examples/module-federation"],
