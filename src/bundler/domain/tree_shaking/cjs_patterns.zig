@@ -2339,8 +2339,71 @@ fn moduleExportsRequireSpanAt(ast: *const Ast, idx: NodeIndex) ?Span {
     return arg.span;
 }
 
+/// A folded production branch can still run a check before forwarding a
+/// CommonJS module. Preserve the block (including the check) as one statement.
+/// Only forward names if the final assignment is the sole access to the host
+/// bindings. An alias, a second require or a later read can observe all keys.
+fn checkedProxyBlock(m: *const Module, ast: *const Ast, idx: NodeIndex) ?Span {
+    const sem = &(m.semantic orelse return null);
+    const list = ast.getNode(idx).data.list;
+    if (list.len < 2 or list.start > ast.extra_data.items.len or list.len > ast.extra_data.items.len - list.start) return null;
+    const items = ast.extra_data.items[list.start..][0..list.len];
+    for (items[0 .. items.len - 1]) |raw| {
+        if (raw >= ast.nodes.items.len) return null;
+        const stmt = ast.nodes.items[raw];
+        if (stmt.tag != .expression_statement or ast.getNode(stmt.data.unary.operand).tag != .call_expression) return null;
+    }
+    const last: NodeIndex = @fromBackingInt(items[items.len - 1]);
+    if (last.isNone() or @backingInt(last) >= ast.nodes.items.len or ast.getNode(last).tag != .expression_statement) return null;
+    const span = moduleExportsRequireSpanAt(ast, last) orelse return null;
+    const assignment = ast.getNode(ast.getNode(last).data.unary.operand).data.binary;
+    if (!exactBufferWrapperRoot(m, ast, assignment.left)) return null;
+    const require = ast.readExtraNode(ast.getNode(assignment.right).data.extra, 0);
+    if (@backingInt(require) >= sem.symbol_ids.len or sem.symbol_ids[@backingInt(require)] != null or
+        !sem.unresolved_references.contains("require")) return null;
+
+    // Inspect only the current tree. The parser also holds discarded branches.
+    var stack: [128]NodeIndex = undefined;
+    var count: usize = 1;
+    stack[0] = ast.programIndex() orelse return null;
+    var visited: usize = 0;
+    var found = false;
+    while (count != 0) {
+        count -= 1;
+        const current = stack[count];
+        if (current.isNone()) continue;
+        visited += 1;
+        if (visited > ast.nodes.items.len or @backingInt(current) >= ast.nodes.items.len) return null;
+        if (current == last) {
+            if (found) return null;
+            found = true;
+            continue;
+        }
+        const node = ast.getNode(current);
+        if (node.tag == .this_expression) return null;
+        if (node.tag == .identifier_reference or node.tag == .binding_identifier) {
+            const name = ast.identifierNameText(node);
+            for ([_][]const u8{ "module", "require", "exports", "arguments", "eval" }) |reserved| {
+                if (@import("../../../lexer/scanner.zig").Scanner.identifierValueEquals(name, reserved)) return null;
+            }
+        }
+        var children = ast_walk.children(ast, node);
+        while (children.next()) |child| {
+            if (count == stack.len) return null;
+            stack[count] = child;
+            count += 1;
+        }
+    }
+    return if (found) span else null;
+}
+
 pub fn moduleExportsRequireTargetAt(m: *const Module, ast: *const Ast, idx: NodeIndex) ?ModuleIndex {
-    const span = moduleExportsRequireSpanAt(ast, idx) orelse return null;
+    if (idx.isNone() or @backingInt(idx) >= ast.nodes.items.len) return null;
+    const node = ast.getNode(idx);
+    const span = (if (node.tag == .block_statement and node.data.list.len > 1)
+        checkedProxyBlock(m, ast, idx)
+    else
+        moduleExportsRequireSpanAt(ast, idx)) orelse return null;
     for (m.import_records) |rec| {
         if (rec.kind != .require) continue;
         if (rec.resolved.isNone()) continue;
