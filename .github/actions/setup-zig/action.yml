@@ -35,3 +35,9 @@ runs:
         cache-key: ${{ inputs.cache-key }}
         use-cache: ${{ inputs.use-cache }}
         cache-size-limit: ${{ inputs.cache-size-limit }}
+
+    # Release builds and the publish-time WASM build share these dependencies.
+    - name: Fetch pinned release dependencies
+      if: startsWith(inputs.cache-key, 'release-')
+      shell: bash
+      run: bash .github/actions/setup-zig/fetch-release-deps.sh
