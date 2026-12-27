@@ -194,6 +194,24 @@ pub fn writeIdentifierText(self: anytype, text: []const u8) !void {
     try self.write(text);
 }
 
+/// Printable non-ASCII escapes are shorter in UTF-8. Preserve escaped
+/// delimiters, line breaks, directional controls and lone UTF-16 surrogates.
+fn compactStringEscape(content: []const u8, start: usize) ?struct { scalar: u21, end: usize } {
+    const decode = @import("../string_escape.zig").decodeUnicodeHexEscape;
+    var end = start;
+    var cp = decode(content, &end) orelse return null;
+    switch (cp) {
+        0...0x9f, 0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069, 0xfeff, 0xdc00...0xdfff => return null,
+        0xd800...0xdbff => {
+            const low = decode(content, &end) orelse return null;
+            if (low < 0xdc00 or low > 0xdfff) return null;
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+        },
+        else => {},
+    }
+    return .{ .scalar = @intCast(cp), .end = end };
+}
+
 pub fn writeStringLiteral(self: anytype, span: Span) !void {
     const text = self.ast.getText(span);
     if (text.len < 2) {
@@ -208,7 +226,8 @@ pub fn writeStringLiteral(self: anytype, span: Span) !void {
         .preserve => src_quote,
     };
 
-    if (src_quote == target_quote) {
+    const compact = self.options.minify_syntax and std.mem.indexOfScalar(u8, text, '\\') != null;
+    if (src_quote == target_quote and !compact) {
         try self.writeSpan(span);
         return;
     }
@@ -220,13 +239,22 @@ pub fn writeStringLiteral(self: anytype, span: Span) !void {
     while (i < content.len) {
         const c = content[i];
         if (c == '\\' and i + 1 < content.len) {
-            if (content[i + 1] == src_quote) {
+            if (compact and content[i + 1] == 'u') {
+                if (compactStringEscape(content, i)) |escaped| {
+                    var bytes: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(escaped.scalar, &bytes) catch unreachable;
+                    try self.write(content[flush_start..i]);
+                    try self.write(bytes[0..len]);
+                    i = escaped.end;
+                    flush_start = i;
+                    continue;
+                }
+            }
+            if (src_quote != target_quote and content[i + 1] == src_quote) {
                 try self.write(content[flush_start..i]);
                 try self.writeByte(src_quote);
                 i += 2;
                 flush_start = i;
-            } else if (content[i + 1] == target_quote) {
-                i += 2;
             } else {
                 i += 2;
             }
