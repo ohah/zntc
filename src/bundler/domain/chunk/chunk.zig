@@ -1772,53 +1772,50 @@ fn nsReExportTargetDepth(
 ) ?ModuleIndex {
     if (depth > ns_chain_max_depth) return null;
     const m = graph.getModule(mod_idx) orelse return null;
-    for (m.export_bindings) |eb| {
-        if (!std.mem.eql(u8, eb.exported_name, export_name)) continue;
-        if (eb.kind == .re_export_namespace) {
-            if (eb.import_record_index) |rec| {
-                if (rec < m.import_records.len) {
-                    const src = m.import_records[rec].resolved;
-                    if (graph.getModule(src)) |provider| if (provider.wrap_kind != .cjs) return src;
-                }
-            }
-            return null;
-        }
-        // 중첩 re-export: `export { X } from "m"` 가 m 에서 다시 namespace
-        // re-export 면 체인을 따라간다. m 측 이름은 eb.local_name.
-        if (eb.kind == .re_export) {
-            if (eb.import_record_index) |rec| {
-                if (rec < m.import_records.len) {
-                    const src = m.import_records[rec].resolved;
-                    if (!src.isNone())
-                        return nsReExportTargetDepth(graph, src, m.exportBindingLocalName(eb), depth + 1);
-                }
-            }
-            return null;
-        }
-        // Namespace value transport is selected by the source import SID.
-        // A diagnostic/local spelling never chooses another import's target.
-        for (m.import_bindings) |ib| {
-            if (ib.kind != .namespace or ib.local_role != .import_binding or ib.source_type_only == true) continue;
-            if (m.semantic != null) {
-                if (eb.kind != .local) continue;
-                const identity = m.checkedImportBindingIdentity(ib) catch {
-                    // Preserve the strict failure for a cached ref that claims
-                    // this export but disagrees with its source anchor. A missing
-                    // cache ref can still be matched below only through that
-                    // exact scanner-owned anchor.
-                    if (ib.local_symbol.isValid() and ib.local_symbol.eql(eb.symbol)) return null;
-                    continue;
-                };
-                if (!identity.symbol.eql(eb.symbol)) continue;
-            } else {
-                // Explicit graphless metadata API has no semantic identity.
-                if (!std.mem.eql(u8, ib.local_name, m.exportBindingLocalName(eb))) continue;
-            }
-            if (ib.import_record_index < m.import_records.len) {
-                const src = m.import_records[ib.import_record_index].resolved;
+    const eb = (m.findExportBinding(export_name) orelse return null).*;
+    if (eb.kind == .re_export_namespace) {
+        if (eb.import_record_index) |rec| {
+            if (rec < m.import_records.len) {
+                const src = m.import_records[rec].resolved;
                 if (graph.getModule(src)) |provider| if (provider.wrap_kind != .cjs) return src;
             }
-            return null;
+        }
+        return null;
+    }
+    // 중첩 re-export: `export { X } from "m"` 가 m 에서 다시 namespace
+    // re-export 면 체인을 따라간다. m 측 이름은 eb.local_name.
+    if (eb.kind == .re_export) {
+        if (eb.import_record_index) |rec| {
+            if (rec < m.import_records.len) {
+                const src = m.import_records[rec].resolved;
+                if (!src.isNone())
+                    return nsReExportTargetDepth(graph, src, m.exportBindingLocalName(eb), depth + 1);
+            }
+        }
+        return null;
+    }
+    // Namespace value transport is selected by the source import SID.
+    // A diagnostic/local spelling never chooses another import's target.
+    for (m.import_bindings) |ib| {
+        if (ib.kind != .namespace or ib.local_role != .import_binding or ib.source_type_only == true) continue;
+        if (m.semantic != null) {
+            if (eb.kind != .local) continue;
+            const identity = m.checkedImportBindingIdentity(ib) catch {
+                // Preserve the strict failure for a cached ref that claims
+                // this export but disagrees with its source anchor. A missing
+                // cache ref can still be matched below only through that
+                // exact scanner-owned anchor.
+                if (ib.local_symbol.isValid() and ib.local_symbol.eql(eb.symbol)) return null;
+                continue;
+            };
+            if (!identity.symbol.eql(eb.symbol)) continue;
+        } else {
+            // Explicit graphless metadata API has no semantic identity.
+            if (!std.mem.eql(u8, ib.local_name, m.exportBindingLocalName(eb))) continue;
+        }
+        if (ib.import_record_index < m.import_records.len) {
+            const src = m.import_records[ib.import_record_index].resolved;
+            if (graph.getModule(src)) |provider| if (provider.wrap_kind != .cjs) return src;
         }
         return null;
     }

@@ -1786,7 +1786,7 @@ test "namespace re-export target uses only an exact import source anchor when ca
     try test_helpers.writeFile(
         tmp.dir,
         "barrel.mjs",
-        "import * as ns from './dep.mjs';\nimport * as other from './other.mjs';\nexport { ns };",
+        "import * as ns from './dep.mjs';\nimport * as other from './other.mjs';\nexport const a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8;\nexport { ns };",
     );
 
     const barrel_path = try test_helpers.absPath(&tmp, "barrel.mjs");
@@ -1824,6 +1824,16 @@ test "namespace re-export target uses only an exact import source anchor when ca
     const other_anchor = barrel.import_bindings[other_index].local_symbol_node orelse return error.MissingDecoySourceAnchor;
 
     try std.testing.expectEqual(dep_index, chunk_mod.nsReExportTarget(&graph, barrel_index, "ns") orelse return error.MissingNamespaceReexportTarget);
+
+    const index = if (barrel.export_index_by_name) |*map| map else return error.MissingExportIndex;
+    try std.testing.expect(index.count() >= 8);
+    // A mismatched slot is never authority for a different export.
+    const slot = index.getPtr("ns") orelse return error.MissingNamespaceSlot;
+    const saved = slot.*;
+    slot.* = index.get("a").?;
+    try std.testing.expectEqual(dep_index, chunk_mod.nsReExportTarget(&graph, barrel_index, "ns").?);
+    slot.* = saved;
+    try std.testing.expect(chunk_mod.nsReExportTarget(&graph, barrel_index, "absent") == null);
 
     // A poisoned spelling map cannot override the exact scanner anchor when
     // the cached derived SID is absent.

@@ -1486,10 +1486,17 @@ pub const Module = struct {
         return self.isStatementAliveBySym(sym_idx);
     }
 
-    /// exported_name으로 ExportBinding을 찾는다. #1338 Phase 4c-1 Export Registry.
-    /// 선형 스캔 — 일반적으로 모듈당 export 수가 < 20 수준이라 충분히 빠름.
-    /// 성능 프로파일에서 병목이 되면 내부적으로 HashMap 구축 가능 (R1 캡슐화).
+    /// A barrel can be queried once for every name it exports. Use the
+    /// scanner's index when every binding has a unique key. Stars are left
+    /// out of that index, and duplicate names must keep first-match order.
     pub fn findExportBinding(self: *const Module, exported_name: []const u8) ?*const ExportBinding {
+        if (self.export_index_by_name) |*index| indexed: {
+            if (self.export_bindings.len < 8 or index.count() != self.export_bindings.len) break :indexed;
+            const slot = index.get(exported_name) orelse break :indexed;
+            if (slot >= self.export_bindings.len) break :indexed;
+            const binding = &self.export_bindings[slot];
+            if (std.mem.eql(u8, binding.exported_name, exported_name)) return binding;
+        }
         for (self.export_bindings) |*eb| {
             if (std.mem.eql(u8, eb.exported_name, exported_name)) return eb;
         }
