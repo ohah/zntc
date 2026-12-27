@@ -45,6 +45,22 @@ pub fn emitExpr(self: anytype, idx: NodeIndex, level: Level, flags: ExprFlags) E
     if (statement_emit.isSkipped(self, idx)) return;
 
     const node = self.ast.getNode(idx);
+    if (self.single_use.count() != 0 and switch (node.tag) {
+        .function_declaration, .variable_declaration, .identifier_reference, .call_expression => true,
+        else => false,
+    }) {
+        if (self.single_use.get(idx)) |value| {
+            if (value.isNone()) return;
+            try self.addSourceMapping(node.span);
+            try self.writeByte('(');
+            // A call returns a value. A substituted member must lose its
+            // receiver even under another call, a tagged template or delete.
+            if (node.tag == .call_expression and self.ast.getNode(value).tag == .static_member_expression) try self.write("0,");
+            try self.emitExpr(value, .lowest, .{});
+            try self.writeByte(')');
+            return;
+        }
+    }
     if ((node.tag == .identifier_reference or node.tag == .assignment_target_identifier) and try @import("native_module_import_projection.zig").emit(self, idx)) return;
     if ((node.tag == .identifier_reference or node.tag == .assignment_target_identifier) and try @import("native_module_storage_projection.zig").emit(self, idx)) return;
     if (node.tag == .variable_declaration and try @import("native_module_using.zig").emit(self, idx)) return;

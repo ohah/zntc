@@ -3803,6 +3803,13 @@ pub fn emitModuleWithHolderReservations(
         try @import("synchronous_instantiation.zig").append(&cg, module, linker orelse return error.InvalidSynchronousModuleOwner, root);
         try cg.write(environment.prefix);
     }
+    if (options.minify_syntax and options.minify_whitespace and options.format == .esm and !options.keep_names and
+        !options.dev_mode and !options.preserve_modules and module.wrap_kind == .none and module.cycle_group == 0 and
+        options.synchronous_module_environment == null and !options.unsupported.arrow and
+        cg.fn_map_builder == null and cg.comments.len == 0 and cg.options.linking_metadata != null)
+    {
+        try @import("single_use_functions.zig").prepare(&cg, module, root);
+    }
     var code = try cg.generate(root);
     if (native_default_self_preamble.len != 0) options.native_self_default_import.?.emitted.?.* = true;
 

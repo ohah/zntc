@@ -47,6 +47,9 @@ pub const Codegen = struct {
     allocator: std.mem.Allocator,
     buf: std.ArrayList(u8),
     options: CodegenOptions,
+    /// Original call and parameter read → expression to emit at that site.
+    /// A .none value omits the corresponding top-level declaration.
+    single_use: std.AutoHashMapUnmanaged(NodeIndex, NodeIndex) = .empty,
     /// 현재 들여쓰기 레벨
     indent_level: u32 = 0,
     /// 소스맵 빌더 (sourcemap 옵션 활성화 시)
@@ -241,6 +244,7 @@ pub const Codegen = struct {
     pub fn deinit(self: *Codegen) void {
         self.buf.deinit(self.allocator);
         self.declared_names.deinit(self.allocator);
+        self.single_use.deinit(self.allocator);
         if (self.sm_builder) |*sm| sm.deinit();
         if (self.fn_map_builder) |*fm| fm.deinit();
         // fn_name_stack 의 entries 는 fn_map_builder.names 의 owned slice 를 borrow —
