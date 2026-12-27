@@ -2710,8 +2710,13 @@ pub fn computeCrossChunkLinks(
                     const source = m.esmReExportWrapperSource(binding) orelse continue;
                     const provider = graph.getModule(source) orelse continue;
                     const source_chunk = chunk_graph.getModuleChunk(source);
-                    if (provider.wrap_kind != .esm or source_chunk.isNone() or source_chunk == chunk.index or
+                    if (provider.wrap_kind == .none or source_chunk.isNone() or source_chunk == chunk.index or
                         (lnk.tree_shaker_active and !provider.is_included)) continue;
+                    // The getters of a wrapped file read a CommonJS file by its wrapper.
+                    if (provider.wrap_kind == .cjs) {
+                        try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .cjs_require, false);
+                        continue;
+                    }
                     try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .esm_init, false);
                     try addWrapperCrossSymbol(allocator, chunk_graph, chunk, &seen_static, source_chunk, provider, .esm_namespace, false);
                 }

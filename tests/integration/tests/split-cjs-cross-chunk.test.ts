@@ -363,14 +363,30 @@ describe('code-splitting 런타임 스모크', () => {
       },
       'x xy xy',
     ],
+    '감싼 ES 모듈이 내보내는 CJS 파일의 이름': [
+      {
+        'old.cjs': "exports.x = () => 'x';",
+        'wrapped.js': "export * as old from './old.cjs'; export { x } from './old.cjs';",
+        'reads.cjs':
+          "exports.read = () => require('./wrapped.js').x() + require('./wrapped.js').old.x();",
+        'entry.js':
+          "import * as old from './old.cjs'; Promise.all([import('./wrapped.js'), import('./reads.cjs')]).then((all) => console.log(Object(old).x(), all[0].x(), all[0].old.x(), all[1].default.read()));",
+      },
+      'x x x xx',
+    ],
   };
   for (const [title, [files, shown]] of Object.entries(wrapped)) {
-    test(`cjs 청크: ${title}`, async () => {
-      for (const minify of [false, true]) {
-        const stdout = await buildAndRun(files, { minify, format: 'cjs' });
-        expect(stdout.trim(), `minify ${minify}`).toBe(shown);
-        await cleanup?.();
-        cleanup = undefined;
+    test(`require() 와 import(): ${title}`, async () => {
+      for (const format of ['cjs', 'esm'] as const) {
+        for (const minify of [false, true]) {
+          const source = {
+            'package.json': `{ "type": "${format === 'cjs' ? 'commonjs' : 'module'}" }`,
+          };
+          const stdout = await buildAndRun({ ...source, ...files }, { minify, format });
+          expect(stdout.trim(), `${format}, minify ${minify}`).toBe(shown);
+          await cleanup?.();
+          cleanup = undefined;
+        }
       }
     });
   }
