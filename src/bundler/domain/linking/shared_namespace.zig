@@ -333,6 +333,21 @@ fn innerReads(
     return reads;
 }
 
+/// The complete set is needed only to look for unknown CommonJS names or
+/// to allocate a namespace variable without colliding with any export.
+const ExportNames = struct {
+    exports: []const NsExportPair,
+    names: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn get(self: *ExportNames, allocator: std.mem.Allocator) std.mem.Allocator.Error!*std.StringHashMapUnmanaged(void) {
+        if (self.names.count() == 0) {
+            try self.names.ensureTotalCapacity(allocator, @intCast(self.exports.len));
+            for (self.exports) |exp| self.names.putAssumeCapacity(exp.exported, {});
+        }
+        return &self.names;
+    }
+};
+
 pub fn registerNamespaceRewrites(
     self: *const Linker,
     ns_rewrite_list: *std.ArrayList(LinkingMetadata.NsMemberRewrites.Entry),
@@ -361,13 +376,8 @@ pub fn registerNamespaceRewrites(
 
     const cached_exports = try namespaceExports(self, target_mod_idx);
 
-    var seen_exports: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen_exports.deinit(self.allocator);
-    // PR #3741 (C7 perf): capacity hint — cached_exports.len 만큼 미리 알loc 해서 rehash 회피.
-    try seen_exports.ensureTotalCapacity(self.allocator, @intCast(cached_exports.len));
-    for (cached_exports) |exp| {
-        try seen_exports.put(self.allocator, exp.exported, {});
-    }
+    var seen_exports: ExportNames = .{ .exports = cached_exports };
+    defer seen_exports.names.deinit(self.allocator);
 
     // importer 의 nested binding 과 충돌하는 export 는 inline 시 self-shadow 무한
     // 재귀 위험 → 매핑 등록을 건너뛰고 has_shadow 로 추적.
@@ -380,13 +390,11 @@ pub fn registerNamespaceRewrites(
     var inner_map: std.StringHashMapUnmanaged([]const u8) = .empty;
     var inner_map_transferred = false;
     errdefer if (!inner_map_transferred) inner_map.deinit(self.allocator);
-    // PR #3741 (C7 perf): capacity hint — cached_exports.len entries 예상.
-    try inner_map.ensureTotalCapacity(self.allocator, @intCast(cached_exports.len));
     var has_shadow = false;
     // A name of a CommonJS file behind `export *` is only in the object.
     const any_name: []const []const u8 = &.{""};
     const open = self.commonjs_names.contains(@fromBackingInt(@intCast(target_mod_idx))) and for (used_properties orelse any_name) |name| {
-        if (!seen_exports.contains(name)) break true;
+        if (!(try seen_exports.get(self.allocator)).contains(name)) break true;
     } else false;
     if (open) has_shadow = true;
     // target_init 은 target_mod_idx 에만 의존하므로 export 마다 재계산할 필요가 없다.
@@ -464,12 +472,33 @@ pub fn registerNamespaceRewrites(
         inner_reads = try innerReads(self, target_mod_idx, used, if (ns_rewrite) null else if (nested_bindings_cache.*) |*names| names else null, &needed);
     };
 
+    // A small, closed set of reads should not pay for resolving every
+    // re-export in a large package. Keep the roots of *all* scanner reads,
+    // even in dropped statements, so nested paths retain their fallback.
+    // Unknown reads and calls which expose the receiver have no usedNames.
+    var roots: [16][]const u8 = undefined;
+    const direct: ?[]const []const u8 = select: {
+        if (!ns_rewrite or self.format != .esm or force_inline or open or exports_object != null) break :select null;
+        if (used_properties == null or used_properties.?.len == 0 or cached_exports.len <= roots.len) break :select null;
+        const names = binding.usedNames() orelse break :select null;
+        if (names.len > roots.len) break :select null;
+        for (names, 0..) |name, i| roots[i] = @import("../symbol/namespace_path.zig").first(name);
+        break :select roots[0..names.len];
+    };
+    const count = if (direct) |names| names.len else cached_exports.len;
+    if (!from_object) try inner_map.ensureTotalCapacity(self.allocator, @intCast(count + inner_reads.items.len));
     if (!from_object) for (0..cached_exports.len + inner_reads.items.len) |position| {
         const read: MemberRead = if (position < cached_exports.len)
             .{ .key = cached_exports[position].exported, .source = target_mod_idx, .exp = cached_exports[position] }
         else
             inner_reads.items[position - cached_exports.len];
         const exp = read.exp;
+        // Nested and interop exports have their own object and identity rules below.
+        if (direct) |names| if (position < cached_exports.len and exp.ns_target_mod == null and exp.cjs_interop == null) {
+            for (names) |name| {
+                if (std.mem.eql(u8, name, read.key)) break;
+            } else continue;
+        };
         const is_shadow = blk: {
             if (binding.needsReceiver(read.key)) break :blk true;
             if (ns_rewrite) break :blk false;
@@ -543,7 +572,7 @@ pub fn registerNamespaceRewrites(
                 cached
             else blk: {
                 if (self.readsNamespaceObject(importer_mod_idx, target)) {
-                    const ns_var_name = try appendSharedNsInlineEntry(self, ns_inline_list, null, target, &seen_exports, holder_reservations);
+                    const ns_var_name = try appendSharedNsInlineEntry(self, ns_inline_list, null, target, try seen_exports.get(self.allocator), holder_reservations);
                     try ns_target_to_var.put(self.allocator, target, ns_var_name);
                     break :blk ns_var_name;
                 }
@@ -633,7 +662,7 @@ pub fn registerNamespaceRewrites(
         if (exports_object) |object| {
             inline_name = object;
         } else if (self.readsNamespaceObject(importer_mod_idx, target_mod_idx)) {
-            inline_name = try appendSharedNsInlineEntry(self, ns_inline_list, symbol_id, target_mod_idx, &seen_exports, holder_reservations);
+            inline_name = try appendSharedNsInlineEntry(self, ns_inline_list, symbol_id, target_mod_idx, try seen_exports.get(self.allocator), holder_reservations);
         } else {
             // 비-shared 경로 — importer self-preamble(= importer 청크) 이 emitter.
             const cached = ns_target_to_var.get(target_mod_idx);
