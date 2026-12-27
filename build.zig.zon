@@ -44,6 +44,7 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "packages/core/package.json",
         "src",
         // For example...
         //"LICENSE",

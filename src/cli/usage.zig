@@ -2,7 +2,7 @@
 
 pub fn printUsage(writer: anytype) !void {
     try writer.print(
-        \\zntc v0.1.0 - Zig Native Transpiler & Compiler
+        \\zntc v{s} - Zig Native Transpiler & Compiler
         \\
         \\Usage:
         \\  zntc <file.ts>                    Transpile to stdout
@@ -187,5 +187,5 @@ pub fn printUsage(writer: anytype) !void {
         \\    zntc bench --phase=parse ./src/App.tsx --save=./perf/baseline.json
         \\    zntc bench --phase=parse ./src/App.tsx --compare=./perf/baseline.json
         \\
-    , .{});
+    , .{@import("cli_build_options").version});
 }

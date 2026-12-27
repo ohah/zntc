@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import {
   captureCore,
   recordSmoke,
+  verifyCliVersion,
   verifyCore,
   verifyReleaseArtifacts,
 } from './verify-release-core.mjs';
@@ -18,6 +19,14 @@ const corePackage = JSON.parse(
 const platforms = Object.keys(corePackage.optionalDependencies)
   .filter((name) => name.startsWith('@zntc/core-'))
   .map((name) => name.slice('@zntc/core-'.length));
+
+test('standalone CLI help must match the entire core version', () => {
+  const help = 'zntc v0.2.0-rc.1 - Zig Native Transpiler & Compiler\r\n';
+  verifyCliVersion(help, '0.2.0-rc.1');
+  assert.throws(() => verifyCliVersion(help, '0.2.0'), /version differs/);
+  assert.throws(() => verifyCliVersion('zntc v0.1.0 - Zig', '0.2.0'), /version differs/);
+  assert.throws(() => verifyCliVersion('Usage: zntc', '0.2.0'), /header missing/);
+});
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'zntc-release-proof-'));

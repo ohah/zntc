@@ -149,6 +149,12 @@ function checkedRun(command, args, cwd) {
   return result.stdout.trim();
 }
 
+export function verifyCliVersion(help, version) {
+  const header = /^zntc v(\S+) /.exec(help);
+  assert(header, 'CLI help/version header missing');
+  assert.equal(header[1], version, 'standalone CLI version differs from @zntc/core');
+}
+
 function smoke(root, platform) {
   const manifest = verifyCore(root);
   const pkg = readJson(join(root, `packages/core-${platform}/package.json`));
@@ -185,7 +191,8 @@ function smoke(root, platform) {
   try {
     // The standalone Zig CLI exposes its version in --help; --version belongs
     // to the JS CLI and is not accepted by this artifact.
-    assert.match(checkedRun(cli, ['--help'], temp), /^zntc v\d/, 'CLI help/version header missing');
+    const { version } = readJson(join(root, 'packages/core/package.json'));
+    verifyCliVersion(checkedRun(cli, ['--help'], temp), version);
     const source = join(temp, 'input.ts');
     const output = join(temp, 'output.js');
     writeFileSync(source, 'const answer: number = 42; console.log(`release-cli:${answer}`);\n');

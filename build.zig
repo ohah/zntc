@@ -108,6 +108,17 @@ pub fn build(b: *std.Build) void {
     // file path. In this case, we set up `exe_mod` to import `lib_mod`.
     exe_mod.addImport("zntc_lib", lib_mod);
 
+    // 단독 실행 파일도 npm 패키지와 같은 버전을 표시한다.
+    const core_package = std.json.parseFromSliceLeaky(
+        struct { version: []const u8 },
+        b.allocator,
+        @embedFile("packages/core/package.json"),
+        .{ .ignore_unknown_fields = true },
+    ) catch @panic("cannot read version from packages/core/package.json");
+    const cli_opts = b.addOptions();
+    cli_opts.addOption([]const u8, "version", core_package.version);
+    exe_mod.addOptions("cli_build_options", cli_opts);
+
     // Now, we will create a static library based on the module we created above.
     // This creates a `std.Build.Step.Compile`, which is the build step responsible
     // for actually invoking the compiler.
