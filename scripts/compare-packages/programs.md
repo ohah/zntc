@@ -808,7 +808,18 @@ const options = {
   onSubmit() {},
 };
 createRoot(root).render(h(Formik, options, h(Form, { action: '#' }, h(Field, { name: 'a' }), h(ErrorMessage, { name: 'a' }))));
-setTimeout(() => console.log(root.textContent, root.querySelector('input').name), 100);
+// Validation on mount commits after the input. Read the actual message once it appears,
+// or report the last DOM state if the render never completes.
+const observer = new MutationObserver(() => {
+  if (root.textContent && root.querySelector('input')) report();
+});
+const deadline = setTimeout(report, 2000);
+function report() {
+  observer.disconnect();
+  clearTimeout(deadline);
+  console.log(root.textContent, root.querySelector('input').name);
+}
+observer.observe(root, { childList: true, characterData: true, subtree: true });
 ```
 
 ### react-i18next (no native)
