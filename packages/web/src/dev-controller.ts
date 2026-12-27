@@ -585,13 +585,16 @@ export function createAppDevController(
     return true;
   }
 
-  // The stylesheets next to the page, relative to the root.
+  // Stylesheets and source maps we copied next to the page, relative to the root.
   const copiedStyles = new Set<string>();
 
   /** The stylesheet at `path` is gone. Its name may belong to something else by now. */
   function removeStyle(path: string): void {
-    if (!copiedStyles.delete(path) || linkedStylesheets.has(path) || publicFiles.has(path)) return;
-    for (const name of [path, `${path}.map`]) rmSync(join(outdir, name), { force: true });
+    for (const name of [path, `${path}.map`]) {
+      if (!copiedStyles.delete(name) || linkedStylesheets.has(name) || publicFiles.has(name))
+        continue;
+      rmSync(join(outdir, name), { force: true });
+    }
   }
 
   /** Copy stylesheets next to the page. Those it links itself belong to the page builder. */
@@ -609,7 +612,7 @@ export function createAppDevController(
       outdir,
       allowOverwrite: opts.allowOverwrite,
     });
-    for (const { path } of outputs) if (isCssFile(path)) copiedStyles.add(path);
+    for (const { path } of outputs) copiedStyles.add(path);
   }
 
   /** Put new results in place: next to the page, and where the bundler reads them. */
@@ -861,7 +864,7 @@ export function createAppDevController(
         for (const name of prepared?.names(source) ?? []) if (isCssFile(name)) names.add(name);
       }
       const paths = new Set(Array.from(names, (name) => relative(root, name)));
-      for (const path of copiedStyles) if (!paths.has(path)) removeStyle(path);
+      for (const path of copiedStyles) if (isCssFile(path) && !paths.has(path)) removeStyle(path);
       copyStyles(Array.from(names, (name) => ({ name, contents: contentsOf(name) })));
     },
     publishBundleCss(outputs, sources) {

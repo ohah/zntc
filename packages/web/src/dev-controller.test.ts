@@ -355,6 +355,45 @@ describe('createAppDevController', () => {
     expect(copies()).toBe('third.css');
   });
 
+  test('removing a stylesheet keeps a public source map with the same name', async () => {
+    touch('index.html', '<script type="module" src="./main.js"></script>');
+    touch('main.js');
+    touch('public/look.css.map', 'PUBLIC');
+    const look = touch('look.css', '.look {}');
+    const c = controller();
+    await c.prepare();
+    c.publishStyles();
+    const map = join(dir, '.zntc-dev/look.css.map');
+    expect(readFileSync(map, 'utf8')).toBe('PUBLIC');
+    rmSync(look);
+    await c.updateStyles([look]);
+    expect(readFileSync(map, 'utf8')).toBe('PUBLIC');
+  });
+
+  test('only source maps written by the controller go with a deleted stylesheet', async () => {
+    touch('index.html', '<script type="module" src="./main.js"></script>');
+    touch('main.js');
+    touch(
+      'postcss.config.mjs',
+      `export default {
+      plugins: [{ postcssPlugin: 'none' }], map: { inline: false }
+    };`,
+    );
+    const first = touch('src/first.css', '.a {}');
+    const second = touch('src/second.css', '.b {}');
+    touch('.zntc-dev/src/second.css.map', 'OTHER');
+    const c = controller();
+    await c.prepare();
+    c.publishStyles();
+    await c.updateStyles([first]);
+    const copies = () => readdirSync(join(dir, '.zntc-dev/src')).sort();
+    expect(copies()).toEqual(['first.css', 'first.css.map', 'second.css', 'second.css.map']);
+    rmSync(first);
+    rmSync(second);
+    await c.updateStyles([first, second]);
+    expect(copies()).toEqual(['second.css.map']);
+  });
+
   test('rebuildScssIncremental — 처리된 적 없는 파일이면 null', async () => {
     const c = controller();
     expect(await c.rebuildScssIncremental(join(dir, 'x.scss'))).toBeNull();

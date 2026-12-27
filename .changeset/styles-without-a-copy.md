@@ -13,6 +13,7 @@ PostCSS·Sass·CSS Modules를 쓰는 앱을 더 이상 임시 폴더에 통째�
 - `--disk-cache`가 이런 앱에서는 한 번도 맞지 않고 빌드할 때마다 파일만 늘어나던 문제를 고쳤습니다.
 - `runBeforeMain`의 파일을 앱에서도 불러오면 두 번 실행되던 문제를 고쳤습니다.
 - `look.css`와 `look.scss`가 함께 있으면 `look.css`를 불러도 `look.scss`의 결과가 나오던 문제를 고쳤습니다.
+- 개발 서버에서 스타일시트를 삭제해도 `public`에서 가져온 같은 이름의 소스맵은 유지됩니다.
 - `import.meta.glob('./*.js')`에 CSS Modules와 Sass용으로 만든 파일이 섞이던 문제를 고쳤습니다.
 - PostCSS 플러그인이 `@import "./look.css"`를 직접 읽는 경우 `look.scss`만 있으면 이제 찾지 못합니다. 오류 문구가 `look.scss`를 알려 줍니다. 스크립트나 다른 Sass 파일에서 불러 주세요.
 - `@zntc/web`의 `prepareAppCssPipelineRoot`는 `prepareAppStyles`로 바뀌었고, `runPostcssForAppDev`, `transformCssPreprocessors`, `transformCssModules`, `cssPreprocessorProxyPath`, `blameOriginals`, `cleanupPostcssTempRoot`를 없앴습니다.
