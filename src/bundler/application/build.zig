@@ -680,6 +680,131 @@ fn realFolder(filesystem: fs.FileSystem, io: std.Io, arena: std.mem.Allocator, f
     }
 }
 
+const MetaReport = @import("../domain/emission/metafile.zig").Report;
+const Contributions = @import("../domain/emission/metafile.zig").Contributions;
+
+const MetafileWriter = struct {
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    paths: MetafilePaths,
+    graph: *const ModuleGraph,
+    linker: ?*const Linker,
+    format: EmitOptions.Format,
+    entries: std.AutoHashMapUnmanaged(ModuleIndex, []const u8) = .empty,
+    outputs: std.StringHashMapUnmanaged(void) = .empty,
+
+    fn append(self: MetafileWriter, text: []const u8) !void {
+        try self.buf.appendSlice(self.allocator, text);
+    }
+
+    fn string(self: MetafileWriter, text: []const u8) !void {
+        try appendJsonString(self.buf, self.allocator, text);
+    }
+
+    fn importPath(self: MetafileWriter, first: *bool, path: []const u8, kind: []const u8, external: bool) !void {
+        if (!first.*) try self.append(", ");
+        first.* = false;
+        try self.append("{\"path\":");
+        try self.string(if (external) path else try self.paths.output(path));
+        try self.append(",\"kind\":");
+        try self.string(kind);
+        if (external) try self.append(",\"external\":true");
+        try self.append("}");
+    }
+
+    fn write(self: *MetafileWriter, o: OutputFile, file: ?*Contributions) !void {
+        const arena = self.paths.arena;
+        const name = try self.paths.output(o.path);
+        const seen = try self.outputs.getOrPut(arena, name);
+        if (seen.found_existing) return; // identical sheets can share one name
+        if (self.outputs.count() > 1) try self.append(",");
+        try self.append("\n    ");
+        try self.string(name);
+        try self.append(": { \"bytes\": ");
+        try appendInt(self.buf, self.allocator, o.contents.len);
+
+        const entry = if (file) |f| if (f.entry) |index| self.graph.getModule(index) else null else null;
+        if (o.public_entry_facade) |facade| {
+            try self.append(", \"entryPoint\": ");
+            try self.string(try self.paths.source(facade.source_path));
+        } else if (entry) |m| {
+            if (m.is_entry_point or m.dynamic_importers.items.len != 0) {
+                try self.append(", \"entryPoint\": ");
+                try self.string(try self.paths.source(m.path));
+            }
+        }
+
+        try self.append(", \"inputs\": {");
+        const sizes: Contributions.Sizes = if (file) |f| try f.sizes(o.contents) else .empty;
+        var first = true;
+        for (sizes.keys(), sizes.values()) |index, bytes| {
+            const m = self.graph.getModule(index) orelse continue;
+            if (bytes == 0 or m.path.len == 0) continue;
+            if (!first) try self.append(", ");
+            first = false;
+            try self.string(try self.paths.source(m.path));
+            try self.append(": { \"bytesInOutput\": ");
+            try appendInt(self.buf, self.allocator, bytes);
+            try self.append(" }");
+        }
+
+        try self.append("}, \"imports\": [");
+        first = true;
+        const static_kind = if (self.format == .esm) "import-statement" else "require-call";
+        for (o.imports) |path| try self.importPath(&first, path, static_kind, false);
+        // Some entries only import or re-export, and emit no module body.
+        var modules: std.ArrayList(ModuleIndex) = .empty;
+        try modules.appendSlice(arena, sizes.keys());
+        if (entry) |m| if (!sizes.contains(m.index)) try modules.append(arena, m.index);
+        for (modules.items) |index| {
+            const m = self.graph.getModule(index) orelse continue;
+            for (m.import_records) |rec| {
+                if (rec.ts_elided or rec.added_by_linker) continue;
+                if (rec.is_external) {
+                    const kind: []const u8 = switch (rec.kind) {
+                        .dynamic_import => "dynamic-import",
+                        .require => "require-call",
+                        .css_url => "url-token",
+                        else => if (m.module_type == .css) "import-rule" else static_kind,
+                    };
+                    try self.importPath(&first, rec.externalName(), kind, true);
+                } else if (rec.kind == .dynamic_import) {
+                    const target = self.entries.get(rec.resolved) orelse continue;
+                    if (!std.mem.eql(u8, target, o.path)) try self.importPath(&first, target, "dynamic-import", false);
+                }
+            }
+        }
+
+        try self.append("], \"exports\": [");
+        var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (o.exports) |key| try names.put(arena, key, {});
+        if (file) |f| for (f.extra_exports.items) |key| try names.put(arena, key, {});
+        // The chunk's own export list records cross-chunk bindings. Include
+        // the entry's public keys, resolving export * as in the JS writer.
+        if (self.format == .esm) if (entry) |m| if (self.linker) |l| {
+            var owned: std.ArrayList([]const u8) = .empty;
+            defer {
+                for (owned.items) |text| l.allocator.free(text);
+                owned.deinit(l.allocator);
+            }
+            if (try l.buildFinalExports(true, m.index.toU32(), m.export_bindings, &owned)) |exports| {
+                defer l.allocator.free(exports);
+                const keys = @import("../domain/symbol/public_export_key.zig");
+                for (exports) |e| {
+                    const key = if (e.public_key_literal) |lit| try keys.fromLiteralSyntax(arena, lit) else try keys.fromSyntax(arena, e.exported);
+                    try names.put(arena, try arena.dupe(u8, key.text), {});
+                }
+            }
+        };
+        std.mem.sort([]const u8, names.keys(), {}, types.stringLessThan);
+        for (names.keys(), 0..) |key, i| {
+            if (i != 0) try self.append(", ");
+            try self.string(key);
+        }
+        try self.append("] }");
+    }
+};
+
 /// metafile JSON을 생성한다 (esbuild 호환 형식).
 /// inputs: 각 모듈의 경로, 바이트 수, import 목록
 /// outputs: 출력 파일의 경로, 바이트 수, 포함된 입력 모듈
@@ -690,6 +815,10 @@ fn generateMetafileJson(
     single_name: []const u8,
     single_output: []const u8,
     multi_outputs: ?[]const OutputFile,
+    css_outputs: []const OutputFile,
+    report: *const MetaReport,
+    linker: ?*const Linker,
+    format: EmitOptions.Format,
     mf: ?*const MfBundleConfig,
     mf_signed: bool,
 ) ![]const u8 {
@@ -730,37 +859,23 @@ fn generateMetafileJson(
 
     try buf.appendSlice(allocator, "\n  },\n  \"outputs\": {");
 
-    // outputs
+    var writer: MetafileWriter = .{
+        .allocator = allocator,
+        .buf = &buf,
+        .paths = paths,
+        .graph = graph,
+        .linker = linker,
+        .format = format,
+    };
     if (multi_outputs) |outs| {
-        var first_out = true;
         for (outs) |o| {
-            if (!first_out) try buf.appendSlice(allocator, ",");
-            first_out = false;
-            try buf.appendSlice(allocator, "\n    ");
-            try appendJsonString(&buf, allocator, try paths.output(o.path));
-            try buf.appendSlice(allocator, ": { \"bytes\": ");
-            try appendInt(&buf, allocator, o.contents.len);
-            if (o.public_entry_facade) |facade| {
-                try buf.appendSlice(allocator, ", \"entryPoint\": ");
-                try appendJsonString(&buf, allocator, try paths.source(facade.source_path));
-                try buf.appendSlice(allocator, ", \"imports\": [");
-                for (o.imports, 0..) |path, index| {
-                    if (index != 0) try buf.appendSlice(allocator, ", ");
-                    try buf.appendSlice(allocator, "{\"path\":");
-                    try appendJsonString(&buf, allocator, try paths.output(path));
-                    try buf.appendSlice(allocator, ",\"kind\":\"require-call\"}");
-                }
-                try buf.appendSlice(allocator, "]");
-            }
-            try buf.appendSlice(allocator, " }");
+            if (report.get(o.metafile_index)) |file| if (file.entry) |entry| try writer.entries.put(paths.arena, entry, o.path);
         }
+        for (outs) |o| try writer.write(o, report.get(o.metafile_index));
     } else if (single_output.len > 0) {
-        try buf.appendSlice(allocator, "\n    ");
-        try appendJsonString(&buf, allocator, try paths.output(single_name));
-        try buf.appendSlice(allocator, ": { \"bytes\": ");
-        try appendInt(&buf, allocator, single_output.len);
-        try buf.appendSlice(allocator, " }");
+        try writer.write(.{ .path = single_name, .contents = single_output }, report.single);
     }
+    for (css_outputs) |o| if (report.get(o.metafile_index)) |file| try writer.write(o, file);
 
     try buf.appendSlice(allocator, "\n  }");
     // P2-4 (#3424): MF 산출 표식 — additive 최상위 `zntcMf` 키(esbuild
@@ -2173,6 +2288,11 @@ pub fn Build(comptime Host: type) type {
 
                 // 3. 번들 출력 생성
                 var output_scope = profile.begin(.emit_output);
+                var meta_arena = std.heap.ArenaAllocator.init(self.allocator);
+                defer meta_arena.deinit();
+                var report: MetaReport = .{ .arena = meta_arena.allocator() };
+                const metafile: ?*MetaReport = if (self.options.metafile or self.options.analyze) &report else null;
+                if (metafile) |meta| try meta.prepare(graph);
                 var output: []const u8 = "";
                 var outputs: ?[]OutputFile = null;
                 var outputs_by_format: ?[]types.FormatOutput = null;
@@ -2244,6 +2364,7 @@ pub fn Build(comptime Host: type) type {
                 } else if (self.options.dev_mode and !dev_split) {
                     // Dev mode: 프로덕션 파이프라인 재사용 (__commonJS/__esm 래핑 + HMR 런타임).
                     var dev_emit_opts = self.makeEmitOptions(self.options.format, graph);
+                    dev_emit_opts.metafile = metafile;
                     dev_emit_opts.sourcemap.enable = true;
                     dev_emit_opts.dev_mode = true;
                     // 단일번들 dev 는 code_splitting=false 라 useDevModuleRegistry 가 lazy 와 무관히 true 지만,
@@ -2383,6 +2504,7 @@ pub fn Build(comptime Host: type) type {
                     }
 
                     var emit_opts = self.makeEmitOptions(self.options.format, graph);
+                    emit_opts.metafile = metafile;
                     emit_opts.preserve_modules = self.options.preserve_modules;
                     emit_opts.preserve_modules_root = self.options.preserve_modules_root;
                     emit_opts.hook_ctx = &output_hooks.ctx;
@@ -2444,7 +2566,7 @@ pub fn Build(comptime Host: type) type {
                     var css_sheets: ?css_emit.ChunkSheets = null;
                     defer if (css_sheets) |sheets| sheets.deinit(self.allocator);
                     if (!self.options.preserve_modules) {
-                        css_plan = css_emit.planCssChunks(self.allocator, graph, &chunk_graph, self.options.css_names, legal_mode) catch null;
+                        css_plan = css_emit.planCssChunks(self.allocator, graph, &chunk_graph, self.options.css_names, legal_mode, metafile) catch null;
                         if (css_plan) |p| {
                             css_hrefs = css_emit.planChunkHrefs(self.allocator, p, chunk_graph.chunkCount()) catch null;
                             emit_opts.chunk_css_hrefs = css_hrefs;
@@ -2564,6 +2686,7 @@ pub fn Build(comptime Host: type) type {
                         // 그래프는 `self.options.format` 기준으로 **한 번** 변환됐다. 게이트는 그
                         // 변환을 따라가야 하므로 인자는 그래프 기준값, 방출 format 만 덮어쓴다.
                         var emit_opts = self.makeEmitOptions(self.options.format, graph);
+                        emit_opts.metafile = if (i == 0) metafile else null;
                         emit_opts.format = cfg.format;
                         emit_opts.hook_ctx = &output_hooks.ctx;
                         emit_opts.polyfills = polyfill_entries.items;
@@ -2604,6 +2727,7 @@ pub fn Build(comptime Host: type) type {
                 } else {
                     // 단일 파일 경로 (tree shaking + 소스맵 지원)
                     var emit_opts = self.makeEmitOptions(self.options.format, graph);
+                    emit_opts.metafile = metafile;
                     emit_opts.hook_ctx = &output_hooks.ctx;
                     emit_opts.polyfills = polyfill_entries.items;
                     emit_opts.worker_map_per_module = &worker_map_per_module;
@@ -2709,32 +2833,6 @@ pub fn Build(comptime Host: type) type {
                 const hot_importers = if (module_dev_codes) |codes| try HotImporters.init(self.allocator, graph, codes) else null;
                 errdefer if (hot_importers) |importers| importers.deinit(self.allocator);
 
-                // 7. Metafile JSON 생성 (--metafile / --analyze)
-                var metafile_scope = profile.begin(.emit_metafile);
-                const metafile_json: ?[]const u8 = if (self.options.metafile or self.options.analyze) json: {
-                    var names = std.heap.ArenaAllocator.init(self.allocator);
-                    defer names.deinit();
-                    const cwd = @import("../domain/federation/federation.zig").cwdRealpath(self.options.filesystem, io, names.allocator()) orelse "";
-                    break :json try generateMetafileJson(
-                        self.allocator,
-                        .{
-                            .arena = names.allocator(),
-                            .cwd = if (std.fs.path.isAbsolute(cwd)) cwd else "",
-                            .outdir = if (std.fs.path.isAbsolute(self.options.outdir))
-                                try realFolder(self.options.filesystem, io, names.allocator(), self.options.outdir)
-                            else
-                                self.options.outdir,
-                        },
-                        graph,
-                        self.options.output_filename,
-                        output,
-                        outputs,
-                        if (self.options.mf) |*mf| mf else null,
-                        self.options.mf_sign_key_path != null,
-                    );
-                } else null;
-                metafile_scope.end();
-
                 // 5.6. CSS 번들 수집 (엔트리별 CSS 모듈 연결)
                 var css_scope = profile.begin(.emit_css);
                 defer css_scope.end();
@@ -2757,7 +2855,7 @@ pub fn Build(comptime Host: type) type {
                         // 비-splitting / preserve-modules: entry 당 단일 CSS (기존 동작).
                         for (self.options.entry_points) |ep| {
                             const resolved = graph.path_to_module.get(ep) orelse continue;
-                            if (css_emit.emitCssBundle(self.allocator, graph, resolved, self.options.css_names, legal_mode)) |css_out| {
+                            if (css_emit.emitCssBundle(self.allocator, graph, resolved, self.options.css_names, legal_mode, metafile)) |css_out| {
                                 css_output_files.append(self.allocator, css_out) catch {};
                             }
                         }
@@ -2774,6 +2872,35 @@ pub fn Build(comptime Host: type) type {
                     legal_text = null;
                     try self.addLegalFiles(&css_output_files, legal_mode, outputs orelse &.{}, single);
                 }
+
+                // 7. Metafile JSON 생성 (--metafile / --analyze)
+                var metafile_scope = profile.begin(.emit_metafile);
+                const metafile_json: ?[]const u8 = if (metafile) |meta| json: {
+                    const cwd = @import("../domain/federation/federation.zig").cwdRealpath(self.options.filesystem, io, meta.arena) orelse "";
+                    break :json try generateMetafileJson(
+                        self.allocator,
+                        .{
+                            .arena = meta.arena,
+                            .cwd = if (std.fs.path.isAbsolute(cwd)) cwd else "",
+                            .outdir = if (std.fs.path.isAbsolute(self.options.outdir))
+                                try realFolder(self.options.filesystem, io, meta.arena, self.options.outdir)
+                            else
+                                self.options.outdir,
+                        },
+                        graph,
+                        self.options.output_filename,
+                        output,
+                        outputs,
+                        css_output_files.items,
+                        meta,
+                        if (linker) |*l| l else null,
+                        if (self.options.output.len > 0) self.options.output[0].format else self.options.format,
+                        if (self.options.mf) |*mf| mf else null,
+                        self.options.mf_sign_key_path != null,
+                    );
+                } else null;
+                metafile_scope.end();
+                errdefer if (metafile_json) |json| self.allocator.free(json);
 
                 // this.emitFile (PR5): plugin 이 emit 한 asset 을 OutputFile(kind=.asset)로 변환.
                 // path/contents 를 새로 dupe — emit_store 는 scratch 로 deinit 되므로 OutputFile 이

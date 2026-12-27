@@ -26,26 +26,37 @@ pub const List = struct {
 
     /// Takes the comments out of a finished stylesheet.
     pub fn takeFromCss(self: *List, css: *std.ArrayListUnmanaged(u8)) !void {
+        try self.takeFromCssTracked(css, null);
+    }
+
+    pub fn takeFromCssTracked(self: *List, css: *std.ArrayListUnmanaged(u8), edits: ?*@import("../../../codegen/text_moves.zig").TextEdits) !void {
         const a = self.arena.allocator();
         var kept: usize = 0;
         var from: usize = 0;
         var comments: css_scanner.LegalComments = .{ .source = css.items };
         while (comments.next()) |comment| {
             if (!self.texts.contains(comment.text)) try self.texts.put(a, try a.dupe(u8, comment.text), {});
+            // Record the edit before compacting the buffer. All offsets
+            // passed to TextEdits refer to the unmodified stylesheet.
+            const before = if (comment.start > from) css.items[comment.start - 1] else if (kept == 0) '\n' else css.items[kept - 1];
+            var end = comment.start + comment.text.len;
+            var replacement: []const u8 = "";
+            if (end < css.items.len) {
+                const after = css.items[end];
+                if (before == '\n' and after == '\n') {
+                    // The comment had a line of its own.
+                    end += 1;
+                } else if (std.mem.indexOfScalar(u8, " \t\r\n{};", before) == null and std.mem.indexOfScalar(u8, " \t\r\n{};", after) == null) {
+                    // What it kept apart must not become one word.
+                    replacement = "/**/";
+                }
+            }
+            if (edits) |e| try e.replace(a, css.items, comment.start, end - comment.start, replacement);
             std.mem.copyForwards(u8, css.items[kept..], css.items[from..comment.start]);
             kept += comment.start - from;
-            from = comment.start + comment.text.len;
-            if (from == css.items.len) continue;
-            const before = if (kept == 0) '\n' else css.items[kept - 1];
-            const after = css.items[from];
-            if (before == '\n' and after == '\n') {
-                // The comment had a line of its own.
-                from += 1;
-            } else if (std.mem.indexOfScalar(u8, " \t\r\n{};", before) == null and std.mem.indexOfScalar(u8, " \t\r\n{};", after) == null) {
-                // What it kept apart must not become one word. It is longer than this.
-                css.items[kept..][0..4].* = "/**/".*;
-                kept += 4;
-            }
+            @memcpy(css.items[kept..][0..replacement.len], replacement);
+            kept += replacement.len;
+            from = end;
         }
         std.mem.copyForwards(u8, css.items[kept..], css.items[from..]);
         css.items.len = kept + css.items.len - from;

@@ -17,6 +17,7 @@ const emitter = @import("emitter.zig");
 const OutputFile = emitter.OutputFile;
 const css_scanner = @import("../dependency/css_scanner.zig");
 const wyhash = @import("../../../util/wyhash.zig");
+const meta = @import("metafile.zig");
 const url_path = @import("../../../util/url_path.zig");
 
 /// 엔트리 모듈에서 도달 가능한 CSS 모듈을 수집하여 연결된 CSS 번들을 생성한다.
@@ -27,6 +28,7 @@ pub fn emitCssBundle(
     entry_idx: ModuleIndex,
     css_names: []const u8,
     legal_mode: types.LegalComments,
+    report: ?*meta.Report,
 ) ?OutputFile {
     var css_modules: std.ArrayListUnmanaged(*const Module) = .empty;
     defer css_modules.deinit(allocator);
@@ -34,6 +36,7 @@ pub fn emitCssBundle(
     collectCssModules(allocator, graph, entry_idx, &css_modules) catch return null;
 
     if (css_modules.items.len == 0) return null;
+    const file = if (report) |r| r.add(null) catch return null else null;
 
     // exec_index 순으로 정렬 (CSS 출력 순서 = JS 실행 순서)
     std.mem.sort(*const Module, css_modules.items, {}, struct {
@@ -66,25 +69,25 @@ pub fn emitCssBundle(
     defer allocator.free(css_path);
     const css_dir = std.fs.path.dirnamePosix(css_path) orelse "";
 
-    var prefix_decls = PrefixDeclCollector.init();
+    var prefix_decls = PrefixDeclCollector.init(file);
     defer prefix_decls.deinit(allocator);
     for (css_modules.items) |mod| prefix_decls.collectFromModule(allocator, mod) catch return null;
     prefix_decls.appendCharsetTo(allocator, &output) catch return null;
 
-    var ext_imports = ExternalImportCollector.init(allocator);
+    var ext_imports = ExternalImportCollector.init(file);
     defer ext_imports.deinit(allocator);
     for (css_modules.items) |mod| ext_imports.collectFromModule(allocator, mod) catch return null;
     ext_imports.appendTo(allocator, &output) catch return null;
 
     prefix_decls.appendLayersTo(allocator, &output) catch return null;
 
-    appendCssModules(allocator, &output, graph, css_modules.items, css_dir) catch return null;
+    appendCssModules(allocator, &output, graph, css_modules.items, css_dir, file) catch return null;
 
     // In development an existing import needs a stable link even with no rules.
     // Adding the first rule or clearing the last then swaps only the stylesheet.
     if (output.items.len == 0 and !graph.dev_mode) return null;
 
-    const legal_text = finishLegalComments(allocator, &output, legal_mode) catch return null;
+    const legal_text = finishLegalComments(allocator, &output, legal_mode, file) catch return null;
     const contents = output.toOwnedSlice(allocator) catch {
         if (legal_text) |text| allocator.free(text);
         return null;
@@ -99,16 +102,19 @@ pub fn emitCssBundle(
     return .{
         .path = named_path,
         .contents = contents,
+        .metafile_index = if (file) |f| f.index else null,
         .legal_text = legal_text,
     };
 }
 
 /// Stylesheets are copied with their comments, which stay in place for `inline`.
-fn finishLegalComments(allocator: std.mem.Allocator, css: *std.ArrayListUnmanaged(u8), mode: types.LegalComments) !?[]const u8 {
+fn finishLegalComments(allocator: std.mem.Allocator, css: *std.ArrayListUnmanaged(u8), mode: types.LegalComments, file: ?*meta.Contributions) !?[]const u8 {
     if (mode == .@"inline") return null;
     var legal = @import("legal_comments.zig").List.init(allocator);
     defer legal.deinit();
-    try legal.takeFromCss(css);
+    var edits: @import("../../../codegen/text_moves.zig").TextEdits = .{};
+    try legal.takeFromCssTracked(css, if (file != null) &edits else null);
+    if (file) |f| f.rewrite(edits);
     return legal.finish(allocator, css, mode);
 }
 
@@ -369,9 +375,12 @@ const ExternalImportCollector = struct {
     seen: std.StringHashMapUnmanaged(void) = .empty,
     list: std.ArrayListUnmanaged(ExternalImportEntry),
 
-    fn init(allocator: std.mem.Allocator) ExternalImportCollector {
-        _ = allocator;
+    file: ?*meta.Contributions,
+    owners: std.ArrayList(ModuleIndex) = .empty,
+
+    fn init(file: ?*meta.Contributions) ExternalImportCollector {
         return .{
+            .file = file,
             .seen = .empty,
             .list = .empty,
         };
@@ -411,14 +420,12 @@ const ExternalImportCollector = struct {
                 allocator.free(composite_key);
                 continue;
             }
-            // append 실패하면 errdefer 가 key 회수 + getOrPut 한 entry 도 제거.
-            self.list.append(allocator, .{
+            errdefer _ = self.seen.remove(composite_key);
+            if (self.file) |f| try self.owners.append(f.arena, mod.index);
+            try self.list.append(allocator, .{
                 .specifier = emit_spec, // #4616
                 .condition_tail = rec.css_condition_tail,
-            }) catch |e| {
-                _ = self.seen.remove(composite_key);
-                return e;
-            };
+            });
         }
     }
 
@@ -430,7 +437,11 @@ const ExternalImportCollector = struct {
     /// 출력 — `data:text/css,body{content:"x"}` 같은 quote-포함 URL 도 invalid
     /// CSS / injection 표면 없이 보존.
     fn appendTo(self: *const ExternalImportCollector, allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8)) !void {
-        for (self.list.items) |entry| try appendImportRule(allocator, buf, "", entry.specifier, entry.condition_tail);
+        for (self.list.items, 0..) |entry, i| {
+            const start = buf.items.len;
+            try appendImportRule(allocator, buf, "", entry.specifier, entry.condition_tail);
+            if (self.file) |f| try f.record(self.owners.items[i], buf.items, start);
+        }
     }
 };
 
@@ -458,8 +469,12 @@ const PrefixDeclCollector = struct {
     /// bare @layer 선언 텍스트 등장 순서.
     layer_texts: std.ArrayListUnmanaged([]const u8) = .empty,
 
-    fn init() PrefixDeclCollector {
-        return .{};
+    file: ?*meta.Contributions,
+    charset_owner: ModuleIndex = .none,
+    layer_owners: std.ArrayList(ModuleIndex) = .empty,
+
+    fn init(file: ?*meta.Contributions) PrefixDeclCollector {
+        return .{ .file = file };
     }
 
     fn deinit(self: *PrefixDeclCollector, allocator: std.mem.Allocator) void {
@@ -471,11 +486,15 @@ const PrefixDeclCollector = struct {
         for (cd.prefix_decls) |pd| {
             switch (pd.kind) {
                 .charset => {
-                    if (self.charset_text == null) self.charset_text = pd.text;
+                    if (self.charset_text == null) {
+                        self.charset_text = pd.text;
+                        self.charset_owner = mod.index;
+                    }
                     // 이후 charset 은 silent drop (CSS spec: 1 개만 효력).
                 },
                 .layer_bare => {
                     try self.layer_texts.append(allocator, pd.text);
+                    if (self.file) |f| try self.layer_owners.append(f.arena, mod.index);
                 },
             }
         }
@@ -486,15 +505,19 @@ const PrefixDeclCollector = struct {
     /// (CSS spec: @charset 은 반드시 첫 byte. @layer 와 @import 는 상호 자유 순서.)
     fn appendCharsetTo(self: *const PrefixDeclCollector, allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8)) !void {
         if (self.charset_text) |t| {
+            const start = buf.items.len;
             try buf.appendSlice(allocator, t);
             try buf.appendSlice(allocator, ";\n");
+            if (self.file) |f| try f.record(self.charset_owner, buf.items, start);
         }
     }
 
     fn appendLayersTo(self: *const PrefixDeclCollector, allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8)) !void {
-        for (self.layer_texts.items) |t| {
+        for (self.layer_texts.items, 0..) |t, i| {
+            const start = buf.items.len;
             try buf.appendSlice(allocator, t);
             try buf.appendSlice(allocator, ";\n");
+            if (self.file) |f| try f.record(self.layer_owners.items[i], buf.items, start);
         }
     }
 };
@@ -520,8 +543,13 @@ fn appendCssModules(
     graph: *const ModuleGraph,
     css_modules: []const *const Module,
     css_dir: []const u8,
+    file: ?*meta.Contributions,
 ) !void {
-    for (css_modules) |mod| try appendCssModule(allocator, buf, graph, mod, css_dir);
+    for (css_modules) |mod| {
+        const start = buf.items.len;
+        try appendCssModule(allocator, buf, graph, mod, css_dir);
+        if (file) |f| try f.record(mod.index, buf.items, start);
+    }
 }
 
 /// CSS 모듈 트리를 dep-first 로 순회하며 @charset / @layer prefix decl 을
@@ -582,6 +610,7 @@ fn emitCssModuleTree(
     buf: *std.ArrayListUnmanaged(u8),
     visited: *std.AutoHashMapUnmanaged(ModuleIndex, void),
     css_dir: []const u8,
+    file: ?*meta.Contributions,
 ) !void {
     if (idx.isNone()) return;
     if (visited.contains(idx)) return;
@@ -592,15 +621,18 @@ fn emitCssModuleTree(
     if (mod.module_type != .css) return;
     for (mod.dependencies.items) |dep| {
         if (graph.getModule(dep)) |dm| {
-            if (dm.module_type == .css) try emitCssModuleTree(allocator, graph, dep, buf, visited, css_dir);
+            if (dm.module_type == .css) try emitCssModuleTree(allocator, graph, dep, buf, visited, css_dir, file);
         }
     }
+    const start = buf.items.len;
     try appendCssModule(allocator, buf, graph, mod, css_dir);
+    if (file) |f| try f.record(mod.index, buf.items, start);
 }
 
 /// 청크별 CSS 계획 항목. `path`/`contents` 는 `allocator` 소유.
 /// `chunk_index` 로 동적 import 재작성 시점에 chunk→css href 를 연결한다(P0-3).
 pub const CssChunkPlanEntry = struct {
+    metafile_index: ?u32 = null,
     chunk_index: u32,
     path: []const u8,
     contents: []const u8,
@@ -632,6 +664,7 @@ pub fn planCssChunks(
     chunk_graph: *const ChunkGraph,
     css_names: []const u8,
     legal_mode: types.LegalComments,
+    report: ?*meta.Report,
 ) ![]CssChunkPlanEntry {
     const n_chunks = chunk_graph.chunkCount();
     if (n_chunks == 0) return allocator.alloc(CssChunkPlanEntry, 0);
@@ -696,6 +729,7 @@ pub fn planCssChunks(
             }
         }.lessThan);
 
+        const file = if (report) |r| try r.add(null) else null;
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(allocator);
 
@@ -706,9 +740,9 @@ pub fn planCssChunks(
         //   4. 본문
         // chunk 간 emit 은 허용 (모듈이 여러 chunk 에 인라인되면 각 chunk 의
         // 상단에 1 번씩 등장 — 런타임 fetch dedup 은 브라우저 책임).
-        var prefix_decls = PrefixDeclCollector.init();
+        var prefix_decls = PrefixDeclCollector.init(file);
         defer prefix_decls.deinit(allocator);
-        var ext_imports = ExternalImportCollector.init(allocator);
+        var ext_imports = ExternalImportCollector.init(file);
         defer ext_imports.deinit(allocator);
 
         emit_visited.clearRetainingCapacity();
@@ -742,12 +776,12 @@ pub fn planCssChunks(
         defer allocator.free(css_dir);
 
         for (list.items) |mod| {
-            try emitCssModuleTree(allocator, graph, mod.index, &buf, &emit_visited, css_dir);
+            try emitCssModuleTree(allocator, graph, mod.index, &buf, &emit_visited, css_dir, file);
         }
         // Keep the same link for an empty imported stylesheet in lazy dev too.
         if (buf.items.len == 0 and !graph.dev_mode) continue;
 
-        const legal_text = try finishLegalComments(allocator, &buf, legal_mode);
+        const legal_text = try finishLegalComments(allocator, &buf, legal_mode, file);
         errdefer if (legal_text) |text| allocator.free(text);
         const css_path = try cssPathForChunk(allocator, chunk_graph.getChunk(cidx), css_names, buf.items);
         errdefer allocator.free(css_path);
@@ -759,6 +793,7 @@ pub fn planCssChunks(
             .chunk_index = @intCast(chunk_idx),
             .path = css_path,
             .contents = contents,
+            .metafile_index = if (file) |f| f.index else null,
             .legal_text = legal_text,
         });
     }
@@ -906,7 +941,7 @@ pub fn planToOutputFiles(
         for (plan) |e| e.deinit(allocator);
         return err;
     };
-    for (plan, 0..) |e, i| files[i] = .{ .path = e.path, .contents = e.contents, .legal_text = e.legal_text };
+    for (plan, 0..) |e, i| files[i] = .{ .path = e.path, .contents = e.contents, .metafile_index = e.metafile_index, .legal_text = e.legal_text };
     return files;
 }
 
@@ -985,7 +1020,7 @@ pub fn emitCssChunks(
     css_names: []const u8,
     legal_mode: types.LegalComments,
 ) ![]OutputFile {
-    const plan = try planCssChunks(allocator, graph, chunk_graph, css_names, legal_mode);
+    const plan = try planCssChunks(allocator, graph, chunk_graph, css_names, legal_mode, null);
     defer allocator.free(plan);
     return planToOutputFiles(allocator, plan);
 }

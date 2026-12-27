@@ -327,6 +327,7 @@ pub fn remove(
     modules: []const *const Module,
     results: []CompiledModule,
     rest: []const u8,
+    report: ?*const @import("metafile.zig").Report,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -369,20 +370,21 @@ pub fn remove(
     defer for (replaced.items) |code| allocator.free(code);
     var edits: TextEdits = .{};
     defer edits.deinit(allocator);
-    for (results, read) |*result, is_read| {
+    for (results, read, modules) |*result, is_read, module| {
         const object = result.exports_object orelse continue;
         const code = result.code orelse continue;
         const unread = !is_read.raw;
         const definition = if (unread) "" else try values.definitionOf(object.name.of(code));
         if (unread or definition.ptr != object.definition.of(code).ptr) {
-            try rewriteObject(allocator, result, &edits, if (unread) "" else object.declaration.of(code), definition);
+            const body = if (report) |r| r.body(module.index) else null;
+            try rewriteObject(allocator, result, &edits, if (body) |b| b.marks() else &.{}, if (unread) "" else object.declaration.of(code), definition);
             replaced.appendAssumeCapacity(code);
         }
     }
 }
 
 /// The old code of the module belongs to the caller afterwards.
-fn rewriteObject(allocator: std.mem.Allocator, result: *CompiledModule, edits: *TextEdits, declaration: []const u8, definition: []const u8) !void {
+fn rewriteObject(allocator: std.mem.Allocator, result: *CompiledModule, edits: *TextEdits, boundaries: []Mapping, declaration: []const u8, definition: []const u8) !void {
     const code = result.code.?;
     const object = result.exports_object.?;
     const rewritten = try std.mem.concat(allocator, u8, &.{
@@ -393,10 +395,13 @@ fn rewriteObject(allocator: std.mem.Allocator, result: *CompiledModule, edits: *
         code[object.definition.end..],
     });
     errdefer allocator.free(rewritten);
-    if (result.mappings) |mappings| {
+    if (result.mappings != null or boundaries.len != 0) {
         edits.clear();
         for ([_]ExportsObject.Range{ object.declaration, object.definition }, [_][]const u8{ declaration, definition }) |range, text|
             try edits.replace(allocator, code, range.start, range.end - range.start, text);
+        for (boundaries) |*point| point.* = edits.moveBoundary(point.*);
+    }
+    if (result.mappings) |mappings| {
         const kept = try allocator.alloc(Mapping, mappings.len);
         errdefer allocator.free(kept);
         var count: usize = 0;
@@ -492,7 +497,7 @@ test "names of modules that have new code already are still compared" {
             .name = .{ .start = 4, .end = 15 },
         };
     }
-    try remove(allocator, std.testing.io, 4, &list, &results, readers.items);
+    try remove(allocator, std.testing.io, 4, &list, &results, readers.items, null);
     for (results, 0..) |result, index| {
         const expected = if (index % 2 == 0)
             try allocator.dupe(u8, "")

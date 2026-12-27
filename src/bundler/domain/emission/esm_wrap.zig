@@ -273,6 +273,7 @@ pub fn emitEsmWrappedModule(
     if (chunk_options.preserve_modules or (chunk_options.code_splitting and !chunk_options.dev_mode))
         chunk_options.entry_error_guard = false; // `Linker.writesGuard`
     const options = &chunk_options;
+    const meta_body = if (options.metafile) |r| r.start(module.index) else null;
     const worker_map = options.workerMapFor(module.path);
     // RFC #3940 L.4c-2a-ii: wrapper-name 을 build-scope rename_table 경유로. parity 로 byte-identical.
     const rename_tbl: ?*const RenameTable = if (linker) |l| &l.rename_table else null;
@@ -783,6 +784,7 @@ pub fn emitEsmWrappedModule(
         hoist_start = hoist_start.after(wrapped.items);
         const hoisted_code = try hoist_cg.generateStatements(root, hoisted_stmts.items);
         try wrapped.appendSlice(allocator, hoisted_code);
+        if (meta_body) |b| b.add(module.index, wrapped.items, hoisted_code.len);
         // 호이스팅 매핑 수집
         if (hoist_cg.sm_builder) |*sm| {
             if (sm.mappings.items.len > 0) {
@@ -1436,6 +1438,7 @@ pub fn emitEsmWrappedModule(
     try wrapper.open(&wrapped, allocator);
     if (options.minify_whitespace) {
         try wrapped.appendSlice(allocator, directive_code);
+        if (meta_body) |b| b.add(module.index, wrapped.items, directive_code.len);
         if (has_refresh) {
             try appendHmrNamedTemplate(&wrapped, allocator, "var __prevRefreshReg=__zntc_g.$RefreshReg$,__prevRefreshSig=__zntc_g.$RefreshSig$;", hmr_names);
             try appendHmrNamedTemplateParts(&wrapped, allocator, &.{
@@ -1448,6 +1451,7 @@ pub fn emitEsmWrappedModule(
         if (func_code.len > 0) {
             func_start = func_start.after(wrapped.items);
             try wrapped.appendSlice(allocator, func_code);
+            if (meta_body) |b| b.add(module.index, wrapped.items, func_code.len);
         }
         if (preamble_code) |p| {
             try writeChainPiece(&entry_chain_buf, &wrapped, allocator, p, false, false);
@@ -1455,6 +1459,7 @@ pub fn emitEsmWrappedModule(
         try writeChainPiece(&entry_chain_buf, &wrapped, allocator, star_init_buf.items, false, false);
         body_start = body_start.after(wrapped.items);
         try wrapped.appendSlice(allocator, body_code);
+        if (meta_body) |b| b.add(module.index, wrapped.items, body_code.len);
         if (reexport_buf.items.len > 0) try wrapped.appendSlice(allocator, reexport_buf.items);
         if (has_refresh) {
             try appendHmrNamedTemplate(&wrapped, allocator, "__zntc_g.$RefreshReg$=__prevRefreshReg;__zntc_g.$RefreshSig$=__prevRefreshSig;", hmr_names);
@@ -1465,7 +1470,9 @@ pub fn emitEsmWrappedModule(
             }, hmr_names);
         }
     } else {
+        const directive_at = wrapped.items.len;
         try appendIndented(&wrapped, allocator, directive_code);
+        if (meta_body) |b| b.add(module.index, wrapped.items, wrapped.items.len - directive_at);
         if (has_refresh) {
             try appendHmrNamedTemplate(&wrapped, allocator, "\tvar __prevRefreshReg = __zntc_g.$RefreshReg$, __prevRefreshSig = __zntc_g.$RefreshSig$;\n", hmr_names);
             try appendHmrNamedTemplate(&wrapped, allocator, "\t__zntc_g.$RefreshReg$ = function(type, id) {\n", hmr_names);
@@ -1486,6 +1493,7 @@ pub fn emitEsmWrappedModule(
             try wrapped.append(allocator, '\t');
             func_start = func_start.after(wrapped.items);
             try wrapped.appendSlice(allocator, func_code);
+            if (meta_body) |b| b.add(module.index, wrapped.items, func_code.len);
         }
         if (preamble_code) |p| {
             try writeChainPiece(&entry_chain_buf, &wrapped, allocator, p, false, true);
@@ -1495,6 +1503,7 @@ pub fn emitEsmWrappedModule(
             try wrapped.append(allocator, '\t');
             body_start = body_start.after(wrapped.items);
             try wrapped.appendSlice(allocator, body_code);
+            if (meta_body) |b| b.add(module.index, wrapped.items, body_code.len);
         }
         if (reexport_buf.items.len > 0) {
             try wrapped.append(allocator, '\t');

@@ -240,6 +240,7 @@ pub const DeferredAsyncEntryExports = struct {
 };
 
 pub const EmitOptions = struct {
+    metafile: ?*@import("metafile.zig").Report = null,
     synchronous_module_environment: ?struct {
         environment_name: []const u8,
         dependencies: []const ModuleIndex,
@@ -864,6 +865,8 @@ pub fn emitWithTreeShaking(
         break :blk null;
     };
 
+    const metafile = if (options.metafile) |report| try report.add(entry_idx) else null;
+    if (options.metafile) |report| report.single = metafile;
     var banner_js = options.banner_js;
     try appendHashbang(&output, allocator, if (entry_idx) |ei| graph.getModule(@fromBackingInt(ei)) else null, &banner_js);
     const directive_start = output.items.len;
@@ -1221,6 +1224,8 @@ pub fn emitWithTreeShaking(
         cache.build += 1;
         for (sorted.items, 0..) |m, i| {
             if (hit_mask[i]) continue;
+            // A cached factory cannot replay the positions of its body.
+            if (metafile != null and m.wrap_kind != .none) continue;
             if (m.mtime == 0) {
                 cache.skipped_no_mtime += 1;
                 continue; // mtime unknown → cache 비활성
@@ -1318,6 +1323,8 @@ pub fn emitWithTreeShaking(
     if (active_compiled_cache) |cache| {
         for (sorted.items, 0..) |m, i| {
             if (hit_mask[i]) continue;
+            // A cached factory cannot replay the positions of its body.
+            if (metafile != null and m.wrap_kind != .none) continue;
             if (m.mtime == 0) continue;
             if (results[i].code == null) continue;
             if (own_names.len > 0) results[i].own_names = own_names[m.index.toUsize()];
@@ -1331,7 +1338,7 @@ pub fn emitWithTreeShaking(
         var shared: std.ArrayList(u8) = .empty;
         defer shared.deinit(allocator);
         if (linker) |l| if (l.use_shared_ns_preamble) try l.appendSharedNamespacePreamble(&shared);
-        try unused_exports.remove(allocator, io, graph.runtime.parallelism(graph.max_threads), sorted.items, results, shared.items);
+        try unused_exports.remove(allocator, io, graph.runtime.parallelism(graph.max_threads), sorted.items, results, shared.items, options.metafile);
     }
 
     module_pass_scope.end();
@@ -1528,8 +1535,10 @@ pub fn emitWithTreeShaking(
         // 우회하는 single-file 전용 헬퍼 사용. wrap_kind=.esm 인 dynamic target 의
         // `import("./x")` 를 `Promise.resolve().then(() => (init_x(), exports_x))`
         // 로 변환 → bundle self-contained (외부 sibling 파일 fallback 제거).
-        if (module_mappings) |maps| moved_mappings.reset(maps);
-        const rewritten = chunks.rewriteDynamicImportsSingleFile(allocator, code, m, graph, options.platform == .react_native, linker, !options.unsupported.arrow, if (module_mappings != null) &moved_mappings else null) catch failed: {
+        const body = if (options.metafile) |r| r.body(m.index) else null;
+        if (module_mappings != null or body != null) moved_mappings.reset(module_mappings orelse &.{});
+        if (body) |b| moved_mappings.boundaries = b.marks();
+        const rewritten = chunks.rewriteDynamicImportsSingleFile(allocator, code, m, graph, options.platform == .react_native, linker, !options.unsupported.arrow, if (module_mappings != null or body != null) &moved_mappings else null) catch failed: {
             if (module_mappings) |maps| moved_mappings.reset(maps);
             break :failed null;
         };
@@ -1562,13 +1571,15 @@ pub fn emitWithTreeShaking(
             null;
         defer if (copied_mappings) |maps| allocator.free(maps);
 
+        if ((bundle_sm != null and module_mappings != null) or body != null) {
+            // The code after the hoisted directives keeps its own positions.
+            try moved_mappings.replaceStart(code_after_rewrite, code_after_rewrite.len - code_to_append.len, "");
+            if (joins_declaration) try moved_mappings.replaceStart(code_to_append, "var ".len, "");
+        }
         // 소스맵: 모듈 매핑을 번들 오프셋으로 조정하여 추가. region/endregion
         // marker 와 wrap closing brace 까지 last source line 으로 채움 (#2648).
         if (bundle_sm) |*sm| {
             if (module_mappings != null) {
-                // The code after the hoisted directives keeps its own positions.
-                try moved_mappings.replaceStart(code_after_rewrite, code_after_rewrite.len - code_to_append.len, "");
-                if (joins_declaration) try moved_mappings.replaceStart(code_to_append, "var ".len, "");
                 const marker_lines = @as(u32, @intFromBool(!options.minify_whitespace)) + @intFromBool(scope != null);
                 try addModuleMappings(.{
                     .sm = sm,
@@ -1597,6 +1608,7 @@ pub fn emitWithTreeShaking(
                 try joinVarDeclaration(&module_output, allocator, code_to_append)
             else
                 try module_output.appendSlice(allocator, code_to_append);
+            if (metafile) |file| if (m.runtime_helper_source == null) try file.recordModule(m.index, module_output.items, code_at, body);
             prev_was_cjs_var_minify = is_cjs_var_minify;
             if (scopes_modules and m.wrap_kind != .none) {
                 const is_called = is_entry or m.is_entry_point or for (options.run_before_main) |path| {
@@ -1740,6 +1752,7 @@ pub fn emitWithTreeShaking(
         std.mem.endsWith(u8, output.items, ");") and
         std.mem.indexOf(u8, output.items, cjs_var_prefix) != null and
         joinsVarDeclaration(output.items, module_output.items);
+    if (metafile) |file| file.prepend(prologue, if (joins_helpers) "var ".len else 0);
     if (joins_helpers) {
         try joinVarDeclaration(&output, allocator, module_output.items);
     } else if (options.dev_mode and (module_output.capacity - module_output.items.len) >= output.items.len) {
@@ -1758,6 +1771,7 @@ pub fn emitWithTreeShaking(
         var own_ctx: plugin_mod.HookContext = .{};
         defer own_ctx.deinit();
         if (try runner.runRenderChunk(output.items, "bundle", allocator, options.hook_ctx orelse &own_ctx)) |result| {
+            if (metafile) |file| file.render(output.items, result);
             output.clearRetainingCapacity();
             try output.appendSlice(allocator, result);
             allocator.free(result);
@@ -1799,6 +1813,7 @@ pub fn emitWithTreeShaking(
                     !options.dev_mode and !em.shouldGuard(options.entry_error_guard))
                 {
                     try output.appendSlice(allocator, cjsEntryExport(options));
+                    if (metafile) |file| try file.addExport("default");
                 }
                 try appendGuardedModuleCall(&output, allocator, em, options, if (linker) |l| &l.rename_table else null);
                 break;
@@ -1828,6 +1843,14 @@ pub fn emitWithTreeShaking(
     try emitFormatEpilogue(&output, allocator, options.format, ext_global_names_buf.items);
 
     const rewritten = try applyTextOptions(text_arena.allocator(), allocator, graph, options, &output, body_start);
+    if (metafile) |file| if (rewritten) |result| file.rewrite(result.edits);
+    if (metafile) |file| if (outer_scopes.levels != 0) {
+        var edits: text_moves.TextEdits = .{};
+        defer edits.deinit(allocator);
+        try edits.replace(allocator, output.items, wrapper_at, 0, outer_scopes.names.items);
+        try edits.replace(allocator, output.items, wrapper_at, 0, ";");
+        file.rewrite(edits);
+    };
     try outer_scopes.wrap(&output, wrapper_at);
 
     const legal_mode = options.legal_comments.resolveDefault(options.dev_mode);
@@ -1894,6 +1917,7 @@ pub fn emitWithTreeShaking(
         var wrap_breaks: std.ArrayList(line_wrap.WrapBreak) = .empty;
         defer wrap_breaks.deinit(allocator);
         try line_wrap.wrapLineLimit(&output, allocator, options.line_limit, &wrap_breaks);
+        if (metafile) |file| file.wrap(wrap_breaks.items);
         if (bundle_sm) |*sm| {
             if (wrap_breaks.items.len > 0) {
                 line_wrap.adjustMappingsForLineWraps(sm, wrap_breaks.items);
@@ -1906,6 +1930,7 @@ pub fn emitWithTreeShaking(
         defer edits.deinit(allocator);
         if (try host.rewrite(host.context, allocator, output.items, .bundle, &edits)) |host_text| {
             defer allocator.free(host_text);
+            if (metafile) |file| file.rewrite(edits);
             output.clearRetainingCapacity();
             try output.appendSlice(allocator, host_text);
             if (bundle_sm) |*sm| {
@@ -3628,6 +3653,7 @@ pub fn emitModuleWithHolderReservations(
                 try with_comments.append(arena_alloc, '\n');
             }
             if (esm_result.mappings) |maps| text_moves.placeMappings(maps, (text_moves.TextPosition{}).after(with_comments.items), false);
+            if (options.metafile) |r| if (r.body(module.index)) |b| text_moves.placeMappings(b.marks(), (text_moves.TextPosition{}).after(with_comments.items), false);
             try with_comments.appendSlice(arena_alloc, wrapped_code);
             if (exports_object_out) |out| if (out.*) |object| {
                 out.* = object.moved(with_comments.items.len - wrapped_code.len);
@@ -3930,6 +3956,7 @@ pub fn emitModuleWithHolderReservations(
             .minify = options.minify_whitespace,
         };
         try wrapper.open(&wrapped, allocator);
+        const meta_body = if (options.metafile) |r| r.start(module.index) else null;
         if (options.minify_whitespace) {
             if (preamble_code) |p| try wrapped.appendSlice(allocator, p);
             if (node_function) |f| try wrapped.appendSlice(allocator, f.open);
@@ -3937,12 +3964,14 @@ pub fn emitModuleWithHolderReservations(
             const body_trimmed = if (code.len > 0 and code[code.len - 1] == ';') code[0 .. code.len - 1] else code;
             text_moves.placeMappings(mappings, (text_moves.TextPosition{}).after(wrapped.items), false);
             try wrapped.appendSlice(allocator, body_trimmed);
+            if (meta_body) |b| b.add(module.index, wrapped.items, body_trimmed.len);
             if (node_function) |f| try wrapped.appendSlice(allocator, f.close);
         } else {
             if (preamble_code) |p| try appendIndented(&wrapped, allocator, p);
             if (node_function) |f| try appendIndented(&wrapped, allocator, f.open);
             text_moves.placeMappings(mappings, (text_moves.TextPosition{}).after(wrapped.items), true);
             try wrapped.appendSlice(allocator, code);
+            if (meta_body) |b| b.add(module.index, wrapped.items, code.len);
             if (node_function) |f| try appendIndented(&wrapped, allocator, f.close);
         }
         try wrapper.close(&wrapped, allocator, null);

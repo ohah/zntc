@@ -222,7 +222,7 @@ esbuild / rolldown / rspack 기준으로 ZNTC에 빠진 기능 목록.
   코드 스플리팅 시 청크별 CSS 분리 emit ✅ (도달 모든 청크에 복제, 동적 청크 런타임 `<link>`).
   후순위: core `--bundle` 모드의 CSS Modules (`.module.css`) 자동 변환 (앱 모드는 빌트인).
 
-- ~~**metafile**~~ — ✅ 완료. `--metafile=meta.json` esbuild 호환 JSON.
+- ~~**metafile**~~ — ✅ 완료. `--metafile=meta.json`과 `--analyze`는 JS·CSS 출력별로 입력 파일의 최종 바이트 수(`inputs[path].bytesInOutput`), `imports`, `exports`, 해당하는 경우 `entryPoint`를 기록한다. 런타임 헬퍼와 배너 등은 출력 크기에만 포함한다. 플러그인이 `renderChunk`에서 원본 구간을 보존하지 않으면 해당 출력의 `inputs`는 비워 둔다.
 - ~~**analyze**~~ — ✅ 완료. `--analyze` metafile JSON stderr 출력 (향후 트리 포맷 개선 예정).
 - ~~**inject**~~ — ✅ 완료. `--inject:./file.js` 먼저 실행하고, 내보낸 이름을 쓰는 모듈에 자동 import.
 - ~~**legal comments**~~ — ✅ 완료. `--legal-comments=none|inline|eof|linked|external`, JS 와 CSS.

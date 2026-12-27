@@ -92,6 +92,16 @@ pub const TextEdits = struct {
 
     /// Where a mapping of the text points after the replacements, null when its text is gone.
     pub fn move(self: TextEdits, mapping: Mapping) ?Mapping {
+        return self.movePoint(mapping, false);
+    }
+
+    /// The endpoints of a removed range coincide after deletion. In contrast
+    /// to a source mapping, a range endpoint must survive the edit.
+    pub fn moveBoundary(self: TextEdits, mapping: Mapping) Mapping {
+        return self.movePoint(mapping, true).?;
+    }
+
+    fn movePoint(self: TextEdits, mapping: Mapping, comptime boundary: bool) ?Mapping {
         const place: TextPosition = .{ .line = mapping.generated_line, .column = mapping.generated_column };
         var low: usize = 0;
         var high = self.items.items.len;
@@ -104,7 +114,7 @@ pub const TextEdits = struct {
         var moved = mapping;
         if (place.isBefore(edit.end)) {
             // The start of a replaced expression is still the start of the new one.
-            if (edit.start.isBefore(place) or !edit.new_start.isBefore(edit.new_end)) return null;
+            if (!boundary and (edit.start.isBefore(place) or !edit.new_start.isBefore(edit.new_end))) return null;
             moved.generated_line = edit.new_start.line;
             moved.generated_column = edit.new_start.column;
             return moved;
@@ -130,6 +140,8 @@ pub const MovedMappings = struct {
     allocator: std.mem.Allocator,
     /// The mappings of the text as it is now.
     items: []const Mapping = &.{},
+    /// Private range ends that must survive deletion, independent of source maps.
+    boundaries: []Mapping = &.{},
     copy: std.ArrayList(Mapping) = .empty,
     copied: bool = false,
     edits: TextEdits = .{},
@@ -143,6 +155,7 @@ pub const MovedMappings = struct {
     /// belong to a cache.
     pub fn reset(self: *MovedMappings, mappings: []const Mapping) void {
         self.items = mappings;
+        self.boundaries = &.{};
         self.copied = false;
         self.edits.clear();
     }
@@ -161,6 +174,7 @@ pub const MovedMappings = struct {
             self.copied = true;
         }
         self.edits.moveAll(&self.copy);
+        for (self.boundaries) |*point| point.* = self.edits.moveBoundary(point.*);
         self.items = self.copy.items;
     }
 

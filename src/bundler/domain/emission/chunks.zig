@@ -456,6 +456,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
     const quoted_own_key = try std.json.Stringify.valueAlloc(a, own_key, .{});
     try output.print(a, "{s}({s},", .{ runtime_name, quoted_own_key });
     const frame_start = (TextPosition{}).after(output.items);
+    const frame_offset = output.items.len;
     try output.appendSlice(a, frame);
     try output.appendSlice(a, ",[");
     const hole = emission orelse return error.InvalidSynchronousModuleChunk;
@@ -532,6 +533,13 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
     const contents_start = (TextPosition{}).after(final_contents.items);
     const hashbang_len = final_contents.items.len;
     try final_contents.appendSlice(a, contents);
+    const meta = if (options.metafile) |report| try report.add(module.index.toU32()) else null;
+    if (meta) |file| {
+        if (contents.ptr == output.items.ptr) {
+            const from = hashbang_len + frame_offset + hole.byte_offset;
+            try file.record(module.index, final_contents.items[0 .. from + body.len], from);
+        } else try file.record(module.index, final_contents.items, hashbang_len);
+    }
     // Node's CJS lexer cannot infer named exports through the descriptor
     // callback. Emit hints after final lowering so its DCE cannot erase them.
     if (options.output_exports != .none and !scalar) for (public_keys.items) |key| {
@@ -539,6 +547,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
         try final_contents.print(a, "0&&(exports[{s}]=0);\n", .{quoted});
     };
     const rewritten = try parent.applyTextOptions(a, a, graph, options, &final_contents, hashbang_len);
+    if (meta) |file| if (rewritten) |result| file.rewrite(result.edits);
     const legal_mode = options.legal_comments.resolveDefault(options.dev_mode);
     var legal = legal_comments.List.init(a);
     try legal.addModule(module);
@@ -591,7 +600,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
     const builder = if (source_map) |*value| try value.moveToHeap(allocator) else null;
     source_map_moved = builder != null;
     errdefer if (builder) |value| value.destroy(allocator);
-    return .{ .path = final_path, .contents = final_code, .module_ids = module_ids, .exports = export_names, .sourcemap_builder = builder, .legal_text = if (legal_text) |text| try allocator.dupe(u8, text) else null };
+    return .{ .metafile_index = if (meta) |file| file.index else null, .path = final_path, .contents = final_code, .module_ids = module_ids, .exports = export_names, .sourcemap_builder = builder, .legal_text = if (legal_text) |text| try allocator.dupe(u8, text) else null };
 }
 
 fn initializationHelperChunk(graph: *const ModuleGraph, chunk_graph: *const ChunkGraph, dependency: ChunkIndex) !bool {
@@ -3838,6 +3847,7 @@ fn emitChunksWithoutFacades(
             .entry_point => |info| @backingInt(info.module),
             .common, .manual => null,
         };
+        const metafile = if (options.metafile) |report| try report.add(entry_mod_idx) else null;
         // `import()` reads the names of a wrapped module from its namespace object, not from the chunk.
         const body_entry_idx: ?u32 = if (entry_mod_idx) |ei|
             if (chunk.kind.entry_point.is_import_call and !options.preserve_modules and wrapper_mode != .dev_registry and
@@ -4120,8 +4130,10 @@ fn emitChunksWithoutFacades(
                 const module_names = module_result.names;
 
                 // 동적 import 경로 리라이트: import('./page') → import('./page.js')
-                if (module_mappings) |maps| moved_mappings.reset(maps);
-                const rewritten_code = try rewriteDynamicImports(allocator, raw_code, m, graph, chunk_graph, options.public_path, options, reg_ids, linker, &compiler_snippets, if (module_mappings != null) &moved_mappings else null);
+                const body = if (options.metafile) |r| r.body(m.index) else null;
+                if (module_mappings != null or body != null) moved_mappings.reset(module_mappings orelse &.{});
+                if (body) |b| moved_mappings.boundaries = b.marks();
+                const rewritten_code = try rewriteDynamicImports(allocator, raw_code, m, graph, chunk_graph, options.public_path, options, reg_ids, linker, &compiler_snippets, if (module_mappings != null or body != null) &moved_mappings else null);
                 defer if (rewritten_code) |code| allocator.free(code);
                 const code = rewritten_code orelse raw_code;
 
@@ -4156,9 +4168,10 @@ fn emitChunksWithoutFacades(
                 }
 
                 // 모듈 매핑: codegen mapping + region/endregion fill 까지 dev.zig 가 처리.
+                if ((chunk_sm != null and module_mappings != null) or body != null)
+                    try moved_mappings.replaceStart(code, code.len - stripped.len, "");
                 if (chunk_sm) |*sm| if (module_mappings != null) {
                     const marker_lines: u32 = if (options.minify_whitespace) 0 else 1;
-                    try moved_mappings.replaceStart(code, code.len - stripped.len, "");
                     try parent.addModuleMappings(.{
                         .sm = sm,
                         .module_id = parent.sourcemapSourcePath(m.path, options),
@@ -4180,6 +4193,11 @@ fn emitChunksWithoutFacades(
                     // evaluation stays behind the registered initializer.
                     try pm_definition_code.appendSlice(allocator, stripped);
                 } else try chunk_output.appendSlice(allocator, stripped);
+                if (metafile) |file| if (m.runtime_helper_source == null) {
+                    try file.recordModule(m.index, definition_output.items, definition_output.items.len - stripped.len, body);
+                    if (pm_instantiation_owner != null)
+                        file.prepend((TextPosition{}).after(chunk_output.items[0..pm_definition_pos]), 0);
+                };
                 if (!options.minify_whitespace) try definition_output.appendSlice(allocator, "//#endregion\n");
 
                 // dev+split per-module HMR code 수집 (RFC_LAZY_DEV_MODULE_HMR PR-1).
@@ -4352,6 +4370,10 @@ fn emitChunksWithoutFacades(
                 } else if (pm_import_call) try chunk_output.print(allocator, "{s}();{s}", .{ names.a, if (min) "" else "\n" });
             } else {
                 try chunk_output.appendSlice(allocator, if (min) "export{" else "export { ");
+                if (metafile) |file| {
+                    try file.addExport(names.a);
+                    if (names.b) |b| try file.addExport(b);
+                }
                 try chunk_output.appendSlice(allocator, names.a);
                 if (names.b) |b| {
                     try chunk_output.appendSlice(allocator, if (min) "," else ", ");
@@ -4362,6 +4384,7 @@ fn emitChunksWithoutFacades(
                     if (em.wrap_kind == .cjs) {
                         // 본문 실행 + node CJS↔ESM 계약(default = module.exports).
                         try chunk_output.appendSlice(allocator, "export default ");
+                        if (metafile) |file| try file.addExport("default");
                         try chunk_output.appendSlice(allocator, names.a);
                         try chunk_output.appendSlice(allocator, if (min) "();" else "();\n");
                     } else {
@@ -4393,6 +4416,7 @@ fn emitChunksWithoutFacades(
             const min = options.minify_whitespace;
             if (options.format == .esm) {
                 try chunk_output.appendSlice(allocator, "export default ");
+                if (metafile) |file| try file.addExport("default");
             } else {
                 try chunk_output.appendSlice(allocator, if (min) "exports.default=" else "exports.default = ");
             }
@@ -4740,8 +4764,10 @@ fn emitChunksWithoutFacades(
                     // await = SyntaxError. TLA+reg_split entry 는 이 PR 이전에도 미실행이었으므로
                     // 여기서 제외(회귀 없음 — 무효 JS 생성 방지). 비-TLA wrapped entry 만 호출.
                     const tla_entry = isTlaEsmModule(em);
-                    if (publicCjsEntry(graph, chunk, options) == em.index)
+                    if (publicCjsEntry(graph, chunk, options) == em.index) {
                         try chunk_output.appendSlice(allocator, parent.cjsEntryExport(options));
+                        if (metafile) |file| if (options.format == .esm) try file.addExport("default");
+                    }
                     if (em.wrap_kind.isWrapped() and !tla_entry)
                         try appendEntryCall(&chunk_output, allocator, graph, chunk_graph, em, options, linker);
                 }
@@ -4821,8 +4847,10 @@ fn emitChunksWithoutFacades(
                 if (em.wrap_kind.isWrapped() and !tla_cjs) {
                     // 단일번들과 동일하게 `appendGuardedModuleCall` — entry_error_guard(RN/Metro)
                     // 활성 시 `__zntc_guarded(require_X)` 로 wrap, 아니면 appendModuleCall 과 동등.
-                    if (publicCjsEntry(graph, chunk, options) == em.index)
+                    if (publicCjsEntry(graph, chunk, options) == em.index) {
                         try chunk_output.appendSlice(allocator, parent.cjsEntryExport(options));
+                        if (metafile) |file| if (options.format == .esm) try file.addExport("default");
+                    }
                     try appendEntryCall(&chunk_output, allocator, graph, chunk_graph, em, options, linker);
                 }
             }
@@ -4890,6 +4918,7 @@ fn emitChunksWithoutFacades(
             var own_ctx: plugin_mod.HookContext = .{};
             defer own_ctx.deinit();
             if (try runner.runRenderChunk(chunk_output.items, rc_chunk_name, allocator, options.hook_ctx orelse &own_ctx)) |result| {
+                if (metafile) |file| file.render(chunk_output.items, result);
                 chunk_output.clearRetainingCapacity();
                 try chunk_output.appendSlice(allocator, result);
                 allocator.free(result);
@@ -4927,6 +4956,7 @@ fn emitChunksWithoutFacades(
         if (hoisted_directives.items.len > 0) {
             _ = try parent.applyTextOptions(text_arena.allocator(), allocator, graph, options, &hoisted_directives, 0);
             try chunk_output.insertSlice(allocator, directive_start, hoisted_directives.items);
+            if (metafile) |file| file.prepend((TextPosition{}).after(hoisted_directives.items), 0);
             body_start += hoisted_directives.items.len;
             if (chunk_sm) |*sm| {
                 const lines: u32 = @intCast(std.mem.count(u8, hoisted_directives.items, "\n"));
@@ -4934,6 +4964,7 @@ fn emitChunksWithoutFacades(
             }
         }
         if (try parent.applyTextOptions(text_arena.allocator(), allocator, graph, options, &chunk_output, body_start)) |rewritten| {
+            if (metafile) |file| file.rewrite(rewritten.edits);
             if (chunk_sm) |*sm| rewritten.edits.moveAll(&sm.mappings);
         }
 
@@ -5052,6 +5083,7 @@ fn emitChunksWithoutFacades(
         }
         try outputs.append(allocator, .{
             .path = filename,
+            .metafile_index = if (metafile) |file| file.index else null,
             .compiler_output_snippets = snippets,
             .contents = try chunk_output.toOwnedSlice(allocator),
             .module_ids = module_ids,
@@ -5065,11 +5097,11 @@ fn emitChunksWithoutFacades(
     // 2패스: content hash 계산 및 placeholder 치환.
     // 각 청크의 content에서 placeholder를 찾아 content hash로 교체한다.
     // esbuild도 동일한 2패스 접근을 사용 (placeholder → content hash).
-    try resolveContentHashes(allocator, outputs.items, sorted_indices, chunk_graph, options.restrict_to_chunk, &physical_imports_by_chunk, options.chunk_css_sheets, graph, options.entry_name_salt, host);
+    try resolveContentHashes(allocator, outputs.items, sorted_indices, chunk_graph, options.restrict_to_chunk, &physical_imports_by_chunk, options.chunk_css_sheets, graph, options.entry_name_salt, host, options.metafile);
 
     // sourcemap finalize: hash 치환 후 final filename 으로 builder generate.
     // mode 별 분기 (lazy / eager / inline_) 는 finalize 안에서 처리.
-    if (options.line_limit > 0) try limitLines(allocator, outputs.items, options.line_limit);
+    if (options.line_limit > 0) try limitLines(allocator, outputs.items, options.line_limit, options.metafile);
     if (options.sourcemap.enable) {
         try finalizeChunkSourceMaps(allocator, outputs.items, options.sourcemap);
     }
@@ -6384,7 +6416,7 @@ fn rewriteImportSpecifier(
 }
 
 /// `--line-limit`, once the names in the chunks are final.
-fn limitLines(allocator: std.mem.Allocator, outputs: []OutputFile, limit: u32) !void {
+fn limitLines(allocator: std.mem.Allocator, outputs: []OutputFile, limit: u32, report: ?*@import("metafile.zig").Report) !void {
     for (outputs) |*out| {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(allocator);
@@ -6394,6 +6426,7 @@ fn limitLines(allocator: std.mem.Allocator, outputs: []OutputFile, limit: u32) !
         try line_wrap.wrapLineLimit(&text, allocator, limit, &breaks);
         if (breaks.items.len == 0) continue;
         if (out.sourcemap_builder) |builder| line_wrap.adjustMappingsForLineWraps(builder, breaks.items);
+        if (report) |r| if (r.get(out.metafile_index)) |file| file.wrap(breaks.items);
         const contents = try text.toOwnedSlice(allocator);
         allocator.free(out.contents);
         out.contents = contents;
@@ -6508,6 +6541,7 @@ fn resolveContentHashes(
     graph: *const ModuleGraph,
     entry_name_salt: ?u64,
     host: ?HostTransform,
+    report: ?*@import("metafile.zig").Report,
 ) !void {
     if (outputs.len == 0) return;
     var edits: text_moves.TextEdits = .{};
@@ -6547,6 +6581,7 @@ fn resolveContentHashes(
             if (try transform.rewrite(transform.context, allocator, file.contents, if (entry) .entry_chunk else .chunk, &edits)) |rewritten| {
                 allocator.free(file.contents);
                 file.contents = rewritten;
+                if (report) |r| if (r.get(file.metafile_index)) |meta| meta.rewrite(edits);
                 if (file.sourcemap_builder) |sm| edits.moveAll(&sm.mappings);
             }
         }
@@ -6574,9 +6609,10 @@ fn resolveContentHashes(
     for (outputs) |*out| {
         // contents: 모든 placeholder를 한 번의 스캔으로 치환
         edits.clear();
-        const new_contents = try replaceAllPlaceholders(allocator, out.contents, infos_init, ph_total, if (out.sourcemap_builder != null) &edits else null);
+        const new_contents = try replaceAllPlaceholders(allocator, out.contents, infos_init, ph_total, if (out.sourcemap_builder != null or out.metafile_index != null) &edits else null);
         allocator.free(out.contents);
         out.contents = new_contents;
+        if (report) |r| if (r.get(out.metafile_index)) |file| file.rewrite(edits);
         if (out.sourcemap_builder) |sm| edits.moveAll(&sm.mappings);
 
         // path도 동일하게 치환

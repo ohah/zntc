@@ -15,6 +15,8 @@ pub const OutputFile = struct {
         source_path: []const u8,
     } = null,
 
+    /// Index in the build-local metafile report, if requested.
+    metafile_index: ?u32 = null,
     path: []const u8,
     contents: []const u8,
     /// code splitting 시 이 chunk 에 포함된 모듈들의 절대경로 (rolldown `chunk.moduleIds` 호환).

@@ -141,13 +141,17 @@ pub fn adjustMappingsForLineWraps(sm: *SourceMap.SourceMapBuilder, breaks: []con
         sm.is_sorted = true;
     }
 
+    adjustSortedMappings(sm.mappings.items, breaks);
+}
+
+pub fn adjustSortedMappings(mappings: []SourceMap.Mapping, breaks: []const WrapBreak) void {
     var break_idx: usize = 0;
     var lines_before: u32 = 0;
     var current_line: u32 = 0;
     // 같은 generated_line 위의 마지막 break col — 다음 mapping 도 같은 라인이면 그대로
     // 재사용 (break_idx 가 이미 해당 break 를 통과해도 sticky).
     var last_break_col_on_line: ?u32 = null;
-    for (sm.mappings.items) |*mapping| {
+    for (mappings) |*mapping| {
         if (mapping.generated_line != current_line) {
             current_line = mapping.generated_line;
             last_break_col_on_line = null;
