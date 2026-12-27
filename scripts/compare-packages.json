@@ -519,15 +519,7 @@
       "reason": "A dependency looks up the prototype of an async generator, which targets before ES2018 do not have. esbuild writes the same."
     }
   ],
-  "growth": [
-    {
-      "packages": ["iconv-lite"],
-      "mode": {
-        "splitting": true
-      },
-      "reason": "0.1.10 loses its tables."
-    }
-  ],
+  "growth": [],
   "skipped": [
     {
       "packages": ["buffer", "events", "process", "util"],
