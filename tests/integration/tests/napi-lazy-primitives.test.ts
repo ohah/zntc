@@ -342,7 +342,9 @@ describe('NAPI lazy compilation primitives (D105 PR-A)', () => {
         new Promise((_r, rej) => setTimeout(() => rej(new Error('onRebuild timeout')), 8000)),
       ]);
       expect(rb.success).toBe(true);
-      await new Promise((r) => setTimeout(r, 300)); // emit flush
+      // The server can serve exactly the outputs of this snapshot as soon as
+      // the callback arrives, without polling disk or starting another build.
+      expect(rb.outputs.some((file: string) => /heavy-[0-9a-f]{8}\.js$/.test(file))).toBe(true);
 
       // force-parse 됨: heavy 가 정식 청크로 디스크 emit + 미파싱 seed 목록에서 빠짐.
       expect(heavyOnDisk()).toBe(true);

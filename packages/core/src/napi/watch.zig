@@ -767,12 +767,14 @@ fn takeCssModulePaths(result: *bundler_mod.BundleResult) ?[]const []const u8 {
 }
 
 /// Only copy names retained by the callback. Ready and full recovery need
-/// primary and asset names, incremental events only need asset names.
+/// primary and asset names. Lazy requests also need confirmation of exactly
+/// which chunks reached disk. Other incremental events only need asset names.
 /// Maps are sidecars, never part of either event's paths or byte count.
 const WatchOutput = struct {
     disk: *zntc_lib.app.DiskOutput,
     phase: Phase,
     primary_count: usize = 0,
+    lazy_chunks: bool,
     skip_write: bool,
     paths: std.ArrayList([]const u8) = .empty,
 
@@ -780,7 +782,7 @@ const WatchOutput = struct {
 
     pub fn write(self: *WatchOutput, file: publication.Artifact) !void {
         if (!self.skip_write) try self.disk.write(file);
-        if (file.kind == .sourcemap or (self.phase == .rebuild and file.kind != .asset)) return;
+        if (file.kind == .sourcemap or (self.phase == .rebuild and !self.lazy_chunks and file.kind != .asset)) return;
         const allocator = native_alloc;
         const path = try allocator.dupe(u8, file.path);
         errdefer allocator.free(path);
@@ -832,6 +834,7 @@ const WatchOutput = struct {
         var output: WatchOutput = .{
             .disk = &disk,
             .phase = phase,
+            .lazy_chunks = opts.lazy_compilation,
             .skip_write = skip_write,
         };
         const report = output.collect(result, .{
