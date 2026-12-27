@@ -36,8 +36,8 @@ runs:
         use-cache: ${{ inputs.use-cache }}
         cache-size-limit: ${{ inputs.cache-size-limit }}
 
-    # Release builds and the publish-time WASM build share these dependencies.
-    - name: Fetch pinned release dependencies
-      if: startsWith(inputs.cache-key, 'release-')
+    # Native releases and WASM builds for npm and the docs share these pins.
+    - name: Fetch pinned Zig dependencies
+      if: startsWith(inputs.cache-key, 'release-') || inputs.cache-key == 'wasm'
       shell: bash
       run: bash .github/actions/setup-zig/fetch-release-deps.sh
