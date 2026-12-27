@@ -4950,3 +4950,135 @@ test "lazy watch reuses strict functions of unchanged modules and replaces edite
         session.settle(&result, true);
     }
 }
+
+fn expectSameLazyOutput(actual: BundleResult, expected: BundleResult) !void {
+    const t = std.testing;
+    const actual_seeds = actual.lazy_seed_paths orelse &.{};
+    const expected_seeds = expected.lazy_seed_paths orelse &.{};
+    // A fresh scan and a replay can visit the same dynamic target more than
+    // once. The watch API publishes one seed per path. Compare both directions.
+    for ([_][]const []const u8{ expected_seeds, actual_seeds }, [_][]const []const u8{ actual_seeds, expected_seeds }) |left, right| {
+        for (left) |seed| {
+            for (right) |path| {
+                if (std.mem.eql(u8, path, seed)) break;
+            } else return error.MissingSeed;
+        }
+    }
+    try t.expectEqual(expected.outputs.?.len, actual.outputs.?.len);
+    for (expected.outputs.?) |file| {
+        for (actual.outputs.?) |other| {
+            if (!std.mem.eql(u8, file.path, other.path)) continue;
+            try t.expectEqualStrings(file.contents, other.contents);
+            break;
+        } else return error.MissingFile;
+    }
+    try t.expectEqual(expected.module_dev_codes.?.len, actual.module_dev_codes.?.len);
+    for (expected.module_dev_codes.?) |code| {
+        for (actual.module_dev_codes.?) |other| {
+            if (!std.mem.eql(u8, code.id, other.id)) continue;
+            try t.expectEqualStrings(code.code, other.code);
+            break;
+        } else return error.MissingModuleCode;
+    }
+}
+
+test "lazy watch preserves a parsed route on body edits and rediscovers changed requests and dynamic edges" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const entry = try absPath(&tmp, "entry.js");
+    defer a.free(entry);
+    const route = try absPath(&tmp, "route.js");
+    defer a.free(route);
+    const other = try absPath(&tmp, "other.js");
+    defer a.free(other);
+    const nested = try absPath(&tmp, "nested.js");
+    defer a.free(nested);
+    try writeFile(tmp.dir, "entry.js", "import('./route.js').then(m=>m.show()); import('./other.js');");
+    try writeFile(tmp.dir, "route.js", "import { value } from './dep.ts'; export function show(){ console.log(value) }");
+    try writeFile(tmp.dir, "dep.ts", "export const value: number = 10;");
+    try writeFile(tmp.dir, "other.js", "export const other = 'unrequested';");
+    try writeFile(tmp.dir, "nested.js", "export const nested = 1;");
+    const options: @import("../composition.zig").BundleOptions = .{
+        .entry_points = &.{entry},
+        .dev_mode = true,
+        .format = .iife,
+        .lazy_compilation = true,
+        .code_splitting = true,
+        .collect_module_codes = true,
+    };
+    var session = IncrementalBundler.initWatch(a, options, .live);
+    defer session.deinit();
+    var changes: std.StringHashMapUnmanaged(void) = .empty;
+    defer changes.deinit(a);
+    const Change = struct {
+        requested: []const []const u8,
+        file: ?[]const u8 = null,
+        source: []const u8 = "",
+        hit: bool = false,
+        broken: bool = false,
+    };
+    // The host may recycle both the slice headers and the path bytes.
+    var storage: [2][std.fs.max_path_bytes]u8 = undefined;
+    var paths: [2][]const u8 = undefined;
+    for ([_]Change{
+        .{ .requested = &.{} },
+        .{ .requested = &.{route} },
+        .{ .requested = &.{route}, .file = "dep.ts", .source = "export const value: number = 11;", .hit = true },
+        .{ .requested = &.{route}, .hit = true },
+        .{ .requested = &.{route}, .file = "other.js", .source = "export const other = 'still deferred';" },
+        .{ .requested = &.{ route, other }, .file = "dep.ts", .source = "export const value: number = 12;" },
+        .{ .requested = &.{ route, other }, .file = "route.js", .source = "import { value } from './dep.ts'; export function show(){ console.log(value + 1) }", .hit = true },
+        .{ .requested = &.{ route, route } },
+        .{ .requested = &.{ route, route }, .file = "route.js", .source = "export function show(){ return import('./nested.js') }" },
+        .{ .requested = &.{ route, route }, .file = "route.js", .source = "export function show(){ return import('./nested.js').then(m=>m.nested) }" },
+        .{ .requested = &.{ route, nested } },
+        .{ .requested = &.{ route, nested }, .file = "nested.js", .source = "export const nested = 2;", .hit = true },
+        .{ .requested = &.{ route, nested }, .file = "nested.js", .source = "import {value} from './dep.ts'; export const nested = value;" },
+        .{ .requested = &.{ route, nested }, .file = "nested.js", .source = "import {value} from './dep.ts'; export const nested = value + 1;", .hit = true },
+        .{ .requested = &.{ route, nested }, .file = "nested.js", .source = "export const nested = ;", .broken = true },
+        .{ .requested = &.{ route, nested }, .file = "nested.js", .source = "export const nested = 3;" },
+        .{ .requested = &.{ route, nested }, .file = "nested.js", .source = "export const nested = 4;", .hit = true },
+    }) |step| {
+        const requested = paths[0..step.requested.len];
+        for (requested, step.requested, 0..) |*target, src, i| {
+            @memcpy(storage[i][0..src.len], src);
+            target.* = storage[i][0..src.len];
+        }
+        changes.clearRetainingCapacity();
+        const path = if (step.file) |file| try absPath(&tmp, file) else null;
+        defer if (path) |p| a.free(p);
+        if (path) |p| {
+            try writeFile(tmp.dir, step.file.?, step.source);
+            try changes.put(a, p, {});
+        }
+        const before = if (session.needs_full_rebuild) 0 else session.persistent_graph.?.topology_preserved_hits;
+        const result = try session.build(t.io, .{ .changed_files = &changes, .lazy_force_parse = requested });
+        defer result.deinit(a);
+        try t.expectEqual(step.broken, result.hasErrors());
+        if (step.broken) {
+            session.settle(null, false);
+            try t.expect(session.needs_full_rebuild and session.last_lazy_requests == null);
+            continue;
+        }
+        const delivery = try session.deliver(&result, .{ .reparsed_only = true });
+        defer delivery.deinit(a);
+        session.settle(&result, true);
+
+        var fresh = IncrementalBundler.initWatch(a, options, .live);
+        defer fresh.deinit();
+        const cold = try fresh.build(t.io, .{ .lazy_force_parse = requested });
+        defer cold.deinit(a);
+        try t.expect(!cold.hasErrors());
+        errdefer std.debug.print("edit {s}, force {d}, preserve {}\n", .{ step.source, requested.len, step.hit });
+        try expectSameLazyOutput(result, cold);
+        try t.expectEqual(before + @intFromBool(step.hit), session.persistent_graph.?.topology_preserved_hits);
+        if (step.hit) {
+            try t.expect(!delivery.full and !delivery.other_modules);
+            const updates: []const BundleResult.ModuleDevCode = delivery.updates orelse &.{};
+            try t.expectEqual(changes.count(), updates.len);
+            try t.expectEqual(changes.count(), result.reparsed_modules.?);
+        }
+    }
+}

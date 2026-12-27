@@ -53,6 +53,9 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
         /// Keep the graph as sole owner of parse arenas across builds.
         enable_persistence: bool = false,
         persistent_graph: ?ModuleGraph = null,
+        // The request slices belong to the host and may disappear as soon as
+        // build returns. Keep the paths of the graph we successfully built.
+        last_lazy_requests: ?[]const []const u8 = null,
         preserved_renames: ?PreservedRenames = null,
 
         /// Disk output always requires concatenation and eager source maps.
@@ -112,7 +115,22 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             if (self.preserved_renames) |*pr| pr.deinit();
         }
 
+        fn sameLazyRequests(self: *const IncrementalBundler, requested: []const []const u8) bool {
+            const previous = self.last_lazy_requests orelse return false;
+            if (previous.len != requested.len) return false;
+            // The watch host appends requests. A reordered list may miss
+            // reuse, but duplicates must never hide a removed path.
+            for (previous, requested) |old, new| if (!std.mem.eql(u8, old, new)) return false;
+            return true;
+        }
+
+        fn forgetLazyRequests(self: *IncrementalBundler) void {
+            if (self.last_lazy_requests) |paths| freePaths(self.allocator, paths);
+            self.last_lazy_requests = null;
+        }
+
         fn dropGraphAndResolver(self: *IncrementalBundler) void {
+            self.forgetLazyRequests();
             // The graph borrows both the resolver and paths interned by it.
             if (self.persistent_graph) |*g| g.deinit();
             self.persistent_graph = null;
@@ -284,6 +302,7 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             // Keep the failed graph available for diagnostics until the next
             // attempt. Never inject one of its snapshots on a retry.
             self.needs_full_rebuild = true;
+            self.forgetLazyRequests();
             self.dropRenames();
         }
 
@@ -336,10 +355,14 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             opts.changed_files = if (cold or periodic) null else request.changed_files;
             opts.module_store = if (!cold or self.enable_persistence) &self.persistent_store else null;
             opts.preserve_topology = self.enable_persistence;
+            const lazy_watch = self.enable_persistence and self.output == .live and opts.platform == .browser and
+                opts.dev_mode and opts.code_splitting and opts.lazy_compilation and !opts.preserve_modules;
+            const same_requests = lazy_watch and !self.full_reload and self.sameLazyRequests(opts.lazy_force_parse);
             var bundler = blk: {
                 if (!self.enable_persistence) break :blk Bundler.initWithResolveCache(self.allocator, opts, &self.resolve_cache.?);
                 if (self.persistent_graph == null)
                     self.persistent_graph = ModuleGraph.init(self.allocator, &self.resolve_cache.?);
+                self.persistent_graph.?.same_lazy_requests = same_requests;
                 break :blk Bundler.initWithGraph(self.allocator, opts, &self.resolve_cache.?, &self.persistent_graph.?);
             };
             defer bundler.deinit();
@@ -359,6 +382,10 @@ pub fn Incremental(comptime Bundler: type, comptime BundleOptions: type) type {
             }
             self.build_failed = false;
             self.behind = false;
+            if (!same_requests) {
+                self.forgetLazyRequests();
+                if (lazy_watch) self.last_lazy_requests = dupePaths(self.allocator, opts.lazy_force_parse) catch null;
+            }
 
             // A null snapshot indicates reuse unless capture explicitly failed.
             if (result.rename_snapshot) |snapshot| {
