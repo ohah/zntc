@@ -42,6 +42,7 @@ test('private wrapper references stay short and distinct for nested copies of a 
       expect(result.exitCode).toBe(0);
       const text = await readFile(file, 'utf8');
       expect(text).not.toContain('a_long_scoped_package_name_deep_path');
+      expect(text).toContain('__esm(()=>{\n');
       expect((await runNode(file)).stdout.trim()).toBe('one two 6');
       if (baseline !== undefined) expect(text).toBe(baseline);
       baseline = text;

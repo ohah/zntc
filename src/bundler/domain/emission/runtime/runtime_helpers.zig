@@ -2930,6 +2930,9 @@ pub const Wrapper = struct {
     arrow: bool,
     /// Does the target know methods in objects?
     shorthand: bool,
+    /// Compact just the generated callback. Keep the line break before
+    /// source code so its indentation and source map positions stay intact.
+    compact_callback: bool = false,
     minify: bool,
 
     pub fn open(self: Wrapper, buf: *std.ArrayList(u8), allocator: std.mem.Allocator) !void {
@@ -2949,8 +2952,9 @@ pub const Wrapper = struct {
             try buf.appendSlice(allocator, param);
         }
         try buf.append(allocator, ')');
-        if (self.id == null and self.arrow) try buf.print(allocator, "{s}=>", .{space});
-        try buf.appendSlice(allocator, if (self.minify) "{" else " {\n");
+        const compact = self.minify or self.compact_callback;
+        if (self.id == null and self.arrow) try buf.appendSlice(allocator, if (compact) "=>" else " =>");
+        try buf.appendSlice(allocator, if (self.minify) "{" else if (compact) "{\n" else " {\n");
     }
 
     /// `exports` is the exports object, for the registry of a development build.

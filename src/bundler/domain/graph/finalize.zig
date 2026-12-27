@@ -421,8 +421,7 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
         // path at each site. Development and preserved files keep their own
         // naming scheme. A cached symbol may outlive this number, so still
         // reserve and disambiguate the name through the regular symbol table.
-        const compact = !self.dev_mode and !self.preserve_modules and
-            @import("../dependency/resolve_cache.zig").findPackageDirPath(m.path) != null;
+        const compact = m.compactDependencyWrapper(self.dev_mode, self.preserve_modules);
         if (needs_init) {
             const init_base = if (m.dev_number != 0)
                 try std.fmt.allocPrint(arena, "init_{d}", .{m.dev_number})

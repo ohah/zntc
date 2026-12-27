@@ -1343,6 +1343,10 @@ pub const Module = struct {
         return error.InvalidEsmInitOwner;
     }
 
+    pub fn compactDependencyWrapper(self: *const Module, dev: bool, preserve: bool) bool {
+        return !dev and !preserve and @import("../dependency/resolve_cache.zig").findPackageDirPath(self.path) != null;
+    }
+
     pub fn getInitName(self: *const Module, rt: ?*const RenameTable) ?[]const u8 {
         return self.syntheticName(self.init_symbol, rt);
     }

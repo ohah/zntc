@@ -1426,6 +1426,7 @@ pub fn emitEsmWrappedModule(
     var body_start: TextPosition = .{};
 
     const wrapper: rt.Wrapper = .{
+        .compact_callback = module.compactDependencyWrapper(options.dev_mode, options.preserve_modules),
         .variable = init_name,
         .factory = esm_factory_name,
         .is_async = is_async,
