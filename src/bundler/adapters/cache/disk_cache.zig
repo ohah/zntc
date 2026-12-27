@@ -5,9 +5,7 @@
 //! ## 책임
 //! - **샤딩 경로**: key(u64)를 16-hex 로 찍어 2-level(`<root>/<ab>/<cdef0123456789>`)로 나눠
 //!   한 디렉토리에 파일이 폭증하는 것을 막는다. 앞 2자리를 디렉토리로 쓰는 흔한 샤딩 방식.
-//! - **atomic write**: 유니크 tmp 파일에 쓰고 `rename` 으로 교체한다. POSIX rename 은 원자적이라
-//!   reader 가 half-written 파일을 보지 못한다. tmp 이름에 프로세스 전역 단조 카운터(seq)를
-//!   박아 같은 프로세스 내 동시 쓰기끼리 충돌하지 않는다.
+//! - **atomic write**: 각 프로세스가 전용 임시 파일에 쓴 뒤 원자적으로 교체한다.
 //!   (**의도적 비-fsync**: rename 전 fsync 를 하지 않는다. 전원손실 시 final 이 zero-length/부분
 //!   일 수 있으나, get 이 fail-open + codec checksum 으로 miss→재파싱하므로 정확성 안전. 매 write
 //!   fsync 는 write 비용만 늘고 정확성 이득 0이라 트레이드오프상 생략 — 손실=엔트리 1건 재파싱.)
@@ -15,28 +13,21 @@
 //!   degrade 해 재파싱하게 한다 — 캐시는 no-cache 보다 빌드를 더 깨뜨리면 안 된다. 시스템 자원
 //!   고갈(`OutOfMemory`)만 전파한다.
 //!
-//! ## 비책임 (후속 PR)
-//! - **위치 정책**: 캐시 루트를 어디(`node_modules/.cache/zntc/` 등)에 둘지는 caller 가
-//!   `root` 로 주입한다 — graph 통합 PR 이 결정. 여기선 "주어진 root 에 읽고 쓴다"만.
-//! - **무효화 키**: key 가 옵션/tsconfig/.env/컴파일러버전을 반영하는지는 무효화 키 PR 의 몫.
-//! - graph cache-hit 경로 연결도 후속. 현재는 단위 테스트 전용.
-//!
-//! ## 안전
-//! 한 프로세스 내 동시 쓰기는 seq(전역 atomic)가 tmp 이름의 유일성을 보장한다. 멀티프로세스가
-//! 같은 key 를 동시에 쓰면 tmp 이름이 충돌할 수 있으나, ①같은 key = 같은 콘텐츠(무효화 키가
-//! 내용 기반)이고 ②rename 이 원자적이라 최종 파일은 항상 온전한 한 writer 의 것이며, ③설령 tmp
-//! 가 섞여 깨진 파일이 남아도 codec 의 magic/checksum 검증이 읽을 때 이를 걸러 fail-safe
-//! 재파싱한다 — silent miscompile 은 불가능하다.
-//!
 //! 한 DiskCache 인스턴스를 여러 스레드가 공유해 동시 호출하려면 thread-safe allocator 를
 //! 주입해야 한다(put/get 이 self.allocator 로 임시 경로 문자열을 할당).
 
 const std = @import("std");
 
-/// put 마다 1씩 증가하는 프로세스 전역 단조 카운터. 같은 프로세스 내 모든 put 의 tmp 이름을
-/// 유일하게 만든다(atomic fetchAdd 라 두 put 이 같은 값을 받지 않음).
-/// usize: 32-bit 타겟(wasm32/x86-win)은 64-bit atomic 을 지원하지 않으므로 워드 크기 카운터 사용.
-var put_seq = std.atomic.Value(usize).init(0);
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const codec = @import("../../../util/codec_io.zig");
+
+fn publish(io: Io, path: []const u8, bytes: []const u8) !void {
+    var tmp = try Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true });
+    defer tmp.deinit(io);
+    try tmp.file.writeStreamingAll(io, bytes);
+    try tmp.replace(io);
+}
 
 pub const DiskCache = struct {
     allocator: std.mem.Allocator,
@@ -82,21 +73,9 @@ pub const DiskCache = struct {
         const shard_dir = std.fs.path.dirname(final) orelse ".";
         try std.Io.Dir.cwd().createDirPath(io, shard_dir); // 멱등(이미 있으면 통과)
 
-        // 유니크 tmp: 전역 atomic seq 가 같은 프로세스 내 모든 put 에 distinct 값을 보장.
-        const seq = put_seq.fetchAdd(1, .monotonic);
-        const tmp = try std.fmt.allocPrint(self.allocator, "{s}.{d}.tmp", .{ final, seq });
-        defer self.allocator.free(tmp);
-
-        errdefer std.Io.Dir.cwd().deleteFile(io, tmp) catch {}; // 실패 시 tmp 잔재 정리
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = bytes });
-        // rename 은 0.16 에서 (old_dir, old_sub, new_dir, new_sub, io) — io 가 마지막 인자.
-        try std.Io.Dir.cwd().rename(tmp, std.Io.Dir.cwd(), final, io);
+        try publish(io, final, bytes);
     }
 
-    /// key 의 캐시 바이트를 `allocator` 로 읽어 반환. **fail-open**: 읽기 실패(없음/권한/손상/
-    /// `max_bytes` 초과 등)는 전부 `null`(cache miss)로 degrade 해 재파싱하게 한다 — 캐시가
-    /// no-cache 보다 빌드를 더 깨뜨리지 않게. 시스템 자원 고갈(`OutOfMemory`)만 전파한다.
-    /// `max_bytes` 는 손상/거대 파일 방어 상한(초과 시 miss).
     pub fn get(self: *const DiskCache, io: std.Io, allocator: std.mem.Allocator, key: u64, max_bytes: usize) !?[]u8 {
         const path = try self.pathFor(self.allocator, key);
         defer self.allocator.free(path);
@@ -130,3 +109,159 @@ fn isHex16(name: []const u8) bool {
     }
     return true;
 }
+
+/// Thousands of tiny module reads can cost more than parsing the sources.
+/// Workers borrow immutable slices until they join. Publish only changed
+/// packs, once per build.
+pub const ModulePacks = struct {
+    const Packs = @This();
+    const Bucket = @import("module_packs.zig");
+    const max_item = Bucket.max_item;
+    const bucket_count = Bucket.bucket_count;
+    const row_header = Bucket.row_header;
+    allocator: Allocator,
+    root: []const u8,
+    buckets: [bucket_count]Bucket = @splat(.{}),
+
+    fn fileName(root: []const u8, n: usize, storage: *[std.fs.max_path_bytes]u8) ![]const u8 {
+        return std.fmt.bufPrint(storage, "{s}{c}modules-v1-{x:0>2}", .{ root, std.fs.path.sep, n });
+    }
+
+    fn acquire(self: *Packs, io: Io, key: u64) *Bucket {
+        const number = key % bucket_count;
+        const bucket = &self.buckets[number];
+        bucket.mutex.lockUncancelable(io);
+        if (!bucket.opened) {
+            bucket.opened = true;
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const path = fileName(self.root, number, &buf) catch return bucket;
+            const data = Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(Bucket.max_bucket)) catch return bucket;
+            bucket.decode(self.allocator, data, number) catch self.allocator.free(data);
+        }
+        return bucket;
+    }
+
+    pub fn get(self: *Packs, io: Io, key: u64) ?[]const u8 {
+        const bucket = self.acquire(io, key);
+        defer bucket.mutex.unlock(io);
+        const row = bucket.index.get(key) orelse return null;
+        return row.bytes;
+    }
+
+    /// Large modules and excess entries retain the individual file path.
+    pub fn put(self: *Packs, io: Io, key: u64, bytes: []const u8) !bool {
+        if (bytes.len == 0 or bytes.len > max_item) return false;
+        const bucket = self.acquire(io, key);
+        defer bucket.mutex.unlock(io);
+        if (bucket.index.getPtr(key)) |old| {
+            // A row rejected by the inner codec may be reparsed. Replace its
+            // borrowed slice without invalidating readers of the original pack.
+            if (old.owned or std.mem.eql(u8, old.bytes, bytes)) return true;
+            const next_size = bucket.size - old.bytes.len + bytes.len;
+            if (next_size > Bucket.max_bucket) return false;
+            old.* = .{ .bytes = try self.allocator.dupe(u8, bytes), .owned = true };
+            bucket.size = next_size;
+            bucket.dirty = true;
+            return true;
+        }
+        if (bucket.index.count() == Bucket.max_rows or bucket.size + row_header + bytes.len > Bucket.max_bucket) return false;
+        const copy = try self.allocator.dupe(u8, bytes);
+        errdefer self.allocator.free(copy);
+        try bucket.index.put(self.allocator, key, .{ .bytes = copy, .owned = true });
+        bucket.size += row_header + bytes.len;
+        bucket.dirty = true;
+        return true;
+    }
+
+    pub fn flush(self: *Packs, io: Io) void {
+        var ready = false;
+        for (&self.buckets, 0..) |*bucket, n| {
+            if (!bucket.dirty) continue;
+            if (!ready) {
+                Io.Dir.cwd().createDirPath(io, self.root) catch return;
+                ready = true;
+            }
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const path = fileName(self.root, n, &buf) catch continue;
+            const bytes = bucket.encode(self.allocator) catch continue;
+            defer self.allocator.free(bytes);
+            publish(io, path, bytes) catch continue;
+            bucket.dirty = false;
+        }
+    }
+
+    pub fn deinit(self: *Packs) void {
+        for (&self.buckets) |*bucket| bucket.deinit(self.allocator);
+    }
+
+    test "disk_cache: module packs keep immutable rows across growth, flush and reopen" {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(path);
+        {
+            var p: Packs = .{ .allocator = a, .root = path };
+            defer p.deinit();
+            try std.testing.expect(p.get(io, 7) == null);
+            try std.testing.expect(try p.put(io, 7, "first"));
+            const first = p.get(io, 7).?;
+            for (1..100) |i| try std.testing.expect(try p.put(io, 7 + bucket_count * i, "more"));
+            try std.testing.expectEqualStrings("first", first);
+            try std.testing.expect(p.get(io, 8) == null);
+            p.flush(io);
+            try std.testing.expect(!p.buckets[7].dirty);
+        }
+        var p: Packs = .{ .allocator = a, .root = path };
+        defer p.deinit();
+        try std.testing.expectEqualStrings("first", p.get(io, 7).?);
+        try std.testing.expectEqualStrings("more", p.get(io, 7 + 99 * bucket_count).?);
+        try std.testing.expect(try p.put(io, 7, "first"));
+        try std.testing.expect(!p.buckets[7].dirty);
+        const original = p.get(io, 7).?;
+        try std.testing.expect(try p.put(io, 7, "reparsed value"));
+        try std.testing.expectEqualStrings("first", original);
+        try std.testing.expectEqualStrings("reparsed value", p.get(io, 7).?);
+        p.flush(io);
+        const large = try a.alloc(u8, max_item + 1);
+        defer a.free(large);
+        @memset(large, 0);
+        try std.testing.expect(!try p.put(io, 8, large));
+        try std.testing.expect(p.get(io, 8) == null);
+    }
+
+    test "disk_cache: module packs reject damaged keys, invalid lengths and duplicate keys without leaking earlier rows" {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(path);
+        var storage: [std.fs.max_path_bytes]u8 = undefined;
+        const file = try fileName(path, 0, &storage);
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        for (0..3) |case| {
+            buf.clearRetainingCapacity();
+            try codec.putU64(&buf, a, 0);
+            try codec.putU64(&buf, a, 0);
+            try codec.putBytes(&buf, a, "a");
+            try codec.putU64(&buf, a, if (case == 2) 0 else bucket_count);
+            if (case == 1) try codec.putU32(&buf, a, std.math.maxInt(u32)) else try codec.putBytes(&buf, a, "b");
+            const digest = std.hash.Wyhash.hash(0, buf.items[Bucket.checksum_len..]);
+            @memcpy(buf.items[0..Bucket.checksum_len], std.mem.asBytes(&digest));
+            if (case == 0) buf.items[Bucket.checksum_len] ^= bucket_count;
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = buf.items });
+            var p: Packs = .{ .allocator = a, .root = path };
+            defer p.deinit();
+            try std.testing.expect(p.get(io, 0) == null);
+            try std.testing.expect(p.get(io, bucket_count) == null);
+            try std.testing.expect(try p.put(io, 0, "recovered"));
+            p.flush(io);
+            var restored: Packs = .{ .allocator = a, .root = path };
+            defer restored.deinit();
+            try std.testing.expectEqualStrings("recovered", restored.get(io, 0).?);
+        }
+    }
+};

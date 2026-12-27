@@ -2,8 +2,8 @@
 //! "캐시 키(u64) → 한 모듈의 AST+semantic" 을 디스크에 저장/복원한다.
 //!
 //! 캐시 키 계산은 `cache_key.compute` 의 몫이고, 여기선 그 키를 받아 바이트를 읽고 쓴다.
-//! graph 통합 PR 이 buildIncremental 의 cache-hit 경로에 연결할 때까지는 **단위 테스트 전용**
-//! (파이프라인 미연결 → HMR/RN/빌드 출력 영향 0).
+//! 디렉터리 기반 빌드는 작은 스냅샷을 묶어서 저장한다. 외부에서 주입된 store 는
+//! 개별 키로 읽고 쓸 수 있도록 기존 파일 형식을 유지한다.
 //!
 //! ## 범위: AST+semantic 만 (graph 통합 시 필독)
 //! `load` 는 한 모듈의 **AST+semantic 만** 복원한다 — `import_records`/`resolved_deps`/
@@ -27,7 +27,7 @@
 //!   막는다. `OutOfMemory` 만 전파.
 
 const std = @import("std");
-const Packs = @import("module_packs.zig");
+const Packs = @import("disk_cache.zig").ModulePacks;
 const DiskCache = @import("disk_cache.zig").DiskCache;
 const module_codec = @import("../../domain/cache/module_codec.zig");
 const Ast = @import("../../../parser/ast.zig").Ast;
