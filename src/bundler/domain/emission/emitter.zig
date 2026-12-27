@@ -33,6 +33,7 @@ const Ast = ast_mod.Ast;
 const NodeIndex = ast_mod.NodeIndex;
 const Transformer = @import("../../../transformer/transformer.zig").Transformer;
 const RuntimeHelpers = @import("../../../transformer/runtime_helper_bits.zig").RuntimeHelpers;
+pub const ModuleScratch = @import("module_scratch.zig");
 const CompiledModule = @import("../cache/compiled_module.zig").CompiledModule;
 const cache_mod = @import("../cache/compiled_cache.zig");
 const outer_scope = @import("outer_scopes.zig");
@@ -1306,11 +1307,13 @@ pub fn emitWithTreeShaking(
         }
         group.await(io) catch {};
     } else {
+        var scratch = ModuleScratch.init(allocator);
+        defer scratch.deinit();
         for (sorted.items, 0..) |m, i| {
             if (hit_mask[i]) continue;
             const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
             const used_names: ?[]const []const u8 = if (used_names_list[i].all_used) null else used_names_list[i].names;
-            results[i].code = emitModuleWithHolderReservations(allocator, m, per_module_options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, &holder_reservations) catch |err| blk: {
+            results[i].code = emitModuleWithHolderReservations(allocator, &scratch, m, per_module_options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, &holder_reservations) catch |err| blk: {
                 emit_errors[i] = err;
                 break :blk null;
             };
@@ -2890,13 +2893,15 @@ fn emitRangeThread(
     lo: usize,
     hi: usize,
 ) void {
+    var scratch = ModuleScratch.init(allocator);
+    defer scratch.deinit();
     var i = lo;
     while (i < hi) : (i += 1) {
         if (hit_mask[i]) continue;
         const m = sorted_items[i];
         const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
         const used_names: ?[]const []const u8 = if (used_names_list[i].all_used) null else used_names_list[i].names;
-        results[i].code = emitModuleWithHolderReservations(allocator, m, options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, holder_reservations) catch |err| blk: {
+        results[i].code = emitModuleWithHolderReservations(allocator, &scratch, m, options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, holder_reservations) catch |err| blk: {
             emit_errors[i] = err;
             break :blk null;
         };
@@ -2921,11 +2926,14 @@ pub fn emitModule(
     entry_chain_out: ?*?[]const u8,
     shared_ns_decls_out: ?*[]const CompiledModule.SharedNsDecl,
 ) !?[]const u8 {
-    return emitModuleWithHolderReservations(allocator, module, options, linker, is_entry, used_export_names, shaker, helpers_out, mappings_out, names_out, fn_map_json_out, entry_chain_out, null, shared_ns_decls_out, null);
+    var scratch = ModuleScratch.init(allocator);
+    defer scratch.deinit();
+    return emitModuleWithHolderReservations(allocator, &scratch, module, options, linker, is_entry, used_export_names, shaker, helpers_out, mappings_out, names_out, fn_map_json_out, entry_chain_out, null, shared_ns_decls_out, null);
 }
 
 pub fn emitModuleWithHolderReservations(
     allocator: std.mem.Allocator,
+    scratch: *ModuleScratch,
     module: *const Module,
     input_options: *const EmitOptions,
     linker: ?*const Linker,
@@ -2995,10 +3003,7 @@ pub fn emitModuleWithHolderReservations(
 
     const ast = &(module.ast orelse return null);
 
-    // 변환용 arena (Transformer/Codegen 내부 메모리)
-    var emit_arena = std.heap.ArenaAllocator.init(allocator);
-    defer emit_arena.deinit();
-    const arena_alloc = emit_arena.allocator();
+    const arena_alloc = scratch.beginModule();
 
     // Transformer: TS 타입 스트리핑, define 치환, decorator 변환, JSX lowering 등
     // JSX lowering: 번들 모드에서 Transformer가 jsx_element → call_expression 변환.
@@ -3834,11 +3839,9 @@ pub fn emitModuleWithHolderReservations(
         .assert_no_raw_private_syntax = options.unsupported.requiresPrivateDownlevel(),
     });
     if (inline_legal) cg.comments = module.legal_comments;
-    // 소스맵용: line_offsets와 소스 파일 등록
-    if (options.sourcemap.enable) {
-        cg.line_offsets = module.line_offsets;
-        try cg.addSourceFile(sourcemapSourcePath(module.path, options));
-    }
+    // Module codegen only hands off mappings and names. The final builder
+    // records the source path and contents when it places the module.
+    if (options.sourcemap.enable) cg.line_offsets = module.line_offsets;
     if (options.synchronous_module_environment) |environment| {
         try @import("synchronous_instantiation.zig").append(&cg, module, linker orelse return error.InvalidSynchronousModuleOwner, root);
         try cg.write(environment.prefix);
