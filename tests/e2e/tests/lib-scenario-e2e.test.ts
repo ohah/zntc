@@ -734,9 +734,11 @@ for (const s of SCENARIOS) {
       `zntc build failed for ${s.name}: ${build.stderr?.toString().slice(0, 600)}`,
     ).toBe(0);
 
+    // The default ESM bundle can export the value of a CommonJS entry.
+    const scriptType = s.extraArgs?.includes('--format=iife') ? '' : ' type="module"';
     await writeFile(
       join(caseDir, 'index.html'),
-      `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><script src="./bundle.js"></script></body></html>`,
+      `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><script${scriptType} src="./bundle.js"></script></body></html>`,
     );
 
     const { server, port } = await serve(caseDir);
