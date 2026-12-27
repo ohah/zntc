@@ -12855,3 +12855,43 @@ test "reuse #4545: SCC leaf changes invalidate the external consumer key indepen
 test "reuse #4545: acyclic direct provider changes invalidate the consumer key" {
     try Scc4545FingerprintFixture.run(true);
 }
+
+test "default export facade publication borrows the module's references and scopes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.mjs", "const base = 40; function add(n){ return n + base } export default add;");
+    const path = try @import("test_helpers.zig").absPath(&tmp, "entry.mjs");
+    defer t.allocator.free(path);
+    var cache = resolve_cache_mod.ResolveCache.init(t.allocator, .{ .inputs = @import("test_helpers.zig").inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(t.allocator, &cache);
+    defer graph.deinit();
+    try graph.build(t.io, &.{path});
+    const module = graph.moduleAtMut(graph.path_to_module.get(path).?).?;
+    const semantic = &module.semantic.?;
+    const binding = &module.export_bindings[0];
+    try t.expect(binding.has_default_export_facade);
+    const node = binding.default_export_node.?;
+    const old_ids = semantic.symbol_ids;
+    const export_id = old_ids[@backingInt(node)];
+    const refs = semantic.references;
+    const scopes = semantic.scopes;
+    const nested = semantic.scope_maps[1];
+    const copy = try t.allocator.dupe(@TypeOf(refs[0]), refs);
+    defer t.allocator.free(copy);
+    try t.expect(refs.len > 0 and scopes.len > 1);
+    var early = try @import("../domain/graph/early_reads.zig").EarlyFiles.init(&graph);
+    defer early.deinit();
+    try @import("../domain/graph/default_export_alias.zig").apply(&graph, early);
+    try t.expect(!binding.has_default_export_facade);
+    try t.expectEqualStrings("add", binding.local_name);
+    try t.expect(semantic.symbols.items[binding.symbol.semanticIndex().?].decl_flags.is_default_export);
+    try t.expect(refs.ptr == semantic.references.ptr and scopes.ptr == semantic.scopes.ptr);
+    try t.expectEqualDeep(copy, semantic.references);
+    try t.expect(semantic.scope_maps[1].metadata == nested.metadata);
+    try t.expectEqual(export_id, old_ids[@backingInt(node)]);
+    try t.expect(semantic.symbol_ids[@backingInt(node)] == null);
+    try t.expect(module.prebuilt_stmt_info != null);
+    if (module.transform_cache) |transform| try t.expect(transform.symbol_ids.ptr == semantic.symbol_ids.ptr);
+}

@@ -40,12 +40,17 @@ fn applyTo(module: *Module) !void {
     const arena = module.parse_arena.?;
     var scratch = std.heap.ArenaAllocator.init(arena.child_allocator);
     defer scratch.deinit();
-    var editor = try semantic.beginEdit(scratch.allocator(), tree);
+    // A facade changes declaration flags, one node ID and possibly the
+    // root binding. It cannot add or remove a read or change a helper.
+    // Leave those tables with their module throughout this edit.
+    var input = semantic.*;
+    input.references = &.{};
+    input.helper_scope_map = .empty;
+    var editor = try input.beginEdit(scratch.allocator(), tree);
     defer editor.deinit();
     const root = &editor.scope_maps.items[0];
-    if (root.get("_default")) |known| if (known == copy) {
-        _ = root.remove("_default");
-    };
+    const remove_default = root.get("_default") == copy;
+    if (remove_default) _ = root.remove("_default");
     editor.symbols.items[copy].decl_flags = .{};
     editor.symbols.items[source].decl_flags.is_exported = true;
     editor.symbols.items[source].decl_flags.is_default_export = true;
@@ -60,7 +65,7 @@ fn applyTo(module: *Module) !void {
     binding.local_symbol_node = read;
     binding.local_name = tree.identifierNameText(tree.getNode(read));
     binding.symbol = SymbolRef.makeSemantic(module.index, source);
-    try publish(module, &editor, &scratch);
+    try publish(module, &editor, &scratch, if (remove_default) .remove_default else .facade);
 }
 
 /// An ES5 file has the copy as a variable: `var _default = x; export { _default as default }`.
@@ -108,10 +113,10 @@ fn readThrough(module: *Module, binding: anytype) !void {
     editor.symbols.items[source].decl_flags.is_exported = true;
     binding.local_name = tree.identifierNameText(tree.getNode(read));
     binding.symbol = SymbolRef.makeSemantic(module.index, source);
-    try publish(module, &editor, &scratch);
+    try publish(module, &editor, &scratch, .rewrite_read);
 }
 
-fn publish(module: *Module, editor: anytype, scratch: *std.heap.ArenaAllocator) !void {
+fn publish(module: *Module, editor: anytype, scratch: *std.heap.ArenaAllocator, change: enum { facade, remove_default, rewrite_read }) !void {
     const semantic = &module.semantic.?;
     const result = try editor.finish();
     const statements = try @import("../analysis/stmt_info.zig").buildFromSemantic(
@@ -119,18 +124,47 @@ fn publish(module: *Module, editor: anytype, scratch: *std.heap.ArenaAllocator) 
         &module.ast.?,
         result.symbols.items,
         result.scopes,
-        result.references,
+        if (change == .rewrite_read) result.references else semantic.references,
         &semantic.unresolved_references,
         false,
         false,
     );
     // Editor work tables and temporary statement buckets expire together.
     // Move the final views in one pass so shared pointers stay shared.
-    var staged = .{ .edit = result, .statements = statements };
-    try @import("../../../util/relocation.zig").Relocation.publish(scratch, module.parse_arena.?, &staged);
-    semantic.applyEdit(staged.edit);
+    const Relocation = @import("../../../util/relocation.zig").Relocation;
+    const arena = module.parse_arena.?;
+    if (change == .rewrite_read) {
+        var staged = .{ .edit = result, .statements = statements };
+        try Relocation.publish(scratch, arena, &staged);
+        semantic.applyEdit(staged.edit);
+        module.prebuilt_stmt_info = staged.statements;
+    } else {
+        // Scope owners, provenance, retirements and references are unchanged.
+        // Keep their original storage. A removed binding needs a fresh root
+        // map, but the nested maps still belong to this same module.
+        std.debug.assert(result.references.len == 0);
+        const maps = if (change == .remove_default)
+            try arena.allocator().dupe(@TypeOf(result.scope_maps[0]), semantic.scope_maps)
+        else
+            null;
+        var staged = .{
+            .symbols = result.symbols,
+            .ids = result.symbol_ids,
+            .history = result.scope_history,
+            .root = if (maps != null) result.scope_maps[0] else null,
+            .statements = statements,
+        };
+        try Relocation.publish(scratch, arena, &staged);
+        if (maps) |updated| {
+            updated[0] = staged.root.?;
+            semantic.scope_maps = updated;
+        }
+        semantic.symbols = staged.symbols;
+        semantic.symbol_ids = staged.ids;
+        semantic.scope_history = staged.history;
+        module.prebuilt_stmt_info = staged.statements;
+    }
     if (module.transform_cache) |*cache| cache.symbol_ids = semantic.symbol_ids;
-    module.prebuilt_stmt_info = staged.statements;
 }
 
 /// The variable that `read` names, if it has its last value when `at` runs.
