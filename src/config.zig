@@ -10,6 +10,8 @@
 //! - std.json.parseFromSlice: Zig 0.14 JSON 파싱 API
 
 const std = @import("std");
+const builtin = @import("builtin");
+const SpinLock = @import("util/spin_lock.zig").SpinLock;
 const module_specifier = @import("module_specifier.zig");
 const package_json = @import("bundler/domain/dependency/package_json.zig");
 
@@ -185,15 +187,15 @@ pub const TsConfig = struct {
         return config;
     }
 
-    /// Prints the warnings where no build result carries them. Each reads once
-    /// per process: a single-file transform loads the same config per file.
+    /// A single-file transform loads the same config per file. Suppress
+    /// repeats while their hashes remain in the process-wide cache.
     pub fn printWarnings(self: *const TsConfig) void {
         const State = struct {
-            var printed: [64]std.atomic.Value(u64) = @splat(.init(0));
+            var printed: PrintedWarnings = .{};
         };
         for (self.warnings.items) |w| {
             const hash = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, w.file), w.message);
-            if (State.printed[hash % State.printed.len].swap(hash, .monotonic) == hash) continue;
+            if (!State.printed.claim(hash)) continue;
             warnToStderr("zntc: warning: {s}: {s}\n", .{ w.file, w.message });
         }
     }
@@ -471,6 +473,50 @@ pub const TsConfig = struct {
         applyJsonBool(co, "esModuleInterop", &config.es_module_interop);
     }
 };
+
+/// Keep the full warning hash on targets without 64-bit atomic exchange.
+/// Only the slot check and update need the lock. Printing can block.
+const PrintedWarnings = struct {
+    mutex: SpinLock = .{},
+    hashes: [64]?u64 = @splat(null),
+
+    fn claim(self: *PrintedWarnings, hash: u64) bool {
+        const index: usize = @intCast(hash % self.hashes.len);
+        if (!builtin.single_threaded) self.mutex.lock();
+        defer if (!builtin.single_threaded) self.mutex.unlock();
+        if (self.hashes[index] == hash) return false;
+        self.hashes[index] = hash;
+        return true;
+    }
+};
+
+test "TsConfig.printWarnings: identical low 32 bits do not hide distinct warnings" {
+    var printed: PrintedWarnings = .{};
+    try std.testing.expect(printed.claim(0));
+    try std.testing.expect(!printed.claim(0));
+    try std.testing.expect(printed.claim(0xffff_ffff_0000_0000));
+    try std.testing.expect(!printed.claim(0xffff_ffff_0000_0000));
+    try std.testing.expect(printed.claim(0xffff_ffff_ffff_ffff));
+    try std.testing.expect(!printed.claim(0xffff_ffff_ffff_ffff));
+}
+
+test "TsConfig.printWarnings: concurrent callers claim each warning once" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const Worker = struct {
+        fn run(printed: *PrintedWarnings, count: *usize) void {
+            for (0..printed.hashes.len) |i| {
+                if (printed.claim(0x1234_5678_0000_0000 + @as(u64, i))) count.* += 1;
+            }
+        }
+    };
+    var printed: PrintedWarnings = .{};
+    var first: usize = 0;
+    var second: usize = 0;
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &printed, &first });
+    Worker.run(&printed, &second);
+    thread.join();
+    try std.testing.expectEqual(printed.hashes.len, first + second);
+}
 
 /// tsconfig 파일 경로 판별 접미사 (디렉토리 인지 파일인지 구분).
 pub const TSCONFIG_FILE_EXT = ".json";
