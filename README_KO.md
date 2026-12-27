@@ -238,7 +238,7 @@ cd tests/e2e && bun test               # Playwright E2E
 cd tests/benchmark && bun run smoke.ts # 144 패키지 빌드+실행 vs esbuild/rolldown/rspack
 ```
 
-기여 워크플로 — [CLAUDE.md](./CLAUDE.md): feature branch → PR → merge. main 직접 push 금지. PR 제목은 `feat(lexer): add numeric literal tokenization` 형식, 본문 한국어.
+저장소 관리자는 전체 테스트를 통과한 커밋을 PR 없이 `main`에 직접 푸시합니다. 커밋 작성 규칙과 검증 절차는 [개발 워크플로](./CLAUDE.md#development-workflow)를 참고하세요.
 
 ## References
 

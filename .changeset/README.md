@@ -5,15 +5,15 @@
 ## 빠른 사용
 
 ```bash
-# 변경 의도 기록 (PR 작업 중)
+# 변경 의도 기록 (변경 사항과 함께 커밋)
 bun run changeset
 #   → 변경된 패키지 / bump 종류 / 사유 입력
 #   → .changeset/<random>.md 생성 → commit
 
-# release PR 작업 (누적된 changeset 일괄 적용)
+# 릴리스 준비 (누적된 changeset 일괄 적용)
 bun run changeset:version
 #   → version bump + CHANGELOG.md + bun install
-#   → diff 확인 후 commit + PR
+#   → diff 확인 후 커밋하고 전체 테스트를 통과하면 main에 직접 푸시
 
 # 누적 상태 확인
 bun run changeset:status

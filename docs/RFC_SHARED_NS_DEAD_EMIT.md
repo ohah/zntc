@@ -104,7 +104,7 @@ ZNTC 는 `isNamespaceUsedAsValue`(값-escape) 만 보고, esbuild 의 **"실 use
 2. **PR-2 (M~L, 잔여 ~28%)**: static-only(`NS.x`)→직접심볼 재작성 (esbuild named-import 변환). live-binding/TDZ/순환import 보존 위험 → 별도 게이트.
 3. **PR-3**: /simplify 잔여 + 문서 + 메모리 영속.
 
-각 PR: epic 격리 브랜치 → PR(epic 브랜치 base) → rebase merge, main 직접 금지, /simplify 필수, 라벨/assignee, 한국어. PR-1 kill-switch 미통과 시 epic 브랜치 통째 폐기(main 무영향) — nested-renamer 와 동일 안전 절차.
+실험은 별도 브랜치에서 진행하고 `/simplify`와 아래 검증을 거친다. 통과한 변경은 [개발 워크플로](../CLAUDE.md#development-workflow)에 따라 `main`에 직접 푸시한다.
 
 ## 7. 리스크
 

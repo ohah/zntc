@@ -77,7 +77,7 @@ Phase B (현 flat per-module) → **재귀 nested-scope-slot walk 로 전면 교
 3. **PR-3**: flag on, 전체 smoke gate ON/OFF diff — **압축률 0.547→~0.43 도달 + 회귀 0 + 런타임 MATCH 전수** 실측. 미달 시 revert (measure-first 종결).
 4. **PR-4**: /simplify + 문서 + 영속.
 
-각 PR `feedback_workflow`: 별도 브랜치 → PR → rebase merge, **main 직접 금지**, /simplify 필수, 라벨/assignee.
+실험은 별도 브랜치에서 진행하고 `/simplify`와 아래 검증을 거친다. 통과한 변경은 [개발 워크플로](../CLAUDE.md#development-workflow)에 따라 `main`에 직접 푸시한다.
 
 ## 7. 리스크 / 비용
 

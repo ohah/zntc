@@ -42,7 +42,7 @@ esbuild/terser 도 bundle 후 top-level 선언을 단일 scope 로 보고 `join_
 2. **PR-2 (옵션)**: 효과 실측 후 cross-module 경계분(보조 D, string-concat) 가치 판단 — 통합 AST 부재라 별개 난도, deferred 가능.
 3. **PR-3**: /simplify 잔여 + 문서 + 메모리 영속.
 
-각 PR: epic 격리 브랜치 → PR(epic base) → rebase. main 직접 금지. /simplify 필수. kill-switch 미통과 시 epic 통째 폐기(main 무영향) — shared-ns/nested-renamer 와 동일 안전 절차.
+실험은 별도 브랜치에서 진행하고 `/simplify`와 아래 검증을 거친다. 통과한 변경은 [개발 워크플로](../CLAUDE.md#development-workflow)에 따라 `main`에 직접 푸시한다. kill-switch 미통과 시 epic 통째 폐기(main 무영향) — shared-ns/nested-renamer 와 동일 안전 절차.
 
 ## 6. 리스크 / 효과
 

@@ -132,7 +132,7 @@ ZNTC 는 현재 **0.1.0 (public preview)** — 1.0 stable 진입 전까지 다�
 - **Minor (`0.x → 0.y`)** — 한 달 또는 누적 breaking changeset 이 차면. 사전 **RC 1 주 cycle** 권장 (`0.2.0-rc.1` → 검증 → `0.2.0`)
 - **Hotfix** — 보안 / 데이터 손실 / 빌드 broken 류만 immediate. main 에서 cut, **release branch 안 만듦** (single-trunk 유지)
 
-batch release 가 default. "PR 머지 = 자동 publish" 같은 continuous release 는 안 함 (단 canary 채널 예외, §5).
+기본 배포 방식은 일괄 릴리스다. `main`에 푸시한 변경은 릴리스 태그를 별도로 푸시할 때 npm에 배포한다.
 
 ## 5. Pre-release channels (`npm dist-tag`)
 
@@ -167,15 +167,12 @@ deprecation 이 의미 없는 경우 (예: 보안 hotfix 로 인한 API 제거) 
 - **Token 관리** — `NPM_TOKEN` 은 GHA repository secret. 로컬 publish 는 `npm login` 으로 — token 평문 저장 / 공유 금지.
 - **SECURITY.md** — 1.0 전까지 작성 예정. 보안 보고 채널 + embargo 정책.
 
-## 8. 머지 정책
+## 8. main 반영 절차
 
-- **`main` 직접 push 금지** (`branch protection` 으로 강제 권장)
-- **PR → rebase merge → branch 자동 삭제**:
-  ```bash
-  gh pr merge <num> --rebase --auto --delete-branch
-  ```
-- **squash / merge commit 금지** — history 1직선 유지 (bisect / log 분석 비용 낮춤)
-- **force push to main 금지** — 절대
+- [개발 워크플로](../CLAUDE.md#development-workflow)에 따라 기능 변경과 릴리스 준비 커밋 모두 전체 테스트 통과 후 PR 없이 `main`에 직접 푸시한다.
+- 변경 이력을 한 줄로 유지한다. 작업 브랜치의 커밋은 순서대로 반영하며 squash와 병합 커밋을 사용하지 않는다.
+- `main`에 강제 푸시하지 않는다. 원격에 새 커밋이 있으면 그 위에 변경을 다시 적용하고 검증한다.
+- 릴리스 태그는 [배포 절차](./PUBLISH.md)에 따라 검증한 커밋이 원격 `main`에 반영된 것을 확인한 뒤에만 만든다.
 
 ## 9. 의사결정 / 책임
 
@@ -194,5 +191,5 @@ deprecation 이 의미 없는 경우 (예: 보안 hotfix 로 인한 API 제거) 
 - [PUBLISH.md](./PUBLISH.md) — release 실행 절차 (명령 / hook / pre-release-check)
 - [ROADMAP.md](./ROADMAP.md) — 1.0 차단 항목 / Phase 현황
 - [DECISIONS.md](./DECISIONS.md) — API / 아키텍처 의사결정 누적
-- [CLAUDE.md](../CLAUDE.md) — PR / commit / 머지 컨벤션
+- [CLAUDE.md](../CLAUDE.md) — 커밋과 main 반영 절차
 - [INVARIANTS.md](./INVARIANTS.md) — release 와 무관하게 항상 지켜야 할 invariant

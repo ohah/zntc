@@ -5,18 +5,23 @@ ZNTC monorepo 를 npm 에 올리는 **절차**. version / breaking 정책 (무�
 ## TL;DR — 한 번 release 하려면
 
 ```bash
-# 0. (각 PR 에 changeset 이 들어있어야 함 — 아래 §5)
+# 0. 변경 사항과 changeset이 반영된 최신 main에서 시작한다 (§5).
+git switch main && git pull --ff-only
 
-# 1. 누적 changeset 적용 → version bump + CHANGELOG. "Release vX.Y.Z" PR 생성·머지
-#    changesets 가 못 보는 root / platform 9개 / core 의 optionalDependencies 는
-#    sync-release-versions.ts 가 자동으로 맞춘다 (§6). 손으로 올릴 것 없음.
+# 1. 누적 changeset을 적용하고 버전과 CHANGELOG를 확인한다.
 bun run changeset:version
-git add -A && git commit -m "chore: release vX.Y.Z" && gh pr create ... && gh pr merge --rebase ...
+git diff
+# 릴리스에 해당하는 파일만 스테이징하고 커밋한다.
+git add --interactive
+git diff --cached
+git commit -m "chore: release vX.Y.Z"
+# 전체 테스트와 §8의 배포 전 검사를 통과한 커밋을 직접 푸시한다.
+git push origin HEAD:main
 
-# 2. main 에서 tag push → GitHub Actions (release.yml) 가 빌드 + publish 전부
-git checkout main && git pull
-git tag vX.Y.Z
-git push origin vX.Y.Z
+# 2. 원격 main의 커밋을 확인한 뒤 태그를 푸시한다.
+git fetch origin main &&
+  test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" &&
+  git tag vX.Y.Z && git push origin vX.Y.Z
 ```
 
 `v*` 태그가 push 되면 `release.yml`이 9개 플랫폼 NAPI/CLI 빌드 → 실제 설치·실행 검증 → `release.ts --publish` → GitHub Release까지 자동 실행한다. 어느 플랫폼이든 검증이 실패하거나 생략되면 게시하지 않는다. 사람이 직접 `npm publish` 칠 일은 hotfix fallback (§7) 뿐.
@@ -122,27 +127,29 @@ core는 이미 검증된 결과를 `--ignore-scripts`로 게시해 prepublish �
 ## 3. End-to-end 절차 (자동 경로)
 
 ```bash
-# ── ① 기능 PR 들 (각각 changeset 포함) 머지 ──
-# (PR 작성 시 `bun run changeset` 으로 .changeset/*.md 동봉 — §5)
+# ── ① 변경마다 changeset을 함께 커밋하고 검증 후 main에 직접 푸시한다 (§5). ──
 
-# ── ② version bump PR ──
-git checkout main && git pull
+# ── ② 최신 main에서 릴리스 버전을 준비한다. ──
+git switch main && git pull --ff-only
 bun run changeset:version
 #   → 누적 .changeset/*.md 소비
 #   → main 7개 패키지 package.json version 동시 bump (lockstep — fixed 그룹)
 #   → 각 패키지 CHANGELOG.md 생성/갱신
 #   → workspace internal deps 자동 sync
 #   → bun install (--no-frozen-lockfile) 으로 lockfile 갱신
-git switch -c chore/release-vX.Y.Z
-git add -A && git commit -m "chore: release vX.Y.Z"
-git push -u origin chore/release-vX.Y.Z
-gh pr create --title "chore: release vX.Y.Z" --label "documentation" --assignee "ohah" --body "..."
-gh pr merge <num> --rebase --auto --delete-branch
+git status --short
+git diff
+# 릴리스 파일만 스테이징한 뒤 커밋한다.
+git add --interactive
+git diff --cached
+git commit -m "chore: release vX.Y.Z"
+# 전체 테스트와 §8의 배포 전 검사를 통과한 뒤 실행한다.
+git push origin HEAD:main
 
-# ── ③ tag push → release.yml 자동 실행 ──
-git checkout main && git pull
-git tag vX.Y.Z
-git push origin vX.Y.Z
+# ── ③ 원격 main의 커밋을 확인한 뒤 태그를 푸시한다. ──
+git fetch origin main &&
+  test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)" &&
+  git tag vX.Y.Z && git push origin vX.Y.Z
 #   → release.yml: build-platform(9, Linux 행에서 공용 wrapper도 준비) + release-smoke(9)
 #                  + publish-npm + github-release
 #   → npm 에 7개 main + 9개 platform sub-package 출시, GitHub Release 생성
@@ -159,13 +166,14 @@ gh release view vX.Y.Z                 # CLI tarball 9종 첨부됐는지
 # version 을 prerelease 모드로 bump
 bun run changeset pre enter rc          # .changeset/pre.json 생성
 bun run changeset:version               # X.Y.Z-rc.0
-# ... PR 머지 ...
+# §3의 ②와 ③에 따라 RC 커밋을 검증하고 main에 직접 푸시한 뒤 원격 커밋을 확인한다.
 git tag vX.Y.Z-rc.0 && git push origin vX.Y.Z-rc.0
 #   → release.yml 이 dist-tag 'rc' 로 publish (latest 안 건드림)
 
 # RC 검증 끝나면 stable 로
 bun run changeset pre exit
 bun run changeset:version               # X.Y.Z
+# 같은 절차로 정식 버전 커밋을 검증하고 main에 직접 푸시한 뒤 원격 커밋을 확인한다.
 git tag vX.Y.Z && git push origin vX.Y.Z
 #   → 'latest' 로 publish
 ```
@@ -214,11 +222,11 @@ registry 에 이미 같은 version 이 있는 패키지는 자동 skip. publish 
 
 ## 5. Changesets — version bump + changelog
 
-`@changesets/cli`. PR 단위로 변경 의도를 markdown 으로 기록 → release 시 일괄 version bump + CHANGELOG.md 자동 생성.
+`@changesets/cli`. 변경 단위로 의도를 markdown 으로 기록 → release 시 일괄 version bump + CHANGELOG.md 자동 생성.
 
 > 역할 분리: **changesets = version bump + changelog**, **release.ts = pre-release-check + sequential publish**. `changeset publish` 는 사용 안 함 (release.ts 가 가드가 더 많음).
 
-### PR 작성 중 — 변경 의도 기록
+### 변경 작업 중 — 변경 의도 기록
 
 ```bash
 bun run changeset
@@ -237,10 +245,10 @@ bun run changeset:version
 #   → CHANGELOG.md 생성/업데이트
 #   → workspace internal deps 자동 sync (^X.Y.Z)
 #   → bun install (--no-frozen-lockfile) — lockfile 갱신
-#   → git diff 확인 후 commit + "Release vX.Y.Z" PR
+#   → git diff 확인 후 커밋하고 전체 테스트를 통과하면 main에 직접 푸시
 ```
 
-> `changeset:version` 은 lockfile 갱신 위해 `--no-frozen-lockfile`. **로컬 / release PR 작업 환경 전용** — CI 의 일반 install (`--frozen-lockfile`) 과 충돌하지 않음 (CI 는 이 script 호출 안 함).
+> `changeset:version` 은 lockfile 갱신 위해 `--no-frozen-lockfile`. **로컬 릴리스 준비 환경 전용** — CI 의 일반 install (`--frozen-lockfile`) 과 충돌하지 않음 (CI 는 이 script 호출 안 함).
 
 ### 빠른 확인
 
@@ -260,11 +268,11 @@ bun run changeset:status   # 누적 changeset — 어느 패키지가 어떤 bum
 
   > 이 셋 중 하나라도 빠지면 **`0.1.3` core 가 `0.1.2` 네이티브 바이너리를 받는다** — `optionalDependencies` 가 옛 버전을 가리키기 때문. v0.1.2 / v0.1.3 까지는 수동으로 올렸다.
 
-  CI(`Lint` 잡)의 `Audit release version lockstep` 과 `pre-release-check` 가 정합성을 검사한다 — 누가 손으로 버전을 건드려 어긋난 채 머지되는 것도 막는다. 어긋나면 `bun run sync-versions` 로 복구.
+  CI(`Lint` 잡)의 `Audit release version lockstep` 과 `pre-release-check` 가 정합성을 검사한다 — 수동으로 버전을 변경해 생긴 불일치도 검사한다. 어긋나면 `bun run sync-versions` 로 복구.
 
-- **publish 직후 `bun.lock` 자동 동기화** — `@zntc/core` 의 `optionalDependencies` 가 가리키는 platform 바이너리 9개는 `workspaces` 밖이라 bun 이 **npm 에서 해석**한다. 릴리스 시점엔 그 버전이 아직 npm 에 없어 lockfile 에 안 들어가고, **publish 된 뒤에야** 해석 가능해진다. 그 순간부터 lockfile 이 stale 이 되어 **이후 모든 PR 의 `bun install --frozen-lockfile` 이 실패**한다.
+- **publish 직후 `bun.lock` 자동 동기화** — `@zntc/core` 의 `optionalDependencies` 가 가리키는 platform 바이너리 9개는 `workspaces` 밖이라 bun 이 **npm 에서 해석**한다. 릴리스 시점엔 그 버전이 아직 npm 에 없어 lockfile 에 안 들어가고, **publish 된 뒤에야** 해석 가능해진다. 그 순간부터 lockfile 이 stale 이 되어 **이후 모든 빌드의 `bun install --frozen-lockfile` 이 실패**한다.
 
-  `release.yml`의 `sync-lockfile` job이 publish 후 npm 색인을 기다렸다가 `bun install`로 lockfile을 갱신하고 main 대상 PR을 만든다.
+  `release.yml`의 `sync-lockfile` job이 publish 후 npm 색인을 기다렸다가 `bun install`로 lockfile을 갱신하고 자동화 전용 PR을 만든다. 이 작업은 개발자가 검증한 커밋을 직접 푸시하는 절차와 별개다.
 
   > v0.1.2 때 이 문제로 수습 커밋 3개가 필요했다. platform 패키지를 `workspaces` 에 넣으면 로컬 링크가 되어 근본 해결되지만, `publint` / `publish-smoke` 가 workspaces 를 훑어 publishable 패키지를 세는데 이들은 `dist/` 없는 바이너리 전용이라 그 검증이 통째로 깨진다 — 그래서 workspaces 밖에 둔 채 lockfile 동기화를 자동화했다.
 
@@ -286,7 +294,7 @@ bun run changeset:status   # 누적 changeset — 어느 패키지가 어떤 bum
 
 ### CHANGELOG / version 잘못
 
-`changeset:version` 결과를 PR 머지 **전**에 잡는 게 최선. 머지 후 발견하면 그 자체로 또 patch — `chore: fix vX.Y.Z changelog` PR.
+`changeset:version` 결과는 푸시 전에 확인한다. 푸시 후에 오류를 발견하면 `chore: fix vX.Y.Z changelog` 같은 후속 커밋으로 수정하고 다시 검증한다.
 
 ---
 
@@ -317,7 +325,7 @@ lockstep 정책상 단일 패키지만 올리는 건 예외 상황 — 올렸으
 - [ ] `node scripts/compare-packages.mjs` 와 `node scripts/compare-packages.mjs --behaviour` 통과 — 실제 패키지가 번들에서도 같은 이름을 내보내고, 쓰면 Node 에서와 같은 것을 찍는지 ([TESTING.md](./TESTING.md#실제-패키지-비교))
 - [ ] 누적 changeset 검토 — `bun run changeset:status` 의 bump 종류가 의도와 일치 (특히 minor/major 혼입 여부)
 - [ ] `changeset:version` 결과 diff 검토 — 7개 패키지 version 이 **모두 동일** (lockstep 깨지지 않음), CHANGELOG.md 의 breaking 섹션 정확
-- [ ] `main` 이 머지 완료 상태 + 로컬 `git pull` 으로 최신
+- [ ] 검증한 릴리스 커밋과 원격 `main`의 커밋이 일치
 - [ ] 태그 이름이 `package.json` version 과 일치 (`v0.1.1` ↔ `0.1.1`), prerelease 면 identifier 형식 (`v0.2.0-rc.1`)
 - [ ] (prerelease 면) `latest` 를 안 건드리는지 — dist-tag 자동 감지가 `rc`/`beta`/`next` 로 잡히는지
 - [ ] release.yml 완료 후 `npm view @zntc/core dist-tags` + `gh release view <tag>` 로 결과 확인

@@ -238,7 +238,7 @@ cd tests/e2e && bun test               # Playwright E2E
 cd tests/benchmark && bun run smoke.ts # build + execute 144 packages vs esbuild / rolldown / rspack
 ```
 
-Workflow — see [CLAUDE.md](./CLAUDE.md): feature branch → PR → merge. Direct pushes to `main` are not allowed. PR titles use the `feat(lexer): add numeric literal tokenization` style; PR descriptions are written in Korean.
+Maintainers push directly to `main` after the full test suite passes. See the [development workflow](./CLAUDE.md#development-workflow) for commit conventions and verification steps.
 
 ## References
 
