@@ -1,5 +1,6 @@
 import { type BigIntStats, type Dirent, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+
+import { entryPathIn } from './entry-path.ts';
 
 export const stats = (path: string): BigIntStats | undefined => {
   try {
@@ -45,21 +46,30 @@ export class SeenFiles {
     this.#root = root;
     this.#ignored = ignored;
     this.#first = new Set(this.allChanged());
-    for (const path of this.#first) if (writtenSince(path, since)) this.#versions.delete(path);
+    if (since !== Infinity) {
+      for (const path of this.#first) if (writtenSince(path, since)) this.#versions.delete(path);
+    }
   }
 
   /** Looks at every file. Finds what nobody reported, because no watcher ran or it was busy. */
   allChanged(): string[] {
-    const found = Array.from(this.#versions.keys()).filter((path) => this.changed(path));
+    const found: string[] = [];
+    const unseen = new Set(this.#versions.keys());
     const visit = (dir: string): void => {
+      const pathOf = entryPathIn(dir);
       for (const entry of list(dir)) {
-        const path = join(dir, entry.name);
-        if (isGeneratedDirName(entry.name) || this.#ignored.includes(path)) continue;
+        if (isGeneratedDirName(entry.name)) continue;
+        const path = pathOf(entry.name);
+        if (this.#ignored.includes(path)) continue;
+        unseen.delete(path);
         if (this.changed(path)) found.push(path);
         if (entry.isDirectory()) visit(path);
       }
     };
     visit(this.#root);
+    // Check only paths the walk missed, such as descendants of a deleted folder.
+    // Some can still exist, e.g. a file first reported through a symbolic link.
+    for (const path of unseen) if (this.changed(path)) found.push(path);
     return found;
   }
 

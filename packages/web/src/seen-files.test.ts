@@ -1,9 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, parse, sep } from 'node:path';
 
+import { entryPathIn } from './entry-path.ts';
 import { SeenFiles } from './seen-files.ts';
+
+test('directory entries have the same names as joining each to its parent', () => {
+  const tmp = tmpdir();
+  for (const parent of [parse(tmp).root, tmp, tmp + sep, tmp + sep + '.', '.', 'src', '..']) {
+    const pathOf = entryPathIn(parent);
+    for (const name of ['file.ts', '.hidden', '스타일.css']) {
+      expect(pathOf(name)).toBe(join(parent, name));
+    }
+  }
+});
 
 describe('SeenFiles', () => {
   let root: string;
@@ -54,6 +65,30 @@ describe('SeenFiles', () => {
     writeFileSync(at('src/c.css'), 'new');
     rmSync(at('src/b.css'));
     expect(seen.allChanged().sort()).toEqual([at('src/a.css'), at('src/b.css'), at('src/c.css')]);
+    expect(seen.allChanged()).toEqual([]);
+  });
+
+  test('finds the old and new names of files in a renamed directory exactly once', () => {
+    const seen = new SeenFiles(root, []);
+    renameSync(at('src'), at('moved'));
+    expect(seen.allChanged().sort()).toEqual(['moved', 'moved/a.css', 'src', 'src/a.css'].map(at));
+    expect(seen.allChanged()).toEqual([]);
+  });
+
+  test('a file reported through a symlink remains tracked across directory scans', () => {
+    symlinkSync(at('src'), at('linked'), 'dir');
+    const seen = new SeenFiles(root, []);
+    expect(seen.changed(at('linked/a.css'))).toBe(true);
+    expect(seen.allChanged()).toEqual([]);
+    writeFileSync(at('src/a.css'), 'changed');
+    expect(seen.allChanged().sort()).toEqual([at('linked/a.css'), at('src/a.css')]);
+    expect(seen.allChanged()).toEqual([]);
+  });
+
+  test('a file written since reading began is reported only on the first rescan', () => {
+    const seen = new SeenFiles(root, [], 0);
+    expect(seen.wasThereAtFirst(at('src/a.css'))).toBe(true);
+    expect(seen.allChanged()).toEqual([at('src/a.css')]);
     expect(seen.allChanged()).toEqual([]);
   });
 
