@@ -4662,12 +4662,16 @@ fn buildStandaloneLateOutputNameOverrides(
     // available as the parameter's base name, while still reserving every
     // other source/generated name. The declaration span maps the virtual
     // parameter back to the exact enum name node, including merged enums.
+    var needs_names = false;
     for (transformer.symbols) |symbol| {
-        if (!shouldUseStandaloneLateOutputName(transformer, symbol) or
-            symbol.synthetic_kind != .enum_iife_parameter) continue;
+        if (!shouldUseStandaloneLateOutputName(transformer, symbol)) continue;
+        needs_names = true;
+        if (symbol.synthetic_kind != .enum_iife_parameter) continue;
         if (enumIifeSourceSymbolId(transformer, symbol)) |source_id|
             try enum_source_symbols.put(allocator, source_id, {});
     }
+
+    if (!needs_names) return overrides;
 
     for (transformer.symbols, 0..) |symbol, raw_id| {
         if (shouldUseStandaloneLateOutputName(transformer, symbol) or
@@ -4720,6 +4724,7 @@ fn buildStandaloneLateOutputNameOverrides(
 /// Without this check a producer can reserve a readable output name, forget to
 /// mark its exact SymbolId, and silently emit the staging spelling instead.
 fn validateDeferredOutputNameSymbols(allocator: std.mem.Allocator, transformer: *const Transformer) TranspileError!void {
+    if (transformer.late_output_name_bases.count() == 0) return;
     const State = enum { pending, found };
     var deferred: std.StringHashMapUnmanaged(State) = .empty;
     defer deferred.deinit(allocator);
