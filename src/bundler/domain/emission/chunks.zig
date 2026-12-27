@@ -4054,8 +4054,11 @@ fn emitChunksWithoutFacades(
                 try allocator.alloc(ChunkModuleEmitResult, batch_mods.len)
             else
                 single_result[0..];
+            // Joined bodies have already been copied into the chunk. Keep
+            // only the unconsumed suffix for cleanup if a later join fails.
+            var pending = module_results;
             defer {
-                for (module_results) |*result| result.deinit(allocator);
+                for (pending) |*result| result.deinit(allocator);
                 if (parallel_emit) allocator.free(module_results);
             }
             if (parallel_emit) {
@@ -4115,6 +4118,10 @@ fn emitChunksWithoutFacades(
             for (module_results) |result| if (result.err) |err| return err;
 
             for (batch_mods, 0..) |mod_idx, batch_pos| {
+                const module_result = &pending[0];
+                pending = pending[1..];
+                defer module_result.deinit(allocator);
+
                 const sorted_pos = batch_start + batch_pos;
                 if (strictness == .from and strictness.from == sorted_pos) {
                     strict_function = .{ .arrow = !options.unsupported.arrow, .minify = options.minify_whitespace };
@@ -4126,7 +4133,6 @@ fn emitChunksWithoutFacades(
                 const m = graph.getModule(mod_idx) orelse continue;
 
                 const is_entry = if (entry_mod_idx) |ei| mi == ei else false;
-                const module_result = &module_results[batch_pos];
                 const emitted_code = module_result.code orelse continue;
                 const published_code = try parent.allocPublishedTdz(allocator, linker, options, m, emitted_code);
                 defer if (published_code) |text| allocator.free(text);
@@ -4147,6 +4153,7 @@ fn emitChunksWithoutFacades(
                 // 동적 import 경로 리라이트: import('./page') → import('./page.js')
                 const body = if (options.metafile) |r| r.body(m.index) else null;
                 if (module_mappings != null or body != null) moved_mappings.reset(module_mappings orelse &.{});
+                defer if (module_mappings != null or body != null) moved_mappings.reset(&.{});
                 if (body) |b| moved_mappings.boundaries = b.marks();
                 const rewritten_code = try rewriteDynamicImports(allocator, raw_code, m, graph, chunk_graph, options.public_path, options, reg_ids, linker, &compiler_snippets, if (module_mappings != null or body != null) &moved_mappings else null);
                 defer if (rewritten_code) |code| allocator.free(code);
