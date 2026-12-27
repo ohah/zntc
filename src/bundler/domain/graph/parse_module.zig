@@ -191,6 +191,23 @@ fn initAnalyzer(self: *const ModuleGraph, parser: *Parser, arena_alloc: std.mem.
     return analyzer;
 }
 
+/// Only the installed tree needs statement buckets. A successful prepass
+/// publishes its own, including null when it removed every statement.
+fn buildSourceStatements(module: *module_mod.Module, arena_alloc: std.mem.Allocator, source_gate: ?bool) void {
+    const gate_member_augment = source_gate orelse return;
+    const semantic = &module.semantic.?;
+    module.prebuilt_stmt_info = stmt_info_mod.buildFromSemantic(
+        arena_alloc,
+        &module.ast.?,
+        semantic.symbols.items,
+        semantic.scopes,
+        semantic.references,
+        &semantic.unresolved_references,
+        false,
+        gate_member_augment,
+    ) catch null;
+}
+
 /// The module keeps what it holds at the end of the step. If there is no memory for a copy, it keeps
 /// everything.
 fn keepResult(module: *module_mod.Module, step: *std.heap.ArenaAllocator) void {
@@ -451,6 +468,7 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
     // arena_alloc으로 실행: SemanticAnalyzer의 모든 데이터가 parse_arena에 할당.
     // analyzer.deinit()을 의도적으로 호출하지 않음 — arena가 일괄 해제.
     // 주의: 이후에 defer analyzer.deinit()을 추가하면 double-free 발생.
+    var source_stmt_gate: ?bool = null;
     {
         var semantic_scope = profile.begin(.graph_discover_pm_semantic);
         defer semantic_scope.end();
@@ -530,26 +548,10 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
             // base(self) 값 보존 — propagateTopLevelAwait 가 매 빌드 이 값으로 reset 후 전파.
             module.self_uses_top_level_await = analyzer.has_top_level_await;
 
-            // Semantic Analyzer에서 사전 수집한 stmt↔symbol 매핑으로 StmtInfo 구축.
-            // tree_shaker가 AST를 다시 순회하지 않아도 된다 (Phase 2 최적화).
-            if (analyzer.stmt_info_count > 0) {
-                // 파싱 시점엔 package sideEffects 가 아직 resolve 안 됐을 수
-                // 있어 isUserDeclaredPure() 가 false 면 게이트 off — 이 경우
-                // transform_prepass resync 가 정확한 게이트로 재빌드한다
-                // (minify_identifiers 시 shouldRun=true).
-                const gate_member_augment =
-                    module.memberAugmentGate(self.transform_options_base.minify_syntax);
-                module.prebuilt_stmt_info = stmt_info_mod.buildFromSemantic(
-                    arena_alloc,
-                    &parser.ast,
-                    analyzer.symbols.items,
-                    analyzer.scopes.items,
-                    analyzer.references.items,
-                    if (module.semantic) |*s| &s.unresolved_references else null,
-                    false,
-                    gate_member_augment,
-                ) catch null;
-            }
+            // Keep the parse-time sideEffects decision. False still needs
+            // an index, null means the analyzer found no statements.
+            if (analyzer.stmt_info_count > 0)
+                source_stmt_gate = module.memberAugmentGate(self.transform_options_base.minify_syntax);
         }
     }
 
@@ -583,7 +585,10 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
         }
     }
 
-    if (!self.materializeParserMetadata(module, &parser, arena_alloc)) return;
+    if (!self.materializeParserMetadata(module, &parser, arena_alloc)) {
+        buildSourceStatements(module, arena_alloc, source_stmt_gate);
+        return;
+    }
     markSourceTypeOnlyImports(self, module, &parser.ast, arena_alloc);
     markTypeOnlyExports(module, &parser.ast, arena_alloc);
 
@@ -607,6 +612,11 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
             self.runTransformerPrePass(module, arena_alloc);
         } else {
             module.transform_cache = null;
+        }
+        // Preparing a candidate never reads the source index. If publication
+        // failed, the original AST and semantic graph are still installed.
+        if (module.transform_cache == null) buildSourceStatements(module, arena_alloc, source_stmt_gate);
+        if (!run_prepass) {
             // PR #3738: prepass 미실행 — parser_metadata.zig:111 의 1차 index 가 module.
             // namespace_access_index 에 이미 store 됨. pre-transform AST = post-transform AST
             // (no mutation) → 그대로 linker 가 fetch.
@@ -701,4 +711,47 @@ fn tryDiskLoadHit(
     module.state = .parsed;
     _ = self.disk_load_hits.fetchAdd(1, .monotonic);
     return true;
+}
+
+test "cold parse indexes the installed statements after skipped, published and rejected prepasses" {
+    const ResolveCache = @import("../dependency/resolve_cache.zig").ResolveCache;
+    const Case = enum { plain, minified, rejected };
+    for ([_]Case{ .plain, .minified, .rejected }) |case| {
+        var cache = ResolveCache.init(std.testing.allocator, .{
+            .inputs = @import("../../tests/test_helpers.zig").inputs,
+            .platform = .node,
+        });
+        defer cache.deinit();
+        var graph = ModuleGraph.init(std.testing.allocator, &cache);
+        defer graph.deinit();
+        const index = try graph.addModule(std.testing.io, "/input.mjs");
+        const module = graph.moduleAtMut(index).?;
+        module.source = "function read(value) { return value + (2 * 3); }";
+        switch (case) {
+            .plain => {},
+            .minified => {
+                graph.minify_identifiers = true;
+                graph.transform_options_base.minify_syntax = true;
+            },
+            .rejected => {
+                // Moving this eval out of the static initializer is unsafe.
+                module.source = "class Box { static read = () => eval(code); }";
+                graph.transform_options_base.unsupported = @import("../../../transformer/compat.zig").fromESTarget(.es2015);
+            },
+        }
+        graph.parseModule(std.testing.io, index);
+        try std.testing.expectEqual(case == .minified, module.transform_cache != null);
+        var rejected = false;
+        for (graph.diagnostics.items) |diagnostic| {
+            if (diagnostic.code == .static_initializer_dynamic_scope) rejected = true;
+        }
+        try std.testing.expectEqual(case == .rejected, rejected);
+        const ast = &module.ast.?;
+        const list = ast.getNode(ast.programIndex().?).data.list;
+        const infos = module.prebuilt_stmt_info orelse return error.MissingStatementInfo;
+        try std.testing.expectEqual(@as(usize, list.len), infos.stmts.len);
+        for (infos.stmts, 0..) |stmt, i| {
+            try std.testing.expectEqual(@as(u32, @intCast(ast.extra_data.items[list.start + i])), stmt.node_idx);
+        }
+    }
 }
