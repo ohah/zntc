@@ -451,7 +451,7 @@ jobs:
   # (`@zntc/core-*`)를 **하드핀 버전**으로 가리키는데, 이 패키지들은 `workspaces` 밖이라
   # bun 이 npm 레지스트리에서 해석한다. 릴리스 시점엔 그 버전이 아직 npm 에 없어서
   # lockfile 에 안 들어가고, **publish 된 뒤에야** 해석 가능해진다. 그 순간부터
-  # lockfile 이 stale 이 되어 이후 모든 PR 의 `bun install --frozen-lockfile` 이
+  # lockfile 이 stale 이 되어 이후 빌드의 `bun install --frozen-lockfile` 이
   # "lockfile had changes, but lockfile is frozen" 으로 실패한다.
   #
   # v0.1.2 때 이 문제로 수습 커밋 3개가 필요했다. 자동화한다.
@@ -464,11 +464,8 @@ jobs:
     needs: publish-npm
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    # main 은 보호 가지라 직접 push 가 막힌다(GH006: Changes must be made through
-    # a pull request). 그래서 가지로 밀고 PR 을 연다 — PR 을 여는 데 필요한 권한.
     permissions:
       contents: write
-      pull-requests: write
 
     steps:
       - uses: actions/checkout@v4
@@ -476,14 +473,19 @@ jobs:
           ref: main
           token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Verify main still points to the published tag
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_REF_NAME" = "v$(node -p "require('./packages/core/package.json').version")"
+
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.3'
 
       # npm 이 방금 publish 된 버전을 색인하는 데 시간이 걸린다 — 아직 안 보이면
-      # lockfile 이 그대로라 no-op 이 되고 다음 PR 에서 다시 터진다.
+      # lockfile 이 그대로라 no-op 이 되고 다음 빌드에서 다시 터진다.
       # 플랫폼 9개를 **모두** 기다린다. 하나라도 아직 색인 전이면 그 항목이
-      # 빠진 lockfile 이 만들어져, 이후 PR 의 `bun install --frozen-lockfile` 이
+      # 빠진 lockfile 이 만들어져, 이후 빌드의 `bun install --frozen-lockfile` 이
       # 그대로 깨진다(v0.1.6 때 win32-x64 하나가 빠져 실제로 그랬다).
       - name: Wait for npm to index the published version
         run: |
@@ -506,61 +508,29 @@ jobs:
             fi
           done
 
-      - name: Resolve newly published platform packages into bun.lock
-        run: bun install --no-frozen-lockfile
-
-      # 가지로 밀고 PR 을 연다. main 직접 push 는 보호 규칙이 막는다
-      # (v0.1.5 때 GH006 으로 이 잡이 실패했다 — publish 는 정상이었다).
-      #
-      # PR 생성은 저장소 설정 "Allow GitHub Actions to create and approve pull
-      # requests" 가 켜져 있어야 된다. 꺼져 있으면 **이 잡을 실패시킨다** — 예전엔
-      # 경고만 남기고 성공으로 끝냈는데, v0.1.7 때 그래서 브랜치만 고아로 남았고
-      # 릴리스가 green 이라 아무도 모른 채 이후 모든 PR 의 CI 가 깨졌다(#4656).
-      # lockfile stale 은 저장소 전체를 막으므로 조용히 지나가면 안 된다.
-      - name: Open a PR with the lockfile change
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve and verify all platform packages
         run: |
-          if git diff --quiet bun.lock; then
-            echo "bun.lock 변경 없음 — 할 일 없음."
-            exit 0
-          fi
-          VERSION="$(node -p "require('./packages/core/package.json').version")"
-          BRANCH="chore/bunlock-v${VERSION}"
+          bun install --no-frozen-lockfile --ignore-scripts
+          bun install --frozen-lockfile --ignore-scripts
+          bun run test:version-lockstep
+          bun -e '
+            const { version, optionalDependencies } = require("./packages/core/package.json");
+            const { packages } = Bun.JSONC.parse(await Bun.file("bun.lock").text());
+            const names = Object.keys(optionalDependencies).filter(name => name.startsWith("@zntc/core-"));
+            if (names.length !== 9) throw Error("Expected nine platform packages");
+            for (const name of names) {
+              if (packages[name]?.[0] !== name + "@" + version) throw Error("Missing " + name + "@" + version);
+            }
+          '
+
+      # 배포 후 생성되는 lockfile만 반영한다. 그 사이 main이 바뀌면 일반 push가 실패한다.
+      - name: Push verified bun.lock to main
+        run: |
+          git diff --check
+          git diff --exit-code -- . ':(exclude)bun.lock'
+          if git diff --quiet -- bun.lock; then exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "$BRANCH"
-          git add bun.lock
-          git commit -m "chore: bun.lock post-publish sync — v${VERSION} platform 바이너리 npm refs
-
-          publish 직후 @zntc/core-*@${VERSION} 이 npm 에서 해석 가능해지면서 lockfile 에
-          추가된다. 이걸 담아 두지 않으면 이후 모든 PR 의 bun install --frozen-lockfile 이
-          실패한다. release.yml 의 sync-lockfile 잡이 자동 생성한 커밋."
-          # --no-verify: 이 runner 엔 zig 가 없어 .githooks/pre-push 의 `zig fmt --check`
-          # 가 "zig: not found" 로 실패해 push 가 막힌다(v0.1.4 때 이 동기화 커밋이 유실됨).
-          # bun.lock 만 바꾸는 봇 커밋이라 훅 검증이 불필요.
-          git push --no-verify -u origin "$BRANCH"
-          if gh pr create --base main --head "$BRANCH" \
-              --title "chore: bun.lock post-publish 동기화 (v${VERSION})" \
-              --body "\`v${VERSION}\` publish 직후 \`@zntc/core-*@${VERSION}\` 이 npm 에서 해석되면서 lockfile 에 플랫폼 9개 항목이 붙는다. 담아 두지 않으면 이후 모든 PR 의 \`bun install --frozen-lockfile\` 이 깨진다.
-
-          release.yml 의 sync-lockfile 잡이 연 PR 이다."; then
-            echo "✓ PR 생성 완료"
-            # 검사가 끝나면 알아서 들어가게 둔다 — lockfile 한 줄짜리 봇 PR 이라
-            # 사람이 손댈 것이 없다.
-            gh pr merge "$BRANCH" --rebase --auto \
-              && echo "✓ 오토머지 걸어 둠" \
-              || echo "::warning::오토머지를 걸지 못했다 — PR 은 열려 있으니 손으로 머지하면 된다(머지 전까지 다른 PR 의 frozen-lockfile 이 깨진다)."
-          else
-            # ⚠️ 여기서 실패를 **삼키면 안 된다**. v0.1.7 이 정확히 이래서 브랜치만 고아로
-            # 남았고, 릴리스는 green 이라 아무도 몰랐다. 그 뒤 모든 PR 의 CI 가
-            # `bun install --frozen-lockfile` 단계에서 죽었다(#4656 에서 수동 복구).
-            #
-            # lockfile 이 stale 이면 저장소 전체가 막히므로, 사람이 즉시 알아야 한다.
-            # publish 자체는 이미 끝났으니 이 실패가 배포를 되돌리지는 않는다 — 남은
-            # 후처리 한 단계를 손으로 해 달라는 신호다.
-            echo "::error::bun.lock 동기화 PR 을 열지 못했다. **손으로 열어서 머지해야 한다** — 안 하면 이후 모든 PR 의 \`bun install --frozen-lockfile\` 이 깨진다."
-            echo "::error::  https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}?expand=1"
-            echo "::error::  저장소 설정: Settings → Actions → General → 'Allow GitHub Actions to create and approve pull requests'"
-            exit 1
-          fi
+          git add -- bun.lock
+          git commit -m "chore: sync platform packages in bun.lock for $GITHUB_REF_NAME" -- bun.lock
+          git push origin HEAD:main

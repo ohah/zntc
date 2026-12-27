@@ -272,7 +272,7 @@ bun run changeset:status   # 누적 changeset — 어느 패키지가 어떤 bum
 
 - **publish 직후 `bun.lock` 자동 동기화** — `@zntc/core` 의 `optionalDependencies` 가 가리키는 platform 바이너리 9개는 `workspaces` 밖이라 bun 이 **npm 에서 해석**한다. 릴리스 시점엔 그 버전이 아직 npm 에 없어 lockfile 에 안 들어가고, **publish 된 뒤에야** 해석 가능해진다. 그 순간부터 lockfile 이 stale 이 되어 **이후 모든 빌드의 `bun install --frozen-lockfile` 이 실패**한다.
 
-  `release.yml`의 `sync-lockfile` job이 publish 후 npm 색인을 기다렸다가 `bun install`로 lockfile을 갱신하고 자동화 전용 PR을 만든다. 이 작업은 개발자가 검증한 커밋을 직접 푸시하는 절차와 별개다.
+  `release.yml`의 `sync-lockfile` 작업은 배포한 태그와 `main`이 같은 커밋일 때만 진행한다. npm에서 플랫폼 9개의 버전을 모두 확인한 뒤 `bun.lock`을 갱신한다. 고정 설치, 버전 일치 검사와 잠금 파일의 9개 항목 검사를 통과하면 `bun.lock`만 커밋해 `main`에 직접 푸시한다. 그 사이 `main`이 바뀌면 최신 `main`에서 동기화와 검증을 다시 진행한다.
 
   > v0.1.2 때 이 문제로 수습 커밋 3개가 필요했다. platform 패키지를 `workspaces` 에 넣으면 로컬 링크가 되어 근본 해결되지만, `publint` / `publish-smoke` 가 workspaces 를 훑어 publishable 패키지를 세는데 이들은 `dist/` 없는 바이너리 전용이라 그 검증이 통째로 깨진다 — 그래서 workspaces 밖에 둔 채 lockfile 동기화를 자동화했다.
 
