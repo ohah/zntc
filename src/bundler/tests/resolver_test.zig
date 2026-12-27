@@ -1054,7 +1054,7 @@ test "resolve: stylesheets the host has prepared are named beside their sources"
     defer missing.deinit();
     var resolver = Resolver.init(allocator, @import("test_helpers.zig").filesystem);
     resolver.prepared_styles = .{ .base = base, .top = top, .root = app, .plain_css = true };
-    resolver.unprepared = &missing;
+    resolver.pending_inputs = &missing;
     const cases = [_]struct { from: []const u8, specifier: []const u8, script: []const u8, stylesheet: []const u8 }{
         .{ .from = "ws/app", .specifier = "./a.scss", .script = "/ws/app/a.css.js", .stylesheet = "/ws/app/a.css" },
         .{ .from = "ws/shared", .specifier = "../app/a.scss", .script = "/ws/app/a.css.js", .stylesheet = "/ws/app/a.css" },

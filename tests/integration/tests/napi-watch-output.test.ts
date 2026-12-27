@@ -356,6 +356,30 @@ describe('NAPI watch output publication', () => {
     }
   }, 20000);
 
+  for (const devMode of [false, true]) {
+    test(`restoring a preferred package entry replaces the fallback (devMode=${devMode})`, async () => {
+      const dir = join(realpathSync(fixture.dir), 'node_modules/probe');
+      mkdirSync(dir, { recursive: true });
+      const preferred = join(dir, 'esm.js');
+      const esm = 'export const value="ESM_SELECTED";';
+      writeFileSync(entry, 'import {value} from "probe";console.log(value);');
+      writeFileSync(join(dir, 'package.json'), '{"module":"./esm.js","main":"./main.cjs"}');
+      writeFileSync(join(dir, 'main.cjs'), 'module.exports={value:"MAIN_SELECTED"};');
+      writeFileSync(preferred, esm);
+      const output = join(outdir, 'bundle.js');
+      await start({ devMode, collectModuleCodes: devMode });
+      expect(readFileSync(output, 'utf8')).toContain('ESM_SELECTED');
+      for (const code of [null, esm, null, esm]) {
+        const event = await changeFile(preferred, code);
+        expect(event.success).toBe(true);
+        expect(event.changed).toContain(preferred);
+        const bundle = readFileSync(output, 'utf8');
+        expect(bundle).toContain(code ? 'ESM_SELECTED' : 'MAIN_SELECTED');
+        expect(bundle).not.toContain(code ? 'MAIN_SELECTED' : 'ESM_SELECTED');
+      }
+    }, 25000);
+  }
+
   test('auxiliary input changes invalidate cached entry selection and package metadata', async () => {
     const dir = join(fixture.dir, 'node_modules/probe');
     mkdirSync(dir, { recursive: true });

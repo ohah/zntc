@@ -559,8 +559,9 @@ pub const Resolver = struct {
     inputs: ?*InputSet = null,
     /// Only set while a failed lookup is repeated to learn which names it tried.
     missing: ?*InputSet = null,
-    /// Receives where the results of `prepared_styles` will be that are not there yet.
-    unprepared: ?*InputSet = null,
+    /// A successful lookup can still depend on a missing file: a preferred
+    /// package entry, or the output of a stylesheet the host has yet to prepare.
+    pending_inputs: ?*InputSet = null,
     /// NODE_PATH 추가 탐색 경로 (--node-paths). 상위 디렉토리 탐색 실패 시 폴백.
     node_paths: []const []const u8 = &.{},
     /// React Native asset resolver 호환: `name.ext` base 파일이 없어도
@@ -811,7 +812,7 @@ pub const Resolver = struct {
         if (maybe_dir and !maybe_file and !self.url_kind) {
             if (try self.tryDirectoryIndex(abs_path)) |result| return result;
         }
-        try self.noteMissing(abs_path);
+        try self.noteMissing(abs_path, .path);
         return null;
     }
 
@@ -856,7 +857,7 @@ pub const Resolver = struct {
     }
 
     fn awaitPrepared(self: *const Resolver, name: []const u8) error{OutOfMemory}!void {
-        const set = self.unprepared orelse return;
+        const set = self.pending_inputs orelse return;
         if (!self.prepared_styles.owns(name)) return;
         const place = try self.prepared_styles.place(self.allocator, name) orelse return;
         defer self.allocator.free(place);
@@ -865,17 +866,21 @@ pub const Resolver = struct {
 
     /// Note every name that would have satisfied a failed lookup of `path`.
     /// Creating one of them later has to run the lookup again.
-    fn noteMissing(self: *Resolver, path: []const u8) ResolveError!void {
-        const set = self.missing orelse return;
+    /// A missing package entry can fall back to another field or index.
+    /// These successful lookups never reach the retry on ModuleNotFound.
+    fn noteMissing(self: *Resolver, path: []const u8, kind: enum { path, main_field, exports }) ResolveError!void {
+        const set = (if (kind == .path) self.missing else self.pending_inputs orelse self.missing) orelse return;
         const extensions = if (self.custom_extensions.len > 0) self.custom_extensions else default_extensions;
         if (!self.dirExists(path)) {
             if (!self.fileExists(path)) try set.add(path);
-        } else if (!self.url_kind) {
+        } else if (kind == .main_field or (kind == .path and !self.url_kind)) {
             const index = try std.fs.path.join(self.allocator, &.{ path, "index" });
             defer self.allocator.free(index);
             try self.noteExtensions(set, index, extensions);
         }
         try self.noteExtensions(set, path, extensions);
+        // Neither main fields nor exports try TypeScript extension substitutions.
+        if (kind != .path) return;
         const ext = std.fs.path.extension(path);
         for (ts_extension_map) |mapping| {
             if (std.mem.eql(u8, ext, mapping.from))
@@ -1370,7 +1375,7 @@ pub const Resolver = struct {
         if (is_dir) {
             if (try self.tryIndexFiles(path)) |result| return result;
         }
-        try self.noteMissing(path);
+        try self.noteMissing(path, .main_field);
         return null;
     }
 
@@ -1511,7 +1516,7 @@ pub const Resolver = struct {
                 }
                 // exports가 가리키는 파일이 없으면 확장자 탐색
                 if (try self.tryExtensions(abs_path)) |result| return result;
-                try self.noteMissing(abs_path);
+                try self.noteMissing(abs_path, .exports);
             }
             // exports가 있는데 매칭 안 되면 다른 필드로 폴백하지 않음 (Node.js 스펙)
             if (!std.mem.eql(u8, subpath, ".")) return null;
@@ -1530,7 +1535,7 @@ pub const Resolver = struct {
             if (try self.tryExtensions(sub_file)) |result| return result;
             if (try self.tryTsExtensionMapping(sub_file)) |result| return result;
             if (try self.tryDirectoryIndex(sub_file)) |result| return result;
-            try self.noteMissing(sub_file);
+            try self.noteMissing(sub_file, .path);
             return null;
         }
 
@@ -1538,7 +1543,7 @@ pub const Resolver = struct {
 
         // 4. index 파일 폴백
         if (try self.tryDirectoryIndex(pkg_dir_path)) |result| return result;
-        try self.noteMissing(pkg_dir_path);
+        try self.noteMissing(pkg_dir_path, .path);
         return null;
     }
 
@@ -1570,7 +1575,7 @@ pub const Resolver = struct {
                         if (try self.tryExtensions(abs_path)) |result| return result;
                         if (try self.tryTsExtensionMapping(abs_path)) |result| return result;
                         if (try self.tryDirectoryIndex(abs_path)) |result| return result;
-                        try self.noteMissing(abs_path);
+                        try self.noteMissing(abs_path, .path);
                     }
                 }
             } else |_| {}

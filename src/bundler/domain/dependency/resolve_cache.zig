@@ -190,7 +190,7 @@ pub const ResolveCache = struct {
     // Cache hits replay decisions without repeating the underlying reads.
     // Keep their dependencies until the same cache is invalidated.
     inputs: @import("input_set.zig").InputSet,
-    /// Names tried by lookups that failed. Creating one invalidates this cache,
+    /// Missing candidates, including those skipped in favor of a fallback. Creating one invalidates this cache,
     /// but unlike `inputs` they were never read and do not restrict outputs.
     missing: @import("input_set.zig").InputSet,
 
@@ -654,7 +654,7 @@ pub const ResolveCache = struct {
         // Use a local resolver even on the linking thread. It must see fresh
         // stats, but every read must be attributed to the same cache owner.
         local_resolver.inputs = &self.inputs;
-        local_resolver.unprepared = &self.missing;
+        local_resolver.pending_inputs = &self.missing;
         if (self.dir_cache.keeps_absent) local_resolver.absent = &self.dir_cache;
         if (stats == .cached or retry_worker_negative) {
             if (!retry_worker_negative) local_resolver.dir_cache = &self.dir_cache;
@@ -988,7 +988,7 @@ pub const ResolveCache = struct {
         if (interned != .file) return interned;
         var resolver = self.resolver;
         resolver.io = io;
-        resolver.unprepared = &self.missing;
+        resolver.pending_inputs = &self.missing;
         const prepared = try resolver.preparedModule(interned.file.path) orelse return interned;
         defer self.allocator.free(prepared);
         var file = interned.file;

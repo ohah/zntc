@@ -408,6 +408,43 @@ test "internPluginResult: a plugin that names a Sass file gets what the host has
     }
 }
 
+test "resolve: a fallback keeps missing preferred package entries, not unused lower priority fields" {
+    const allocator = std.testing.allocator;
+    const helpers = @import("test_helpers.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "node_modules/pkg/package.json",
+        \\{"exports":"./future.js","browser":"./web","module":"./es","main":"./fallback.cjs","unused":"./unused.js"}
+    );
+    try helpers.writeFile(tmp.dir, "node_modules/pkg/web/other.js", "");
+    try helpers.writeFile(tmp.dir, "node_modules/pkg/fallback.cjs", "");
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(root);
+    for ([_]bool{ false, true }) |cached| {
+        var cache = ResolveCache.init(allocator, .{
+            .inputs = helpers.inputs,
+            .main_fields = &.{ "browser", "module", "main", "unused" },
+        });
+        defer cache.deinit();
+        const result = (if (cached)
+            try cache.resolveThreadSafe(std.testing.io, root, "pkg", .static_import)
+        else
+            try cache.resolve(std.testing.io, root, "pkg", .static_import)) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.endsWith(u8, result.file.path, "fallback.cjs"));
+        for ([_][]const u8{ "future.js", "web/index.js", "es", "es.js" }) |file| {
+            const path = try std.fs.path.resolve(allocator, &.{ root, "node_modules/pkg", file });
+            defer allocator.free(path);
+            try std.testing.expect(cache.missing.contains(path));
+            try std.testing.expect(!cache.inputs.contains(path));
+        }
+        for ([_][]const u8{ "future.ts", "web", "fallback.cjs", "unused.js" }) |file| {
+            const path = try std.fs.path.resolve(allocator, &.{ root, "node_modules/pkg", file });
+            defer allocator.free(path);
+            try std.testing.expect(!cache.missing.contains(path));
+        }
+    }
+}
+
 test "resolve: names of a failed lookup are not inputs the build has read" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
