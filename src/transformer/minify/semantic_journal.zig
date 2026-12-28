@@ -132,6 +132,21 @@ pub const SemanticJournal = struct {
     symbols: []const symbol_mod.Symbol = &.{},
     scope_maps: []const std.StringHashMapUnmanaged(usize) = &.{},
 
+    /// Sufficient for the reference checks in init when no edit is possible.
+    /// Reject any shared anchor here, even between declarations and uses.
+    /// Large indices and ambiguous cases still go through the full journal.
+    pub fn hasDistinctAnchors(references: []const Reference, nodes: usize, ids: usize) bool {
+        var occupied: std.StaticBitSet(256) = .empty;
+        for (references) |ref| {
+            const node = if (ref.flags.declare) ref.declaration_node_index else ref.node_index;
+            if (node.isNone()) continue;
+            const raw = @backingInt(node);
+            if (raw >= nodes or raw >= ids or raw >= occupied.capacity() or occupied.isSet(raw)) return false;
+            occupied.set(raw);
+        }
+        return true;
+    }
+
     pub fn init(allocator: std.mem.Allocator, references: []const Reference, maps: IdentityMaps) Error!SemanticJournal {
         var self: SemanticJournal = .{ .allocator = allocator, .domain = maps.domain };
         errdefer self.deinit();

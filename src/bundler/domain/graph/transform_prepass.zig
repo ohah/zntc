@@ -22117,6 +22117,9 @@ fn minifyGenericPrepassGraph(
         const KnownFunction = @import("../../../semantic/editor.zig").KnownUnreachableFunction;
         // Optional syntax optimization publishes AST and semantic rows together.
         // Everything happens in `work`. The module gets a copy of the result.
+        const initial = minify_mod.MinifyCtx.fromSemantic(semantic, transformer.symbol_ids.items, self.transform_options_base.minify_syntax);
+        if (minify_mod.canSkipPrepassMinify(transformer.ast, initial)) break :minify_transaction null;
+
         var original_ast = try transformer.ast.cloneForOutput(work);
         var published = false;
         var folded = false;

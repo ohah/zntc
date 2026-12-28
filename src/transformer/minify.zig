@@ -409,6 +409,85 @@ fn clearBitSet(b: *std.DynamicBitSet) void {
     if (len > 0) b.setRangeValue(.{ .start = 0, .end = len }, false);
 }
 
+// Keep the read-only check and the mutating pass on the same dispatch table.
+// A new rewrite must also say whether the prepass can prove it is inert.
+const Rewrite = enum {
+    none,
+    binary_expression,
+    logical_expression,
+    unary_expression,
+    call_expression,
+    conditional_expression,
+    if_statement,
+    while_statement,
+    statements,
+    sequence_expression,
+    expression_statement,
+    function_expression,
+    trailing_return,
+};
+
+inline fn rewriteFor(tag: Node.Tag) Rewrite {
+    return switch (tag) {
+        .binary_expression => .binary_expression,
+        .logical_expression => .logical_expression,
+        .unary_expression => .unary_expression,
+        .call_expression => .call_expression,
+        .conditional_expression => .conditional_expression,
+        .if_statement => .if_statement,
+        .while_statement => .while_statement,
+        .block_statement, .function_body, .switch_case => .statements,
+        .sequence_expression => .sequence_expression,
+        .expression_statement => .expression_statement,
+        .function_expression => .function_expression,
+        .function_declaration, .function, .arrow_function_expression, .method_definition => .trailing_return,
+        else => .none,
+    };
+}
+
+// All three declaration passes leave an exported binding alone. The initializer
+// is checked independently, along with every other node (even detached ones).
+fn onlyExportedBindings(ast: *const Ast, node: Node, ctx: MinifyCtx) bool {
+    const e = node.data.extra;
+    if (!ast.hasExtra(e, 2)) return false;
+    const first = ast.readExtra(e, 1);
+    const count = ast.readExtra(e, 2);
+    if (first > ast.extra_data.items.len or count > ast.extra_data.items.len - first) return false;
+    for (ast.extra_data.items[first..][0..count]) |index| {
+        if (index >= ast.nodes.items.len) return false;
+        const decl = ast.nodes.items[index];
+        if (decl.tag != .variable_declarator or !ast.hasExtra(decl.data.extra, 2)) return false;
+        const raw = ast.readExtra(decl.data.extra, 0);
+        if (raw >= ast.nodes.items.len or ast.nodes.items[raw].tag != .binding_identifier or raw >= ctx.symbol_ids.len) return false;
+        const sid = ctx.symbol_ids[raw] orelse return false;
+        if (sid >= ctx.symbols.len or !ctx.symbols[sid].isExported()) return false;
+    }
+    return true;
+}
+
+/// A first iteration with no possible rewrite needs neither a rollback copy
+/// nor a journal. This only applies to the graph prepass, with fresh counters.
+pub fn canSkipPrepassMinify(ast: *const Ast, ctx: MinifyCtx) bool {
+    for (ast.nodes.items) |node| switch (rewriteFor(node.tag)) {
+        .none => switch (node.tag) {
+            .variable_declaration => if (!onlyExportedBindings(ast, node, ctx)) return false,
+            .return_statement => if (node.data.unary.operand.isNone()) return false,
+            else => {},
+        },
+        // The return_statement check above covers all bodies.
+        .trailing_return => {},
+        .statements => if (node.tag == .switch_case or node.data.list.len > 1) return false,
+        .call_expression => {
+            // A direct identifier call is neither an arrow IIFE nor a string method.
+            if (!ast.hasExtra(node.data.extra, 3)) return false;
+            const callee = ast.readExtra(node.data.extra, 0);
+            if (callee >= ast.nodes.items.len or ast.nodes.items[callee].tag != .identifier_reference) return false;
+        },
+        .binary_expression, .logical_expression, .unary_expression, .conditional_expression, .if_statement, .while_statement, .sequence_expression, .expression_statement, .function_expression => return false,
+    };
+    return SemanticJournal.hasDistinctAnchors(ctx.references, ast.nodes.items.len, ctx.symbol_ids.len);
+}
+
 /// minify 1 iteration. 변경이 있었으면 true 반환 (fixed-point 종료 판정용).
 /// `changed` 는 보수적 true 허용 — 실제 mutation 없이 true 설정해도 최악 1 iter 더 돌고 끝.
 ///
@@ -435,7 +514,7 @@ fn runOnce(
         const node = ast.nodes.items[i];
         if (node.tag == .variable_declaration) has_declarations = true;
         if (!isLiveMinifyNode(live_nodes, i)) continue;
-        switch (node.tag) {
+        switch (rewriteFor(node.tag)) {
             .binary_expression => foldBinary(ast, scratch, i, node, &changed),
             .logical_expression => {
                 if (!foldNullishCheck(ast, ctx, i, node, &changed))
@@ -446,7 +525,7 @@ fn runOnce(
             .conditional_expression => foldConditional(ast, ctx, i, node, &changed),
             .if_statement => foldIf(ast, ctx, i, node, &hoisted, &changed),
             .while_statement => foldWhile(ast, ctx, i, node, &hoisted, &changed),
-            .block_statement, .function_body, .switch_case => @import("minify/unreachable_statements.zig").drop(ast, ctx, i, &hoisted, &changed),
+            .statements => @import("minify/unreachable_statements.zig").drop(ast, ctx, i, &hoisted, &changed),
             .sequence_expression => {
                 // bitset alloc 실패 시 보수적으로 모든 sequence 를 protected 로 — `(0,eval)()` 같은
                 // callee 자리 sequence 를 잘못 unwrap 해서 indirect→direct eval 로 의미 바꾸느니
@@ -468,8 +547,8 @@ fn runOnce(
             // 함수 body 마지막 `return;` (no operand) → empty_statement. implicit return undefined
             // 와 동등. minify_whitespace 가 empty 자동 elide. arrow body 도 block 일 때만 적용
             // (concise body 는 expression — functionBodyBlock 가 block 만 반환해 자동 skip).
-            .function_declaration, .function, .arrow_function_expression, .method_definition => if (ctx.allow_top_level_inline) elideTrailingEmptyReturn(ast, node, &changed),
-            else => {},
+            .trailing_return => if (ctx.allow_top_level_inline) elideTrailingEmptyReturn(ast, node, &changed),
+            .none => {},
         }
     }
     if (ctx.hasSemantic()) {
@@ -1529,6 +1608,93 @@ fn inlineTopLevelPrimitiveConstants(ast: *Ast, ctx: MinifyCtx, live_nodes: ?*con
             }
         }
     }
+}
+
+test "prepass minify skip agrees with a full iteration on inert trees" {
+    for ([_][]const u8{
+        "export * from './mod.js';",
+        "import {render} from './ui.js'; export function view(x) { return render(x); }",
+        "export const version = 1, description = {key:'text'};",
+        "export function noop(){}",
+        "export const id = x => x;",
+    }) |input| {
+        try checkMinifySkip(input, true);
+    }
+}
+
+test "prepass minify skip keeps possible folds, inlining and side effects on the journal path" {
+    for ([_][]const u8{
+        "export const a = 1 + 2;",
+        "export const a = false && never();",
+        "export const a = !false;",
+        "export const a = true ? 1 : 2;",
+        "export const a = (() => 1)();",
+        "export const a = 'Hi'.toLowerCase();",
+        "export const a = (1, 2);",
+        "export const a = function named() {};",
+        "export function f() { return; }",
+        "export function f() { return 1; sideEffect(); }",
+        "export function f() { if (false) never(); }",
+        "export function f() { while (false) never(); }",
+        "const used = 2; export default used;",
+        "function f(){const unused = 1;}",
+        "export const a=1; const privateName=2;",
+        "export const {a} = source;",
+        "call();",
+    }) |input| {
+        try checkMinifySkip(input, false);
+    }
+}
+
+fn checkMinifySkip(input: []const u8, expected: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try @import("../lexer/scanner.zig").Scanner.init(a, input);
+    scanner.is_module = true;
+    var parser = @import("../parser/parser.zig").Parser.init(a, &scanner);
+    parser.is_module = true;
+    const root = try parser.parse();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+    const ast = &parser.ast;
+    var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, ast);
+    analyzer.is_module = true;
+    analyzer.enable_exact_declaration_anchors = true;
+    try analyzer.analyze();
+    const ids = try a.dupe(?u32, analyzer.symbol_ids.items);
+    const ctx: MinifyCtx = .{
+        .symbols = analyzer.symbols.items,
+        .symbol_ids = ids,
+        .symbol_ids_mut = ids,
+        .scopes = analyzer.scopes.items,
+        .references = analyzer.references.items,
+        .unresolved_globals = null,
+        .allow_top_level_inline = true,
+    };
+    errdefer std.debug.print("input: {s}\n", .{input});
+    try std.testing.expectEqual(expected, canSkipPrepassMinify(ast, ctx));
+    if (!expected) return;
+    const before = try ast.cloneForOutput(a);
+    minify(ast, ctx, a, root);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(before.nodes.items), std.mem.sliceAsBytes(ast.nodes.items));
+    try std.testing.expectEqualSlices(u32, before.extra_data.items, ast.extra_data.items);
+    try std.testing.expectEqualSlices(?u32, analyzer.symbol_ids.items, ids);
+}
+
+test "prepass minify skip refuses ambiguous or out-of-bounds reference anchors" {
+    const use: symbol_mod.Reference = .{ .node_index = @fromBackingInt(1), .scope_id = @fromBackingInt(0), .symbol_id = @fromBackingInt(0) };
+    var decl = use;
+    decl.flags.declare = true;
+    decl.node_index = .none;
+    decl.declaration_node_index = @fromBackingInt(0);
+    try std.testing.expect(SemanticJournal.hasDistinctAnchors(&.{ decl, use }, 2, 2));
+    try std.testing.expect(!SemanticJournal.hasDistinctAnchors(&.{ decl, decl }, 2, 2));
+    try std.testing.expect(!SemanticJournal.hasDistinctAnchors(&.{ use, use }, 2, 2));
+    try std.testing.expect(!SemanticJournal.hasDistinctAnchors(&.{use}, 1, 2));
+    try std.testing.expect(!SemanticJournal.hasDistinctAnchors(&.{use}, 2, 1));
+    var high = use;
+    high.node_index = @fromBackingInt(256);
+    try std.testing.expect(!SemanticJournal.hasDistinctAnchors(&.{high}, 257, 257));
 }
 
 test "minifier shared declaration scan preserves shorthand and export names with and without indexes" {
