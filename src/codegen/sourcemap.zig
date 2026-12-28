@@ -87,10 +87,17 @@ pub const Mapping = struct {
     original_line: u32,
     /// 소스 파일의 열 (0-based)
     original_column: u32,
-    /// names 배열 인덱스 (mangler rename 발생 시 원본 이름). null 이면 5-segment VLQ
-    /// (line/col/source/orig_line/orig_col), non-null 이면 6-segment (+name_index).
-    /// Sentry 같은 도구가 minified 식별자의 원본 이름을 복원하는 데 사용.
-    name_index: ?u32 = null,
+    /// The optional fifth VLQ field refers to an original identifier in names.
+    /// Keep each point at six words through codegen, placement and encoding.
+    name_index: u32 = no_name,
+
+    // VLQ deltas use signed indices, leaving this value outside the names table.
+    pub const no_name = std.math.maxInt(u32);
+    pub const max_names: usize = @as(usize, std.math.maxInt(i32)) + 1;
+
+    pub fn nameIndex(self: Mapping) ?u32 {
+        return if (self.name_index == no_name) null else self.name_index;
+    }
 
     pub fn lessThan(_: void, a: Mapping, b: Mapping) bool {
         if (a.generated_line != b.generated_line) return a.generated_line < b.generated_line;
@@ -345,6 +352,7 @@ pub const SourceMapBuilder = struct {
         const entry = try self.name_index_map.getOrPut(self.allocator, name);
         if (entry.found_existing) return entry.value_ptr.*;
         errdefer _ = self.name_index_map.remove(name);
+        if (self.names.items.len >= Mapping.max_names) return error.OutOfMemory;
         const copy = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(copy);
         const idx: u32 = @intCast(self.names.items.len);
@@ -370,11 +378,8 @@ pub const SourceMapBuilder = struct {
                 // 좌표가 모두 같음. name_index 까지 같으면 진짜 중복 → 생략. 좌표는 같지만 last 엔
                 // 이름이 없고 new 에 있으면 last 를 교체(이름 정보가 더 유용 — Sentry/DevTools 의
                 // 식별자 복원). 위치당 segment 1 개 유지. 그 외(new 무명/다른 이름)는 last 유지.
-                if (!std.meta.eql(last.name_index, mapping.name_index) and
-                    last.name_index == null and mapping.name_index != null)
-                {
-                    self.mappings.items[self.mappings.items.len - 1] = mapping;
-                }
+                if (last.name_index == Mapping.no_name and mapping.name_index != Mapping.no_name)
+                    self.mappings.items[self.mappings.items.len - 1].name_index = mapping.name_index;
                 return;
             }
             if (self.is_sorted) {
@@ -580,7 +585,7 @@ pub const SourceMapBuilder = struct {
             writeVLQ(&self.buf, @as(i32, @intCast(m.original_column)) - prev_src_col);
             // 5. names 인덱스 (옵션) — mangler rename 발생 시만 발행. spec: prev_name_idx 는
             // mapping 단위가 아니라 file 전체에 걸쳐 누적 (5-segment mapping 끼리만 chain).
-            if (m.name_index) |ni| {
+            if (m.nameIndex()) |ni| {
                 writeVLQ(&self.buf, @as(i32, @intCast(ni)) - prev_name_idx);
                 prev_name_idx = @intCast(ni);
             }

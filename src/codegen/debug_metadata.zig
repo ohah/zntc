@@ -5,6 +5,7 @@ const ast_mod = @import("../parser/ast.zig");
 const NodeIndex = ast_mod.NodeIndex;
 const Ast = ast_mod.Ast;
 const Span = @import("../lexer/token.zig").Span;
+const Mapping = @import("sourcemap.zig").Mapping;
 const writer_mod = @import("writer.zig");
 
 pub fn addSourceFile(self: anytype, source_name: []const u8) !void {
@@ -62,10 +63,10 @@ pub fn addSourceMappingWithName(self: anytype, span: Span, original_name: []cons
         if (span.start & Ast.STRING_TABLE_BIT != 0) return;
         if (span.start == span.end) return;
         const lc = getOriginalLineColumn(self, span.start);
-        const name_idx: ?u32 = if (original_name.len > 0)
+        const name_idx: u32 = if (original_name.len > 0)
             try sm.addName(original_name)
         else
-            null;
+            Mapping.no_name;
         try sm.addMapping(.{
             .generated_line = self.gen_line,
             .generated_column = self.gen_col,

@@ -55,6 +55,33 @@ test "#4351 VLQ: encode i32 maxInt 회귀" {
     try std.testing.expect(buf.items.len > 0);
 }
 
+test "compact mappings distinguish index zero from an unnamed segment across lines" {
+    try std.testing.expectEqual(6 * @sizeOf(u32), @sizeOf(sourcemap.Mapping));
+    var builder = SourceMapBuilder.init(std.testing.allocator);
+    defer builder.deinit();
+    _ = try builder.addSource("input.ts");
+    const first = try builder.addName("first");
+    const second = try builder.addName("second");
+    var point: sourcemap.Mapping = .{ .generated_line = 0, .generated_column = 0, .original_line = 0, .original_column = 0 };
+    try std.testing.expectEqual(null, point.nameIndex());
+    try builder.addMapping(point);
+    point.generated_column = 1;
+    point.name_index = second;
+    try builder.addMapping(point);
+    point.name_index = first;
+    try builder.addMapping(point); // The first name at a location wins.
+    point.generated_line = 1;
+    point.generated_column = 0;
+    point.name_index = sourcemap.Mapping.no_name;
+    try builder.addMapping(point);
+    point.generated_column = 1;
+    point.name_index = first;
+    try builder.addMapping(point);
+    try std.testing.expectEqual(@as(?u32, 0), point.nameIndex());
+    const json = try builder.generateJSON("output.js");
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"mappings\":\"AAAA,CAAAC;AAAA,CAAAD\"") != null);
+}
+
 test "SourceMapBuilder: simple mapping" {
     var builder = SourceMapBuilder.init(std.testing.allocator);
     defer builder.deinit();
@@ -86,7 +113,7 @@ test "#4326 dedup 은 name_index 를 고려 — 같은 좌표 named 매핑 보�
 
     // 이름 있는 매핑이 보존돼야 한다(dedup 이 버리면 안 됨). 위치당 1 segment 유지.
     try std.testing.expectEqual(@as(usize, 1), builder.mappings.items.len);
-    try std.testing.expectEqual(@as(?u32, nm), builder.mappings.items[0].name_index);
+    try std.testing.expectEqual(@as(?u32, nm), builder.mappings.items[0].nameIndex());
 
     // 완전 동일(이름 포함) 중복은 여전히 생략.
     try builder.addMapping(.{ .generated_line = 0, .generated_column = 0, .original_line = 0, .original_column = 0, .name_index = nm });

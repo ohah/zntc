@@ -175,7 +175,7 @@ inline fn emitResolvedMapping(
     // codegen 이 module builder 의 names 에 등록한 원본 이름을 chunk builder 로
     // 옮겨 Sentry / DevTools 가 minified 식별자의 원본 복원 가능.
     const chunk_name_idx: ?u32 = blk: {
-        const local = m.name_index orelse break :blk null;
+        const local = m.nameIndex() orelse break :blk null;
         if (local >= args.module_names.len) break :blk null;
         if (local < indices.len and indices[local] != std.math.maxInt(u32)) break :blk indices[local];
         const global = try args.sm.addName(args.module_names[local]);
@@ -189,7 +189,7 @@ inline fn emitResolvedMapping(
         .source_index = r.source_idx,
         .original_line = r.line,
         .original_column = r.column,
-        .name_index = chunk_name_idx,
+        .name_index = chunk_name_idx orelse SourceMap.Mapping.no_name,
     });
     return r;
 }
@@ -376,7 +376,7 @@ test "addModuleMappings remaps repeated names in first-use order across modules"
                     2 => 2,
                     3 => null,
                     else => 1,
-                }), point.name_index);
+                }), point.nameIndex());
             const storage = scratch.items.ptr;
             names[64] = "other";
             args.module_id = "another.js";
@@ -385,7 +385,7 @@ test "addModuleMappings remaps repeated names in first-use order across modules"
             try testing.expect(storage == scratch.items.ptr);
             try testing.expectEqual(4, sm.names.items.len);
             try testing.expectEqualStrings("other", sm.names.items[3]);
-            try testing.expectEqual(3, sm.mappings.items[points.len].name_index.?);
+            try testing.expectEqual(3, sm.mappings.items[points.len].nameIndex().?);
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{});

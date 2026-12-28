@@ -155,11 +155,11 @@ test "synchronous module artifact mapping composition preserves original source 
     defer a.free(composed);
     try std.testing.expectEqual(@as(usize, 2), composed.len);
     try std.testing.expectEqual(@as(u32, 3), composed[0].source_index);
-    try std.testing.expectEqual(@as(?u32, 4), composed[0].name_index);
+    try std.testing.expectEqual(@as(?u32, 4), composed[0].nameIndex());
     try std.testing.expectEqual(@as(u32, 40), composed[0].original_line);
     try std.testing.expectEqual(@as(u32, 7), composed[0].original_column);
     try std.testing.expectEqual(@as(u32, 1), composed[1].source_index);
-    try std.testing.expectEqual(@as(?u32, 2), composed[1].name_index);
+    try std.testing.expectEqual(@as(?u32, 2), composed[1].nameIndex());
     try std.testing.expectEqual(@as(u32, 10), composed[1].generated_line);
     try std.testing.expectEqual(@as(u32, 20), composed[1].generated_column);
     try std.testing.expectEqual(@as(u32, 11), input[0].generated_column);
@@ -177,7 +177,7 @@ test "synchronous module artifact maps trace through actual helper preamble and 
     for (result.mappings) |mapping| {
         try std.testing.expectEqual(@as(u32, 12), mapping.original_line);
         try std.testing.expectEqual(@as(u32, 4), mapping.original_column);
-        try std.testing.expectEqual(@as(?u32, 0), mapping.name_index);
+        try std.testing.expectEqual(@as(?u32, 0), mapping.nameIndex());
         if (mapping.generated_line > 2) matched = true;
     }
     try std.testing.expect(matched);

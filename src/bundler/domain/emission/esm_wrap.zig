@@ -1529,6 +1529,7 @@ pub fn emitEsmWrappedModule(
         const hn = hoist_names;
         const fn_names = func_names;
         const bn = if (body_cg.sm_builder) |*sm| sm.names.items else &[_][]const u8{};
+        if (hn.len +| fn_names.len +| bn.len > SourceMap.Mapping.max_names) return error.OutOfMemory;
         const indented = !options.minify_whitespace;
         const parts = [_]struct { maps: []const SourceMap.Mapping, start: TextPosition, name_offset: u32, indented: bool }{
             .{ .maps = hm, .start = hoist_start, .name_offset = 0, .indented = false },
@@ -1545,12 +1546,12 @@ pub fn emitEsmWrappedModule(
             var line: ?u32 = null;
             for (parts) |part| for (part.maps) |mapping| {
                 var placed = text_moves.placeMapping(mapping, part.start, part.indented);
-                if (placed.name_index) |*name| name.* += part.name_offset;
+                if (placed.nameIndex()) |name| placed.name_index = name + part.name_offset;
                 if (line != placed.generated_line and placed.generated_column > 0) {
                     // col0 line anchor — name 없음 (line 단위 fallback 용도).
                     var anchor = placed;
                     anchor.generated_column = 0;
-                    anchor.name_index = null;
+                    anchor.name_index = SourceMap.Mapping.no_name;
                     try merged.append(allocator, anchor);
                 }
                 line = placed.generated_line;
