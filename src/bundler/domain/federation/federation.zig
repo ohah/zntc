@@ -27,11 +27,49 @@ const resolve_cache = @import("../dependency/resolve_cache.zig");
 /// const-self 라도 pointee 변경). 키는 dupe(import_records 수명 무관
 /// — link 후 emit 까지 생존).
 pub const MfStaticRemotes = struct {
+    const Slot = std.ArrayList([]const u8);
+
     specs: std.StringArrayHashMapUnmanaged(void) = .empty,
 
-    pub fn add(self: *MfStaticRemotes, allocator: std.mem.Allocator, spec: []const u8) !void {
+    // A worker owns just its module's slot. Import records (including those
+    // reached by re-export) belong to the graph and outlive the whole batch.
+    slots: []Slot = &.{},
+    parallel: bool = false,
+
+    pub fn beginBatch(self: *MfStaticRemotes, allocator: std.mem.Allocator, count: usize) !void {
+        std.debug.assert(!self.parallel);
+        if (self.slots.len < count) {
+            const slots = try allocator.alloc(Slot, count);
+            @memcpy(slots[0..self.slots.len], self.slots);
+            @memset(slots[self.slots.len..], .empty);
+            allocator.free(self.slots);
+            self.slots = slots;
+        }
+        self.parallel = true;
+    }
+
+    pub fn endBatch(self: *MfStaticRemotes) void {
+        self.parallel = false;
+    }
+
+    pub fn record(self: *MfStaticRemotes, allocator: std.mem.Allocator, module: usize, spec: []const u8) !void {
+        if (!self.parallel) return self.add(allocator, spec);
+        try self.slots[module].append(allocator, spec);
+    }
+
+    // Only the joining thread may touch the insertion-ordered set. Copy
+    // each distinct name once, in the same order as serial emission.
+    pub fn publish(self: *MfStaticRemotes, allocator: std.mem.Allocator, module: usize) !void {
+        const slot = &self.slots[module];
+        defer slot.clearRetainingCapacity();
+        for (slot.items) |spec| try self.add(allocator, spec);
+    }
+
+    fn add(self: *MfStaticRemotes, allocator: std.mem.Allocator, spec: []const u8) !void {
         if (self.specs.contains(spec)) return;
-        try self.specs.put(allocator, try allocator.dupe(u8, spec), {});
+        const owned = try allocator.dupe(u8, spec);
+        errdefer allocator.free(owned);
+        try self.specs.put(allocator, owned, {});
     }
 
     pub fn keys(self: *const MfStaticRemotes) []const []const u8 {
@@ -39,6 +77,8 @@ pub const MfStaticRemotes = struct {
     }
 
     pub fn deinit(self: *MfStaticRemotes, allocator: std.mem.Allocator) void {
+        for (self.slots) |*slot| slot.deinit(allocator);
+        allocator.free(self.slots);
         for (self.specs.keys()) |k| allocator.free(k);
         self.specs.deinit(allocator);
     }
@@ -427,4 +467,37 @@ test "pkgOf: scoped/일반 패키지 추출" {
         "b",
         pkgOf("/p/node_modules/a/node_modules/b/i.js").?,
     );
+}
+
+test "static remote preloads follow emission order and own the published keys" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkStaticRemotes, .{});
+}
+
+fn checkStaticRemotes(a: std.mem.Allocator) !void {
+    var remotes: MfStaticRemotes = .{};
+    defer remotes.deinit(a);
+    var widget = "app/Widget".*;
+    {
+        try remotes.beginBatch(a, 2);
+        defer remotes.endBatch();
+        try remotes.record(a, 1, "app/B");
+        try remotes.record(a, 1, &widget);
+        try remotes.record(a, 0, &widget);
+        try remotes.record(a, 0, "app/A");
+        try std.testing.expectEqual(0, remotes.keys().len);
+        try remotes.publish(a, 0);
+        try remotes.publish(a, 1);
+    }
+    @memset(&widget, 'x');
+    {
+        try remotes.beginBatch(a, 3);
+        defer remotes.endBatch();
+        try remotes.record(a, 2, "app/B");
+        try remotes.publish(a, 1);
+        try remotes.publish(a, 2);
+    }
+    try remotes.record(a, 0, "app/C");
+    const expected = [_][]const u8{ "app/Widget", "app/A", "app/B", "app/C" };
+    try std.testing.expectEqual(expected.len, remotes.keys().len);
+    for (expected, remotes.keys()) |name, actual| try std.testing.expectEqualStrings(name, actual);
 }

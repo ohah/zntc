@@ -1269,7 +1269,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                             for (self.mf_remotes) |kv| {
                                 if (federation.matchesRemoteSpec(rec.specifier, kv.key)) {
                                     if (self.mf_static_remotes) |c|
-                                        try c.add(self.allocator, rec.specifier);
+                                        try c.record(self.allocator, module_index, rec.specifier);
                                     break :blk .{
                                         .name = try federation.mfRemoteGlobalName(self.allocator, rec.specifier),
                                         .remote = true,

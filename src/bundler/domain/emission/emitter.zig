@@ -1176,7 +1176,9 @@ pub fn emitWithTreeShaking(
     // cached shared-namespace restoration mutate the emission registry.
     // A hit restores code but cannot replay the actual entry writer's owned
     // deferred-value publication. Keep this context entirely out of the cache.
-    const active_compiled_cache = if (cache_mod.canCacheModule(per_module_options)) options.compiled_cache else null;
+    // A cached body does not replay the host's static remote preloads.
+    const remotes = if (linker) |l| l.staticRemoteCollector() else null;
+    const active_compiled_cache = if (remotes == null and cache_mod.canCacheModule(per_module_options)) options.compiled_cache else null;
     std.debug.assert(per_module_options.compiler_literal_overrides == null or active_compiled_cache == null);
     var holders_seeded = false;
     const options_hash: u64 = if (active_compiled_cache != null) blk: {
@@ -1295,6 +1297,8 @@ pub fn emitWithTreeShaking(
         defer if (linker) |l| @constCast(l).thaw();
         var group: std.Io.Group = .init;
         const total = sorted.items.len;
+        if (remotes) |c| try c.beginBatch(linker.?.allocator, graph.moduleCount());
+        defer if (remotes) |c| c.endBatch();
         // graph 와 동일하게 --jobs(graph.max_threads) 우선 — chunk granularity 만 정하고
         // 실제 병렬도는 io.async_limit(#4004)이 결정. 0 이면 CPU 코어 수 fallback.
         const parallelism = graph.runtime.parallelism(graph.max_threads);
@@ -1306,6 +1310,9 @@ pub fn emitWithTreeShaking(
             s = e;
         }
         group.await(io) catch {};
+        if (remotes) |c| {
+            for (sorted.items) |m| try c.publish(linker.?.allocator, m.index.toUsize());
+        }
     } else {
         var scratch = ModuleScratch.init(allocator);
         defer scratch.deinit();

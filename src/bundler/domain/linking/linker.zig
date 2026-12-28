@@ -7047,6 +7047,11 @@ pub const Linker = struct {
         return false;
     }
 
+    pub fn staticRemoteCollector(self: *const Linker) ?*MfStaticRemotes {
+        if (self.format != .iife or self.mf_remotes.len == 0) return null;
+        return self.mf_static_remotes;
+    }
+
     /// Call this before several threads read the linker. From then on lookups store nothing.
     pub fn freeze(self: *Linker) void {
         std.debug.assert(self.frozen_sizes == null);

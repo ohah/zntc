@@ -208,3 +208,57 @@ export const value = import('app/Late').then((late) => ['mark-local', Widget, la
     }
   }
 });
+
+test('parallel Module Federation preloads keep the serial order and binding indices', async () => {
+  // Both the single bundle and the split entry chunk must start parallel emitters.
+  const names = Array.from({ length: 48 }, (_, i) => `A${i}`);
+  const specs = ['Widget', ...names];
+  const fixture = await createFixture({
+    'host.ts': names.map((name) => `import './${name}';`).join('\n'),
+    ...Object.fromEntries(
+      names.map((name) => [
+        `${name}.ts`,
+        `import W from 'app/Widget'; import A from 'app/${name}'; console.log(W, A);`,
+      ]),
+    ),
+    'mf-manifest.json': JSON.stringify({
+      name: 'app',
+      exposes: specs.map((name) => ({ name: `./${name}` })),
+      shared: [],
+    }),
+    'zntc.config.json': '{"mf":{"name":"host","remotes":{"app":"app@./mf-manifest.json"}}}',
+  });
+  try {
+    for (const split of [false, true]) {
+      let serial: string[] | undefined;
+      for (const jobs of [1, 8]) {
+        const dir = `out-${split}-${jobs}`;
+        const result = await runZntcInDir(fixture.dir, [
+          '--bundle',
+          'host.ts',
+          '--format=iife',
+          '--sourcemap',
+          '--minify',
+          `--jobs=${jobs}`,
+          ...(split ? ['--splitting', '--outdir', dir] : ['-o', `${dir}/host.js`]),
+        ]);
+        expect(result.exitCode, result.stderr).toBe(0);
+        const out = join(fixture.dir, dir);
+        const js = readdirSync(out)
+          .filter((file) => file.endsWith('.js'))
+          .map((file) => readFileSync(join(out, file), 'utf8'))
+          .join('\n');
+        const loads = [...js.matchAll(/__mfGuardedLoad\("app\/(\w+)"\)/g)].map((m) => m[1]!);
+        expect([...loads].sort()).toEqual([...specs].sort());
+        if (serial) expect(loads).toEqual(serial);
+        else serial = loads;
+        const assignments = loads.map(
+          (name, i) => `globalThis.__mf_remote_app_${name}=__mfm[${i}];`,
+        );
+        expect(js).toContain(`then(function(__mfm){${assignments.join('')}})`);
+      }
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});

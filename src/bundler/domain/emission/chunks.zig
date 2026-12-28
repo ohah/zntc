@@ -4194,6 +4194,9 @@ fn emitChunksWithoutFacades(
                     total += result.weight;
                 }
                 const emit_io = io.?;
+                const remotes = if (linker) |l| l.staticRemoteCollector() else null;
+                if (remotes) |c| try c.beginBatch(linker.?.allocator, graph.moduleCount());
+                defer if (remotes) |c| c.endBatch();
                 if (linker) |l| @constCast(l).freeze();
                 defer if (linker) |l| @constCast(l).thaw();
                 var group: std.Io.Group = .init;
@@ -4223,6 +4226,9 @@ fn emitChunksWithoutFacades(
                     start = end;
                 }
                 group.await(emit_io) catch {};
+                if (remotes) |c| {
+                    for (batch_mods) |idx| try c.publish(linker.?.allocator, idx.toUsize());
+                }
             } else {
                 emitChunkModuleRange(
                     allocator,
