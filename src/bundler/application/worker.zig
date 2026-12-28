@@ -336,6 +336,7 @@ fn buildWorker(self: anytype, io: std.Io, worker_path: []const u8, format: EmitO
     defer worker_context.deinit();
 
     var worker_graph = ModuleGraph.init(arena_alloc, &worker_resolve_cache);
+    worker_graph.record_resolution_replay = false;
     // Dependency scanning evaluates require.context arguments and dead branches
     // before the transform applies defines (#4603).
     application.configureGraph(&worker_graph, &worker_context.options, worker_context.buildTransformOptionsBase(format), parent_graph.runtime);

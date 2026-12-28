@@ -3096,3 +3096,67 @@ test "pkg_info_cache: type and sideEffects share a nearest directory until rebui
     try std.testing.expect(!a.side_effects);
     try std.testing.expect(!package_info.isPackageTypeModule(&gc.graph, io, unused));
 }
+
+// The tests that exercise private mutation helpers live with those helpers.
+test {
+    _ = @import("../domain/graph/module_registry.zig");
+    _ = @import("../domain/graph/resolve_imports.zig");
+}
+
+test "graph adjacency allocates only the used directions and keeps repeated edges in order" {
+    const a = std.testing.allocator;
+    var cache = resolve_cache_mod.ResolveCache.init(a, .{ .inputs = @import("test_helpers.zig").inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    const root = try graph.addModule(std.testing.io, "root.js");
+    const leaf = try graph.addModule(std.testing.io, "leaf.js");
+    const parent = graph.moduleAtMut(root).?;
+    const child = graph.moduleAtMut(leaf).?;
+    try std.testing.expectEqual(0, parent.dependencies.capacity);
+    try std.testing.expectEqual(0, child.importers.capacity);
+    try graph.linkDependency(root, leaf);
+    try std.testing.expectEqual(4, parent.dependencies.capacity);
+    try std.testing.expectEqual(4, child.importers.capacity);
+    try graph.linkDynamicImport(root, leaf);
+    for (0..32) |i| {
+        try graph.linkDependency(root, if (i % 2 == 0) root else leaf);
+    }
+    try std.testing.expectEqual(33, parent.dependencies.items.len);
+    for (parent.dependencies.items, 0..) |dep, i| try std.testing.expectEqual(if (i % 2 == 0) leaf else root, dep);
+    try std.testing.expectEqual(17, child.importers.items.len);
+    try std.testing.expectEqual(16, parent.importers.items.len);
+    try std.testing.expectEqualSlices(ModuleIndex, &.{leaf}, parent.dynamic_imports.items);
+    try std.testing.expectEqualSlices(ModuleIndex, &.{root}, child.dynamic_importers.items);
+    try std.testing.expectEqual(0, child.dependencies.capacity);
+    try std.testing.expectEqual(0, child.dynamic_imports.capacity);
+}
+
+test "resolution replay keeps live edges with or without persistent records" {
+    const helpers = @import("test_helpers.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "main.js", "import {x} from './a.js'; console.log(x,import('./b.js'));");
+    try helpers.writeFile(tmp.dir, "a.js", "export const x=42;");
+    try helpers.writeFile(tmp.dir, "b.js", "export const y=43;");
+    const entry = try helpers.absPath(&tmp, "main.js");
+    defer a.free(entry);
+    for ([_]bool{ true, false }) |retain| {
+        var cache = resolve_cache_mod.ResolveCache.init(a, .{ .inputs = helpers.inputs });
+        defer cache.deinit();
+        var graph = ModuleGraph.init(a, &cache);
+        defer graph.deinit();
+        try std.testing.expect(graph.record_resolution_replay);
+        graph.record_resolution_replay = retain;
+        try graph.build(std.testing.io, &.{entry});
+        const module = graph.findModuleByPath(entry).?;
+        try std.testing.expectEqual(3, graph.moduleCount());
+        try std.testing.expectEqual(1, module.dependencies.items.len);
+        try std.testing.expectEqual(1, module.dynamic_imports.items.len);
+        try std.testing.expectEqual(2, module.import_records.len);
+        for (module.import_records) |record| try std.testing.expect(!record.resolved.isNone());
+        try std.testing.expectEqual(@as(usize, if (retain) 2 else 0), module.resolved_deps.items.len);
+        if (!retain) try std.testing.expectEqual(0, module.resolved_deps.capacity);
+    }
+}

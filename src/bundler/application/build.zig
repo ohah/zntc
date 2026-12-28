@@ -1875,6 +1875,10 @@ pub fn Build(comptime Host: type) type {
                 const has_external_graph = self.external_graph != null;
                 if (!has_external_graph) {
                     owned_graph_storage = ModuleGraph.init(self.allocator, self.getResolveCache());
+                    // Only a graph transferred to the persistent module store
+                    // will replay these resolutions. External graphs keep
+                    // their own policy because they outlive this build.
+                    owned_graph_storage.record_resolution_replay = self.options.module_store != null;
                 }
                 const graph: *ModuleGraph = if (self.external_graph) |g| g else &owned_graph_storage;
                 // perf/hmr-graph-topology-reuse — 보존된 external_graph 재사용 훅.

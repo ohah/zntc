@@ -34,6 +34,14 @@ fn appendResolvedDep(
     // graph 가 추가 dupe 안 함. interned/specifier variant 는 borrow,
     // owned variant 는 caller-alloc + module.deinit 시 자동 free.
     const mod_ptr = self.modules.at(mod_idx);
+    // Regular resolutions have already populated the live graph. Keep
+    // deferred worker failures regardless of the replay policy: reachability
+    // decides whether they are diagnostics in this same build.
+    if (!self.record_resolution_replay and dep.target != .worker_failure) {
+        dep.path.deinit(self.allocator);
+        if (dep.resolve_dir) |dir| dir.deinit(self.allocator);
+        return;
+    }
     try mod_ptr.resolved_deps.append(self.allocator, dep);
 }
 
@@ -874,4 +882,29 @@ fn checkDeferredWorkerFailure(allocator: std.mem.Allocator) !void {
 test "worker failure ledger preserves exact source records across duplicates retry and allocation failures" {
     try checkDeferredWorkerFailure(std.testing.allocator);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkDeferredWorkerFailure, .{});
+}
+
+test "resolution replay opt-out still retains and retires exact worker failures" {
+    const a = std.testing.allocator;
+    var cache = resolve_cache_mod.ResolveCache.init(a, .{ .inputs = @import("../../tests/test_helpers.zig").inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    graph.record_resolution_replay = false;
+    const entry = try graph.addModule(std.testing.io, "entry.js");
+    const m = graph.moduleAtMut(entry).?;
+    var records = [_]types.ImportRecord{.{ .kind = .worker, .specifier = "./bad.js", .span = .{ .start = 1, .end = 8 } }};
+    m.import_records = &records;
+    try deferWorkerResolutionFailure(m, a, 0);
+    try appendResolvedDep(&graph, entry.toUsize(), .{
+        .kind = .dynamic_import,
+        .target = .file,
+        .path = .{ .owned = try a.dupe(u8, "lazy.js") },
+        .resolve_dir = .{ .owned = try a.dupe(u8, "lazy") },
+    });
+    try std.testing.expectEqual(1, m.resolved_deps.items.len);
+    try std.testing.expectEqual(CachedResolvedDep.Target.worker_failure, m.resolved_deps.items[0].target);
+    try std.testing.expectEqualStrings("./bad.js", m.resolved_deps.items[0].path.bytes());
+    retireWorkerResolutionFailure(m, a, 0);
+    try std.testing.expectEqual(0, m.resolved_deps.items.len);
 }

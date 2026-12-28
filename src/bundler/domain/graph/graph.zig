@@ -205,6 +205,10 @@ pub const ModuleGraph = struct {
     /// (CLI / 첫 빌드 외부) 에서는 false — caller 자체가 없어 fstat 불필요.
     /// 5000-module 합성 벤치에서 fstat ~5000 회 절감.
     incremental_mode: bool = false,
+    /// Standalone graphs can be moved to a module store after discovery.
+    /// The application opts out only for graphs it builds and drops once.
+    /// This is independent of file timestamps and the on-disk AST cache.
+    record_resolution_replay: bool = true,
     /// #4438 디스크 캐시(parse/semantic 영속화). null 이면 비활성(기본). bundler 가 BundleOptions
     /// 의 store 인스턴스를 주입. parseModule 이 이 store 가 있을 때만 모듈별 키를 계산해
     /// `module.disk_cache_key` 에 캡처한다(store/load 호출은 후속 단계).
