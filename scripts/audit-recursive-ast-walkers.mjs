@@ -534,7 +534,7 @@ const ALLOWLIST = {
     class: 'iterative_safe',
     note: 'numeric_dfs_stack',
   },
-  'src/semantic/reference_walk.zig::collectProgram': {
+  'src/semantic/reference_walk.zig::walkProgram': {
     class: 'iterative_safe',
     note: 'explicit NodeIndex stack with a visited set for each of the two kinds of edges',
   },
