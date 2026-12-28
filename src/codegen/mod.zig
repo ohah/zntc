@@ -31,6 +31,7 @@ test {
     _ = codegen;
     _ = options;
     _ = @import("compiler_statement_insertions.zig");
+    _ = @import("debug_metadata.zig");
     _ = @import("type_runtime.zig");
     _ = sourcemap;
     _ = function_map;

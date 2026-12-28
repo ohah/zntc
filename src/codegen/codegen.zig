@@ -77,6 +77,8 @@ pub const Codegen = struct {
     /// top-level에서 선언된 이름 추적 (namespace var 중복 제거용).
     /// function/class/var/let/const/enum 선언 시 등록, namespace 출력 시 이미 있으면 var 생략.
     declared_names: std.StringHashMapUnmanaged(void) = .empty,
+    /// Only a TypeScript namespace needs to look up other declarations.
+    pending_decl_root: NodeIndex = .none,
     /// --keep-names (keep_names.zig): the source name the next anonymous
     /// function/class value takes, set by its binding context.
     keep_name_hint: ?[]const u8 = null,
@@ -259,7 +261,7 @@ pub const Codegen = struct {
     }
 
     /// 특정 statement 노드 목록만 코드로 생성한다 (__esm var 호이스팅용).
-    /// root는 collectTopLevelDeclNames에만 사용. 실제 출력은 stmt_indices에서.
+    /// root는 namespace 병합 이름 확인에만 사용. 실제 출력은 stmt_indices에서.
     pub fn generateStatements(self: *Codegen, root: NodeIndex, stmt_indices: []const u32) ![]const u8 {
         if (self.options.native_module_instantiation_prologue_emitted) {
             const context = self.options.native_module_using orelse return error.InvalidNativeModuleDefault;
@@ -271,7 +273,7 @@ pub const Codegen = struct {
             }
         }
         try self.buf.ensureTotalCapacity(self.allocator, self.ast.source.len / 2);
-        self.collectTopLevelDeclNames(root);
+        self.deferDeclNames(root);
         var emitted = false;
         var names_emitted = !self.options.keep_names or self.options.native_module_instantiation_prologue_emitted;
         for (stmt_indices) |raw_idx| {
@@ -314,8 +316,7 @@ pub const Codegen = struct {
             defer setup_scope.end();
             // 출력 크기는 보통 소스 크기와 비슷 → 사전 할당
             try self.buf.ensureTotalCapacity(self.allocator, self.ast.source.len);
-            // namespace var 중복 제거: top-level 선언 이름 사전 수집
-            self.collectTopLevelDeclNames(root);
+            self.deferDeclNames(root);
         }
         {
             var emit_scope = profile.begin(.codegen_emit);
@@ -338,10 +339,17 @@ pub const Codegen = struct {
     // buildJsxImport 제거: Transformer의 jsx_import_info가 대체.
     // 트랜스파일: transpile.zig에서 처리, 번들: graph.zig synthetic import로 처리.
 
-    /// top-level function/class/var/let/const 이름을 declared_names에 수집.
-    /// namespace/enum IIFE 출력 시 같은 이름이면 var 선언을 생략하기 위함.
-    fn collectTopLevelDeclNames(self: *Codegen, root: NodeIndex) void {
+    // Remember the whole program even when printing only selected statements.
+    // An earlier or later declaration can merge with the emitted namespace.
+    fn deferDeclNames(self: *Codegen, root: NodeIndex) void {
+        if (self.pending_decl_root != root) self.ensureDeclNames();
+        self.pending_decl_root = root;
+    }
+
+    pub fn ensureDeclNames(self: *Codegen) void {
+        const root = self.pending_decl_root;
         if (root.isNone()) return;
+        self.pending_decl_root = .none;
         const root_node = self.ast.getNode(root);
         if (root_node.tag != .program) return;
         self.collectDeclNames(root_node.data.list);

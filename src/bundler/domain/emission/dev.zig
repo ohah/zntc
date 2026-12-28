@@ -69,6 +69,15 @@ pub fn addModuleMappings(args: ModuleMappingArgs) !void {
     var resolver = try MappingResolver.init(args);
     defer resolver.deinit();
 
+    // Repeated references share a local index. Intern each used name on
+    // first occurrence to preserve the order of names in the final map.
+    var small: [64]u32 = undefined;
+    const count = @min(args.module_names.len, args.maps.len);
+    const indices = if (count <= small.len) small[0..count] else try args.sm.allocator.alloc(u32, count);
+    defer if (count > small.len) args.sm.allocator.free(indices);
+    @memset(indices, std.math.maxInt(u32));
+    try args.sm.mappings.ensureUnusedCapacity(args.sm.allocator, args.maps.len);
+
     // 첫 mapping 으로 초기 source/orig 를 정해 pre_lines / 매핑 없는 line / post_lines 채움.
     const first = try resolver.resolve(args.maps[0]);
 
@@ -105,7 +114,7 @@ pub fn addModuleMappings(args: ModuleMappingArgs) !void {
     while (line < args.total_code_lines) : (line += 1) {
         var line_had_mapping = line == 0 and starts_late;
         while (maps_idx < args.maps.len and args.maps[maps_idx].generated_line == line) : (maps_idx += 1) {
-            last = try emitResolvedMapping(args, &resolver, args.maps[maps_idx]);
+            last = try emitResolvedMapping(args, &resolver, indices, args.maps[maps_idx]);
             line_had_mapping = true;
         }
         if (!line_had_mapping) {
@@ -122,7 +131,7 @@ pub fn addModuleMappings(args: ModuleMappingArgs) !void {
     // total_code_lines 초과 mapping (안전망 — caller 가 잘못된 total 을 넘기면
     // 발생). 정렬 invariant 유지를 위해 post_lines 전에 emit.
     while (maps_idx < args.maps.len) : (maps_idx += 1) {
-        last = try emitResolvedMapping(args, &resolver, args.maps[maps_idx]);
+        last = try emitResolvedMapping(args, &resolver, indices, args.maps[maps_idx]);
     }
 
     // post_lines (endregion marker) — last source line 으로 매핑.
@@ -144,13 +153,14 @@ pub fn addModuleMappingPoints(args: ModuleMappingArgs) !void {
     if (args.maps.len == 0) return;
     var resolver = try MappingResolver.init(args);
     defer resolver.deinit();
-    for (args.maps) |mapping| _ = try emitResolvedMapping(args, &resolver, mapping);
+    for (args.maps) |mapping| _ = try emitResolvedMapping(args, &resolver, &.{}, mapping);
 }
 
 /// codegen mapping 한 개를 resolve → addMapping 로 emit. body 와 tail loop 에서 공유.
 inline fn emitResolvedMapping(
     args: ModuleMappingArgs,
     resolver: *MappingResolver,
+    indices: []u32,
     m: SourceMap.Mapping,
 ) !ResolvedMapping {
     const r = try resolver.resolve(m);
@@ -160,7 +170,10 @@ inline fn emitResolvedMapping(
     const chunk_name_idx: ?u32 = blk: {
         const local = m.name_index orelse break :blk null;
         if (local >= args.module_names.len) break :blk null;
-        break :blk try args.sm.addName(args.module_names[local]);
+        if (local < indices.len and indices[local] != std.math.maxInt(u32)) break :blk indices[local];
+        const global = try args.sm.addName(args.module_names[local]);
+        if (local < indices.len) indices[local] = global;
+        break :blk global;
     };
     const placed = args.codeStart().place(m);
     try args.sm.addMapping(.{
@@ -306,6 +319,57 @@ pub fn makeModuleId(path: []const u8, root_dir: ?[]const u8) []const u8 {
 // ============================================================
 
 const testing = std.testing;
+
+test "addModuleMappings remaps repeated names in first-use order across modules" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var sm = SourceMap.SourceMapBuilder.init(a);
+            defer sm.deinit();
+            _ = try sm.addName("existing");
+            var names: [66][]const u8 = @splat("unused");
+            names[0] = "existing";
+            names[64] = "first";
+            names[65] = "last";
+            var points: [70]SourceMap.Mapping = undefined;
+            for (&points, 0..) |*point, i| point.* = .{
+                .generated_line = 0,
+                .generated_column = @intCast(i),
+                .original_line = 1,
+                .original_column = @intCast(i),
+                .name_index = switch (i) {
+                    0 => 64,
+                    1 => 0,
+                    2 => 65,
+                    3 => 99,
+                    else => 64,
+                },
+            };
+            try addModuleMappings(.{
+                .sm = &sm,
+                .module_id = "mod.js",
+                .source = "",
+                .maps = &points,
+                .module_names = &names,
+                .start = .{ .line = 7 },
+                .sources_content = false,
+                .pre_lines = 0,
+                .total_code_lines = 0,
+                .post_lines = 0,
+            });
+            try testing.expectEqual(3, sm.names.items.len);
+            try testing.expectEqualStrings("first", sm.names.items[1]);
+            try testing.expectEqualStrings("last", sm.names.items[2]);
+            for (sm.mappings.items, 0..) |point, i|
+                try testing.expectEqual(@as(?u32, switch (i) {
+                    1 => 0,
+                    2 => 2,
+                    3 => null,
+                    else => 1,
+                }), point.name_index);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{});
+}
 
 test "addModuleMappings: codegen body 의 내부 빈 줄 (gap) 도 직전 orig 로 채워진다 (#2651)" {
     var sm = SourceMap.SourceMapBuilder.init(testing.allocator);

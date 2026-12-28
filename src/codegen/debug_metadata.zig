@@ -80,6 +80,21 @@ pub fn addSourceMappingWithName(self: anytype, span: Span, original_name: []cons
 fn getOriginalLineColumn(self: anytype, offset: u32) struct { line: u32, column: u32 } {
     const offsets = self.line_offsets;
     if (offsets.len == 0) return .{ .line = 0, .column = offset };
+    const line_idx = sourceLine(offsets, self.sm_col_line, offset);
+    return .{
+        .line = line_idx,
+        .column = originalColumn(self, line_idx, offsets[line_idx], offset),
+    };
+}
+
+// Nodes in output order usually share a line or step onto the next one.
+// Transforms can move a node arbitrarily far, in either direction.
+fn sourceLine(offsets: []const u32, previous: u32, offset: u32) u32 {
+    if (previous < offsets.len and offset >= offsets[previous]) {
+        const next = previous + 1;
+        if (next == offsets.len or offset < offsets[next]) return previous;
+        if (next + 1 == offsets.len or offset < offsets[next + 1]) return next;
+    }
     var lo: u32 = 0;
     var hi: u32 = @intCast(offsets.len);
     while (lo < hi) {
@@ -90,11 +105,7 @@ fn getOriginalLineColumn(self: anytype, offset: u32) struct { line: u32, column:
             hi = mid;
         }
     }
-    const line_idx = if (lo > 0) lo - 1 else 0;
-    return .{
-        .line = line_idx,
-        .column = originalColumn(self, line_idx, offsets[line_idx], offset),
-    };
+    return if (lo > 0) lo - 1 else 0;
 }
 
 /// 줄 머리부터 offset 까지의 UTF-16 열. 소스맵 v3 의 열 단위다 — 바이트로
@@ -108,15 +119,42 @@ fn originalColumn(self: anytype, line_idx: u32, line_start: u32, offset: u32) u3
     if (end <= line_start) return 0;
     var from = line_start;
     var col: u32 = 0;
-    if (self.sm_col_line == line_idx and self.sm_col_off <= end) {
-        from = self.sm_col_off;
-        col = self.sm_col_val;
+    if (self.sm_col_line == line_idx) {
+        if (self.sm_col_off <= end) {
+            from = self.sm_col_off;
+            col = self.sm_col_val;
+        } else if (self.sm_col_off - end < end - line_start) {
+            // A short backwards step in a minified dependency should not
+            // scan the entire line again. Each byte contributes independently.
+            col = self.sm_col_val;
+            for (src[end..self.sm_col_off]) |c| col -= writer_mod.utf16Units(c);
+            from = end;
+        }
     }
     for (src[from..end]) |c| col += writer_mod.utf16Units(c);
     self.sm_col_line = line_idx;
     self.sm_col_off = end;
     self.sm_col_val = col;
     return col;
+}
+
+test "source map cursor handles backwards UTF-16 steps and reordered lines" {
+    const source = "a\n0123456789한🙂zz\n\nend";
+    const last: u32 = source.len - 3;
+    const Probe = struct {
+        ast: struct { source: []const u8 },
+        line_offsets: []const u32,
+        sm_col_line: u32 = std.math.maxInt(u32),
+        sm_col_off: u32 = 0,
+        sm_col_val: u32 = 0,
+    };
+    var cg = Probe{ .ast = .{ .source = source }, .line_offsets = &.{ 0, 2, last - 1, last } };
+    for ([_]u32{ 1, 2, 19, 15, 12, 20, last, last + 3, last - 1, 1, last + 1, 0, 2, 19 }) |offset| {
+        const actual = getOriginalLineColumn(&cg, offset);
+        const before = source[0..offset];
+        try std.testing.expectEqual(std.mem.count(u8, before, "\n"), actual.line);
+        try std.testing.expectEqual(writer_mod.trailingColumn(before), actual.column);
+    }
 }
 
 pub fn fnMapEnter(self: anytype, name: []const u8) !void {

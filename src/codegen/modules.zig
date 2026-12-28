@@ -349,6 +349,7 @@ pub fn emitExportNamed(self: anytype, node: Node) !void {
 fn namespaceIsDeclared(self: anytype, declaration: NodeIndex) bool {
     const node = self.ast.getNode(declaration);
     if (node.tag != .ts_module_declaration) return false;
+    self.ensureDeclNames();
     const name = self.ast.getNode(node.data.binary.left);
     return name.tag == .assignment_target_identifier or self.declared_names.contains(self.ast.getText(name.span));
 }

@@ -41,6 +41,15 @@ const base64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345
 ///     → 둘째 digit: 00001 | continuation=0 → 'B' (1)
 ///     → "gB"
 pub fn encodeVLQ(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: i32) !void {
+    try buf.ensureUnusedCapacity(allocator, max_vlq_bytes);
+    writeVLQ(buf, value);
+}
+
+// A signed i32 needs at most 33 bits including its sign, seven groups of
+// five. Mapping segments reserve all four or five fields together.
+const max_vlq_bytes = 7;
+
+inline fn writeVLQ(buf: *std.ArrayList(u8), value: i32) void {
     // 부호 처리: bit 0 = sign, 나머지 = magnitude. @abs(i32)→u32 라 minInt 도 안전(기존
     // @intCast(-value) 는 -minInt 가 i32 초과로 overflow panic). magnitude<<1 은 minInt 시
     // 2^32 라 u32 를 넘으므로 v 를 u64 로 — VLQ 는 continuation bit 로 임의 폭 인코딩 가능.
@@ -56,7 +65,7 @@ pub fn encodeVLQ(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: i
         if (v > 0) {
             digit |= 0x20; // continuation bit
         }
-        try buf.append(allocator, base64_chars[digit]);
+        buf.appendAssumeCapacity(base64_chars[digit]);
         if (v == 0) break;
     }
 }
@@ -333,13 +342,15 @@ pub const SourceMapBuilder = struct {
     /// allocator 로 dupe 되어 names 배열과 ownership 공유. mangler rename 발생 시
     /// 원본 이름을 등록해 mapping.name_index 로 참조.
     pub fn addName(self: *SourceMapBuilder, name: []const u8) !u32 {
-        if (self.name_index_map.get(name)) |idx| return idx;
+        const entry = try self.name_index_map.getOrPut(self.allocator, name);
+        if (entry.found_existing) return entry.value_ptr.*;
+        errdefer _ = self.name_index_map.remove(name);
         const copy = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(copy);
         const idx: u32 = @intCast(self.names.items.len);
         try self.names.append(self.allocator, copy);
-        errdefer _ = self.names.pop();
-        try self.name_index_map.put(self.allocator, copy, idx);
+        entry.key_ptr.* = copy;
+        entry.value_ptr.* = idx;
         return idx;
     }
 
@@ -542,36 +553,35 @@ pub const SourceMapBuilder = struct {
         var prev_src_col: i32 = 0;
         var prev_name_idx: i32 = 0;
         var prev_gen_line: u32 = 0;
-        var is_first_segment_on_line = true;
+        var first = true;
+        // Most segments take about six bytes. Reserve a lower bound once
+        // instead of repeatedly moving the growing JSON of a large chunk.
+        if (self.mappings.items.len >= 1024)
+            try self.buf.ensureUnusedCapacity(self.allocator, self.mappings.items.len * 5);
 
         for (self.mappings.items) |m| {
-            // 줄이 바뀌면 세미콜론 추가
-            while (prev_gen_line < m.generated_line) {
-                try self.buf.append(self.allocator, ';');
-                prev_gen_line += 1;
+            const lines: usize = m.generated_line -| prev_gen_line;
+            try self.buf.ensureUnusedCapacity(self.allocator, lines +| (1 + 5 * max_vlq_bytes));
+            if (lines != 0) {
+                self.buf.appendNTimesAssumeCapacity(';', lines);
+                prev_gen_line = m.generated_line;
                 prev_gen_col = 0;
-                is_first_segment_on_line = true;
-            }
-
-            // 같은 줄의 이전 세그먼트와 콤마로 구분
-            if (!is_first_segment_on_line) {
-                try self.buf.append(self.allocator, ',');
-            }
-            is_first_segment_on_line = false;
+            } else if (!first) self.buf.appendAssumeCapacity(',');
+            first = false;
 
             // 4개 필드 VLQ 인코딩 (name_index 가 있으면 5번째 필드까지)
             // 1. 출력 열 (이전 세그먼트 대비 상대값)
-            try encodeVLQ(self.allocator, &self.buf, @as(i32, @intCast(m.generated_column)) - prev_gen_col);
+            writeVLQ(&self.buf, @as(i32, @intCast(m.generated_column)) - prev_gen_col);
             // 2. 소스 인덱스 (상대값)
-            try encodeVLQ(self.allocator, &self.buf, @as(i32, @intCast(m.source_index)) - prev_src_idx);
+            writeVLQ(&self.buf, @as(i32, @intCast(m.source_index)) - prev_src_idx);
             // 3. 소스 줄 (상대값)
-            try encodeVLQ(self.allocator, &self.buf, @as(i32, @intCast(m.original_line)) - prev_src_line);
+            writeVLQ(&self.buf, @as(i32, @intCast(m.original_line)) - prev_src_line);
             // 4. 소스 열 (상대값)
-            try encodeVLQ(self.allocator, &self.buf, @as(i32, @intCast(m.original_column)) - prev_src_col);
+            writeVLQ(&self.buf, @as(i32, @intCast(m.original_column)) - prev_src_col);
             // 5. names 인덱스 (옵션) — mangler rename 발생 시만 발행. spec: prev_name_idx 는
             // mapping 단위가 아니라 file 전체에 걸쳐 누적 (5-segment mapping 끼리만 chain).
             if (m.name_index) |ni| {
-                try encodeVLQ(self.allocator, &self.buf, @as(i32, @intCast(ni)) - prev_name_idx);
+                writeVLQ(&self.buf, @as(i32, @intCast(ni)) - prev_name_idx);
                 prev_name_idx = @intCast(ni);
             }
 

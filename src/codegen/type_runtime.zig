@@ -430,6 +430,8 @@ fn emitFlowEnumDefaultValue(
 ///
 /// 현재 단순 구현: 내부 문을 그대로 출력하고, export 문은 Foo.name = name으로 변환.
 pub fn emitNamespaceIIFE(self: anytype, node: Node, namespace_idx: NodeIndex) !void {
+    // Collect before the first nested body replaces the outer name table.
+    self.ensureDeclNames();
     return emitNamespaceIIFEInner(self, node, namespace_idx, .root);
 }
 

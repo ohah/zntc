@@ -4490,12 +4490,11 @@ fn emitChunksWithoutFacades(
             (!options.preserve_modules or pm_wrapped_esm_provider))
         xchunk_exports: {
             // 결정론적 출력을 위해 이름을 정렬
-            var export_names: std.ArrayList([]const u8) = .empty;
+            // exports_to is already a set. Its keys need ordering only.
+            var export_names = try std.ArrayList([]const u8).initCapacity(allocator, chunk.exports_to.count());
             defer export_names.deinit(allocator);
-            var eit = chunk.exports_to.iterator();
-            while (eit.next()) |entry| {
-                try appendUniqueName(&export_names, allocator, entry.key_ptr.*);
-            }
+            var eit = chunk.exports_to.keyIterator();
+            while (eit.next()) |key| export_names.appendAssumeCapacity(key.*);
             std.mem.sort([]const u8, export_names.items, {}, types.stringLessThan);
 
             // cjs(P3-A pm / P3-B splitting): 청크가 .js 로 require 되므로
@@ -5051,6 +5050,8 @@ fn emitChunksWithoutFacades(
         // consume raw PM helper exports without adding Source import edges.
         const export_names = blk: {
             var names: std.ArrayList([]const u8) = .empty;
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            defer seen.deinit(allocator);
             errdefer {
                 for (names.items) |n| allocator.free(n);
                 names.deinit(allocator);
@@ -5059,7 +5060,7 @@ fn emitChunksWithoutFacades(
             for (chunk.exports_to_bindings.items) |sym| {
                 const public = options.preserve_modules or entryChunkExportsPublicName(graph, chunk, sym.name, options);
                 const shared = if (public) null else if (linker) |l| l.getCrossChunkGlobalName(sym.canonical_module, sym.name) else null;
-                try appendOwnedUniqueExportName(allocator, &names, shared orelse sym.name);
+                try appendOwnedUniqueExportName(allocator, &names, &seen, shared orelse sym.name);
             }
             if (options.preserve_modules and options.format == .cjs) if (linker) |l| {
                 for (sorted_mods) |mod_idx| {
@@ -5082,12 +5083,12 @@ fn emitChunksWithoutFacades(
                         else
                             try keys.fromSyntax(allocator, entry.exported);
                         defer key.deinit(allocator);
-                        try appendOwnedUniqueExportName(allocator, &names, key.text);
+                        try appendOwnedUniqueExportName(allocator, &names, &seen, key.text);
                     }
                 }
             };
             for (publications.items) |publication|
-                try appendOwnedUniqueExportName(allocator, &names, publication.public_name);
+                try appendOwnedUniqueExportName(allocator, &names, &seen, publication.public_name);
             // hashmap 순회는 비결정 — 출력 결정성 위해 사전순 정렬 (line 654 와 일관).
             std.mem.sort([]const u8, names.items, {}, types.stringLessThan);
             break :blk try names.toOwnedSlice(allocator);
@@ -5150,7 +5151,8 @@ fn emitChunksWithoutFacades(
     // mode 별 분기 (lazy / eager / inline_) 는 finalize 안에서 처리.
     if (options.line_limit > 0) try limitLines(allocator, outputs.items, options.line_limit, options.metafile);
     if (options.sourcemap.enable) {
-        try finalizeChunkSourceMaps(allocator, outputs.items, options.sourcemap);
+        const workers = if (io != null and graph.max_threads != 1) graph.runtime.parallelism(graph.max_threads) else 1;
+        try finalizeChunkSourceMapsWithIo(io, workers, allocator, outputs.items, options.sourcemap);
     }
 
     if (startup) |file| {
@@ -5169,16 +5171,27 @@ fn findLastRunBeforeMainPosition(sorted_mods: []const ModuleIndex, closure: *con
     return last;
 }
 
-fn appendUniqueName(list: *std.ArrayList([]const u8), allocator: std.mem.Allocator, name: []const u8) !void {
-    if (containsName(list.items, name)) return;
-    try list.append(allocator, name);
-}
-
-fn appendOwnedUniqueExportName(allocator: std.mem.Allocator, names: *std.ArrayList([]const u8), name: []const u8) !void {
-    if (containsName(names.items, name)) return;
+fn appendOwnedUniqueExportName(
+    allocator: std.mem.Allocator,
+    names: *std.ArrayList([]const u8),
+    seen: *std.StringHashMapUnmanaged(void),
+    name: []const u8,
+) !void {
+    // Most entry chunks publish few names. Index larger sets by the owned
+    // bytes, since decoded keys may be freed immediately after this call.
+    const indexed = names.items.len >= 16;
+    if (indexed) {
+        if (seen.count() == 0) {
+            try seen.ensureTotalCapacity(allocator, 16);
+            for (names.items) |key| seen.putAssumeCapacityNoClobber(key, {});
+        }
+        if (seen.contains(name)) return;
+    } else if (containsName(names.items, name)) return;
     const owned = try allocator.dupe(u8, name);
     errdefer allocator.free(owned);
-    try names.append(allocator, owned);
+    try names.ensureUnusedCapacity(allocator, 1);
+    if (indexed) try seen.putNoClobber(allocator, owned, {});
+    names.appendAssumeCapacity(owned);
 }
 
 test "PM helper export metadata owns decoded names through allocation failures" {
@@ -5190,13 +5203,20 @@ test "PM helper export metadata owns decoded names through allocation failures" 
                 names.deinit(allocator);
             }
             var source_name = "__generator".*;
-            try appendOwnedUniqueExportName(allocator, &names, &source_name);
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            defer seen.deinit(allocator);
+            try appendOwnedUniqueExportName(allocator, &names, &seen, &source_name);
             source_name[0] = 'x';
-            try appendOwnedUniqueExportName(allocator, &names, "__generator");
-            try appendOwnedUniqueExportName(allocator, &names, "__tdz");
+            try appendOwnedUniqueExportName(allocator, &names, &seen, "__generator");
+            try appendOwnedUniqueExportName(allocator, &names, &seen, "__tdz");
             try std.testing.expectEqual(@as(usize, 2), names.items.len);
             try std.testing.expectEqualStrings("__generator", names.items[0]);
             try std.testing.expectEqualStrings("__tdz", names.items[1]);
+            for ("abcdefghijklmnopqrst") |letter| try appendOwnedUniqueExportName(allocator, &names, &seen, &.{letter});
+            try appendOwnedUniqueExportName(allocator, &names, &seen, "__generator");
+            try appendOwnedUniqueExportName(allocator, &names, &seen, "t");
+            try std.testing.expectEqual(22, names.items.len);
+            try std.testing.expectEqualStrings("t", names.items[21]);
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
@@ -6480,6 +6500,65 @@ fn limitLines(allocator: std.mem.Allocator, outputs: []OutputFile, limit: u32, r
     }
 }
 
+// Content hashes, source positions and output order are final now. Each job
+// owns exactly one builder and its output file. Bound concurrency because
+// every active job temporarily holds both its mappings and its JSON.
+const MapJobs = struct {
+    next: std.atomic.Value(usize) = .init(0),
+    largest: usize = 0,
+    files: []OutputFile,
+    options: SourceMap.SourceMapOptions,
+    allocator: std.mem.Allocator,
+
+    fn run(self: *MapJobs, failure: *?anyerror) void {
+        while (true) {
+            const position = self.next.fetchAdd(1, .monotonic);
+            if (position >= self.files.len) return;
+            // Start the largest first without moving files or mappings.
+            const index = if (position == 0) self.largest else if (position == self.largest) 0 else position;
+            finalizeChunkSourceMaps(self.allocator, self.files[index..][0..1], self.options) catch |err| {
+                failure.* = err;
+                return;
+            };
+        }
+    }
+};
+
+fn finalizeChunkSourceMapsWithIo(
+    io: ?std.Io,
+    parallelism: usize,
+    allocator: std.mem.Allocator,
+    files: []OutputFile,
+    options: SourceMap.SourceMapOptions,
+) !void {
+    // Lazy maps have no JSON work. Inline maps need another full-size
+    // buffer for base64, so keep their working sets sequential as well.
+    if (io == null or parallelism < 2 or files.len < 2 or options.lazy or options.mode == .inline_)
+        return finalizeChunkSourceMaps(allocator, files, options);
+    var jobs: MapJobs = .{ .files = files, .options = options, .allocator = allocator };
+    var largest: usize = 0;
+    var total: usize = 0;
+    for (files, 0..) |*file, i| {
+        const builder = file.sourcemap_builder orelse continue;
+        const count = builder.mappings.items.len;
+        if (count > largest) {
+            jobs.largest = i;
+            largest = count;
+        }
+        total += count;
+    }
+    // Avoid a dispatch when the other workers have very little to do.
+    if (total - largest < 4096) return finalizeChunkSourceMaps(allocator, files, options);
+    var failures: [4]?anyerror = @splat(null);
+    const workers = failures[0..@min(parallelism, files.len, failures.len)];
+    var group: std.Io.Group = .init;
+    for (workers) |*failure| group.async(io.?, MapJobs.run, .{ &jobs, failure });
+    // All workers have run on return, including on cancellation. The caller
+    // owns both completed maps and unfinished builders on any failure.
+    group.await(io.?) catch {};
+    for (workers) |failure| if (failure) |err| return err;
+}
+
 /// hash 치환 후 chunk 별 sourcemap 마무리. chunk loop 는 모든 chunk 의
 /// builder 를 그대로 보관만 하고 mode 결정 (eager / lazy / inline_) 은 본
 /// 함수에 단일화:
@@ -6545,6 +6624,40 @@ fn finalizeChunkSourceMaps(
             },
         }
         if (sm_options.debug_ids) try appendDebugId(allocator, out, &debug_id);
+    }
+}
+
+test "chunk source map finalization preserves serial JSON, debug IDs and file order" {
+    const a = std.testing.allocator;
+    var files: [6]OutputFile = undefined;
+    var count: usize = 0;
+    defer for (files[0..count]) |*file| file.deinit(a);
+    for (&files, 0..) |*file, i| {
+        file.* = .{ .path = try std.fmt.allocPrint(a, "part-{d}.js", .{i % 3}), .contents = "" };
+        count += 1;
+        file.contents = try a.dupe(u8, file.path);
+        const builder = try a.create(SourceMap.SourceMapBuilder);
+        builder.* = .init(a);
+        file.sourcemap_builder = builder;
+        _ = try builder.addSource("part.ts");
+        try builder.addBorrowedSourceContent("console.log('hello');");
+        const name = try builder.addName("value");
+        for (0..2048 + i % 3) |line| try builder.addMapping(.{
+            .generated_line = @intCast(line * 2),
+            .generated_column = 1,
+            .original_line = @intCast(line),
+            .original_column = 0,
+            .name_index = name,
+        });
+    }
+    const options = SourceMap.SourceMapOptions{ .enable = true, .debug_ids = true };
+    try finalizeChunkSourceMaps(a, files[0..3], options);
+    try finalizeChunkSourceMapsWithIo(std.testing.io, 3, a, files[3..], options);
+    for (files[0..3], files[3..]) |serial, parallel| {
+        try std.testing.expect(parallel.sourcemap_builder == null);
+        try std.testing.expectEqualStrings(serial.path, parallel.path);
+        try std.testing.expectEqualStrings(serial.contents, parallel.contents);
+        try std.testing.expectEqualStrings(serial.sourcemap.?, parallel.sourcemap.?);
     }
 }
 

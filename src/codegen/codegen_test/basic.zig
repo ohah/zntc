@@ -21,6 +21,30 @@ const SemanticAnalyzer = @import("../../semantic/analyzer.zig").SemanticAnalyzer
 const Symbol = @import("../../semantic/symbol.zig").Symbol;
 const LinkingMetadata = @import("../../bundler/domain/linking/linker.zig").LinkingMetadata;
 
+test "namespace declaration index is lazy and covers all statements for partial output" {
+    const a = std.testing.allocator;
+    var scanner = try Scanner.init(a, "export function Box() {} export namespace Box { export const value = 3; }");
+    defer scanner.deinit();
+    var parser = Parser.init(a, &scanner);
+    defer parser.deinit();
+    parser.configureFromExtension(".ts");
+    const root = try parser.parse();
+    const list = parser.ast.getNode(root).data.list;
+    try std.testing.expectEqual(2, list.len);
+    const indices = parser.ast.extra_data.items[list.start..][0..2];
+    var first = Codegen.init(a, &parser.ast);
+    defer first.deinit();
+    _ = try first.generateStatements(root, indices[0..1]);
+    try std.testing.expectEqual(0, first.declared_names.capacity());
+    var second = Codegen.init(a, &parser.ast);
+    defer second.deinit();
+    const output = try second.generateStatements(root, indices[1..]);
+    try std.testing.expect(second.declared_names.contains("Box"));
+    try std.testing.expect(std.mem.indexOf(u8, output, "var Box") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "export ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "Box.value") != null);
+}
+
 fn expectNamespaceDeclarationSymbolId(
     parent_allocator: std.mem.Allocator,
     source: []const u8,
