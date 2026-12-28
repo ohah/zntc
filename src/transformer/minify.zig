@@ -353,7 +353,10 @@ pub fn minify(ast: *Ast, ctx_in: MinifyCtx, scratch: std.mem.Allocator, root: No
     var live_nodes: ?LiveNodes = null;
     defer if (live_nodes) |*live| live.deinit(scratch);
     if (ctx.hasSemantic() and !root.isNone()) {
-        live_nodes = .{ .set = std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch return };
+        // Publish only a complete value. The deferred cleanup reads the
+        // optional even when the bitset allocation fails.
+        const set = std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch return;
+        live_nodes = .{ .set = set };
     }
     var taken_reads: ?std.DynamicBitSet = if (ctx.hasSemantic()) std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch null else null;
     defer if (taken_reads) |*set| set.deinit();
@@ -1585,6 +1588,37 @@ test "minifier shared declaration scan preserves shorthand and export names with
         try std.testing.expect(std.mem.indexOf(u8, code, "once") == null);
         try std.testing.expect(std.mem.indexOf(u8, code, "shared") == null);
     }
+}
+
+test "minifier shared declaration scan leaves the AST intact if live set allocation fails" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try @import("../lexer/scanner.zig").Scanner.init(a, "const n=1+2; sink(n);");
+    var parser = @import("../parser/parser.zig").Parser.init(a, &scanner);
+    const root = try parser.parse();
+    const ast = &parser.ast;
+    var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, ast);
+    try analyzer.analyze();
+    const count = ast.nodes.items.len;
+    const Codegen = @import("../codegen/codegen.zig").Codegen;
+    var original = Codegen.initWithOptions(a, ast, .{ .minify_whitespace = true });
+    const before = try original.generate(root);
+    const ctx: MinifyCtx = .{
+        .symbols = analyzer.symbols.items,
+        .symbol_ids = analyzer.symbol_ids.items,
+        .scopes = analyzer.scopes.items,
+        .unresolved_globals = null,
+    };
+    // Allocate the counters, loop bindings and protected sequences, then
+    // fail the reachability set. Check the scratch buffers were reclaimed.
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 3 });
+    minify(ast, ctx, failing.allocator(), root);
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    try std.testing.expectEqual(count, ast.nodes.items.len);
+    var result = Codegen.initWithOptions(a, ast, .{ .minify_whitespace = true });
+    try std.testing.expectEqualStrings(before, try result.generate(root));
 }
 
 test "minifier shared declaration scan invalidates reachability after inlining and incomplete walks" {
