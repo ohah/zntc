@@ -5871,23 +5871,31 @@ pub const Linker = struct {
         self.unified_module_scopes = collected.takeScopes();
     }
 
-    /// `mangleAll` 의 Phase A(top-level) 결과를 `rename_table` 에 주입한다.
-    /// dup 는 canonical_strings 가 소유. result.renames 의 원본 문자열은 linker.deinit
-    /// 이 해제 — Phase A 값은 이중 보관이지만 단순성 우선.
+    /// The rename table and the mangler result can be cleared separately.
+    /// Keep one allocation for all the table's short names. The mangler
+    /// already knows the total length, including unchanged candidates.
     fn injectPhaseARenames(
         self: *Linker,
         candidates: []const unified_mangler.TopLevelCandidate,
         result: *const unified_mangler.UnifiedMangleResult,
     ) !void {
+        if (result.renames.count() == 0) return;
+        try self.canonical_strings.ensureUnusedCapacity(self.allocator, 1);
+        var storage = try self.allocator.alloc(u8, result.phase_a.slot_name_length_sum);
+        self.canonical_strings.appendAssumeCapacity(storage);
         for (candidates) |cand| {
             const key: unified_mangler.ModuleSymKey = .{ .module_index = cand.module_index, .symbol_id = cand.symbol_id };
             const mangled = result.renames.get(key) orelse continue;
             const cand_mod = self.getModule(cand.module_index) orelse continue;
             const sem = cand_mod.semantic orelse continue;
             if (cand.symbol_id >= sem.symbols.items.len) continue;
-            const dup = try self.allocator.dupe(u8, mangled);
-            const id = bundler_symbol.SymbolID.make(@as(ModuleIndex, @fromBackingInt(@intCast(cand.module_index))), cand.symbol_id);
-            try self.assignSymbolCanonical(id, dup);
+            // Each (file, symbol) must occur only once in the candidate list.
+            if (mangled.len > storage.len) return error.InvalidMangleCandidate;
+            const name = storage[0..mangled.len];
+            @memcpy(name, mangled);
+            storage = storage[mangled.len..];
+            const id = bundler_symbol.SymbolID.make(cand_mod.index, cand.symbol_id);
+            try self.registerCanonical(id, name);
         }
     }
 
@@ -6170,10 +6178,15 @@ pub const Linker = struct {
     /// RFC #3940 Sub-PR-L.5c — `Symbol.canonical_name` field 제거 후 rename_table 이 유일 store.
     /// 호출처(owner의 exact SymbolId/computeMangling)는 모두 valid id(`SymbolID.make(real,real)`).
     fn assignSymbolCanonical(self: *Linker, id: bundler_symbol.SymbolID, value: []const u8) !void {
+        try self.canonical_strings.append(self.allocator, value);
+        try self.registerCanonical(id, value);
+    }
+
+    /// Called only after canonical_strings owns the spelling or its buffer.
+    fn registerCanonical(self: *Linker, id: bundler_symbol.SymbolID, value: []const u8) !void {
         if (id.isValid()) {
             if (self.rename_table.get(id)) |prior| _ = self.canonical_names_used.fetchRemove(prior);
         }
-        try self.canonical_strings.append(self.allocator, value);
         try self.canonical_names_used.put(self.allocator, value, {});
         if (id.isValid()) try self.rename_table.put(self.allocator, id, value);
     }
@@ -10176,4 +10189,46 @@ test "mangle input keeps independent symbol masks after ownership transfer" {
     try std.testing.expect(retained.items[1].isSet(64));
     try std.testing.expect(!retained.items[2].isSet(64));
     try std.testing.expect(retained.items[2].isSet(129));
+}
+
+test "mangle input packed names survive clearing either owner first" {
+    const helpers = @import("../../tests/test_helpers.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "entry.mjs",
+        \\const firstLongName = 1, secondLongName = 2;
+        \\console.log(firstLongName, secondLongName);
+    );
+    const entry = try helpers.absPath(&tmp, "entry.mjs");
+    defer a.free(entry);
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = helpers.inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    try graph.build(std.testing.io, &.{entry});
+    for ([_]bool{ true, false }) |clear_result| {
+        var linker = Linker.init(a, &graph, .esm);
+        defer linker.deinit();
+        try linker.link();
+        const before = linker.canonical_strings.items.len;
+        try linker.computeMangling();
+        try std.testing.expectEqual(before + 1, linker.canonical_strings.items.len);
+        const result = &linker.unified_result.?;
+        try std.testing.expect(result.renames.count() >= 2);
+        var rows = result.renames.iterator();
+        const row = rows.next().?;
+        const key = row.key_ptr.*;
+        const id = bundler_symbol.SymbolID.make(@fromBackingInt(key.module_index), key.symbol_id);
+        const expected = try a.dupe(u8, row.value_ptr.*);
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, linker.rename_table.get(id).?);
+        if (clear_result) {
+            linker.clearMangling();
+            try std.testing.expectEqualStrings(expected, linker.rename_table.get(id).?);
+        } else {
+            linker.clearCanonicalNames();
+            try std.testing.expectEqualStrings(expected, result.renames.get(key).?);
+        }
+    }
 }
