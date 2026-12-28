@@ -36,6 +36,7 @@ const cjs_patterns = @import("cjs_patterns.zig");
 const const_materialize = @import("const_materialize.zig");
 const import_records = @import("import_records.zig");
 const cross_module_purity = @import("cross_module_purity.zig");
+const candidates = @import("provider_candidates.zig");
 const module_effects = @import("module_effects.zig");
 const purity = @import("../analysis/purity.zig");
 const re_export_namespace = @import("re_export_namespace.zig");
@@ -143,7 +144,7 @@ pub const TreeShaker = struct {
     /// Modules with new reachable statements since the last scan of their imports.
     pending_statements: std.DynamicBitSet,
     /// 모듈별 sym_idx → import_binding_index 맵. 크로스-모듈 BFS에서 사용.
-    sym_to_ib: []?[]?u32 = &.{},
+    sym_to_ib: []?[]ImportSlot = &.{},
     /// 모듈별 import_record_index → top-level stmt_index 맵. eval dependency 판정과
     /// require scan 이 같은 span search 를 반복하지 않도록 lazy 구축한다.
     import_record_stmt_indices: []?[]?u32 = &.{},
@@ -493,6 +494,11 @@ pub const TreeShaker = struct {
             }
         }
 
+        // Only this analysis run can reuse facts about the installed providers.
+        const providers = try self.allocator.alloc(candidates.Provider, mod_count);
+        defer self.allocator.free(providers);
+        @memset(providers, .{});
+
         // Linker가 증명한 cross-module constant를 tree-shaking 전 AST에 먼저 반영한다.
         // 그래야 `if (DEV) heavy()` 같은 dead branch 안 import가 BFS seed로 번지지 않는다.
         // preserve-modules는 원본 모듈 경계가 출력 계약이므로, import edge를 제거할 수
@@ -508,7 +514,7 @@ pub const TreeShaker = struct {
                 if (self.graph.transform_options_base.minify_syntax) {
                     var full_scope = profile.begin(.shake_const_prepass_full_materialize);
                     defer full_scope.end();
-                    _ = try const_materialize.materializeFullPrepass(self, mod_count);
+                    _ = try const_materialize.materializeFullPrepass(self, providers);
                 } else {
                     var numeric_scope = profile.begin(.shake_const_prepass_numeric_propagate);
                     defer numeric_scope.end();
@@ -521,6 +527,7 @@ pub const TreeShaker = struct {
                 defer node_buffer_scope.end();
                 if (self.graph.resolve_cache.platform == .node) {
                     try self.applyNodeBufferCapabilityFacts();
+                    if (self.ast_mutated_after_link) @memset(providers, .{});
                 }
             }
             {
@@ -667,7 +674,10 @@ pub const TreeShaker = struct {
             defer builds.deinit(self.allocator);
             for (0..mod_count) |i| {
                 const m = self.getModule(@intCast(i)) orelse continue;
-                const pure_calls = if (has_annotations) try self.markPureCalls(@intCast(i)) else &.{};
+                const pure_calls = if (has_annotations and candidates.mayImport(self.graph, m, providers, .annotated))
+                    try self.markPureCalls(@intCast(i))
+                else
+                    &.{};
                 defer self.unmarkPureCalls(@intCast(i), pure_calls);
                 const initializers = try factories.mark(self.allocator, self.graph, self.moduleAtMut(@intCast(i)) orelse continue);
                 defer self.unmarkPureCalls(@intCast(i), initializers);
@@ -1094,6 +1104,13 @@ pub const TreeShaker = struct {
     // Internal
     // ============================================================
 
+    /// A slot is the same size as the optional row it replaces. A value is
+    /// valid for just one checked source binding in the immutable fixpoint.
+    const ImportSlot = struct {
+        row: u32 = 0,
+        state: enum { absent, indexed, followed } = .absent,
+    };
+
     /// Imports usually occupy just the first few symbol slots. A valid cached
     /// SID bounds the slot but never authorizes the edge. sourceSemanticIndex
     /// verifies its agreement with the declaration before the slot is filled.
@@ -1110,10 +1127,10 @@ pub const TreeShaker = struct {
     }
 
     /// Only a live, non-import statement with references needs this lookup.
-    fn importSlots(self: *TreeShaker, mod_idx: u32, mod: *const Module) ![]const ?u32 {
+    fn importSlots(self: *TreeShaker, mod_idx: u32, mod: *const Module) ![]ImportSlot {
         if (mod.import_bindings.len == 0) return &.{};
         if (self.sym_to_ib.len == 0) {
-            const maps = try self.allocator.alloc(?[]?u32, self.graph.moduleCount());
+            const maps = try self.allocator.alloc(?[]ImportSlot, self.graph.moduleCount());
             @memset(maps, null);
             self.sym_to_ib = maps;
         }
@@ -1122,14 +1139,14 @@ pub const TreeShaker = struct {
         if (sem.scope_maps.len == 0) return &.{};
         var scope = profile.begin(.shake_fixpoint_sym_to_ib);
         defer scope.end();
-        const slots = try self.allocator.alloc(?u32, importSlotCount(mod.import_bindings, sem.symbols.items.len));
-        @memset(slots, null);
+        const slots = try self.allocator.alloc(ImportSlot, importSlotCount(mod.import_bindings, sem.symbols.items.len));
+        @memset(slots, .{});
         for (mod.import_bindings, 0..) |ib, ib_idx| {
             // The retained namespace metadata is for linker compatibility;
             // its real tree-shaker edge is the typed exact provider callsite.
             if (ib.kind == .namespace and self.canSkipCompletedForeignNamespace(mod_idx, ib_idx)) continue;
             const sym_idx = self.importBindingSemanticIndex(mod, sem, ib) orelse continue;
-            if (sym_idx < slots.len) slots[sym_idx] = @intCast(ib_idx);
+            if (sym_idx < slots.len) slots[sym_idx] = .{ .row = @intCast(ib_idx), .state = .indexed };
         }
         self.sym_to_ib[mod_idx] = slots;
         return slots;
@@ -1305,7 +1322,7 @@ pub const TreeShaker = struct {
                 // item 단위 invariant — referenced_symbols 루프 밖으로 한 번만 계산.
                 const owner = self.getModule(item.mod);
                 const references = infos.stmts[item.stmt].referenced_symbols;
-                const slots: []const ?u32 = if (references.len > 0 and owner != null and
+                const slots: []ImportSlot = if (references.len > 0 and owner != null and
                     !@import("../analysis/import_usage.zig").isImportDeclarationStmt(owner.?, infos, item.stmt))
                     try self.importSlots(item.mod, owner.?)
                 else
@@ -1326,10 +1343,8 @@ pub const TreeShaker = struct {
                     };
 
                     // (2) import binding: 타겟 모듈로 점프
-                    if (ref_sym < slots.len) {
-                        if (slots[ref_sym]) |ib_idx| {
-                            try self.followImport(item.mod, ib_idx, item.stmt, &queue, module_stmt_infos, reachable_stmts);
-                        }
+                    if (ref_sym < slots.len and slots[ref_sym].state == .indexed) {
+                        try self.followImport(item.mod, &slots[ref_sym], item.stmt, &queue, module_stmt_infos, reachable_stmts);
                     }
                 }
 
@@ -1608,7 +1623,7 @@ pub const TreeShaker = struct {
     fn followImport(
         self: *TreeShaker,
         mod_idx: u32,
-        ib_idx: u32,
+        slot: *ImportSlot,
         /// 이 import 참조가 발생한 dispatch stmt 인덱스. null이면 gating 적용 안 함
         /// (기존 전체 seed 동작 유지 — dynamic seed 경로 등에서 사용).
         dispatch_stmt: ?u32,
@@ -1620,6 +1635,7 @@ pub const TreeShaker = struct {
         defer follow_scope.end();
 
         const m = self.getModule(mod_idx) orelse return;
+        const ib_idx = slot.row;
         if (ib_idx >= m.import_bindings.len) return;
         const ib = m.import_bindings[ib_idx];
         if (ib.import_record_index >= m.import_records.len) return;
@@ -1685,6 +1701,14 @@ pub const TreeShaker = struct {
         if (try self.seedNamespaceMembers(@intCast(target), ib, dispatch_stmt, queue, module_stmt_infos, reachable_stmts)) return;
 
         try self.seedExport(target, ib.imported_name, queue, module_stmt_infos, reachable_stmts);
+
+        // For an ordinary ESM read, seedExport has already marked the canonical
+        // name and included its provider. Confirm the direct edge too. Property
+        // reads can differ by statement, and CommonJS, namespaces and generated
+        // callsites have extra work, so they never use this shortcut.
+        if (ib.callsite_target == null and ib.namespace_used_properties == null and
+            self.included.isSet(target) and self.isExportUsed(@intCast(target), ib.imported_name))
+            slot.state = .followed;
     }
 
     /// Index the installed edges after constant folding. At the same time,
@@ -2998,20 +3022,16 @@ pub const TreeShaker = struct {
         return helper.catalog == .tdz or helper.catalog == .keep_names;
     }
 
-    /// Reuse a validated import edge only for the exact row that populated its
-    /// slot in this fixpoint. Duplicates, missing SIDs, and omitted namespace
-    /// edges still go through the full liveness check.
-    fn isIndexedImportLive(self: *const TreeShaker, mod: u32, row: usize, binding: ImportBinding) bool {
-        if (mod < self.sym_to_ib.len) {
-            if (self.sym_to_ib[mod]) |slots| {
-                if (binding.local_symbol.semanticIndex()) |sid| {
-                    if (sid < slots.len and slots[sid] != null and slots[sid].? == row and
-                        binding.local_symbol.moduleIndex().toU32() == mod)
-                        return self.isImportSymbolLive(mod, binding.local_symbol);
-                }
-            }
-        }
-        return self.isImportBindingLive(mod, binding);
+    /// Only the exact row which populated this slot may reuse its proof.
+    /// A duplicate SID, a missing SID or a skipped namespace takes the full path.
+    fn indexedImport(self: *const TreeShaker, mod: u32, row: usize, binding: ImportBinding) ?ImportSlot {
+        if (mod >= self.sym_to_ib.len) return null;
+        const slots = self.sym_to_ib[mod] orelse return null;
+        const sid = binding.local_symbol.semanticIndex() orelse return null;
+        if (sid >= slots.len or binding.local_symbol.moduleIndex().toU32() != mod) return null;
+        const slot = slots[sid];
+        if (slot.state == .absent or slot.row != row) return null;
+        return slot;
     }
 
     /// import binding → export 마킹 + canonical 모듈 포함.
@@ -3027,6 +3047,8 @@ pub const TreeShaker = struct {
         }
         var newly_included = false;
         for (m.import_bindings, 0..) |ib, row| {
+            const indexed = if (live_mod_idx) |idx| self.indexedImport(idx, row, ib) else null;
+            if (indexed != null and indexed.?.state == .followed) continue;
             if (ib.import_record_index >= m.import_records.len) continue;
             const rec = m.import_records[ib.import_record_index];
             if (rec.resolved.isNone()) continue;
@@ -3038,7 +3060,13 @@ pub const TreeShaker = struct {
                 // Transformer 만 부르는 helper 는 다른 import 처럼 살아 있는 문장이 부를 때만 필요하다.
                 const is_runtime_helper = runtime_helper_modules.isVirtualId(target_module.path) and
                     !self.isOnlyCalledInTree(target_module);
-                if (!is_runtime_helper and !self.isIndexedImportLive(idx, row, ib)) continue;
+                if (!is_runtime_helper) {
+                    const live = if (indexed != null)
+                        self.isImportSymbolLive(idx, ib.local_symbol)
+                    else
+                        self.isImportBindingLive(idx, ib);
+                    if (!live) continue;
+                }
             } else if (self.isUnusedHelper(m, ib)) continue;
 
             if (target_module.wrap_kind == .cjs) {

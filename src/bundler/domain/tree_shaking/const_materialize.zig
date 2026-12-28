@@ -92,6 +92,7 @@ const ScopeKind = @import("../../../semantic/scope.zig").ScopeKind;
 const scope_owner_proof = @import("../../../semantic/scope_owner_proof.zig");
 const ast_walk = @import("../../../parser/ast_walk.zig");
 const constant_facts = @import("constant_facts.zig");
+const candidates = @import("provider_candidates.zig");
 const ConstValue = @import("../../../semantic/symbol.zig").ConstValue;
 const SymbolKind = @import("../../../semantic/symbol.zig").SymbolKind;
 const profile = @import("../../../profile.zig");
@@ -1450,32 +1451,21 @@ fn prepareAndPublishConstFactsForIndex(
     return true;
 }
 
-fn materializeCrossModuleConstFacts(
-    self: *TreeShaker,
-    mod_count: usize,
-    filter: ConstMaterializeFilter,
-    reverse: bool,
-    const_profile: ConstMaterializeProfile,
-) !bool {
+/// Full pre-pass for minify-syntax builds. Keep publication order: an
+/// earlier module can become a constant provider for a later one.
+pub fn materializeFullPrepass(self: *TreeShaker, providers: []candidates.Provider) !bool {
     var any_changed = false;
-    if (reverse) {
-        var i = mod_count;
-        while (i > 0) {
-            i -= 1;
-            if (try materializeCrossModuleConstFactsForIndex(self, i, filter, const_profile)) any_changed = true;
-        }
-    } else {
-        for (0..mod_count) |i| {
-            if (try materializeCrossModuleConstFactsForIndex(self, i, filter, const_profile)) any_changed = true;
+    for (providers, 0..) |*provider, i| {
+        const module = getModule(self, @intCast(i)) orelse continue;
+        if (!candidates.mayImport(self.graph, module, providers, .scalar)) continue;
+        if (try materializeCrossModuleConstFactsForIndex(self, i, .all, prepassProfile())) {
+            // Only direct local providers can have a negative result. Forwarders
+            // always take the normal path, so no other cached row depends on i.
+            provider.* = .{};
+            any_changed = true;
         }
     }
     return any_changed;
-}
-
-/// Full pre-pass for minify-syntax builds: materialize all proven constants
-/// before tree-shaking so dead branches do not seed unnecessary imports.
-pub fn materializeFullPrepass(self: *TreeShaker, mod_count: usize) !bool {
-    return materializeCrossModuleConstFacts(self, mod_count, .all, false, prepassProfile());
 }
 
 fn shouldVisitNumericPostPassModule(self: *const TreeShaker, idx: u32) bool {

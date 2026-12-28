@@ -2809,3 +2809,81 @@ test "tree shaker fixpoint preserves namespace providers through both barrel for
     try std.testing.expect(r.shaker.isExportUsed(first, "first"));
     try std.testing.expect(r.shaker.isExportUsed(second, "second"));
 }
+
+test "tree shaker provider candidates distinguish ordinary values from constants and pure calls" {
+    const candidates = @import("../domain/tree_shaking/provider_candidates.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.mjs", "import './regular.mjs'; import './constant.mjs'; import './pure.mjs'; import './forward.mjs';");
+    try writeFile(tmp.dir, "regular.mjs", "import {read} from './lib.mjs'; console.log(read());");
+    try writeFile(tmp.dir, "constant.mjs", "import {seed} from './scalar.mjs'; console.log(seed);");
+    try writeFile(tmp.dir, "pure.mjs", "import {make} from './factory.mjs'; console.log(make());");
+    try writeFile(tmp.dir, "forward.mjs", "import {read} from './barrel.mjs'; console.log(read());");
+    try writeFile(tmp.dir, "lib.mjs", "export function read(){return globalThis.message}");
+    try writeFile(tmp.dir, "scalar.mjs", "export const seed = 7;");
+    try writeFile(tmp.dir, "factory.mjs", "/* @__NO_SIDE_EFFECTS__ */ export function make(){ return {}; }");
+    try writeFile(tmp.dir, "barrel.mjs", "export {read} from './lib.mjs';");
+    var r = try buildLinkedGraph(a, &tmp, "entry.mjs", &.{});
+    defer r.deinit();
+    const providers = try a.alloc(candidates.Provider, r.graph.moduleCount());
+    defer a.free(providers);
+    @memset(providers, .{});
+    const Case = struct { file: []const u8, scalar: bool, annotated: bool };
+    for ([_]Case{
+        .{ .file = "regular.mjs", .scalar = false, .annotated = false },
+        .{ .file = "constant.mjs", .scalar = true, .annotated = false },
+        .{ .file = "pure.mjs", .scalar = false, .annotated = true },
+        .{ .file = "forward.mjs", .scalar = true, .annotated = true },
+    }) |case| {
+        const module = r.graph.getModule(ModuleIndex.fromUsize(r.findModule(case.file).?)).?;
+        try std.testing.expectEqual(case.scalar, candidates.mayImport(r.graph, module, providers, .scalar));
+        try std.testing.expectEqual(case.annotated, candidates.mayImport(r.graph, module, providers, .annotated));
+    }
+}
+
+test "tree shaker provider candidates invalidate a negative result on constant publication" {
+    const candidates = @import("../domain/tree_shaking/provider_candidates.zig");
+    const materialize = @import("../domain/tree_shaking/const_materialize.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.mjs", "import {value} from './provider.mjs'; console.log(value);");
+    try writeFile(tmp.dir, "provider.mjs", "import {seed} from './scalar.mjs'; export const value = seed + 2;");
+    try writeFile(tmp.dir, "scalar.mjs", "export const seed = 7;");
+    var r = try buildLinkedGraph(a, &tmp, "entry.mjs", &.{});
+    defer r.deinit();
+    r.graph.transform_options_base.minify_syntax = true;
+    const providers = try a.alloc(candidates.Provider, r.graph.moduleCount());
+    defer a.free(providers);
+    @memset(providers, .{});
+    const entry = r.graph.getModule(ModuleIndex.fromUsize(r.findModule("entry.mjs").?)).?;
+    const source = r.findModule("provider.mjs").?;
+    try std.testing.expect(!candidates.mayImport(r.graph, entry, providers, .scalar));
+    try std.testing.expect(providers[source].examined);
+    var shaker = try TreeShaker.init(a, r.graph, r.linker.analysisLinks());
+    defer shaker.deinit();
+    try std.testing.expect(try materialize.materializeFullPrepass(&shaker, providers));
+    try std.testing.expect(!providers[source].examined);
+}
+
+test "tree shaker repeated ESM reads keep distinct namespace reads and their effects" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.mjs",
+        \\import {read, ns} from './barrel.mjs';
+        \\export function a(){return read(ns.first)}
+        \\export function b(){return read(ns.second)}
+    );
+    try writeFile(tmp.dir, "barrel.mjs", "export { read } from './helper.mjs'; export * as ns from './names.mjs';");
+    try writeFile(tmp.dir, "helper.mjs", "import './run.mjs'; export function read(x){return x}");
+    try writeFile(tmp.dir, "run.mjs", "console.log('loaded');");
+    try writeFile(tmp.dir, "names.mjs", "export function first(){} export function second(){}");
+    var r = try buildAndShake(std.testing.allocator, &tmp, "entry.mjs");
+    defer r.deinit();
+    const names = r.findModule("names.mjs").?;
+    try std.testing.expect(r.shaker.isExportUsed(names, "first"));
+    try std.testing.expect(r.shaker.isExportUsed(names, "second"));
+    try std.testing.expect(r.shaker.isExportUsed(r.findModule("helper.mjs").?, "read"));
+    try std.testing.expect(r.isModuleIncluded("run.mjs"));
+}

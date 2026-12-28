@@ -99,6 +99,12 @@ pub fn mark(
         defer scope.end();
         for (module.import_bindings) |ib| {
             if (ib.kind == .namespace) continue;
+            // A populated local ref must agree with the checked declaration.
+            // Only reject unrelated callees here, never trust a hit as proof.
+            if (ib.local_symbol.isValid()) {
+                const cached = ib.local_symbol.semanticIndex() orelse continue;
+                if (cached >= sym_count or import_call_state[cached] != 1) continue;
+            }
             const local_sym_idx = purityImportLocalSemanticIndex(module, &sem, ib) orelse continue;
             if (local_sym_idx >= sym_count or import_call_state[local_sym_idx] != 1) continue;
 
@@ -118,11 +124,13 @@ pub fn mark(
             const target_module = graph.getModule(canonical.module_index) orelse continue;
             const target_sem = target_module.semantic orelse continue;
             const target_binding = target_module.findExportBinding(canonical.export_name) orelse continue;
-            const target_ref = @import("../chunk/cross_chunk_export.zig").checkedSymbol(allocator, target_module, target_binding) catch continue;
-            const target_sym_idx = target_ref.semanticIndex() orelse continue;
+            const target_sym_idx = target_module.exportBindingSemanticIndex(target_binding.*) orelse continue;
             // The annotation speaks for the function it is written on, not for one assigned later.
             const target_symbol = target_sem.symbols.items[target_sym_idx];
             if (!target_symbol.decl_flags.no_side_effects or target_symbol.write_count > 0) continue;
+            // Validate the exact declaring syntax for every actual candidate.
+            const target_ref = @import("../chunk/cross_chunk_export.zig").checkedSymbol(allocator, target_module, target_binding) catch continue;
+            if (!target_ref.eql(target_binding.symbol)) continue;
 
             import_call_state[local_sym_idx] = 2;
             has_any_pure = true;

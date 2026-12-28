@@ -118,15 +118,17 @@ fn eligible(self: *const Factories, a: Allocator, graph: *const Graph, m: *const
     if (sem.symbols.items[id].kind != .import_binding) return false;
     for (m.import_bindings) |ib| {
         if (ib.kind == .namespace or ib.import_record_index >= m.import_records.len) continue;
+        if (ib.local_symbol.isValid() and ib.local_symbol.semanticIndex() != @as(?u32, id)) continue;
         if (purity.purityImportLocalSemanticIndex(m, sem, ib) != id) continue;
         const record = m.import_records[ib.import_record_index];
         if (record.resolved.isNone() or record.is_external) return false;
         const source = graph.getModule(record.resolved) orelse return false;
         const exported = source.findExportBinding(ib.imported_name) orelse return false;
         if (!ib.symbol.isValid() or !ib.symbol.eql(exported.symbol)) return false;
+        const target = source.exportBindingSemanticIndex(exported.*) orelse return false;
+        if (self.ready.get(.{ .module = @backingInt(source.index), .symbol = target }) != 0) return false;
         const checked = @import("../chunk/cross_chunk_export.zig").checkedSymbol(a, source, exported) catch return false;
-        const target = checked.semanticIndex() orelse return false;
-        return self.ready.get(.{ .module = @backingInt(source.index), .symbol = target }) == 0;
+        return checked.eql(exported.symbol);
     }
     return false;
 }
