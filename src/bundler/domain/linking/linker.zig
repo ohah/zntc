@@ -551,10 +551,10 @@ pub const Linker = struct {
     /// chunked(splitting) emit 경로 여부. 이 경로는 shared ns preamble 을 per-module metadata
     /// **이전**에 emit 하므로, 그 전에 `ns_object_readers` 에 오른 객체만 나눠 쓴다.
     ns_preamble_chunked: bool = false,
-    /// ns_export_cache / ns_inline_cache 동시 접근 보호.
-    /// emitter 가 `emitModuleThread` 로 buildMetadataForAst 를 병렬 호출하므로 필수.
-    /// Fast path (get) → unlock → compute → lock → double-check → put 패턴으로
-    /// DFS 자체는 lock 밖에서 수행해 경합 최소화.
+    // Serialize the first collection for a namespace without keeping the
+    // cache lock across graph traversal, allocation or sorting.
+    ns_export_loaders: [32]std.Io.Mutex = @splat(.init),
+    /// Protects publication and lookup in the shared namespace maps.
     ns_cache_mutex: spin.SpinLock = .{},
 
     const ChainCacheEntry = struct {

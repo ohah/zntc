@@ -319,52 +319,50 @@ pub const CachedNamespace = struct {
     }
 };
 
+fn cachedNamespace(linker: *Linker, target: u32) ?CachedNamespace {
+    linker.ns_cache_mutex.lock();
+    defer linker.ns_cache_mutex.unlock();
+    return linker.ns_export_cache.get(target);
+}
+
 /// The members of the namespace of `target`, in the order of their names.
-fn namespaceExports(self: *const Linker, target_mod_idx: u32) WrapperNameError!CachedNamespace {
-    const mutable_self = @constCast(self);
+fn namespaceExports(self: *const Linker, target: u32) WrapperNameError!CachedNamespace {
+    const linker = @constCast(self);
+    if (cachedNamespace(linker, target)) |cached| return cached;
 
-    // Fast path: lock 으로 캐시 조회. 히트 시 즉시 반환, 미스 시 lock 밖에서 DFS 수행 후
-    // double-check 로 put. DFS 자체는 lock 밖 — 다른 스레드가 먼저 같은 target 을
-    // 계산할 경우 중복 수행되지만 최종적으로 하나만 캐시에 남음 (두 번째는 폐기).
-    mutable_self.ns_cache_mutex.lock();
-    const cache_hit = self.ns_export_cache.get(target_mod_idx);
-    mutable_self.ns_cache_mutex.unlock();
-
-    if (cache_hit) |cached| return cached;
-    {
-        var exports: std.ArrayList(NamespaceMember) = .empty;
-        // 에러 시에만 정리 — 정상 경로에서는 캐시로 소유권 이동
-        errdefer {
-            for (exports.items) |exp| {
-                if (exp.owned) self.allocator.free(exp.local);
-            }
-            exports.deinit(self.allocator);
-        }
-        try self.collectNamespaceMembers(&exports, @fromBackingInt(target_mod_idx));
-        // Module namespace keys are sorted by code unit (ModuleNamespaceCreate);
-        // the getter object's key order is what `Object.keys(ns)` returns (#5633).
-        const order = try sortNamespaceExports(self.allocator, exports.items);
-        const ambiguous = self.starReExportCount(@fromBackingInt(target_mod_idx)) >= 2;
-
-        mutable_self.ns_cache_mutex.lock();
-        defer mutable_self.ns_cache_mutex.unlock();
-        // double-check: 다른 스레드가 먼저 put 했을 수 있음 — 내 계산 폐기
-        if (self.ns_export_cache.get(target_mod_idx)) |raced| {
-            for (exports.items) |exp| {
-                if (exp.owned) self.allocator.free(exp.local);
-            }
-            exports.deinit(self.allocator);
-            return raced;
-        }
-        try mutable_self.ns_export_cache.ensureUnusedCapacity(self.allocator, 1);
-        const cached: CachedNamespace = .{
-            .entries = try exports.toOwnedSlice(self.allocator),
-            .order = order,
-            .ambiguity_possible = ambiguous,
-        };
-        mutable_self.ns_export_cache.putAssumeCapacity(target_mod_idx, cached);
-        return cached;
+    // The walk follows export-star edges directly, never via this cache.
+    // Nested namespace lookups start only after this function has returned.
+    const loader = &linker.ns_export_loaders[target % linker.ns_export_loaders.len];
+    if (self.module_io) |io| loader.lockUncancelable(io);
+    defer if (self.module_io) |io| loader.unlock(io);
+    if (self.module_io != null) {
+        if (cachedNamespace(linker, target)) |cached| return cached;
     }
+
+    var exports: std.ArrayList(NamespaceMember) = .empty;
+    defer {
+        for (exports.items) |exp| if (exp.owned) self.allocator.free(exp.local);
+        exports.deinit(self.allocator);
+    }
+    try self.collectNamespaceMembers(&exports, @fromBackingInt(target));
+    // Getter order is observable through Object.keys(ns) (ModuleNamespaceCreate).
+    const order = try sortNamespaceExports(self.allocator, exports.items);
+    const ambiguous = self.starReExportCount(@fromBackingInt(target)) >= 2;
+
+    linker.ns_cache_mutex.lock();
+    defer linker.ns_cache_mutex.unlock();
+    // Callers without a worker I/O context can also share the linker.
+    if (self.module_io == null) {
+        if (self.ns_export_cache.get(target)) |raced| return raced;
+    }
+    try linker.ns_export_cache.ensureUnusedCapacity(self.allocator, 1);
+    const cached: CachedNamespace = .{
+        .entries = try exports.toOwnedSlice(self.allocator),
+        .order = order,
+        .ambiguity_possible = ambiguous,
+    };
+    linker.ns_export_cache.putAssumeCapacityNoClobber(target, cached);
+    return cached;
 }
 
 /// A read of the importer: the member `exp` of the file `source`, under the name `key`.
@@ -1853,6 +1851,66 @@ fn needsPropertyQuoteForExport(name: []const u8) bool {
 // ================================================================
 // G1-step2: tryRewriteGetterObjToArrowExport 회귀 가드
 // ================================================================
+
+test "concurrent namespace readers retry a failed collection and share ordered entries" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const helpers = @import("../../tests/test_helpers.zig");
+    try helpers.writeFile(tmp.dir, "source.mjs", "export const z = 1, b = 2; export default 3;");
+    try helpers.writeFile(tmp.dir, "barrel.mjs", "export {z as a} from './source.mjs'; export * from './source.mjs';");
+    const path = try helpers.absPath(&tmp, "barrel.mjs");
+    defer a.free(path);
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = helpers.inputs });
+    defer cache.deinit();
+    var graph = @import("../graph/graph.zig").ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    try graph.build(io, &.{path});
+    var linker = Linker.init(a, &graph, .esm);
+    defer linker.deinit();
+    try linker.link();
+    linker.module_io = io;
+    const target = blk: {
+        var iter = graph.modulesIterator();
+        while (iter.next()) |module| {
+            if (std.mem.eql(u8, path, module.path)) break :blk module.index.toU32();
+        }
+        return error.MissingBarrel;
+    };
+    {
+        var no_space = std.heap.FixedBufferAllocator.init(&.{});
+        linker.allocator = no_space.allocator();
+        defer linker.allocator = a;
+        try std.testing.expectError(error.OutOfMemory, namespaceExports(&linker, target));
+        try std.testing.expect(cachedNamespace(&linker, target) == null);
+    }
+
+    const Reader = struct {
+        result: ?CachedNamespace = null,
+        fn run(reader: *@This(), shared: *const Linker, index: u32) void {
+            reader.result = namespaceExports(shared, index) catch null;
+        }
+    };
+    var readers: [16]Reader = @splat(.{});
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    for (&readers) |*reader| group.async(io, Reader.run, .{ reader, &linker, target });
+    try group.await(io);
+
+    const cached = cachedNamespace(&linker, target) orelse return error.MissingNamespace;
+    try std.testing.expectEqual(3, cached.entries.len);
+    for (readers) |reader| {
+        const result = reader.result orelse return error.MissingNamespace;
+        try std.testing.expectEqual(cached.entries.ptr, result.entries.ptr);
+        for (result.entries, [_][]const u8{ "a", "b", "z" }) |entry, key| {
+            try std.testing.expectEqualStrings(key, entry.exported);
+        }
+    }
+    linker.clearCanonicalNames();
+    try std.testing.expect(cachedNamespace(&linker, target) == null);
+    try std.testing.expectEqual(3, (try namespaceExports(&linker, target)).entries.len);
+}
 
 test "namespace rewrite index preserves export order and deduplicates sparse reads without allocating" {
     var entries: [26]NamespaceMember = undefined;
