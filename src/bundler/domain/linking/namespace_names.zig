@@ -93,7 +93,7 @@ pub const Collector = struct {
     pub fn clear(self: *Collector) void {
         self.found.clearRetainingCapacity();
         self.objects.clearRetainingCapacity();
-        self.seen.clearRetainingCapacity();
+        if (self.seen.count() != 0) self.seen.clearRetainingCapacity();
     }
 
     /// What `import { name } from module` can stand for: one variable, or the members of a

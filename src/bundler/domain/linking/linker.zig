@@ -154,7 +154,7 @@ pub const UnifiedCollect = struct {
     reserved_names: [][]const u8,
     /// `modules[i].cross_module_imports` 의 backing slice 들. modules 가 borrowed
     /// 라 별도 list 로 보관해 deinit 시 free.
-    import_ref_slices: [][]const @import("../../../codegen/unified_mangler.zig").ImportRef,
+    import_refs: std.ArrayList(unified_mangler.ImportRef),
     class_name_slices: [][]const @import("../../../codegen/scope_names.zig").ClassName,
     allocator: std.mem.Allocator,
 
@@ -162,8 +162,7 @@ pub const UnifiedCollect = struct {
         self.allocator.free(self.top_level_candidates);
         self.allocator.free(self.modules);
         self.allocator.free(self.reserved_names);
-        for (self.import_ref_slices) |s| self.allocator.free(s);
-        self.allocator.free(self.import_ref_slices);
+        self.import_refs.deinit(self.allocator);
         for (self.class_name_slices) |s| self.allocator.free(s);
         self.allocator.free(self.class_name_slices);
         for (self.bitsets) |*b| b.deinit();
@@ -4828,10 +4827,13 @@ pub const Linker = struct {
     /// canonical 을 건드리면 그 청크 per-chunk rename 과 충돌). null(global computeRenames, 비-splitting)
     /// 은 전 모듈·청크 무관(기존 동작).
     fn resolveNestedShadowConflicts(self: *Linker, name_to_owners: *const NameToOwnersMap, only: ?[]const ModuleIndex) !void {
-        if (only) |mods| {
-            for (mods) |mi| try self.resolveNestedShadowForModule(mi.toU32(), name_to_owners, true);
-        } else {
-            for (0..self.graph.moduleCount()) |mod_i| try self.resolveNestedShadowForModule(@intCast(mod_i), name_to_owners, false);
+        var members: @import("namespace_names.zig").Collector = .{ .linker = self };
+        defer members.deinit();
+        const count = if (only) |mods| mods.len else self.graph.moduleCount();
+        for (0..count) |index| {
+            members.clear();
+            const mod_i: u32 = if (only) |mods| mods[index].toU32() else @intCast(index);
+            try self.resolveNestedShadowForModule(mod_i, name_to_owners, only != null, &members);
         }
     }
 
@@ -5057,10 +5059,8 @@ pub const Linker = struct {
     /// (cross-chunk splitting·preserve-modules·미배정)면 target 을 못 건드리므로 대신 **consumer 의
     /// nested(scope 1+) 바인딩**을 리네임(#4566). false(글로벌 computeRenames, 비-splitting)는 단일
     /// 번들이라 항상 target-rename(기존 동작).
-    fn resolveNestedShadowForModule(self: *Linker, mod_i: u32, name_to_owners: *const NameToOwnersMap, per_chunk: bool) !void {
+    fn resolveNestedShadowForModule(self: *Linker, mod_i: u32, name_to_owners: *const NameToOwnersMap, per_chunk: bool, members: *@import("namespace_names.zig").Collector) !void {
         const m = self.getModule(mod_i) orelse return;
-        var members: @import("namespace_names.zig").Collector = .{ .linker = self };
-        defer members.deinit();
         for (m.import_bindings) |ib| {
             if (ib.callsite_target != null) {
                 try self.resolveCallsiteReadShadows(m, ib, name_to_owners);
@@ -5263,11 +5263,18 @@ pub const Linker = struct {
 
         // modules[i].cross_module_imports 의 backing slice 들. 각 모듈마다 별도
         // alloc — deinit 시 일괄 free. emptyInput 케이스는 default &.{} 라 미할당.
-        var import_ref_slices: std.ArrayListUnmanaged([]const um.ImportRef) = .empty;
-        errdefer {
-            for (import_ref_slices.items) |s| self.allocator.free(s);
-            import_ref_slices.deinit(self.allocator);
-        }
+        var imports: @import("namespace_names.zig").Collector = .{ .linker = self };
+        defer imports.deinit();
+        var refs: std.ArrayList(um.ImportRef) = .empty;
+        errdefer refs.deinit(self.allocator);
+        const counts = try self.allocator.alloc(usize, mod_count);
+        defer self.allocator.free(counts);
+        @memset(counts, 0);
+
+        var candidate_symbols = try std.DynamicBitSet.initEmpty(self.allocator, 0);
+        defer candidate_symbols.deinit();
+        var hoisted: std.ArrayListUnmanaged(u32) = .empty;
+        defer hoisted.deinit(self.allocator);
         var class_name_slices: std.ArrayListUnmanaged([]const @import("../../../codegen/scope_names.zig").ClassName) = .empty;
         errdefer {
             for (class_name_slices.items) |s| self.allocator.free(s);
@@ -5448,11 +5455,14 @@ pub const Linker = struct {
                 // Textual scope aliases can share one exact binding. Keep
                 // eligibility/reservation checks, but allocate its Phase A name
                 // only once, including the synthetic-symbol pass below.
-                var candidate_symbols = try std.DynamicBitSet.initEmpty(self.allocator, sym_count);
-                defer candidate_symbols.deinit();
+                if (sym_count > candidate_symbols.capacity()) try candidate_symbols.resize(sym_count, false);
+                if (sym_count != 0) candidate_symbols.setRangeValue(.{ .start = 0, .end = sym_count }, false);
                 const blocks = sem.scopes.len > 0 and sem.scopes[0].blocksMangling();
                 const class_names = try classNamesOf(self.allocator, m, &sem);
-                try class_name_slices.append(self.allocator, class_names);
+                if (class_names.len != 0) class_name_slices.append(self.allocator, class_names) catch |err| {
+                    self.allocator.free(class_names);
+                    return err;
+                };
                 if (sem.scope_maps.len > 0) {
                     var sit = sem.scope_maps[0].iterator();
                     while (sit.next()) |entry| {
@@ -5525,8 +5535,7 @@ pub const Linker = struct {
                         try c.list.append(c.allocator, symbol_index);
                     }
                 };
-                var hoisted: std.ArrayListUnmanaged(u32) = .empty;
-                defer hoisted.deinit(self.allocator);
+                hoisted.clearRetainingCapacity();
                 try self.forEachHoistedBlockOwner(m, HoistedCtx, .{ .list = &hoisted, .allocator = self.allocator }, HoistedCtx.add);
                 for (hoisted.items) |sym_idx| {
                     // Phase B would name them like locals of the module.
@@ -5653,9 +5662,9 @@ pub const Linker = struct {
                     }
                 }
 
-                try import_ref_slices.ensureUnusedCapacity(self.allocator, 1);
-                const ir_owned = try @import("written_names.zig").of(self, m);
-                import_ref_slices.appendAssumeCapacity(ir_owned);
+                const start = refs.items.len;
+                try @import("written_names.zig").append(self, m, &imports, &refs);
+                counts[place] = refs.items.len - start;
 
                 modules[place] = .{
                     .scopes = sem.scopes,
@@ -5664,7 +5673,6 @@ pub const Linker = struct {
                     .references = sem.references,
                     .source = m.source,
                     .module_scope_symbols = bitsets[place],
-                    .cross_module_imports = ir_owned,
                     .class_names = class_names,
                     // Without the pass over the whole graph a file is still transformed when it is written.
                     .references_are_final = m.transform_cache != null,
@@ -5676,6 +5684,13 @@ pub const Linker = struct {
                 modules[place] = emptyInput(m.source, bitsets[place]);
             }
         }
+
+        var remaining = refs.items;
+        for (modules, counts) |*module, count| {
+            module.cross_module_imports = remaining[0..count];
+            remaining = remaining[count..];
+        }
+        std.debug.assert(remaining.len == 0);
 
         for (candidates.items) |*candidate| {
             if (jsx_component_sources.contains(.{
@@ -5692,12 +5707,14 @@ pub const Linker = struct {
         var rit = reserved.iterator();
         while (rit.next()) |entry| : (ri += 1) reserved_names[ri] = entry.key_ptr.*;
 
+        const top_level = try candidates.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(top_level);
         return .{
-            .top_level_candidates = try candidates.toOwnedSlice(self.allocator),
+            .top_level_candidates = top_level,
             .modules = modules,
             .bitsets = bitsets,
             .reserved_names = reserved_names,
-            .import_ref_slices = try import_ref_slices.toOwnedSlice(self.allocator),
+            .import_refs = refs,
             .class_name_slices = try class_name_slices.toOwnedSlice(self.allocator),
             .allocator = self.allocator,
         };
@@ -5757,23 +5774,8 @@ pub const Linker = struct {
         extra_reserved: []const []const u8,
     ) !void {
         var collected = try self.collectUnifiedInput(files, extra_reserved);
-        // bitsets 는 성공 시 takeBitsets 로 linker 이관, 그 전에 에러나면 여기서 해제
-        // (mangleAll / dupe OOM 누수 방지). takeBitsets 후엔 collected.bitsets=&.{} 라
-        // errdefer 가 실행돼도 빈 슬라이스 — 단, takeBitsets 뒤엔 try 가 없어 미실행.
-        errdefer {
-            for (collected.bitsets) |*b| b.deinit();
-            self.allocator.free(collected.bitsets);
-        }
-        // candidates/modules/reserved/import_refs 는 성공/실패 공통 해제.
-        defer {
-            self.allocator.free(collected.top_level_candidates);
-            self.allocator.free(collected.modules);
-            self.allocator.free(collected.reserved_names);
-            for (collected.import_ref_slices) |s| self.allocator.free(s);
-            self.allocator.free(collected.import_ref_slices);
-            for (collected.class_name_slices) |s| self.allocator.free(s);
-            self.allocator.free(collected.class_name_slices);
-        }
+        // takeBitsets transfers the only data kept by the linker.
+        defer collected.deinit();
 
         var result = try unified_mangler.mangleAll(self.allocator, .{
             .trace = self.graph.runtime.trace,

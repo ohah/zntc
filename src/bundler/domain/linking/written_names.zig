@@ -16,11 +16,12 @@ const Linker = @import("linker.zig").Linker;
 const ImportRef = @import("../../../codegen/unified_mangler.zig").ImportRef;
 const native_modules = @import("../emission/runtime/native_async_module_plan.zig");
 
-/// The caller owns the list.
-pub fn of(linker: *const Linker, module: *const Module) ![]const ImportRef {
-    var names: Names = .{ .linker = linker, .module = module, .imports = .{ .linker = linker } };
-    defer names.imports.deinit();
-    errdefer names.list.deinit(linker.allocator);
+const Collector = @import("namespace_names.zig").Collector;
+
+/// Append in source order. The linker publishes slices only after the last
+/// module has been collected, so growing the list cannot invalidate them.
+pub fn append(linker: *const Linker, module: *const Module, imports: *Collector, list: *std.ArrayList(ImportRef)) !void {
+    var names: Names = .{ .linker = linker, .module = module, .imports = imports, .list = list };
     for (module.import_bindings) |binding| try names.import(binding);
     for (module.import_records) |record| {
         if (record.resolved.isNone()) continue;
@@ -40,14 +41,13 @@ pub fn of(linker: *const Linker, module: *const Module) ![]const ImportRef {
         if (linker.tree_shaker_active and !owner.is_included) continue;
         if (owner.wrap_kind == .esm) try names.wrapper(owner, null, .run_and_read);
     }
-    return names.list.toOwnedSlice(linker.allocator);
 }
 
 const Names = struct {
     linker: *const Linker,
     module: *const Module,
-    imports: @import("namespace_names.zig").Collector,
-    list: std.ArrayListUnmanaged(ImportRef) = .empty,
+    imports: *Collector,
+    list: *std.ArrayList(ImportRef),
 
     /// `local` is the import that stands for the name wherever the file uses it. null: the bundler
     /// writes the name in any function of the file.

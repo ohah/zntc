@@ -12941,3 +12941,31 @@ test "linker: chunk runtime facts are scoped to one graph emission" {
     const next: Linker.ChunkRenameFacts = .{};
     try std.testing.expect(!next.no_class_provider and next.interop_shadow == null);
 }
+
+test "linker: unified import references stay with their module after growth and empty files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.js", "import {x} from './a.js'; import {y} from './b.js'; console.log(x,y);");
+    try writeFile(tmp.dir, "a.js", "import {alpha} from './left.js'; export const x = alpha();");
+    try writeFile(tmp.dir, "left.js", "export function alpha() { return 1; }");
+    try writeFile(tmp.dir, "b.js", "import {u,v,w,r,s,t,p,q,k,l} from './right.js'; export const y = [u,v,w,r,s,t,p,q,k,l];");
+    try writeFile(tmp.dir, "right.js", "export const u=1,v=2,w=3,r=4,s=5,t=6,p=7,q=8,k=9,l=10;");
+    var r = try buildAndLink(std.testing.allocator, &tmp, "entry.js");
+    defer r.cache.deinit();
+    defer r.destroyGraph();
+    defer r.linker.deinit();
+    r.linker.populateImportSymbols();
+
+    const left = findModuleIdx(r.graph, "left.js").?.toU32();
+    const right = findModuleIdx(r.graph, "right.js").?.toU32();
+    const files = [_]u32{ findModuleIdx(r.graph, "a.js").?.toU32(), left, findModuleIdx(r.graph, "b.js").?.toU32(), right };
+    var inputs = try r.linker.collectUnifiedInput(&files, &.{});
+    defer inputs.deinit();
+    for (inputs.modules, [_]usize{ 1, 0, 10, 0 }, 0..) |file, count, index| {
+        try std.testing.expectEqual(count, file.cross_module_imports.len);
+        for (file.cross_module_imports) |ref| {
+            try std.testing.expectEqual(if (index == 0) left else right, ref.source_module_index);
+            try std.testing.expect(ref.local_symbol != null);
+        }
+    }
+}
