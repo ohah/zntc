@@ -6684,7 +6684,18 @@ pub const Linker = struct {
         var scope = profile.begin(.link_resolve_imports);
         defer scope.end();
 
-        for (0..self.graph.moduleCount()) |i| {
+        const count = self.graph.moduleCount();
+        const paths = try self.allocator.alloc(u64, count);
+        defer self.allocator.free(paths);
+        const targets = try self.allocator.alloc(u64, count);
+        defer self.allocator.free(targets);
+        @memset(targets, 0);
+        for (paths, 0..) |*path, i| path.* = if (self.getModule(@intCast(i))) |module| modulePathHash(module.path) else 0;
+
+        // Accumulate each destination while its binding is hot. A reused
+        // table can retain entries, so reduce its final contents as before.
+        const fresh = self.resolved_bindings.count() == 0;
+        for (0..count) |i| {
             const m = self.getModule(@intCast(i)) orelse continue;
             for (m.import_bindings) |ib| {
                 if (ib.callsite_target != null) continue;
@@ -6777,33 +6788,32 @@ pub const Linker = struct {
                     continue;
                 };
 
-                try self.resolved_bindings.put(self.allocator, bk, .{
+                const slot = try self.resolved_bindings.getOrPut(self.allocator, bk);
+                // The table is keyed by local span. A repeated key contributes
+                // only its last destination to the module fingerprint.
+                if (fresh and slot.found_existing) targets[i] -%= importTargetHash(bk.span_key, slot.value_ptr.canonical, paths);
+                slot.value_ptr.* = .{
                     .local_name = ib.local_name,
                     .local_span = ib.local_span,
                     .canonical = canonical,
-                });
+                };
+                if (fresh) targets[i] +%= importTargetHash(bk.span_key, canonical, paths);
             }
             // In TypeScript such a name is a type (`exportIsTsType`).
             if (!m.module_type.isTypeScript()) try self.checkPassedOnNames(m);
         }
-        try self.findRedirectedImports();
+        if (!fresh) {
+            var bindings = self.resolved_bindings.iterator();
+            while (bindings.next()) |binding|
+                targets[binding.key_ptr.module_index] +%= importTargetHash(binding.key_ptr.span_key, binding.value_ptr.canonical, paths);
+        }
+        try self.findRedirectedImports(paths, targets);
     }
 
     /// A barrel can send an import somewhere else while the importing file stays as it is. Such a
     /// file has to be linked and printed again: its code names the export where the import ends.
-    fn findRedirectedImports(self: *Linker) !void {
-        const count = self.graph.moduleCount();
-        const paths = try self.allocator.alloc(u64, count);
-        defer self.allocator.free(paths);
-        const targets = try self.allocator.alloc(u64, count);
-        defer self.allocator.free(targets);
-        @memset(targets, 0);
-        for (paths, 0..) |*path, i| path.* = if (self.getModule(@intCast(i))) |module| modulePathHash(module.path) else 0;
-
-        var bindings = self.resolved_bindings.iterator();
-        while (bindings.next()) |binding|
-            targets[binding.key_ptr.module_index] +%= importTargetHash(binding.key_ptr.span_key, binding.value_ptr.canonical, paths);
-        for (0..count) |i| {
+    fn findRedirectedImports(self: *Linker, paths: []const u64, targets: []u64) !void {
+        for (0..targets.len) |i| {
             const module = self.moduleAtMut(@intCast(i)) orelse continue;
             for (module.export_bindings, 0..) |binding, position| {
                 if (binding.kind != .re_export) continue;
@@ -6825,16 +6835,33 @@ pub const Linker = struct {
         return hash.final();
     }
 
+    // Reject unrelated imports by comparing the two scanner-owned anchors
+    // first. This avoids re-reading identifier text and checking declaration
+    // ownership for every import of an ordinary local. A matching node SID
+    // still needs all of sameImportedSourceLocal's source and role checks.
+    fn sourceImportForExport(owner: *const Module, exported: ExportBinding, comptime named_only: bool) ?*const ImportBinding {
+        if (owner.import_bindings.len == 0) return null;
+        const anchor = exported.local_symbol_node orelse return null;
+        const ids = (owner.semantic orelse return null).symbol_ids;
+        if (anchor.isNone() or @backingInt(anchor) >= ids.len) return null;
+        const sid = ids[@backingInt(anchor)] orelse return null;
+        for (owner.import_bindings) |*imported| {
+            if (named_only and imported.kind != .named) continue;
+            const node = imported.local_symbol_node orelse continue;
+            if (node.isNone() or @backingInt(node) >= ids.len or ids[@backingInt(node)] != sid) continue;
+            if (@import("../symbol/canonical_export.zig").sameImportedSourceLocal(owner, exported, imported.*)) return imported;
+        }
+        return null;
+    }
+
     /// What an entry or the target of an `import()` re-exports is used outside, where no import of
     /// the bundle asks for it. Others are checked at the file that reads the name.
     fn checkPassedOnNames(self: *Linker, m: *const Module) !void {
         if (!m.is_entry_point and m.dynamic_importers.items.len == 0 and !self.graph.preserve_modules) return;
-        next: for (m.export_bindings) |binding| {
+        for (m.export_bindings) |binding| {
             if (binding.kind != .re_export or std.mem.eql(u8, binding.local_name, "*")) continue;
             // An imported name was checked as an import already.
-            for (m.import_bindings) |import| {
-                if (@import("../symbol/canonical_export.zig").sameImportedSourceLocal(m, binding, import)) continue :next;
-            }
+            if (sourceImportForExport(m, binding, false) != null) continue;
             const source: ModuleIndex = @fromBackingInt(@intCast(resolvedRecordModule(m.import_records, binding.import_record_index) orelse continue));
             if (self.lacksExport(source, binding.local_name)) try self.reportMissingExport(m, binding.local_name, binding.local_span);
         }
@@ -6916,8 +6943,7 @@ pub const Linker = struct {
                     return self.exportIsTsType(source, eb.local_name, depth + 1);
                 },
                 .local => {
-                    for (m.import_bindings) |ib| {
-                        if (ib.kind != .named or !@import("../symbol/canonical_export.zig").sameImportedSourceLocal(m, eb, ib)) continue;
+                    if (sourceImportForExport(m, eb, true)) |ib| {
                         const target = resolvedRecordModule(m.import_records, ib.import_record_index) orelse return false;
                         return self.exportIsTsType(@fromBackingInt(@intCast(target)), ib.imported_name, depth + 1);
                     }
@@ -7132,26 +7158,22 @@ pub const Linker = struct {
             // 분류하지만, namespace barrel re-export는 .local로 유지한다.
             // namespace import인 경우 현재 모듈의 바인딩을 반환.
             const m_local = m_any;
-            for (m_local.import_bindings) |ib| {
-                if (@import("../symbol/canonical_export.zig").sameImportedSourceLocal(m_local, entry.binding, ib)) {
-                    if (ib.kind == .namespace) {
-                        return self.cjsNamespaceOf(m_local, ib.import_record_index) orelse .{
-                            .module_index = module_idx,
-                            .export_name = name,
-                        };
+            if (sourceImportForExport(m_local, entry.binding, false)) |ib| {
+                if (ib.kind == .namespace) {
+                    return self.cjsNamespaceOf(m_local, ib.import_record_index) orelse .{
+                        .module_index = module_idx,
+                        .export_name = name,
+                    };
+                }
+                // binding_scanner의 re_export 분류를 우회한 named barrel re-export fallback
+                if (ib.import_record_index < m_local.import_records.len) {
+                    const source_mod = m_local.import_records[ib.import_record_index].resolved;
+                    if (!source_mod.isNone()) {
+                        const forwarded = self.resolveExportChainInner(source_mod, ib.imported_name, depth + 1, true);
+                        // `export default x` keeps a copy of `x`. Reading `x` itself is the same
+                        // only while nothing assigns it again.
+                        if (!entry.binding.has_default_export_facade or self.neverReassigned(forwarded)) return forwarded;
                     }
-                    // binding_scanner의 re_export 분류를 우회한 named barrel re-export fallback
-                    if (ib.import_record_index < m_local.import_records.len) {
-                        const source_mod = m_local.import_records[ib.import_record_index].resolved;
-                        if (!source_mod.isNone()) {
-                            const forwarded = self.resolveExportChainInner(source_mod, ib.imported_name, depth + 1, true);
-                            // `export default x` keeps a copy of `x`. Reading `x` itself is the same
-                            // only while nothing assigns it again.
-                            if (entry.binding.has_default_export_facade and !self.neverReassigned(forwarded)) break;
-                            return forwarded;
-                        }
-                    }
-                    break;
                 }
             }
             return .{
@@ -7626,6 +7648,25 @@ pub const Linker = struct {
         return raw;
     }
 
+    // Prove a negative only for genuinely local providers. A local export
+    // can forward an imported binding via its source node, even when the
+    // public name and the local spelling differ. Leave all such cases and
+    // materialized bindings to the full resolver.
+    fn mayExportNamespace(source: *const Module) bool {
+        if (source.synthetic_named_exports != null) return true;
+        if (source.export_bindings.len == 0) return false;
+        for (source.export_bindings) |binding| {
+            if (binding.kind != .local) return true;
+            if (source.import_bindings.len == 0 or binding.local_symbol_node == null) continue;
+            const id = source.exportBindingLocalNodeSemanticIndex(binding) orelse return true;
+            if (source.semantic.?.symbols.items[id].kind == .import_binding) return true;
+        }
+        for (source.import_bindings) |binding| {
+            if (binding.kind == .namespace or binding.local_role != .import_binding) return true;
+        }
+        return false;
+    }
+
     pub fn populateNamespaceAccesses(self: *const Linker) void {
         var scope = profile.begin(.link_populate_namespace_accesses);
         defer scope.end();
@@ -7647,6 +7688,11 @@ pub const Linker = struct {
         var spans: std.ArrayList(Span) = .empty;
         defer spans.deinit(self.allocator);
         const mod_count = self.graph.moduleCount();
+        // This table is valid for this pass only. An edit can change the
+        // forwarding role of a source without changing its index.
+        const namespace_sources: []?bool = self.allocator.alloc(?bool, mod_count) catch &.{};
+        defer self.allocator.free(namespace_sources);
+        @memset(namespace_sources, null);
         for (0..mod_count) |i| {
             const importer = self.moduleAtMut(@intCast(i)) orelse continue;
             if (recompute) |r| if (!r.contains(@intCast(i)) and !readsInnerNamespaces(importer)) continue;
@@ -7685,10 +7731,14 @@ pub const Linker = struct {
                 // `.named` 경로는 다른 파일이 내보낸 namespace 일 때만 처리.
                 // `.namespace`/CJS default는 항상 scope-aware 재평가 대상 — member-only
                 // 사용 패턴을 export pruning으로 연결.
-                const named_namespace = if (is_named_candidate)
-                    self.exportedNamespace(source.index, ib.imported_name) orelse continue
-                else
-                    null;
+                const named_namespace = if (is_named_candidate) blk: {
+                    if (source.index.toUsize() < namespace_sources.len) {
+                        const slot = &namespace_sources[source.index.toUsize()];
+                        if (slot.* == null) slot.* = mayExportNamespace(source);
+                        if (!slot.*.?) continue;
+                    }
+                    break :blk self.exportedNamespace(source.index, ib.imported_name) orelse continue;
+                } else null;
 
                 // A missing SymbolRef can still use its retained scanner-owned
                 // anchor. With neither exact identity carrier, clear the result
@@ -8106,8 +8156,7 @@ pub const Linker = struct {
         }
 
         // `import x from './src'; export { x }` — binding_scanner 가 .local 로 두는 형태.
-        for (m.import_bindings) |ib| {
-            if (!@import("../symbol/canonical_export.zig").sameImportedSourceLocal(m, entry.binding, ib)) continue;
+        if (sourceImportForExport(m, entry.binding, false)) |ib| {
             if (ib.import_record_index >= m.import_records.len) return null;
             const src = m.import_records[ib.import_record_index].resolved;
             if (src.isNone()) return null;
@@ -9940,4 +9989,89 @@ test "parallel namespace preparation keeps import anchors, member usage and sour
     try std.testing.expectEqualStrings(name, try linker.ensureSharedNsVar(provider.index));
     graph.max_threads = 1;
     try std.testing.expect(linker.moduleWorkerIo() == null);
+}
+
+test "linker provider pass keeps local, renamed and forwarded namespaces distinct" {
+    const helpers = @import("../../tests/test_helpers.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "provider.mjs", "export const value = 3;");
+    try helpers.writeFile(tmp.dir, "plain.mjs", "import {value} from './provider.mjs'; export const obj = {value};");
+    try helpers.writeFile(tmp.dir, "direct.mjs", "import * as original from './provider.mjs'; export { original as bag };");
+    try helpers.writeFile(tmp.dir, "via.mjs", "export * from './direct.mjs';");
+    try helpers.writeFile(tmp.dir, "entry.mjs",
+        \\import {obj} from "./plain.mjs";
+        \\import {bag as direct} from "./direct.mjs";
+        \\import {bag as via} from "./via.mjs";
+        \\console.log(obj.value, direct.value, via.value);
+    );
+    const entry = try helpers.absPath(&tmp, "entry.mjs");
+    defer a.free(entry);
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = helpers.inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    try graph.build(std.testing.io, &.{entry});
+    var linker = Linker.init(a, &graph, .esm);
+    defer linker.deinit();
+    try linker.link();
+    linker.populateImportSymbols();
+    const reader = graph.findModuleByPath(entry).?;
+    const bindings = reader.import_bindings;
+    try std.testing.expectEqual(3, bindings.len);
+    for (bindings, 0..) |binding, i| {
+        const source = graph.getModule(reader.import_records[binding.import_record_index].resolved).?;
+        try std.testing.expectEqual(i != 0, Linker.mayExportNamespace(source));
+        try std.testing.expectEqual(i != 0, linker.exportedNamespace(source.index, binding.imported_name) != null);
+    }
+    const direct = graph.getModule(reader.import_records[bindings[1].import_record_index].resolved).?;
+    const exported = direct.findExportBinding("bag").?;
+    const imported = &direct.import_bindings[0];
+    const saved = imported.*;
+    try std.testing.expect(Linker.sourceImportForExport(direct, exported.*, false) != null);
+    try std.testing.expect(Linker.sourceImportForExport(direct, exported.*, true) == null);
+    imported.local_name = "forged";
+    try std.testing.expect(Linker.sourceImportForExport(direct, exported.*, false) == null);
+    imported.* = saved;
+    linker.populateNamespaceAccesses();
+    try std.testing.expect(bindings[0].namespace_used_properties == null);
+    for (bindings[1..]) |binding| {
+        const properties = binding.namespace_used_properties orelse return error.MissingProperties;
+        try std.testing.expectEqual(1, properties.len);
+        try std.testing.expectEqualStrings("value", properties[0]);
+    }
+}
+
+test "linker provider pass fingerprints only the winning import for a repeated span" {
+    const helpers = @import("../../tests/test_helpers.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "provider.mjs", "export const x = 3, y = 4;");
+    try helpers.writeFile(tmp.dir, "entry.mjs", "import {x, y} from './provider.mjs'; console.log(x, y);");
+    const entry = try helpers.absPath(&tmp, "entry.mjs");
+    defer a.free(entry);
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = helpers.inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    try graph.build(std.testing.io, &.{entry});
+    const reader = graph.findModuleByPath(entry).?;
+    const bindings = reader.import_bindings;
+    try std.testing.expectEqual(2, bindings.len);
+    bindings[0].local_span = bindings[1].local_span;
+    var linker = Linker.init(a, &graph, .esm);
+    defer linker.deinit();
+    try linker.link();
+    try std.testing.expectEqual(1, linker.resolved_bindings.count());
+    const resolved = linker.getResolvedBinding(reader.index.toU32(), bindings[1].local_span).?;
+    try std.testing.expectEqualStrings("y", resolved.canonical.export_name);
+    const paths = try a.alloc(u64, graph.moduleCount());
+    defer a.free(paths);
+    paths[resolved.canonical.module_index.toUsize()] = Linker.modulePathHash(graph.getModule(resolved.canonical.module_index).?.path);
+    const expected = Linker.importTargetHash(types.spanKey(bindings[1].local_span), resolved.canonical, paths);
+    try std.testing.expectEqual(expected, reader.import_targets);
+    try linker.resolveImports();
+    try std.testing.expectEqual(expected, reader.import_targets);
 }
