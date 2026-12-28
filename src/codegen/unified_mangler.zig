@@ -83,10 +83,30 @@ pub const TopLevelCandidate = struct {
     module_path: []const u8,
 };
 
+// Sort indices into the borrowed input. Once ranked, each row also links to the
+// next top-level name needed by this file's local naming pass.
+const RankedCandidate = struct {
+    index: u32,
+    next: u32 = scope_names.NONE,
+    length: u8 = 0,
+};
+
+const FileNames = struct {
+    first: u32 = scope_names.NONE,
+    last: u32 = scope_names.NONE,
+
+    fn append(self: *FileNames, sorted: []RankedCandidate, position: u32) void {
+        if (self.last == scope_names.NONE) self.first = position else sorted[self.last].next = position;
+        self.last = position;
+    }
+};
+
 /// Phase A 빈도순 정렬 비교자. ref_count 내림차순, 동률은 name → module_path →
 /// symbol_id. name 은 computeRenames 이후 bundle-wide 유일하므로 보통 동률 없고,
 /// 합성 default 등 잔존 동률은 path 로 안정화.
-fn candidateLessThan(_: void, a: TopLevelCandidate, b: TopLevelCandidate) bool {
+fn candidateLessThan(candidates: []const TopLevelCandidate, lhs: RankedCandidate, rhs: RankedCandidate) bool {
+    const a = candidates[lhs.index];
+    const b = candidates[rhs.index];
     if (a.needed != b.needed) return a.needed;
     if (a.ref_count != b.ref_count) return a.ref_count > b.ref_count;
     const name_order = std.mem.order(u8, a.name, b.name);
@@ -108,7 +128,8 @@ pub const UnifiedMangleInput = struct {
 };
 
 pub const UnifiedMangleResult = struct {
-    /// Names of the variables of the files.
+    /// Each renamed binding borrows one base54 spelling from this output.
+    name_storage: [][8]u8 = &.{},
     renames: std.AutoHashMapUnmanaged(ModuleSymKey, []const u8) = .empty,
     /// See `UnifiedMangleInput`. Owned.
     files: []const u32 = &.{},
@@ -120,9 +141,8 @@ pub const UnifiedMangleResult = struct {
     phase_b_modules: []mangler.ManglerStats = &.{},
 
     pub fn deinit(self: *UnifiedMangleResult) void {
-        var it = self.renames.valueIterator();
-        while (it.next()) |v| self.allocator.free(v.*);
         self.renames.deinit(self.allocator);
+        self.allocator.free(self.name_storage);
         for (self.nested) |numbers| self.allocator.free(numbers);
         self.allocator.free(self.nested);
         self.allocator.free(self.files);
@@ -159,35 +179,45 @@ pub fn mangleAll(
     allocator: std.mem.Allocator,
     input: UnifiedMangleInput,
 ) !UnifiedMangleResult {
-    var renames: std.AutoHashMapUnmanaged(ModuleSymKey, []const u8) = .empty;
-    errdefer {
-        var vit = renames.valueIterator();
-        while (vit.next()) |v| allocator.free(v.*);
-        renames.deinit(allocator);
-    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
 
+    // Global names constrain both passes. Only the top-level pass needs to
+    // avoid the fixed names of unrelated functions in other files.
+    var global_reserved_set: std.StringHashMapUnmanaged(void) = .empty;
+    defer global_reserved_set.deinit(allocator);
+    try global_reserved_set.ensureUnusedCapacity(allocator, @intCast(input.global_reserved.len));
+    for (input.global_reserved) |r| global_reserved_set.putAssumeCapacity(r, {});
     var reserved: std.StringHashMapUnmanaged(void) = .empty;
     defer reserved.deinit(allocator);
-    for (input.global_reserved) |r| try reserved.put(allocator, r, {});
 
-    const native_masks = try allocator.alloc(std.DynamicBitSet, input.modules.len);
-    var initialized_masks: usize = 0;
+    var native_masks: std.AutoHashMapUnmanaged(usize, std.DynamicBitSet) = .empty;
     defer {
-        for (native_masks[0..initialized_masks]) |*mask| mask.deinit();
-        allocator.free(native_masks);
+        var masks = native_masks.valueIterator();
+        while (masks.next()) |mask| mask.deinit();
+        native_masks.deinit(allocator);
     }
     for (input.modules, 0..) |module, index| {
-        native_masks[index] = try @import("../semantic/native_name_affinity.zig").bindingMask(allocator, module.symbols);
-        initialized_masks += 1;
-        // A name of the file must not be one that a function in it keeps for something else.
+        if (module.symbols.len == 0) continue;
+        // bindingMask validates every role, including malformed or lowered
+        // ones. Only a file with a native pair needs its bits in later passes.
+        _ = arena.reset(.retain_capacity);
+        const mask = try @import("../semantic/native_name_affinity.zig").bindingMask(scratch, module.symbols);
+        if (mask.count() != 0) {
+            try native_masks.ensureUnusedCapacity(allocator, 1);
+            native_masks.putAssumeCapacity(index, try mask.clone(allocator));
+        }
         for (module.scope_maps, 0..) |map, scope| {
             const frozen = scope < module.scopes.len and module.scopes[scope].blocksMangling();
             var names = map.iterator();
             while (names.next()) |entry| {
                 if (entry.value_ptr.* >= module.symbols.len) continue;
-                if (frozen or native_masks[index].isSet(entry.value_ptr.*) or
+                if (frozen or mask.isSet(entry.value_ptr.*) or
                     (scope > 0 and mangler.keepsName(module.symbols[entry.value_ptr.*], entry.key_ptr.*, module.scopes)))
-                    try reserved.put(allocator, entry.key_ptr.*, {});
+                {
+                    if (!global_reserved_set.contains(entry.key_ptr.*)) try reserved.put(allocator, entry.key_ptr.*, {});
+                }
             }
         }
     }
@@ -195,29 +225,24 @@ pub fn mangleAll(
     // ================================================================
     // Phase A — cross-module frequency
     // ================================================================
-    const sorted = try allocator.alloc(TopLevelCandidate, input.top_level_candidates.len);
+    const count = std.math.cast(u32, input.top_level_candidates.len) orelse return error.OutOfMemory;
+    const sorted = try allocator.alloc(RankedCandidate, count);
     defer allocator.free(sorted);
-    @memcpy(sorted, input.top_level_candidates);
-    std.mem.sortUnstable(TopLevelCandidate, sorted, {}, candidateLessThan);
+    var has_uppercase = false;
+    for (sorted, input.top_level_candidates, 0..) |*row, candidate, index| {
+        row.* = .{ .index = @intCast(index) };
+        has_uppercase = has_uppercase or candidate.requires_uppercase_first_char;
+    }
+    std.mem.sortUnstable(RankedCandidate, sorted, input.top_level_candidates, candidateLessThan);
 
-    // Names of the files that everything inside of a file has to avoid, and those that only a
-    // function avoids that refers to the variable.
-    var per_mod_reserved = try allocator.alloc(std.StringHashMapUnmanaged(void), input.modules.len);
-    for (per_mod_reserved) |*s| s.* = .empty;
-    defer {
-        for (per_mod_reserved) |*s| s.deinit(allocator);
-        allocator.free(per_mod_reserved);
-    }
-    var per_mod_outer = try allocator.alloc(std.ArrayListUnmanaged(scope_names.Outer), input.modules.len);
-    for (per_mod_outer) |*s| s.* = .empty;
-    defer {
-        for (per_mod_outer) |*s| s.deinit(allocator);
-        allocator.free(per_mod_outer);
-    }
-    var global_reserved_set: std.StringHashMapUnmanaged(void) = .empty;
-    defer global_reserved_set.deinit(allocator);
-    try global_reserved_set.ensureUnusedCapacity(allocator, @intCast(input.global_reserved.len));
-    for (input.global_reserved) |r| global_reserved_set.putAssumeCapacity(r, {});
+    var renames: std.AutoHashMapUnmanaged(ModuleSymKey, []const u8) = .empty;
+    errdefer renames.deinit(allocator);
+    try renames.ensureTotalCapacity(allocator, count);
+    const name_storage = try allocator.alloc([8]u8, count);
+    errdefer allocator.free(name_storage);
+    const per_file = try allocator.alloc(FileNames, input.modules.len);
+    defer allocator.free(per_file);
+    @memset(per_file, .{});
 
     // J-step2a (RFC #3288): cross-module ref 인 candidate 분류 — 진단 전용.
     // `cross_module_imports` source 집합. 여기 속하면 다른 모듈이 직접 참조 →
@@ -244,7 +269,8 @@ pub fn mangleAll(
     var kept_names: std.AutoHashMapUnmanaged(ModuleSymKey, []const u8) = .empty;
     defer kept_names.deinit(allocator);
     var name_counter: u32 = 0;
-    var name_buf: [8]u8 = undefined;
+    const initial_reserved: usize = @as(usize, global_reserved_set.count()) + reserved.count();
+    var assigned: usize = 0;
     var phase_a_slot_name_length_sum: usize = 0;
     var phase_a_renamed: usize = 0;
     var phase_a_skips_1char: usize = 0;
@@ -254,10 +280,13 @@ pub fn mangleAll(
     // 진짜 안전) vs *bare scope-hoist* (한 scope, globally unique 필수) 분리 측정.
     var phase_a_internal_wrapped: usize = 0;
 
-    for (sorted) |cand| {
+    for (sorted, 0..) |*row, rank| {
+        const cand = input.top_level_candidates[row.index];
         // 단위 테스트는 candidate 만 두고 modules 를 비울 수 있다 (Phase A 만 검증).
         const place = if (placeIn(input.files, cand.module_index)) |found| (if (found < input.modules.len) found else null) else null;
-        if (place) |file| if (cand.symbol_id < native_masks[file].capacity() and native_masks[file].isSet(cand.symbol_id)) continue;
+        if (place) |file| if (native_masks.get(file)) |mask| {
+            if (cand.symbol_id < mask.capacity() and mask.isSet(cand.symbol_id)) continue;
+        };
         if (audit_enabled) {
             if (cross_module_ref_set.contains(.{ .module_index = cand.module_index, .symbol_id = cand.symbol_id })) {
                 phase_a_cross_module += 1;
@@ -268,47 +297,29 @@ pub fn mangleAll(
                 };
             }
         }
-        const new_name = if (cand.requires_uppercase_first_char)
-            mangler.nextNonReservedBase54NameUppercase(&name_counter, &name_buf, &reserved, null, &phase_a_skips_1char)
+        const additional = if (reserved.count() == 0) null else &reserved;
+        const final_name = if (cand.requires_uppercase_first_char)
+            mangler.nextNonReservedBase54NameUppercase(&name_counter, &name_storage[rank], &global_reserved_set, additional, &phase_a_skips_1char)
         else
-            mangler.nextNonReservedBase54Name(&name_counter, &name_buf, &reserved, &phase_a_skips_1char);
-        phase_a_slot_name_length_sum += new_name.len;
+            mangler.nextNonReservedBase54NameTwo(&name_counter, &name_storage[rank], &global_reserved_set, additional, &phase_a_skips_1char);
+        phase_a_slot_name_length_sum += final_name.len;
+        assigned += 1;
+        row.length = @intCast(final_name.len);
 
-        const final_name = if (!std.mem.eql(u8, cand.name, new_name)) renamed: {
-            const duped = try allocator.dupe(u8, new_name);
-            errdefer allocator.free(duped);
-            try renames.put(allocator, .{ .module_index = cand.module_index, .symbol_id = cand.symbol_id }, duped);
+        const key: ModuleSymKey = .{ .module_index = cand.module_index, .symbol_id = cand.symbol_id };
+        if (!std.mem.eql(u8, cand.name, final_name)) {
+            renames.putAssumeCapacity(key, final_name);
             phase_a_renamed += 1;
-            break :renamed duped;
-        } else kept: {
-            try kept_names.put(allocator, .{ .module_index = cand.module_index, .symbol_id = cand.symbol_id }, cand.name);
-            break :kept cand.name;
-        };
-        // 원본과 동일해도 다음 Phase A 후보가 같은 이름을 집지 못하도록 reserved.
-        try reserved.put(allocator, final_name, {});
-        if (cand.found_by_text) try global_reserved_set.put(allocator, final_name, {});
-        // Without a file there is no function that could hide the name.
-        if (place) |file| {
-            if (input.modules[file].skip_local_names) continue;
-            if (cand.written_anywhere)
-                try per_mod_reserved[file].put(allocator, final_name, {})
-            else
-                try per_mod_outer[file].append(allocator, .{ .symbol = cand.symbol_id, .name = final_name });
+        } else try kept_names.put(allocator, key, final_name);
+        // The counter never repeats. Uppercasing can turn two different
+        // numbers into the same name, including a name kept by identity.
+        if (cand.found_by_text) {
+            try global_reserved_set.put(allocator, final_name, {});
+        } else if (has_uppercase) {
+            try reserved.put(allocator, final_name, {});
         }
-    }
-
-    // Phase A 완료 후, 각 모듈의 cross-module import 의 source mangled name 을
-    // *그 모듈* 의 per-mod reserved 에 추가. helper module / external 등 candidate
-    // 가 아닌 source 는 `renames.get` 이 null 이라 자동 skip.
-    for (input.modules, 0..) |m, mi| {
-        for (m.cross_module_imports) |ref| {
-            const key: ModuleSymKey = .{ .module_index = ref.source_module_index, .symbol_id = ref.source_symbol_id };
-            if (renames.get(key) orelse kept_names.get(key)) |mangled| {
-                if (ref.local_symbol) |symbol|
-                    try per_mod_outer[mi].append(allocator, .{ .symbol = symbol, .name = mangled })
-                else
-                    try per_mod_reserved[mi].put(allocator, mangled, {});
-            }
+        if (place) |file| {
+            if (!input.modules[file].skip_local_names) per_file[file].append(sorted, @intCast(rank));
         }
     }
 
@@ -316,7 +327,7 @@ pub fn mangleAll(
         .slot_count = sorted.len,
         .slot_name_length_sum = phase_a_slot_name_length_sum,
         .name_counter_final = name_counter,
-        .reserved_size = reserved.count(),
+        .reserved_size = initial_reserved + assigned,
         .renamed_symbol_count = phase_a_renamed,
         .reserved_skips_1char = phase_a_skips_1char,
     };
@@ -337,8 +348,6 @@ pub fn mangleAll(
     }
     const files = try allocator.dupe(u32, input.files);
     errdefer allocator.free(files);
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
     for (input.modules, 0..) |m, i| {
         phase_b_stats[i] = .{};
         if (m.skip_local_names) {
@@ -347,16 +356,38 @@ pub fn mangleAll(
         }
         if (m.scopes.len == 0 or m.symbols.len == 0) continue;
         _ = arena.reset(.retain_capacity);
-        const numbers = try scope_names.assign(arena.allocator(), &table, .{
+        // Only the current file needs these sets. Keep the original order:
+        // top-level names by rank, then imports in source order.
+        var file_reserved: std.StringHashMapUnmanaged(void) = .empty;
+        var outer: std.ArrayListUnmanaged(scope_names.Outer) = .empty;
+        var position = per_file[i].first;
+        while (position != scope_names.NONE) : (position = sorted[position].next) {
+            const row = sorted[position];
+            const cand = input.top_level_candidates[row.index];
+            const name = name_storage[position][0..row.length];
+            if (cand.written_anywhere)
+                try file_reserved.put(scratch, name, {})
+            else
+                try outer.append(scratch, .{ .symbol = cand.symbol_id, .name = name });
+        }
+        for (m.cross_module_imports) |ref| {
+            const key: ModuleSymKey = .{ .module_index = ref.source_module_index, .symbol_id = ref.source_symbol_id };
+            const name = renames.get(key) orelse kept_names.get(key) orelse continue;
+            if (ref.local_symbol) |symbol|
+                try outer.append(scratch, .{ .symbol = symbol, .name = name })
+            else
+                try file_reserved.put(scratch, name, {});
+        }
+        const numbers = try scope_names.assign(scratch, &table, .{
             .scopes = m.scopes,
             .symbols = m.symbols,
             .scope_maps = m.scope_maps,
             .references = m.references,
             .skip = m.module_scope_symbols,
-            .native = native_masks[i],
-            .outer = per_mod_outer[i].items,
+            .native = native_masks.get(i),
+            .outer = outer.items,
             .class_names = m.class_names,
-            .reserved = &per_mod_reserved[i],
+            .reserved = &file_reserved,
             .preserve_jsx_components = m.preserve_jsx_components,
             .references_are_final = m.references_are_final,
             .block_scopes = m.block_scopes,
@@ -381,7 +412,7 @@ pub fn mangleAll(
             sum_b_skips_1char += s.reserved_skips_1char;
             sum_b_counter += s.name_counter_final;
         }
-        const phase_a_skips: usize = phase_a.name_counter_final - phase_a.slot_count;
+        const phase_a_skips: usize = phase_a.name_counter_final - assigned;
         const sum_b_skips: usize = @as(usize, sum_b_counter) - sum_b_slots;
         input.trace.print(.mangle_audit, "PhaseA: slot={d} counter={d} skips={d} skips_1char={d} reserved_size={d} cross_module={d} internal={d} internal_wrapped={d}\n", .{
             phase_a.slot_count,
@@ -419,6 +450,7 @@ pub fn mangleAll(
     }
 
     return .{
+        .name_storage = name_storage,
         .renames = renames,
         .files = files,
         .nested = nested,
@@ -642,4 +674,152 @@ test "mangle audit respects each invocation's category mask and sink" {
     }
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.writer.buffered(), "[mangle_audit] PhaseA:"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.writer.buffered(), "[mangle_audit] PhaseB[total]:"));
+}
+
+fn testSymbol(name: []const u8, scope: u32, kind: @import("../semantic/symbol.zig").SymbolKind) Symbol {
+    return .{
+        .name = .{ .start = 0, .end = 0 },
+        .synthetic_name = name,
+        .scope_id = @fromBackingInt(scope),
+        .origin_scope = @fromBackingInt(scope),
+        .kind = kind,
+        .decl_flags = kind.declFlags(),
+        .declaration_span = .{ .start = 0, .end = 0 },
+    };
+}
+
+test "mangleAll: native pairs survive scratch reuse and stale roles still fail" {
+    const a = std.testing.allocator;
+    var symbols = [_]Symbol{
+        testSymbol("e", 0, .variable_var),
+        testSymbol("e", 1, .function_decl),
+        testSymbol("t", 2, .parameter),
+        testSymbol("t", 3, .variable_var),
+        testSymbol("other", 2, .parameter),
+    };
+    symbols[1].binding_instantiation.annex_b = true;
+    symbols[1].annex_b_alias = .{ .variable = @fromBackingInt(@as(u32, 0)), .source_assignment_count = 1 };
+    symbols[3].binding_instantiation.parameter_copy = true;
+    symbols[3].parameter_copy = .{ .parameter_source = @fromBackingInt(@as(u32, 2)) };
+    const scopes = [_]Scope{
+        .{ .parent = .none, .kind = .global, .is_strict = false },
+        .{ .parent = @fromBackingInt(@as(u32, 0)), .kind = .block, .is_strict = false },
+        .{ .parent = @fromBackingInt(@as(u32, 0)), .kind = .function, .is_strict = false },
+        .{ .parent = @fromBackingInt(@as(u32, 2)), .kind = .function, .is_strict = false },
+    };
+    var maps: [scopes.len]std.StringHashMapUnmanaged(usize) = @splat(.empty);
+    defer for (&maps) |*map| map.deinit(a);
+    for (symbols, 0..) |symbol, i| try maps[symbol.scope_id.toIndex()].put(a, symbol.synthetic_name, i);
+    var skip = try std.DynamicBitSet.initEmpty(a, symbols.len);
+    defer skip.deinit();
+    skip.set(0);
+    const first: ModuleMangleInput = .{ .scopes = &scopes, .scope_maps = &maps, .symbols = &symbols, .references = &.{}, .source = "", .module_scope_symbols = skip };
+    var second = first;
+    second.symbols = &.{testSymbol("otherFile", 0, .variable_const)};
+    second.scope_maps = &.{};
+    second.skip_local_names = true;
+    const input: UnifiedMangleInput = .{
+        .modules = &.{ first, second },
+        .files = &.{ 3, 7 },
+        .top_level_candidates = &.{
+            .{ .module_index = 3, .symbol_id = 0, .name = "e", .ref_count = 9, .module_path = "a.js" },
+            .{ .module_index = 7, .symbol_id = 0, .name = "otherFile", .ref_count = 1, .module_path = "b.js" },
+        },
+        .global_reserved = &.{ "t", "t" },
+    };
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator, args: UnifiedMangleInput) !void {
+            var result = try mangleAll(allocator, args);
+            defer result.deinit();
+            try std.testing.expectEqual(1, result.renames.count());
+            try std.testing.expectEqualStrings("n", result.renames.get(.{ .module_index = 7, .symbol_id = 0 }).?);
+            try std.testing.expectEqual(3, result.phase_a.reserved_size);
+            for (0..4) |id| try std.testing.expectEqual(null, result.nestedName(0, id));
+            try std.testing.expectEqualStrings("n", result.nestedName(0, 4).?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{input});
+    symbols[3].binding_instantiation.parameter_copy = false;
+    try std.testing.expectError(error.InvalidParameterBodyVarRole, mangleAll(a, input));
+    symbols[1].binding_instantiation.annex_b = false;
+    try std.testing.expectError(error.InvalidAnnexBRole, mangleAll(a, input));
+}
+
+test "mangleAll: import uses, file-wide names and text searches have different visibility" {
+    const a = std.testing.allocator;
+    const symbols = [_]Symbol{
+        testSymbol("imported", 0, .import_binding),
+        testSymbol("topLevel", 0, .variable_const),
+        testSymbol("reader", 1, .parameter),
+        testSymbol("other", 2, .parameter),
+    };
+    const scopes = [_]Scope{
+        .{ .parent = .none, .kind = .module, .is_strict = true },
+        .{ .parent = @fromBackingInt(@as(u32, 0)), .kind = .function, .is_strict = true },
+        .{ .parent = @fromBackingInt(@as(u32, 0)), .kind = .function, .is_strict = true },
+    };
+    var maps: [scopes.len]std.StringHashMapUnmanaged(usize) = @splat(.empty);
+    defer for (&maps) |*map| map.deinit(a);
+    for (symbols, 0..) |symbol, i| try maps[symbol.scope_id.toIndex()].put(a, symbol.synthetic_name, i);
+    var skip = try std.DynamicBitSet.initEmpty(a, symbols.len);
+    defer skip.deinit();
+    skip.set(0);
+    skip.set(1);
+    const consumer: ModuleMangleInput = .{
+        .scopes = &scopes,
+        .symbols = &symbols,
+        .scope_maps = &maps,
+        .module_scope_symbols = skip,
+        .source = "",
+        .references = &.{.{ .node_index = .none, .symbol_id = @fromBackingInt(@as(u32, 0)), .scope_id = @fromBackingInt(@as(u32, 1)), .flags = .{ .read = true } }},
+        .cross_module_imports = &.{
+            .{ .source_module_index = 3, .source_symbol_id = 0, .local_symbol = 0 },
+            .{ .source_module_index = 3, .source_symbol_id = 2 },
+            .{ .source_module_index = 3, .source_symbol_id = 2 },
+        },
+    };
+    var next = consumer;
+    next.cross_module_imports = &.{};
+    var result = try mangleAll(a, .{
+        .modules = &.{ consumer, next },
+        .files = &.{ 7, 9 },
+        .top_level_candidates = &.{
+            .{ .module_index = 7, .symbol_id = 1, .name = "topLevel", .ref_count = 1, .module_path = "b.js" },
+            .{ .module_index = 3, .symbol_id = 0, .name = "e", .ref_count = 4, .module_path = "a.js" },
+            .{ .module_index = 3, .symbol_id = 2, .name = "written", .ref_count = 2, .module_path = "a.js" },
+            .{ .module_index = 3, .symbol_id = 1, .name = "text", .ref_count = 3, .module_path = "a.js", .found_by_text = true },
+            .{ .module_index = 9, .symbol_id = 1, .name = "topLevel", .ref_count = 5, .module_path = "c.js", .needed = false, .written_anywhere = false },
+        },
+    });
+    defer result.deinit();
+    try std.testing.expectEqual(5, result.phase_a.reserved_size);
+    try std.testing.expectEqual(2, result.phase_b_modules[0].reserved_size);
+    try std.testing.expectEqualStrings("i", result.nestedName(0, 2).?);
+    try std.testing.expectEqualStrings("e", result.nestedName(0, 3).?);
+    try std.testing.expectEqual(0, result.phase_b_modules[1].reserved_size);
+    try std.testing.expectEqualStrings("e", result.nestedName(1, 2).?);
+}
+
+test "mangleAll: a kept JSX spelling blocks a later ordinary base54 candidate" {
+    var candidates: [42]TopLevelCandidate = undefined;
+    for (&candidates, 0..) |*cand, i| cand.* = .{
+        .module_index = 0,
+        .symbol_id = @intCast(i),
+        .name = if (i == 0) "E" else "longName",
+        .module_path = "jsx.js",
+        .requires_uppercase_first_char = i == 0,
+        .ref_count = @intCast(candidates.len - i),
+    };
+    var result = try mangleAll(std.testing.allocator, .{ .modules = &.{}, .top_level_candidates = &candidates });
+    defer result.deinit();
+    try std.testing.expectEqual(candidates.len - 1, result.renames.count());
+    try std.testing.expectEqual(candidates.len, result.phase_a.reserved_size);
+    try std.testing.expectEqual(1, result.phase_a.reserved_skips_1char);
+    var number: u32 = 1;
+    var buf: [8]u8 = undefined;
+    for (candidates[1..]) |cand| {
+        var expected = mangler.nextBase54Name(&number, &buf);
+        if (std.mem.eql(u8, expected, "E")) expected = mangler.nextBase54Name(&number, &buf);
+        try std.testing.expectEqualStrings(expected, result.renames.get(.{ .module_index = 0, .symbol_id = cand.symbol_id }).?);
+    }
 }

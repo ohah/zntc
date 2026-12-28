@@ -135,6 +135,7 @@ const Namer = struct {
     /// Per function the names of the variables that stand in its blocks but belong to it.
     hoisted: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(Hoisted)) = .empty,
     own: std.ArrayListUnmanaged(Binding) = .empty,
+    pool: std.ArrayListUnmanaged(u32) = .empty,
 
     fn isNative(self: *const Namer, symbol: usize) bool {
         return if (self.input.native) |native| native.isSet(symbol) else false;
@@ -150,7 +151,7 @@ const Namer = struct {
     fn collectUses(self: *Namer) !void {
         const input = self.input;
         const symbol_count = input.symbols.len;
-        const twin = try self.arena.alloc(u32, symbol_count);
+        const twin = try self.arena.alloc(u32, if (input.class_names.len == 0) 0 else symbol_count);
         @memset(twin, NONE);
         for (input.class_names) |pair| if (pair.inner < symbol_count and pair.outer < symbol_count) {
             twin[pair.inner] = pair.outer;
@@ -163,7 +164,7 @@ const Namer = struct {
         const count = struct {
             fn f(o: []u32, t: []const u32, symbol: usize) void {
                 o[symbol + 1] += 1;
-                if (t[symbol] != NONE) o[t[symbol] + 1] += 1;
+                if (t.len != 0 and t[symbol] != NONE) o[t[symbol] + 1] += 1;
             }
         }.f;
         for (input.references) |reference| {
@@ -180,7 +181,7 @@ const Namer = struct {
             fn f(r: []u32, n: []u32, t: []const u32, symbol: usize, scope: u32) void {
                 r[n[symbol]] = scope;
                 n[symbol] += 1;
-                if (t[symbol] != NONE) {
+                if (t.len != 0 and t[symbol] != NONE) {
                     r[n[t[symbol]]] = scope;
                     n[t[symbol]] += 1;
                 }
@@ -222,7 +223,10 @@ const Namer = struct {
         for (uses.items) |use| self.used_offsets[use.scope + 1] += 1;
         for (1..self.used_offsets.len) |i| self.used_offsets[i] += self.used_offsets[i - 1];
         self.used = try self.arena.alloc(u32, uses.items.len);
-        const fill = try self.arena.dupe(u32, self.used_offsets[0..input.scopes.len]);
+        // The deduplication marks are dead. Reuse the same per-scope rows
+        // as cursors when placing symbols into their scope ranges.
+        const fill = seen;
+        @memcpy(fill, self.used_offsets[0..input.scopes.len]);
         for (uses.items) |use| {
             self.used[fill[use.scope]] = use.symbol;
             fill[use.scope] += 1;
@@ -395,8 +399,8 @@ const Namer = struct {
             self.numbers[binding.symbol] = number;
             try self.table.keepFromScope(number);
         };
-        var pool: std.ArrayListUnmanaged(u32) = .empty;
-        defer pool.deinit(self.arena);
+        const pool = &self.pool;
+        pool.clearRetainingCapacity();
         var left: usize = 0;
         for (own) |binding| left += @intFromBool(self.numbers[binding.symbol] == NONE);
         if (left == 0) return;
@@ -442,19 +446,8 @@ pub fn assign(arena: std.mem.Allocator, table: *Table, input: Input, stats: *man
         var it = names.keyIterator();
         while (it.next()) |name| try table.keepFromFile(name.*);
     }
-    var named = try std.DynamicBitSetUnmanaged.initEmpty(arena, input.symbols.len);
-    for (input.outer) |each| named.set(each.symbol);
-    // Names that stay as they are, wherever they stand.
-    for (input.scope_maps) |map| {
-        var it = map.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.* >= input.symbols.len) continue;
-            const symbol = input.symbols[entry.value_ptr.*];
-            if (named.isSet(entry.value_ptr.*)) continue;
-            if (namer.isNative(entry.value_ptr.*) or mangler.keepsName(symbol, entry.key_ptr.*, input.scopes)) try table.keepFromFile(entry.key_ptr.*);
-        }
-    }
-    try namer.collectUses();
+    // The first outer entry also tells us whether a symbol already has a
+    // name. Build the links once, before reserving the remaining spellings.
     namer.outer_first = try arena.alloc(u32, input.symbols.len);
     @memset(namer.outer_first, NONE);
     namer.outer_next = try arena.alloc(u32, input.outer.len);
@@ -463,6 +456,19 @@ pub fn assign(arena: std.mem.Allocator, table: *Table, input: Input, stats: *man
         namer.outer_numbers[i] = mangler.base54Number(each.name) orelse NONE;
         namer.outer_next[i] = namer.outer_first[each.symbol];
         namer.outer_first[each.symbol] = @intCast(i);
+    }
+    // Names that stay as they are, wherever they stand.
+    for (input.scope_maps) |map| {
+        var it = map.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.* >= input.symbols.len) continue;
+            const symbol = input.symbols[entry.value_ptr.*];
+            if (namer.outer_first[entry.value_ptr.*] != NONE) continue;
+            if (namer.isNative(entry.value_ptr.*) or mangler.keepsName(symbol, entry.key_ptr.*, input.scopes)) try table.keepFromFile(entry.key_ptr.*);
+        }
+    }
+    try namer.collectUses();
+    for (input.outer) |each| {
         // Nobody knows where it stands.
         if (namer.unsure.isSet(each.symbol)) try table.keepFromFile(each.name);
     }
