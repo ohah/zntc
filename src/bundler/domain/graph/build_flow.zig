@@ -2180,9 +2180,7 @@ fn resetPerBuildStateForPreserved(self: *ModuleGraph) void {
     self.cycle_counter = 0;
     // #4520: exec_counter 와 같은 per-build 상태 — finalizeGraph 의 promoteExportsKinds 가 재확정.
     self.wrap_kinds_finalized = false;
-    var req_it = self.requested_exports.valueIterator();
-    while (req_it.next()) |req| req.deinit(self.allocator);
-    self.requested_exports.clearRetainingCapacity();
+    self.requested_exports.clearRetainingCapacity(self.allocator);
     // requestDependencyExports CSR 캐시 무효화 (preserve-topology rebuild — 변경 모듈의 binding 변동).
     self.rdx_cache_owner = null;
 }

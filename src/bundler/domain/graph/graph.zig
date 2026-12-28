@@ -149,7 +149,7 @@ pub const ModuleGraph = struct {
     /// heap chunk — Module 이 수백 바이트라 stack pre-alloc 비효율.
     modules: ModuleList = .{},
     path_to_module: std.StringHashMapUnmanaged(ModuleIndex) = .empty,
-    requested_exports: std.AutoHashMapUnmanaged(u32, RequestedExports) = .empty,
+    requested_exports: graph_state.ExportRequests = .{},
     requested_exports_mutex: spin.SpinLock = .{},
     diagnostics: std.ArrayList(BundlerDiagnostic),
     owned_diagnostic_strings: std.ArrayList([]const u8) = .empty,
@@ -456,7 +456,6 @@ pub const ModuleGraph = struct {
 
     pub const PkgInfo = graph_state.PkgInfo;
     pub const WorkerEntry = graph_state.WorkerEntry;
-    const RequestedExports = graph_state.RequestedExports;
 
     // Construction/teardown — graph/lifecycle.zig로 위임
     const graph_lifecycle = @import("lifecycle.zig");

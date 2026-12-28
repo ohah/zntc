@@ -124,15 +124,11 @@ pub fn renumberModulesDeterministically(
 
     // Finish allocations before changing any shared module backing or source
     // origin carrier. Publication below is a no-fail ownership handoff.
-    var new_req: std.AutoHashMapUnmanaged(u32, RequestedExports) = .empty;
-    errdefer new_req.deinit(allocator);
-    try new_req.ensureTotalCapacity(allocator, @intCast(self.requested_exports.count()));
-    var r_it = self.requested_exports.iterator();
-    while (r_it.next()) |entry| {
-        try new_req.put(allocator, old_to_new[entry.key_ptr.*], entry.value_ptr.*);
-    }
-
-    rotateModules(&self.modules, new_to_old);
+    // A module with no requests can still occupy the destination of one
+    // that has them. Make room for every destination before moving either.
+    if (self.requested_exports.rows.items.len != 0)
+        try self.requested_exports.ensureLength(allocator, old_count);
+    rotateModules(&self.modules, self.requested_exports.rows.items, new_to_old);
     self.numbered_modules = appended_from;
     var nlit = self.modules.iterator(0);
     var new_index: usize = 0;
@@ -179,9 +175,6 @@ pub fn renumberModulesDeterministically(
         entry.value_ptr.* = @fromBackingInt(@intCast(old_to_new[entry.value_ptr.toU32()]));
     }
 
-    self.requested_exports.deinit(allocator);
-    self.requested_exports = new_req;
-
     for (self.worker_entries.items) |*we| {
         we.source_module = @fromBackingInt(@intCast(old_to_new[we.source_module.toU32()]));
     }
@@ -189,19 +182,22 @@ pub fn renumberModulesDeterministically(
 
 /// Consume a permutation built by discovery. Mark each visited slot fixed in
 /// the same array. No move duplicates or drops the resources a module owns.
-fn rotateModules(modules: *ModuleList, new_to_old: []u32) void {
+fn rotateModules(modules: *ModuleList, requests: []RequestedExports, new_to_old: []u32) void {
     for (0..new_to_old.len) |start| {
         if (new_to_old[start] == start) continue;
         const saved = modules.at(start).*;
+        const saved_request = if (requests.len != 0) requests[start] else .none;
         var dest = start;
         while (true) {
             const src = new_to_old[dest];
             new_to_old[dest] = @intCast(dest);
             if (src == start) {
                 modules.at(dest).* = saved;
+                if (requests.len != 0) requests[dest] = saved_request;
                 break;
             }
             modules.at(dest).* = modules.at(src).*;
+            if (requests.len != 0) requests[dest] = requests[src];
             dest = src;
         }
     }

@@ -95,10 +95,13 @@ pub fn addModule(self: *ModuleGraph, io: std.Io, abs_path: []const u8) !ModuleIn
 
 pub fn addModuleWithResolveDir(self: *ModuleGraph, io: std.Io, abs_path: []const u8, resolve_dir: ?[]const u8) !ModuleIndex {
     // 중복 체크
-    var s_dedup = profile.begin(.graph_discover_incr_add_module_dedup);
-    const existing_opt = self.path_to_module.get(abs_path);
-    s_dedup.end();
-    if (existing_opt) |existing| {
+    const entry = blk: {
+        var s_dedup = profile.begin(.graph_discover_incr_add_module_dedup);
+        defer s_dedup.end();
+        break :blk try self.path_to_module.getOrPut(self.allocator, abs_path);
+    };
+    if (entry.found_existing) {
+        const existing = entry.value_ptr.*;
         if (resolve_dir) |dir| {
             const existing_module = self.modules.at(@backingInt(existing));
             if (existing_module.resolve_dir == null) {
@@ -108,14 +111,18 @@ pub fn addModuleWithResolveDir(self: *ModuleGraph, io: std.Io, abs_path: []const
         return existing;
     }
 
+    // Only the graph owner registers paths. Reserve the slot in the same
+    // lookup and replace the borrowed key before publishing the new index.
+    // No subsequent insertion can move the slot during module preparation.
+    errdefer self.path_to_module.removeByPtr(entry.key_ptr);
+
     // 새 모듈 슬롯 할당 — PR-Z4: path 만 path_arena (Module.deinit/store transfer 안전).
     // resolve_dir 은 Module.deinit 가 graph_allocator 로 free 하므로 그대로 유지.
     var s_alloc = profile.begin(.graph_discover_incr_add_module_alloc);
     const index: ModuleIndex = @fromBackingInt(@intCast(@as(u32, @intCast(self.modules.count()))));
-    var ownership_transferred = false;
     const path_owned = try self.path_arena.allocator().dupe(u8, abs_path);
     const resolve_dir_owned = if (resolve_dir) |dir| try self.allocator.dupe(u8, dir) else null;
-    errdefer if (!ownership_transferred) if (resolve_dir_owned) |dir| self.allocator.free(dir);
+    errdefer if (resolve_dir_owned) |dir| self.allocator.free(dir);
 
     var module = Module.init(index, path_owned);
     module.prepared_path = try preparedPath(self, io, types.stripPathQuery(path_owned));
@@ -149,8 +156,8 @@ pub fn addModuleWithResolveDir(self: *ModuleGraph, io: std.Io, abs_path: []const
 
     var s_put = profile.begin(.graph_discover_incr_add_module_put);
     try self.modules.append(self.allocator, module);
-    ownership_transferred = true;
-    try self.path_to_module.put(self.allocator, path_owned, index);
+    entry.key_ptr.* = path_owned;
+    entry.value_ptr.* = index;
     s_put.end();
 
     // 신규 모듈 path 의 dir 를 source_read_cache 에 pre-warm — readModuleSource 단계의

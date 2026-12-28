@@ -23,7 +23,7 @@ pub const WorkerEntry = struct {
 
 /// A dependency usually needs just one export. Borrow the name from the
 /// importer's parse arena and allocate a list only for a second distinct name.
-/// No pointers into the table itself survive a rehash or graph renumbering.
+/// No pointers into the table itself survive growth or graph renumbering.
 pub const RequestedExports = union(enum) {
     none,
     all,
@@ -65,6 +65,45 @@ pub const RequestedExports = union(enum) {
             .many => |*list| try list.append(allocator, name),
             .all => unreachable,
         }
+    }
+};
+
+/// Discovery assigns contiguous module indices. A slot stays empty until
+/// its first request. This is distinct from a wildcard request, including
+/// for modules registered without a corresponding import record.
+pub const ExportRequests = struct {
+    rows: std.ArrayList(RequestedExports) = .empty,
+
+    pub fn ensureLength(self: *ExportRequests, allocator: std.mem.Allocator, len: usize) !void {
+        const old = self.rows.items.len;
+        if (old >= len) return;
+        try self.rows.resize(allocator, len);
+        @memset(self.rows.items[old..], .none);
+    }
+
+    /// Borrow only while holding requested_exports_mutex during discovery.
+    pub fn slot(self: *ExportRequests, allocator: std.mem.Allocator, index: u32) !*RequestedExports {
+        try self.ensureLength(allocator, @as(usize, index) + 1);
+        return &self.rows.items[index];
+    }
+
+    pub fn getPtr(self: *const ExportRequests, index: u32) ?*const RequestedExports {
+        if (index >= self.rows.items.len or self.rows.items[index] == .none) return null;
+        return &self.rows.items[index];
+    }
+
+    pub fn get(self: *const ExportRequests, index: u32) ?RequestedExports {
+        return (self.getPtr(index) orelse return null).*;
+    }
+
+    pub fn clearRetainingCapacity(self: *ExportRequests, allocator: std.mem.Allocator) void {
+        for (self.rows.items) |*row| row.deinit(allocator);
+        self.rows.clearRetainingCapacity();
+    }
+
+    pub fn deinit(self: *ExportRequests, allocator: std.mem.Allocator) void {
+        self.clearRetainingCapacity(allocator);
+        self.rows.deinit(allocator);
     }
 };
 

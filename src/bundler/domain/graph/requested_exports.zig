@@ -7,56 +7,55 @@ const Ast = @import("../../../parser/ast.zig").Ast;
 const RequestedExports = @import("state.zig").RequestedExports;
 const profile = @import("../../../profile.zig");
 
-pub fn requestAll(self: anytype, idx: ModuleIndex) !bool {
-    if (idx.isNone()) return false;
-    const key: u32 = @backingInt(idx);
+/// Only the graph owner grows the table. A worker can inspect a request
+/// while deciding whether to defer a barrel edge, so even an existing row
+/// must remain under the lock until its last access.
+fn lockRequest(self: anytype, idx: ModuleIndex) !*RequestedExports {
     var s_mx = profile.begin(.graph_discover_incr_req_mutex);
     self.requested_exports_mutex.lock();
     s_mx.end();
-    defer {
-        var s_un = profile.begin(.graph_discover_incr_req_mutex);
-        self.requested_exports_mutex.unlock();
-        s_un.end();
-    }
-
+    errdefer unlockRequest(self);
     var s_om = profile.begin(.graph_discover_incr_req_outer_map);
-    const gop = try self.requested_exports.getOrPut(self.allocator, key);
-    s_om.end();
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .none;
-    }
-    if (gop.value_ptr.* == .all) return false;
-    gop.value_ptr.deinit(self.allocator);
-    gop.value_ptr.* = .all;
+    defer s_om.end();
+    return self.requested_exports.slot(self.allocator, idx.toU32());
+}
+
+fn unlockRequest(self: anytype) void {
+    var s_un = profile.begin(.graph_discover_incr_req_mutex);
+    defer s_un.end();
+    self.requested_exports_mutex.unlock();
+}
+
+pub fn requestAll(self: anytype, idx: ModuleIndex) !bool {
+    if (idx.isNone()) return false;
+    const req = try lockRequest(self, idx);
+    defer unlockRequest(self);
+    return markAll(self.allocator, req);
+}
+
+fn markAll(allocator: std.mem.Allocator, req: *RequestedExports) bool {
+    if (req.* == .all) return false;
+    req.deinit(allocator);
+    req.* = .all;
     return true;
 }
 
 pub fn requestNamed(self: anytype, idx: ModuleIndex, name: []const u8) !bool {
     if (idx.isNone()) return false;
-    const key: u32 = @backingInt(idx);
-    var s_mx = profile.begin(.graph_discover_incr_req_mutex);
-    self.requested_exports_mutex.lock();
-    s_mx.end();
-    defer {
-        var s_un = profile.begin(.graph_discover_incr_req_mutex);
-        self.requested_exports_mutex.unlock();
-        s_un.end();
-    }
+    const req = try lockRequest(self, idx);
+    defer unlockRequest(self);
+    return markNamed(self.allocator, req, name);
+}
 
-    var s_om = profile.begin(.graph_discover_incr_req_outer_map);
-    const gop = try self.requested_exports.getOrPut(self.allocator, key);
-    s_om.end();
-    if (!gop.found_existing) {
-        gop.value_ptr.* = .none;
-    }
-    if (gop.value_ptr.* == .all) return false;
+fn markNamed(allocator: std.mem.Allocator, req: *RequestedExports, name: []const u8) !bool {
+    if (req.* == .all) return false;
     var s_ic = profile.begin(.graph_discover_incr_req_inner_contains);
-    const already = gop.value_ptr.contains(name);
+    const already = req.contains(name);
     s_ic.end();
     if (already) return false;
     var s_ip = profile.begin(.graph_discover_incr_req_inner_put);
     defer s_ip.end();
-    try gop.value_ptr.appendNew(self.allocator, name);
+    try req.appendNew(allocator, name);
     return true;
 }
 
@@ -358,13 +357,6 @@ fn ensureBindingsByRecord(self: anytype, importer_idx: usize, importer: *const M
     self.rdx_cache_owner = importer_idx;
 }
 
-fn requestBinding(self: anytype, dep_idx: ModuleIndex, ib: *const ImportBinding) !bool {
-    return switch (ib.kind) {
-        .namespace => requestAll(self, dep_idx),
-        .default, .named => requestNamed(self, dep_idx, ib.imported_name),
-    };
-}
-
 pub fn requestDependencyExports(
     self: anytype,
     importer_idx: usize,
@@ -377,27 +369,41 @@ pub fn requestDependencyExports(
         .static_import => {
             var s = profile.begin(.graph_discover_incr_req_static_import);
             defer s.end();
-            var changed = false;
             if (rec_i >= importer.import_records.len) return requestAll(self, dep_idx);
-            // Only large binding lists benefit from indexing. The bound
-            // keeps this path linear even on modules with many records.
-            if (importer.import_bindings.len <= 8 or importer.import_records.len == 1) {
-                var found_binding = false;
-                for (importer.import_bindings) |*ib| {
-                    if (ib.import_record_index != rec_i) continue;
-                    found_binding = true;
-                    changed = try requestBinding(self, dep_idx, ib) or changed;
-                }
-                if (!found_binding) return requestAll(self, dep_idx);
-            } else {
+            // Only large binding lists benefit from indexing. Build that
+            // index before locking the dependency's request.
+            const order: ?[]const u32 = if (importer.import_bindings.len <= 8 or importer.import_records.len == 1)
+                null
+            else blk: {
                 try ensureBindingsByRecord(self, importer_idx, importer);
-                const start = self.rdx_offsets.items[rec_i];
-                const end = self.rdx_offsets.items[rec_i + 1];
-                if (start == end) return requestAll(self, dep_idx);
-                for (self.rdx_order.items[start..end]) |bi| {
-                    changed = try requestBinding(self, dep_idx, &importer.import_bindings[bi]) or changed;
+                const offsets = self.rdx_offsets.items;
+                break :blk self.rdx_order.items[offsets[rec_i]..offsets[rec_i + 1]];
+            };
+            if (dep_idx.isNone()) return false;
+            const len = if (order) |rows| rows.len else importer.import_bindings.len;
+            var found = false;
+            var changed = false;
+            var start: usize = 0;
+            // Acquire once for an ordinary import. Bound each batch so
+            // workers can still inspect requests during very large imports.
+            while (start < len) {
+                const end = @min(start +| 8, len);
+                const req = try lockRequest(self, dep_idx);
+                defer unlockRequest(self);
+                if (req.* == .all) return changed;
+                for (start..end) |pos| {
+                    const row = if (order) |rows| rows[pos] else pos;
+                    const ib = &importer.import_bindings[row];
+                    if (ib.import_record_index != rec_i) continue;
+                    found = true;
+                    switch (ib.kind) {
+                        .namespace => return markAll(self.allocator, req) or changed,
+                        .default, .named => changed = try markNamed(self.allocator, req, ib.imported_name) or changed,
+                    }
                 }
+                start = end;
             }
+            if (!found) return requestAll(self, dep_idx);
             return changed;
         },
         .re_export => {
@@ -596,17 +602,13 @@ test "requested exports keep a single borrowed name through moves and failed pro
     const testing = std.testing;
     const Stub = struct {
         allocator: std.mem.Allocator,
-        requested_exports: std.AutoHashMapUnmanaged(u32, RequestedExports) = .empty,
+        requested_exports: @import("state.zig").ExportRequests = .{},
         requested_exports_mutex: @import("../../../util/spin_lock.zig").SpinLock = .{},
     };
     var stub: Stub = .{ .allocator = testing.allocator };
-    defer {
-        var it = stub.requested_exports.valueIterator();
-        while (it.next()) |v| v.deinit(testing.allocator);
-        stub.requested_exports.deinit(testing.allocator);
-    }
+    defer stub.requested_exports.deinit(testing.allocator);
     const idx = ModuleIndex.fromUsize(0);
-    try stub.requested_exports.ensureTotalCapacity(testing.allocator, 3);
+    try stub.requested_exports.ensureLength(testing.allocator, 3);
     var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
     stub.allocator = fail.allocator();
     try testing.expect(try requestNamed(&stub, idx, "first"));
@@ -614,7 +616,7 @@ test "requested exports keep a single borrowed name through moves and failed pro
     try testing.expectError(error.OutOfMemory, requestNamed(&stub, idx, "second"));
     stub.allocator = testing.allocator;
     // Force a move of the table after storing the inline name.
-    try stub.requested_exports.ensureTotalCapacity(testing.allocator, 1024);
+    try stub.requested_exports.ensureLength(testing.allocator, 1024);
     const one = stub.requested_exports.getPtr(0).?;
     try testing.expect(one.* == .one);
     try testing.expectEqualStrings("first", one.names()[0]);

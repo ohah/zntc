@@ -3162,3 +3162,96 @@ test "resolution replay keeps live edges with or without persistent records" {
         if (!retain) try std.testing.expectEqual(0, module.resolved_deps.capacity);
     }
 }
+
+test "graph: requested_exports follow sparse module slots through renumbering and reset" {
+    const requests = @import("../domain/graph/requested_exports.zig");
+    const a = std.testing.allocator;
+    var cache = resolve_cache_mod.ResolveCache.init(a, .{ .inputs = @import("test_helpers.zig").inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    for ([_][]const u8{ "b.ts", "c.ts", "a.ts", "e.ts", "d.ts" }) |path| _ = try graph.addModule(std.testing.io, path);
+    try std.testing.expect(try requests.requestNamed(&graph, .fromUsize(0), "x"));
+    try std.testing.expect(try requests.requestNamed(&graph, .fromUsize(0), "y"));
+    try std.testing.expect(try requests.requestAll(&graph, .fromUsize(1)));
+    try std.testing.expect(try requests.requestNamed(&graph, .fromUsize(3), "z"));
+    try std.testing.expect(graph.requested_exports.get(2) == null and graph.requested_exports.get(4) == null);
+    const owned = graph.requested_exports.getPtr(0).?.names().ptr;
+    for (0..2) |_| {
+        try renumber_mod.renumberModulesDeterministically(&graph, &.{});
+        try std.testing.expect(graph.requested_exports.get(0) == null);
+        const names = graph.requested_exports.getPtr(1).?.names();
+        try std.testing.expectEqual(2, names.len);
+        try std.testing.expect(names.ptr == owned);
+        try std.testing.expectEqualStrings("x", names[0]);
+        try std.testing.expectEqualStrings("y", names[1]);
+        try std.testing.expect(graph.requested_exports.get(2).? == .all);
+        try std.testing.expect(graph.requested_exports.get(3) == null);
+        try std.testing.expectEqualStrings("z", graph.requested_exports.getPtr(4).?.names()[0]);
+    }
+    graph.reset();
+    try std.testing.expect(try requests.requestNamed(&graph, .fromUsize(4), "replacement"));
+    for (0..4) |i| try std.testing.expect(graph.requested_exports.get(@intCast(i)) == null);
+    try std.testing.expectEqualStrings("replacement", graph.requested_exports.getPtr(4).?.names()[0]);
+}
+
+test "graph: requested_exports keep source order across batches, missing rows and wildcard promotion" {
+    const requests = @import("../domain/graph/requested_exports.zig");
+    const a = std.testing.allocator;
+    var cache = resolve_cache_mod.ResolveCache.init(a, .{ .inputs = @import("test_helpers.zig").inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    const importer = try graph.addModule(std.testing.io, "index.js");
+    const target = try graph.addModule(std.testing.io, "dep.js");
+    const other = try graph.addModule(std.testing.io, "other.js");
+    var records: [3]types.ImportRecord = @splat(std.mem.zeroes(types.ImportRecord));
+    for (&records) |*r| r.kind = .static_import;
+    var bindings: [12]@import("../domain/symbol/binding_scanner.zig").ImportBinding = undefined;
+    for (&bindings, [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "c", "i", "j", "ns" }, 0..) |*b, name, i| {
+        b.* = .{ .kind = if (i == 11) .namespace else .named, .local_name = name, .imported_name = name, .local_span = .{ .start = 0, .end = 1 }, .import_record_index = if (i == 11) 2 else 0 };
+    }
+    const m = graph.modules.at(importer.toUsize());
+    m.import_records = &records;
+    m.import_bindings = &bindings;
+    try std.testing.expect(try requests.requestDependencyExports(&graph, 0, 0, records[0], target));
+    try std.testing.expect(!try requests.requestDependencyExports(&graph, 0, 0, records[0], target));
+    const names = graph.requested_exports.getPtr(target.toU32()).?.names();
+    try std.testing.expectEqual(10, names.len);
+    for (names, "abcdefghij") |actual, expected| try std.testing.expectEqualStrings(&.{expected}, actual);
+    try std.testing.expect(try requests.requestDependencyExports(&graph, 0, 1, records[1], other));
+    try std.testing.expect(graph.requested_exports.get(other.toU32()).? == .all);
+    try std.testing.expect(try requests.requestDependencyExports(&graph, 0, 2, records[2], target));
+    try std.testing.expect(graph.requested_exports.get(target.toU32()).? == .all);
+    try std.testing.expect(!try requests.requestDependencyExports(&graph, 0, 0, records[0], target));
+}
+
+test "graph: requested_exports and paths never retain an unfinished registration on allocation failure" {
+    const requests = @import("../domain/graph/requested_exports.zig");
+    const a = std.testing.allocator;
+    var cache = resolve_cache_mod.ResolveCache.init(a, .{ .inputs = @import("test_helpers.zig").inputs });
+    defer cache.deinit();
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    var graph = ModuleGraph.init(failing.allocator(), &cache);
+    defer graph.deinit();
+    try graph.path_to_module.ensureTotalCapacity(graph.allocator, 1);
+    failing.fail_index = failing.alloc_index;
+    var bytes = "entry.ts".*;
+    try std.testing.expectError(error.OutOfMemory, graph.addModule(std.testing.io, &bytes));
+    try std.testing.expectEqual(0, graph.path_to_module.count());
+    try std.testing.expectEqual(0, graph.modules.count());
+    failing.fail_index = std.math.maxInt(usize);
+    const id = try graph.addModule(std.testing.io, &bytes);
+    bytes[0] = 'x';
+    try std.testing.expectEqual(id, try graph.addModuleWithResolveDir(std.testing.io, "entry.ts", "src"));
+    try std.testing.expectEqualStrings("src", graph.modules.at(id.toUsize()).resolve_dir.?);
+    try std.testing.expectEqualStrings("entry.ts", graph.modules.at(id.toUsize()).path);
+    try std.testing.expectEqual(1, graph.path_to_module.count());
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, requests.requestNamed(&graph, id, "first"));
+    try std.testing.expect(graph.requested_exports_mutex.tryLock());
+    graph.requested_exports_mutex.unlock();
+    try std.testing.expect(graph.requested_exports.get(id.toU32()) == null);
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expect(try requests.requestNamed(&graph, id, "first"));
+}

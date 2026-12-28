@@ -61,9 +61,7 @@ pub fn reset(self: *ModuleGraph) void {
 
     self.runtime_polyfill_roots.clearRetainingCapacity();
 
-    var req_it = self.requested_exports.valueIterator();
-    while (req_it.next()) |req| req.deinit(self.allocator);
-    self.requested_exports.clearRetainingCapacity();
+    self.requested_exports.clearRetainingCapacity(self.allocator);
 
     // #4074 방어: lazy_seeds 도 per-build 상태다. 현재는 매 rebuild 가 fresh graph 라
     // 무관하지만, graph persistence(RFC #3933)로 reset() 재사용이 도입되면 비우지 않을 시
@@ -224,8 +222,6 @@ pub fn deinit(self: *ModuleGraph) void {
     // PR-B: changed_emit_paths key 는 path_arena borrow — set backing 만 해제(path_arena 보다 먼저).
     if (self.changed_emit_paths) |*s| s.deinit(self.allocator);
     self.path_arena.deinit();
-    var req_it = self.requested_exports.valueIterator();
-    while (req_it.next()) |req| req.deinit(self.allocator);
     self.requested_exports.deinit(self.allocator);
     var pi_it = self.pkg_info_cache.valueIterator();
     while (pi_it.next()) |info| info.side_effects.deinit(self.allocator);
