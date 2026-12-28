@@ -202,15 +202,24 @@ test "RealFS.realpath — symlink 정규화" {
         else => return err,
     };
 
-    const link_path = try tmp.dir.realPathFileAlloc(testing.io, "link.txt", testing.allocator);
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+    const link_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "link.txt" });
     defer testing.allocator.free(link_path);
+    const expected = try tmp.dir.realPathFileAlloc(testing.io, "real.txt", testing.allocator);
+    defer testing.allocator.free(expected);
 
     const real = fs.RealFS.init();
     const resolved = try real.realpath(testing.io, testing.allocator, link_path);
     defer testing.allocator.free(resolved);
+    try testing.expectEqualStrings(expected, resolved);
 
-    // realpath 결과는 link 가 아닌 target (real.txt) 의 정규화 경로
-    try testing.expect(std.mem.endsWith(u8, resolved, "real.txt"));
+    // The caller owns exactly the returned path, without a second allocation
+    // for a temporary NUL-terminated string.
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var storage = std.heap.FixedBufferAllocator.init(buffer[0..expected.len]);
+    const exact = try real.realpath(testing.io, storage.allocator(), link_path);
+    try testing.expectEqualStrings(expected, exact);
 }
 
 test "RealFS.realpath — 존재하지 않는 path 는 NotFound" {
