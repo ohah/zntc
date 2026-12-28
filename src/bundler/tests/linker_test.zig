@@ -3800,6 +3800,84 @@ test "linker exact export owners survive nested and out-of-range scope-map corru
     }
 }
 
+test "nested shadow scan expands a namespace only when a nested binding can capture a member" {
+    for ([_]bool{ false, true }) |nested| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeFile(tmp.dir, "entry.mjs", if (nested)
+            "import * as ns from './provider.mjs'; console.log(((capturedMember) => [ns, capturedMember])(1));"
+        else
+            "import * as ns from './provider.mjs'; console.log((() => ns)());");
+        try writeFile(tmp.dir, "provider.mjs", "export const capturedMember = 42;");
+
+        var r = try buildAndLinkWithTransformOptions(std.testing.allocator, &tmp, "entry.mjs", .{}, true);
+        defer r.cache.deinit();
+        defer r.destroyGraph();
+        defer r.linker.deinit();
+        const provider_index = findModuleIdx(r.graph, "provider.mjs").?;
+        const provider = r.graph.getModule(provider_index).?;
+        const owner = bundler_symbol.SymbolID.make(provider_index, provider.findLocalExportSemanticIndex("capturedMember").?);
+        try r.linker.computeRenames();
+
+        try std.testing.expectEqual(nested, r.linker.namespace_members.lists.contains(provider_index));
+        const selected = r.linker.rename_table.get(owner) orelse "capturedMember";
+        try std.testing.expectEqual(nested, !std.mem.eql(u8, selected, "capturedMember"));
+    }
+}
+
+test "nested shadow scan validates callsites even without nested bindings" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.mjs", "import { value } from './provider.mjs'; console.log(value);");
+    try writeFile(tmp.dir, "provider.mjs", "export const value = 42;");
+    var r = try buildAndLink(std.testing.allocator, &tmp, "entry.mjs");
+    defer r.cache.deinit();
+    defer r.destroyGraph();
+    defer r.linker.deinit();
+    const entry = r.graph.moduleAtMut(findModuleIdx(r.graph, "entry.mjs").?).?;
+    const provider = findModuleIdx(r.graph, "provider.mjs").?;
+    const binding = &entry.import_bindings[0];
+    binding.callsite_target = .{
+        .role = .esm_init,
+        .symbol = bundler_symbol.SymbolID.make(provider, 0),
+        .owner = .unassigned,
+        .declaration = .none,
+    };
+    try std.testing.expectError(error.InvalidCallsiteBinding, r.linker.computeRenames());
+}
+
+test "nested shadow scan uses the local name inside a chunk and the public name across chunks" {
+    const allocator = std.testing.allocator;
+    for ([_]bool{ false, true }) |other_chunk| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeFile(tmp.dir, "entry.mjs", "import { innerName as imported } from './provider.mjs'; function read(innerName, outerName) { return imported + innerName + outerName; } console.log(read(1,2));");
+        try writeFile(tmp.dir, "provider.mjs", "export const innerName = 39;");
+        var r = try buildAndLink(allocator, &tmp, "entry.mjs");
+        defer r.cache.deinit();
+        defer r.destroyGraph();
+        defer r.linker.deinit();
+        const entry_index = findModuleIdx(r.graph, "entry.mjs").?;
+        const provider_index = findModuleIdx(r.graph, "provider.mjs").?;
+        const entry = r.graph.getModule(entry_index).?;
+        const chunks = try allocator.alloc(types.ChunkIndex, r.graph.moduleCount());
+        defer allocator.free(chunks);
+        @memset(chunks, @fromBackingInt(0));
+        if (other_chunk) chunks[provider_index.toU32()] = @fromBackingInt(1);
+        r.linker.module_to_chunk = chunks;
+        defer r.linker.module_to_chunk = null;
+        try r.linker.putCrossChunkGlobalName(provider_index.toU32(), "innerName", try allocator.dupe(u8, "outerName"));
+        try r.linker.computeRenamesForModules(if (other_chunk) &.{entry_index} else &.{ entry_index, provider_index }, &.{});
+        for (entry.semantic.?.scope_maps[1..]) |scope| {
+            const local = scope.get("innerName") orelse continue;
+            const public = scope.get("outerName") orelse continue;
+            try std.testing.expectEqual(!other_chunk, r.linker.rename_table.get(bundler_symbol.SymbolID.make(entry_index, local)) != null);
+            try std.testing.expectEqual(other_chunk, r.linker.rename_table.get(bundler_symbol.SymbolID.make(entry_index, public)) != null);
+            break;
+        } else return error.MissingNestedParameters;
+    }
+}
+
 test "CJS re-export shadow leaves a same-named private provider local alone" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
