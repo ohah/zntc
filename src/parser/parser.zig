@@ -150,6 +150,8 @@ pub const Parser = struct {
     /// 번들러용: ES 모듈로 확정되면 모듈 자신의 `this` 를 `void 0` 으로 적는다. 다른 형식으로
     /// 출력하면 바깥 함수나 CommonJS 파일의 `this` 가 보이기 때문이다.
     writes_module_this: bool = false,
+    /// Speculation may leave this set after rollback. That only costs a walk.
+    saw_this_expression: bool = false,
     /// 확장자나 package.json 이 ES 모듈이라고 정한 파일인지 (구문이 없어도 모듈).
     is_known_module: bool = false,
 
@@ -1732,6 +1734,12 @@ pub const Parser = struct {
     // ================================================================
 
     const expression = @import("expression.zig");
+
+    /// Both parsed and generated receivers must be visible to writeModuleThis.
+    pub fn addThisExpression(self: *Parser, span: Span) ParseError2!NodeIndex {
+        self.saw_this_expression = true;
+        return self.ast.addNode(.{ .tag = .this_expression, .span = span, .data = .{ .none = 0 } });
+    }
 
     pub fn parseExpression(self: *Parser) ParseError2!NodeIndex {
         return expression.parseExpression(self);

@@ -1675,11 +1675,7 @@ fn parsePrimaryExpression(self: *Parser) ParseError2!NodeIndex {
         },
         .kw_this => {
             try self.advance();
-            return try self.ast.addNode(.{
-                .tag = .this_expression,
-                .span = span,
-                .data = .{ .none = 0 },
-            });
+            return self.addThisExpression(span);
         },
         .kw_new => {
             // new expression: new Callee(args)

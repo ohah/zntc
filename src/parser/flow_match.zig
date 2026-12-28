@@ -522,7 +522,7 @@ const Match = struct {
         if (waits) flags |= ast_mod.FunctionFlags.is_async;
         const generator = try m.add(.function_expression, .{ .extra = try p.ast.addExtras(&.{ none, @backingInt(params), @backingInt(body), flags, none }) });
         var with_this: std.ArrayList(NodeIndex) = .empty;
-        try with_this.append(m.arena, try m.add(.this_expression, .{ .none = 0 }));
+        try with_this.append(m.arena, try p.addThisExpression(m.span));
         try with_this.appendSlice(m.arena, arguments);
         const result = try m.call(try m.member(generator, "call"), with_this.items);
         return m.add(.yield_expression, .{ .unary = .{ .operand = result, .flags = ast_mod.YieldFlags.is_delegate } });

@@ -182,6 +182,7 @@ fn parseProgram(self: *Parser) !NodeIndex {
 /// 모듈 자신의 `this` 노드를 제자리에서 `void 0` 으로 바꾼다. program 노드보다 먼저 불러야
 /// 한다 — 마지막 노드가 program 이라는 약속을 새 노드가 깨지 않도록.
 fn writeModuleThis(self: *Parser, statements: []const NodeIndex) ParseError2!void {
+    if (!self.saw_this_expression) return;
     var walker = try ast_walk.FileBodyWalker.init(self.allocator, &self.ast, statements);
     defer walker.deinit();
     while (try walker.next()) |item| {
@@ -192,6 +193,23 @@ fn writeModuleThis(self: *Parser, statements: []const NodeIndex) ParseError2!voi
         const extra = try self.ast.addExtras(&.{ @backingInt(zero), @backingInt(Kind.kw_void) });
         self.ast.nodes.items[@backingInt(item.index)] = .{ .tag = .unary_expression, .span = node.span, .data = .{ .extra = extra } };
     }
+}
+
+test "module this skips the file body walk when this only names a property" {
+    var scanner = try Scanner.init(std.testing.allocator, "export const value = object.this;");
+    defer scanner.deinit();
+    var parser = Parser.init(std.testing.allocator, &scanner);
+    defer parser.deinit();
+    parser.configureFromExtension(".mjs");
+    parser.writes_module_this = true;
+    const program = parser.ast.getNode(try parser.parse());
+    try std.testing.expect(!parser.hasErrors());
+    const first = parser.ast.readExtraNode(program.data.list.start, 0);
+
+    // A FileBodyWalker would allocate a stack even for one statement.
+    parser.allocator = std.testing.failing_allocator;
+    defer parser.allocator = std.testing.allocator;
+    try writeModuleThis(&parser, &.{first});
 }
 
 /// statement position에서 lexical/function declaration 금지를 체크한 뒤 parseStatement 호출.
