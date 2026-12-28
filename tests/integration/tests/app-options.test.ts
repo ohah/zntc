@@ -1,9 +1,15 @@
 import { describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
+import { findFreePort } from '@zntc/test-helpers';
 import { PROBES, REFUSED } from '../../../packages/core/test/cli/app-builder/options/probes';
 import { type By, run } from '../../../packages/core/test/cli/app-builder/options/run';
 import { createFixture, runZntcInDir, ZNTC_BIN } from './helpers';
+
+test('concurrent option probes get distinct server ports', async () => {
+  const ports = await Promise.all(Array.from({ length: 6 }, () => findFreePort()));
+  expect(new Set(ports).size).toBe(ports.length);
+});
 
 // The native command line knows fewer options than the npm package. Whatever it does not know has to
 // be named: an option without an effect and without a word is found by nobody.

@@ -22,8 +22,10 @@ function canListen(port: number, host: string): Promise<boolean> {
 export async function findFreePort(): Promise<number> {
   for (;;) {
     last = last + 10 < 32_000 ? last + 10 : 20_000;
+    // Concurrent probes advance last while this call is checking the different hosts.
+    const port = last;
     let free = true;
-    for (const host of hosts) free &&= await canListen(last, host);
-    if (free) return last;
+    for (const host of hosts) free &&= await canListen(port, host);
+    if (free) return port;
   }
 }
