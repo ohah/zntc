@@ -33,16 +33,25 @@ pub fn realpath(io: std.Io, alloc: std.mem.Allocator, path: []const u8) FsError!
 /// at most 4 threads opening 365 ms. Other systems have no such lock.
 const max_opening: ?usize = if (builtin.os.tag.isDarwin()) 4 else null;
 
-// allocRemaining writes straight to the destination. A reader buffer adds
-// a second iovec to every read, even when the file fits in the first one.
-// Pass through a known regular file size so Writer.Allocating.sendFile
-// doesn't stat a second time before allocating.
+// Read regular files directly into the module's final allocation. Growing a
+// writer first would reserve extra space in every module's long-lived arena.
 fn readSourceBytes(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator, max_bytes: usize, stat: ?std.Io.File.Stat) FsError![]u8 {
     var scope = profile.begin(.graph_discover_pm_setup_read_bytes);
     defer scope.end();
     const size = if (stat) |st| if (st.kind == .file) st.size else null else null;
     var reader = std.Io.File.Reader.initSize(file, io, &.{}, size);
-    return reader.interface.allocRemaining(allocator, .limited(max_bytes)) catch |err| return mapFsError(err);
+    const length = reader.getSize() catch {
+        // Unknown sizes and non-seekable files still need a bounded stream.
+        return reader.interface.allocRemaining(allocator, .limited(max_bytes)) catch |err| return mapFsError(err);
+    };
+    if (length > max_bytes) return error.IoError;
+
+    const bytes = try allocator.alloc(u8, @intCast(length));
+    errdefer allocator.free(bytes);
+    const count = reader.interface.readSliceShort(bytes) catch |err| return mapFsError(err);
+    // A concurrent truncate may have removed the tail after stat.
+    if (count != bytes.len) return allocator.realloc(bytes, count);
+    return bytes;
 }
 
 pub const RealReadFileCache = struct {
@@ -496,6 +505,43 @@ fn mapEntryKind(kind: std.Io.File.Kind) EntryKind {
         .sym_link => .symlink,
         else => .other,
     };
+}
+
+test "module source bytes fit an exact allocation and reject oversize before allocating" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const text = "export const a = 42;";
+    try tmp.dir.writeFile(io, .{ .sub_path = "entry.js", .data = text });
+    const file = try tmp.dir.openFile(io, "entry.js", .{});
+    defer file.close(io);
+    const stat = try file.stat(io);
+    for ([_]?std.Io.File.Stat{ null, stat }) |snapshot| {
+        var bytes: [text.len]u8 = undefined;
+        var storage = std.heap.FixedBufferAllocator.init(&bytes);
+        const actual = try readSourceBytes(file, io, storage.allocator(), bytes.len, snapshot);
+        try std.testing.expectEqualStrings(text, actual);
+        try std.testing.expect(actual.ptr == &bytes);
+        try std.testing.expectError(error.IoError, readSourceBytes(file, io, std.testing.failing_allocator, bytes.len - 1, snapshot));
+        try std.testing.expectError(error.OutOfMemory, readSourceBytes(file, io, std.testing.failing_allocator, bytes.len, snapshot));
+    }
+}
+
+test "module source bytes shrink to the actual length after a concurrent truncate" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "entry.js", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "export default 42;", 0);
+    const snapshot = try file.stat(io);
+    for ([_]usize{ 7, 0 }) |length| {
+        try file.setLength(io, length);
+        const actual = try readSourceBytes(file, io, a, 1024, snapshot);
+        defer a.free(actual);
+        try std.testing.expectEqualStrings("export default 42;"[0..length], actual);
+    }
 }
 
 test "module source bytes preserve read limits and the stat snapshot" {
