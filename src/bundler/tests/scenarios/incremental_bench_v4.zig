@@ -118,7 +118,6 @@ const WarmResult = struct {
     incr_add_module_dedup_ns: u64,
     incr_add_module_alloc_ns: u64,
     incr_add_module_put_ns: u64,
-    incr_add_module_preopen_ns: u64,
     incr_miss_resolve_ns: u64,
 };
 
@@ -180,7 +179,6 @@ fn measureWarm(allocator: std.mem.Allocator, store: *PersistentModuleStore, entr
         .incr_add_module_dedup_ns = profile.totalNs(.graph_discover_incr_add_module_dedup),
         .incr_add_module_alloc_ns = profile.totalNs(.graph_discover_incr_add_module_alloc),
         .incr_add_module_put_ns = profile.totalNs(.graph_discover_incr_add_module_put),
-        .incr_add_module_preopen_ns = profile.totalNs(.graph_discover_incr_add_module_preopen),
         .incr_miss_resolve_ns = profile.totalNs(.graph_discover_incr_miss_resolve),
     };
 }
@@ -270,7 +268,7 @@ fn printSubPhase(label: []const u8, r: WarmResult) void {
         if (r.incr_req_re_export_ns == 0) @as(u64, 0) else r.incr_re_export_outer_ns * 100 / r.incr_req_re_export_ns,
     });
     const rec_dep = r.incr_record_dep_rec_write_ns + r.incr_record_dep_link_ns;
-    const add_mod = r.incr_add_module_dedup_ns + r.incr_add_module_alloc_ns + r.incr_add_module_put_ns + r.incr_add_module_preopen_ns;
+    const add_mod = r.incr_add_module_dedup_ns + r.incr_add_module_alloc_ns + r.incr_add_module_put_ns;
     std.debug.print(
         \\    record_dep breakdown (us, % of record_dep):
         \\      rec_write     = {d:>7}us ({d:>3}%)
@@ -279,7 +277,6 @@ fn printSubPhase(label: []const u8, r: WarmResult) void {
         \\      dedup         = {d:>7}us ({d:>3}%)
         \\      alloc         = {d:>7}us ({d:>3}%)
         \\      put           = {d:>7}us ({d:>3}%)
-        \\      preopen       = {d:>7}us ({d:>3}%)
         \\
     , .{
         r.incr_record_dep_rec_write_ns / 1000,
@@ -292,8 +289,6 @@ fn printSubPhase(label: []const u8, r: WarmResult) void {
         if (add_mod == 0) @as(u64, 0) else r.incr_add_module_alloc_ns * 100 / add_mod,
         r.incr_add_module_put_ns / 1000,
         if (add_mod == 0) @as(u64, 0) else r.incr_add_module_put_ns * 100 / add_mod,
-        r.incr_add_module_preopen_ns / 1000,
-        if (add_mod == 0) @as(u64, 0) else r.incr_add_module_preopen_ns * 100 / add_mod,
     });
 }
 
@@ -360,7 +355,6 @@ test "incremental bench v4: changed_files null/empty/single comparison" {
         "graph_discover_incr_add_module_dedup",
         "graph_discover_incr_add_module_alloc",
         "graph_discover_incr_add_module_put",
-        "graph_discover_incr_add_module_preopen",
         "graph_discover_incr_miss_resolve",
     });
 

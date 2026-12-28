@@ -78,15 +78,11 @@ pub const FsError = error{
 pub const ReadFileCache = struct {
     context: *anyopaque,
     destroyFn: *const fn (*anyopaque, Allocator) void,
-    preopenFn: *const fn (*anyopaque, std.Io, Allocator, []const u8) void,
     readFn: *const fn (*anyopaque, std.Io, Allocator, Allocator, []const u8, usize, *const Trace) FsError!LoadedModule,
     readStatFn: *const fn (*anyopaque, std.Io, Allocator, Allocator, []const u8, usize, *const Trace) FsError!LoadedModuleWithStat,
 
     pub fn deinit(self: ReadFileCache, allocator: Allocator) void {
         self.destroyFn(self.context, allocator);
-    }
-    pub fn preopenDir(self: ReadFileCache, io: std.Io, a: Allocator, dir: []const u8) void {
-        self.preopenFn(self.context, io, a, dir);
     }
     pub fn readFile(self: ReadFileCache, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize, trace: *const Trace) FsError!LoadedModule {
         return self.readFn(self.context, io, a, contents, path, limit, trace);
@@ -104,9 +100,6 @@ pub const ReadFileCache = struct {
                 get(ctx).deinit(a);
                 a.destroy(get(ctx));
             }
-            fn preopen(ctx: *anyopaque, io: std.Io, a: Allocator, dir: []const u8) void {
-                get(ctx).preopenDir(io, a, dir);
-            }
             fn read(ctx: *anyopaque, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize, trace: *const Trace) FsError!LoadedModule {
                 return get(ctx).readFile(io, a, contents, path, limit, trace);
             }
@@ -116,7 +109,7 @@ pub const ReadFileCache = struct {
         };
         const cache = try allocator.create(Cache);
         cache.* = .{};
-        return .{ .context = cache, .destroyFn = Bridge.destroy, .preopenFn = Bridge.preopen, .readFn = Bridge.read, .readStatFn = Bridge.readStat };
+        return .{ .context = cache, .destroyFn = Bridge.destroy, .readFn = Bridge.read, .readStatFn = Bridge.readStat };
     }
 };
 

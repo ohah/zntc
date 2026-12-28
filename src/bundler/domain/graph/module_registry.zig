@@ -160,16 +160,6 @@ pub fn addModuleWithResolveDir(self: *ModuleGraph, io: std.Io, abs_path: []const
     entry.value_ptr.* = index;
     s_put.end();
 
-    // 신규 모듈 path 의 dir 를 source_read_cache 에 pre-warm — readModuleSource 단계의
-    // dir-fd cache MISS (avg 70μs) 를 graph BFS 시점에 미리 처리. virtual path
-    // (disabled / optional missing 등) 는 disabled_path 전용 함수에서 처리되므로
-    // 여기 들어오는 abs_path 는 fs file path. openDir 실패는 preopenDir 가 swallow.
-    var s_pre = profile.begin(.graph_discover_incr_add_module_preopen);
-    defer s_pre.end();
-    if (std.fs.path.dirname(abs_path)) |dir_path| {
-        if (self.source_read_cache) |cache| cache.preopenDir(io, self.allocator, dir_path);
-    }
-
     // 파싱은 build()의 배치 루프에서 수행
     return index;
 }

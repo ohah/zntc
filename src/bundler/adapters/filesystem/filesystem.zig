@@ -6,7 +6,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const profile = @import("../../../profile.zig");
 const Trace = @import("../../ports/runtime.zig").Trace;
-const spin = @import("../../../util/spin_lock.zig");
 
 const is_wasm_build = builtin.target.cpu.arch == .wasm32;
 
@@ -47,24 +46,49 @@ fn readSourceBytes(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator, 
 }
 
 pub const RealReadFileCache = struct {
-    dirs: std.StringHashMapUnmanaged(std.Io.Dir) = .empty,
-    // 0.16: getOrOpenDir 가 openDir(blocking syscall)을 락 *밖* double-check 로 빼서
-    // 임계구역이 HashMap get/put 뿐이 됐다 → io-free 스핀락 (다른 캐시와 일관). std.Thread.
-    // Mutex 제거 + std.Io.Mutex.lock 의 io 요구 회피.
-    mutex: spin.SpinLock = .{},
-    /// 0.16: dir.close(io) 가 io 를 요구하나 ModuleGraph.deinit 은 io 를 받지
-    /// 않는다(다수 caller). Resolver/DirEntryCache 선례대로 per-instance io 필드를
-    /// getOrOpenDir 진입 시 저장 → deinit 이 self.io 로 fd 정리. dirs 가 비면
-    /// 루프가 돌지 않아 undefined io 접근 없음.
-    io: std.Io = undefined,
+    // The first reader opens the directory. Other readers of the same
+    // directory share its handle until the graph releases this cache.
+    // Block only readers in that shard while openDir is in progress.
+    const Shard = struct {
+        dirs: std.StringHashMapUnmanaged(std.Io.Dir) = .empty,
+        mutex: std.Io.Mutex = .init,
+        io: std.Io = undefined,
+
+        fn get(self: *Shard, io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Lookup {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (self.dirs.get(path)) |dir| return .{ .dir = dir, .hit = true };
+
+            // Reserve everything before opening. A failed open is retryable.
+            try self.dirs.ensureUnusedCapacity(allocator, 1);
+            const key = try allocator.dupe(u8, path);
+            errdefer allocator.free(key);
+            const dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+            self.io = io;
+            self.dirs.putAssumeCapacityNoClobber(key, dir);
+            return .{ .dir = dir, .hit = false };
+        }
+    };
+
+    const Lookup = struct { dir: std.Io.Dir, hit: bool };
+    shards: [32]Shard = @splat(.{}),
     opening: std.Io.Semaphore = .{ .permits = max_opening orelse 0 },
 
+    fn getOrOpenDir(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Lookup {
+        // The map uses the low bits to index its buckets.
+        const index = (std.hash_map.hashString(path) >> 32) % self.shards.len;
+        return self.shards[@intCast(index)].get(io, allocator, path);
+    }
+
     pub fn deinit(self: *RealReadFileCache, allocator: std.mem.Allocator) void {
-        var value_it = self.dirs.valueIterator();
-        while (value_it.next()) |dir| dir.close(self.io);
-        var key_it = self.dirs.keyIterator();
-        while (key_it.next()) |key| allocator.free(key.*);
-        self.dirs.deinit(allocator);
+        for (&self.shards) |*shard| {
+            var it = shard.dirs.iterator();
+            while (it.next()) |entry| {
+                entry.value_ptr.close(shard.io);
+                allocator.free(entry.key_ptr.*);
+            }
+            shard.dirs.deinit(allocator);
+        }
     }
 
     /// mtime 이 필요 없는 fresh build 에서 사용.
@@ -144,61 +168,20 @@ pub const RealReadFileCache = struct {
         };
     }
 
-    /// 신규 모듈 등록 시점에 dir-fd cache 를 미리 채워 hot path 의 첫 openDir MISS 를
-    /// 줄인다. best-effort (에러 swallow). non-absolute / null-byte path 는 skip.
-    pub fn preopenDir(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) void {
-        if (dir_path.len == 0) return;
-        if (!std.fs.path.isAbsolute(dir_path)) return;
-        if (std.mem.indexOfScalar(u8, dir_path, 0) != null) return;
-        _ = self.getOrOpenDir(io, allocator, dir_path) catch {};
-    }
-
     fn openFile(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, path: []const u8, trace: *const Trace) !std.Io.File {
         const dir_path = std.fs.path.dirname(path) orelse ".";
         const file_name = std.fs.path.basename(path);
         if (file_name.len == 0) return error.FileNotFound;
 
         const audit = trace.auditScope(.graph_io_audit);
-        const dir_cache_hit: bool = if (audit.on) blk: {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            break :blk self.dirs.contains(dir_path);
-        } else false;
-        const dir = try self.getOrOpenDir(io, allocator, dir_path);
-        if (max_opening != null) self.opening.waitUncancelable(io);
-        defer if (max_opening != null) self.opening.post(io);
-        const f = try dir.openFile(io, file_name, .{});
-        if (audit.on) trace.print(.graph_io_audit, "open path_len={d} dir_cache_hit={d} ns={d}\n", .{ path.len, @intFromBool(dir_cache_hit), audit.elapsedNs() });
+        const lookup, const f = blk: {
+            if (max_opening != null) self.opening.waitUncancelable(io);
+            defer if (max_opening != null) self.opening.post(io);
+            const lookup = try self.getOrOpenDir(io, allocator, dir_path);
+            break :blk .{ lookup, try lookup.dir.openFile(io, file_name, .{}) };
+        };
+        if (audit.on) trace.print(.graph_io_audit, "open path_len={d} dir_cache_hit={d} ns={d}\n", .{ path.len, @intFromBool(lookup.hit), audit.elapsedNs() });
         return f;
-    }
-
-    /// dir-fd 캐시. 0.16: openDir(blocking)을 락 *밖* 에 두는 double-check 패턴 —
-    /// 임계구역(HashMap get/put)이 io-free 라 스핀락으로 충분. fd 중복 open race 는
-    /// "먼저 put 한 쪽 채택, 내 fd close" 로 처리.
-    fn getOrOpenDir(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !std.Io.Dir {
-        {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            // deinit 에서 fd 정리에 쓸 io 저장 (dir 삽입 전에 항상 set). 공유 캐시를 여러
-            // 워커가 동시 호출하므로 락 안에서 set 해 data race(같은 값이라 양성이지만 UB) 제거.
-            self.io = io;
-            if (self.dirs.get(dir_path)) |dir| return dir;
-        }
-        // openDir 은 락 밖 (blocking syscall — 락 안에서 하면 contention).
-        var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
-        errdefer dir.close(io);
-
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        // 2nd check: 그 사이 다른 스레드가 먼저 넣었으면 내 fd 닫고 그걸 쓴다.
-        if (self.dirs.get(dir_path)) |existing| {
-            dir.close(io);
-            return existing;
-        }
-        const key = try allocator.dupe(u8, dir_path);
-        errdefer allocator.free(key);
-        try self.dirs.put(allocator, key, dir);
-        return dir;
     }
 };
 
@@ -522,4 +505,43 @@ test "module source bytes preserve read limits and the stat snapshot" {
             try std.testing.expectError(error.IoError, cache.readFileWithStat(io, a, a, file, source.len - 1, &.{}));
         }
     }
+}
+
+test "concurrent source readers share the first directory open and retry missing paths" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ root, "late", "input.js" });
+    defer a.free(path);
+    var cache: RealReadFileCache = .{};
+    defer cache.deinit(a);
+    try std.testing.expectError(error.NotFound, cache.readFile(io, a, a, path, 64, &.{}));
+    try tmp.dir.createDir(io, "late", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "late/input.js", .data = "export default 3;" });
+
+    const Result = struct {
+        opened: bool = false,
+        ok: bool = false,
+        fn run(self: *@This(), shared: *RealReadFileCache, file: []const u8) void {
+            const lookup = shared.getOrOpenDir(std.testing.io, std.testing.allocator, std.fs.path.dirname(file).?) catch return;
+            self.opened = !lookup.hit;
+            const source = shared.readFile(std.testing.io, std.testing.allocator, std.testing.allocator, file, 64, &.{}) catch return;
+            defer std.testing.allocator.free(source.contents);
+            self.ok = std.mem.eql(u8, source.contents, "export default 3;");
+        }
+    };
+    var results: [16]Result = @splat(.{});
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    for (&results) |*result| group.async(io, Result.run, .{ result, &cache, path });
+    try group.await(io);
+    var opened: usize = 0;
+    for (results) |result| {
+        try std.testing.expect(result.ok);
+        opened += @intFromBool(result.opened);
+    }
+    try std.testing.expectEqual(1, opened);
 }
