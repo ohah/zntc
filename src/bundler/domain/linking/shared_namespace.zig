@@ -147,7 +147,24 @@ fn sharedNamespaceEmittedNameLocked(self: *const Linker, reference: @import("../
 /// canonical→cross-chunk-global 매핑**을 한다(이미 resolved 된 `rb.canonical` 로 시작하는 점만 다름).
 /// 게이트/전역명 키/synthetic 형식을 바꾸면 **양쪽 같이** 고쳐야 namespace-멤버와 named-import 가
 /// 어긋나지 않는다(#4101/#4492/#4502 계열 드리프트). 통합 헬퍼화는 후속.
-fn sortNamespaceExports(allocator: std.mem.Allocator, exports: []NsExportPair) std.mem.Allocator.Error!void {
+fn sortNamespaceExports(allocator: std.mem.Allocator, exports: []NsExportPair) std.mem.Allocator.Error!CachedNamespace.Order {
+    // For raw ASCII identifiers, byte order already is ModuleNamespaceCreate's UTF-16 order.
+    // A quoted key can contain escapes, so even an ASCII spelling needs the decoder below.
+    var plain = true;
+    raw: {
+        for (exports) |pair| {
+            if (pair.exported.len != 0 and (pair.exported[0] == '"' or pair.exported[0] == '\'')) break :raw;
+            for (pair.exported) |c| if (c >= 128) break :raw;
+            if (pair.ns_target_mod != null or pair.cjs_interop != null) plain = false;
+        }
+        // collectExportsRecursive admits each spelling once.
+        std.mem.sortUnstable(NsExportPair, exports, {}, struct {
+            fn lessThan(_: void, a: NsExportPair, b: NsExportPair) bool {
+                return std.mem.lessThan(u8, a.exported, b.exported);
+            }
+        }.lessThan);
+        return if (plain) .plain else .mixed;
+    }
     const Entry = struct { pair: NsExportPair, key: []u16 };
     const entries = try allocator.alloc(Entry, exports.len);
     defer allocator.free(entries);
@@ -172,6 +189,7 @@ fn sortNamespaceExports(allocator: std.mem.Allocator, exports: []NsExportPair) s
         }
     }.lessThan);
     for (exports, entries) |*pair, entry| pair.* = entry.pair;
+    return .decoded;
 }
 
 fn selectedNamespaceGetter(self: *const Linker, importer: u32, source: u32, exp: NsExportPair) std.mem.Allocator.Error!?[]const u8 {
@@ -257,15 +275,59 @@ fn cjsDefaultMember(self: *const Linker, target: u32, exp: NsExportPair, owned_v
     return expr;
 }
 
+/// Immutable after publication. Copy the header under the cache lock. The entries themselves
+/// survive map growth and are released together with the canonical names that they borrow.
+pub const CachedNamespace = struct {
+    const Order = enum { decoded, mixed, plain };
+    entries: []const NsExportPair,
+    order: Order = .decoded,
+    ambiguity_possible: bool = false,
+
+    fn find(self: CachedNamespace, name: []const u8) ?usize {
+        if (self.order == .decoded) {
+            for (self.entries, 0..) |exp, i| if (std.mem.eql(u8, exp.exported, name)) return i;
+            return null;
+        }
+        var lo: usize = 0;
+        var hi = self.entries.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            switch (std.mem.order(u8, self.entries[mid].exported, name)) {
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+                .eq => return mid,
+            }
+        }
+        return null;
+    }
+
+    /// The same entries as the linear filter, in export order, including a repeated root only
+    /// once. Nested and CommonJS exports have independent rules, so use the full walk for them.
+    fn directPositions(self: CachedNamespace, roots: []const []const u8, buffer: []usize) ?[]const usize {
+        if (self.order != .plain or roots.len > buffer.len) return null;
+        var len: usize = 0;
+        for (roots) |name| {
+            const index = self.find(name) orelse continue;
+            var i = len;
+            while (i != 0 and buffer[i - 1] > index) i -= 1;
+            if (i != 0 and buffer[i - 1] == index) continue;
+            std.mem.copyBackwards(usize, buffer[i + 1 .. len + 1], buffer[i..len]);
+            buffer[i] = index;
+            len += 1;
+        }
+        return buffer[0..len];
+    }
+};
+
 /// The members of the namespace of `target`, in the order of their names.
-fn namespaceExports(self: *const Linker, target_mod_idx: u32) WrapperNameError![]const NsExportPair {
+fn namespaceExports(self: *const Linker, target_mod_idx: u32) WrapperNameError!CachedNamespace {
     const mutable_self = @constCast(self);
 
     // Fast path: lock 으로 캐시 조회. 히트 시 즉시 반환, 미스 시 lock 밖에서 DFS 수행 후
     // double-check 로 put. DFS 자체는 lock 밖 — 다른 스레드가 먼저 같은 target 을
     // 계산할 경우 중복 수행되지만 최종적으로 하나만 캐시에 남음 (두 번째는 폐기).
     mutable_self.ns_cache_mutex.lock();
-    const cache_hit: ?[]NsExportPair = self.ns_export_cache.get(target_mod_idx);
+    const cache_hit = self.ns_export_cache.get(target_mod_idx);
     mutable_self.ns_cache_mutex.unlock();
 
     if (cache_hit) |cached| return cached;
@@ -285,7 +347,8 @@ fn namespaceExports(self: *const Linker, target_mod_idx: u32) WrapperNameError![
         try self.collectExportsRecursive(&exports, &seen, &visited, @fromBackingInt(@intCast(target_mod_idx)), 0);
         // Module namespace keys are sorted by code unit (ModuleNamespaceCreate);
         // the getter object's key order is what `Object.keys(ns)` returns (#5633).
-        try sortNamespaceExports(self.allocator, exports.items);
+        const order = try sortNamespaceExports(self.allocator, exports.items);
+        const ambiguous = self.starReExportCount(@fromBackingInt(target_mod_idx)) >= 2;
 
         mutable_self.ns_cache_mutex.lock();
         defer mutable_self.ns_cache_mutex.unlock();
@@ -297,10 +360,14 @@ fn namespaceExports(self: *const Linker, target_mod_idx: u32) WrapperNameError![
             exports.deinit(self.allocator);
             return raced;
         }
-        const owned_slice = try self.allocator.dupe(NsExportPair, exports.items);
-        exports.deinit(self.allocator);
-        try mutable_self.ns_export_cache.put(self.allocator, target_mod_idx, owned_slice);
-        return owned_slice;
+        try mutable_self.ns_export_cache.ensureUnusedCapacity(self.allocator, 1);
+        const cached: CachedNamespace = .{
+            .entries = try exports.toOwnedSlice(self.allocator),
+            .order = order,
+            .ambiguity_possible = ambiguous,
+        };
+        mutable_self.ns_export_cache.putAssumeCapacity(target_mod_idx, cached);
+        return cached;
     }
 }
 
@@ -322,11 +389,13 @@ fn innerReads(
     next: for (used) |name| {
         const path = paths.split(name) orelse continue;
         if (hidden == null or !hidden.?.contains(path.member)) if (self.exportedNamespace(@fromBackingInt(target), path.object)) |object| {
-            if (self.readableMember(@fromBackingInt(target), name)) for (try namespaceExports(self, object.toU32())) |exp| {
-                if (!std.mem.eql(u8, exp.exported, path.member)) continue;
-                try reads.append(self.allocator, .{ .key = name, .source = object.toU32(), .exp = exp });
-                continue :next;
-            };
+            if (self.readableMember(@fromBackingInt(target), name)) {
+                const nested = try namespaceExports(self, object.toU32());
+                if (nested.find(path.member)) |index| {
+                    try reads.append(self.allocator, .{ .key = name, .source = object.toU32(), .exp = nested.entries[index] });
+                    continue :next;
+                }
+            }
         };
         try objects.append(self.allocator, paths.first(name));
     }
@@ -374,7 +443,8 @@ pub fn registerNamespaceRewrites(
     var scope = profile.begin(.metadata_register_ns_rewrites);
     defer scope.end();
 
-    const cached_exports = try namespaceExports(self, target_mod_idx);
+    const namespace = try namespaceExports(self, target_mod_idx);
+    const cached_exports = namespace.entries;
 
     var seen_exports: ExportNames = .{ .exports = cached_exports };
     defer seen_exports.names.deinit(self.allocator);
@@ -394,7 +464,8 @@ pub fn registerNamespaceRewrites(
     // A name of a CommonJS file behind `export *` is only in the object.
     const any_name: []const []const u8 = &.{""};
     const open = self.commonjs_names.contains(@fromBackingInt(@intCast(target_mod_idx))) and for (used_properties orelse any_name) |name| {
-        if (!(try seen_exports.get(self.allocator)).contains(name)) break true;
+        const known = if (namespace.order == .decoded) (try seen_exports.get(self.allocator)).contains(name) else namespace.find(name) != null;
+        if (!known) break true;
     } else false;
     if (open) has_shadow = true;
     // target_init 은 target_mod_idx 에만 의존하므로 export 마다 재계산할 필요가 없다.
@@ -462,7 +533,7 @@ pub fn registerNamespaceRewrites(
     if (from_object) has_shadow = true;
 
     // (#3982) 2+ `export *` 소스가 있는 barrel 만 ambiguity 검사(흔한 0~1 star 는 비용 0).
-    const ambiguity_possible = self.starReExportCount(@fromBackingInt(@intCast(target_mod_idx))) >= 2;
+    const ambiguity_possible = namespace.ambiguity_possible;
 
     var needed: std.ArrayListUnmanaged([]const u8) = .empty;
     defer needed.deinit(self.allocator);
@@ -485,16 +556,19 @@ pub fn registerNamespaceRewrites(
         for (names, 0..) |name, i| roots[i] = @import("../symbol/namespace_path.zig").first(name);
         break :select roots[0..names.len];
     };
+    var positions: [roots.len]usize = undefined;
+    const direct_indices = if (direct) |names| namespace.directPositions(names, &positions) else null;
+    const outer_count = if (direct_indices) |indices| indices.len else cached_exports.len;
     const count = if (direct) |names| names.len else cached_exports.len;
     if (!from_object) try inner_map.ensureTotalCapacity(self.allocator, @intCast(count + inner_reads.items.len));
-    if (!from_object) for (0..cached_exports.len + inner_reads.items.len) |position| {
-        const read: MemberRead = if (position < cached_exports.len)
-            .{ .key = cached_exports[position].exported, .source = target_mod_idx, .exp = cached_exports[position] }
-        else
-            inner_reads.items[position - cached_exports.len];
+    if (!from_object) for (0..outer_count + inner_reads.items.len) |position| {
+        const read: MemberRead = if (position < outer_count) blk: {
+            const pair = cached_exports[if (direct_indices) |indices| indices[position] else position];
+            break :blk .{ .key = pair.exported, .source = target_mod_idx, .exp = pair };
+        } else inner_reads.items[position - outer_count];
         const exp = read.exp;
         // Nested and interop exports have their own object and identity rules below.
-        if (direct) |names| if (position < cached_exports.len and exp.ns_target_mod == null and exp.cjs_interop == null) {
+        if (direct) |names| if (direct_indices == null and position < outer_count and exp.ns_target_mod == null and exp.cjs_interop == null) {
             for (names) |name| {
                 if (std.mem.eql(u8, name, read.key)) break;
             } else continue;
@@ -572,7 +646,7 @@ pub fn registerNamespaceRewrites(
                 cached
             else blk: {
                 if (self.readsNamespaceObject(importer_mod_idx, target)) {
-                    const ns_var_name = try appendSharedNsInlineEntry(self, ns_inline_list, null, target, try seen_exports.get(self.allocator), holder_reservations);
+                    const ns_var_name = try appendSharedNsInlineEntry(self, ns_inline_list, null, target, &seen_exports, holder_reservations);
                     try ns_target_to_var.put(self.allocator, target, ns_var_name);
                     break :blk ns_var_name;
                 }
@@ -662,7 +736,7 @@ pub fn registerNamespaceRewrites(
         if (exports_object) |object| {
             inline_name = object;
         } else if (self.readsNamespaceObject(importer_mod_idx, target_mod_idx)) {
-            inline_name = try appendSharedNsInlineEntry(self, ns_inline_list, symbol_id, target_mod_idx, try seen_exports.get(self.allocator), holder_reservations);
+            inline_name = try appendSharedNsInlineEntry(self, ns_inline_list, symbol_id, target_mod_idx, &seen_exports, holder_reservations);
         } else {
             // 비-shared 경로 — importer self-preamble(= importer 청크) 이 emitter.
             const cached = ns_target_to_var.get(target_mod_idx);
@@ -728,9 +802,8 @@ pub fn ensureSharedNsVar(
         visited.deinit(self.allocator);
     }
     try self.collectExportsRecursive(&exports, &seen, &visited, target, 0);
-    var seen_exports: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen_exports.deinit(self.allocator);
-    for (exports.items) |e| try seen_exports.put(self.allocator, e.exported, {});
+    var seen_exports: ExportNames = .{ .exports = exports.items };
+    defer seen_exports.names.deinit(self.allocator);
     return getOrCreateSharedNamespaceVar(self, target_mod_idx, &seen_exports, null);
 }
 
@@ -743,7 +816,7 @@ fn appendSharedNsInlineEntry(
     ns_inline_list: *std.ArrayList(LinkingMetadata.NsInlineObjects.Entry),
     symbol_id: ?u32,
     target_mod_idx: u32,
-    seen_exports: *std.StringHashMapUnmanaged(void),
+    seen_exports: *ExportNames,
     reservations: *@import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations,
 ) WrapperNameError![]const u8 {
     const ns_var_name = try getOrCreateSharedNamespaceVar(self, target_mod_idx, seen_exports, reservations);
@@ -763,7 +836,7 @@ fn appendSharedNsInlineEntry(
 fn getOrCreateSharedNamespaceVar(
     self: *const Linker,
     target_mod_idx: u32,
-    seen_exports: *std.StringHashMapUnmanaged(void),
+    seen_exports: *ExportNames,
     reservations: ?*@import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations,
 ) WrapperNameError![]const u8 {
     const mutable_self = @constCast(self);
@@ -799,6 +872,8 @@ fn getOrCreateSharedNamespaceVar(
     const owner = self.getModule(target_mod_idx) orelse return error.MissingWrapperSymbol;
     const base_name = try makeSharedNamespaceBaseName(self, target_mod_idx);
     defer self.allocator.free(base_name);
+    // Most importers share an already published holder. Only a new one needs to reserve names.
+    const names = try seen_exports.get(self.allocator);
 
     mutable_self.ns_cache_mutex.lock();
     defer mutable_self.ns_cache_mutex.unlock();
@@ -808,7 +883,7 @@ fn getOrCreateSharedNamespaceVar(
 
     try ensureNsBaseRank(mutable_self);
     const rank = mutable_self.ns_base_rank.get(target_mod_idx) orelse 0;
-    const fresh = try makeUniqueSharedNsVarNameLocked(mutable_self, base_name, rank, seen_exports, holder_reservations, owner.path);
+    const fresh = try makeUniqueSharedNsVarNameLocked(mutable_self, base_name, rank, names, holder_reservations, owner.path);
     errdefer self.allocator.free(fresh);
     try publishSharedNamespace(mutable_self, target_mod_idx, fresh);
     return fresh;
@@ -1498,7 +1573,7 @@ pub fn buildInlineObjectStr(
     try self.collectExportsRecursive(&exports, &seen, &visited, @fromBackingInt(@intCast(target_mod_idx)), 0);
     // Module namespace keys are sorted by code unit (ModuleNamespaceCreate);
     // the getter object's key order is what `Object.keys(ns)` returns (#5633).
-    try sortNamespaceExports(self.allocator, exports.items);
+    _ = try sortNamespaceExports(self.allocator, exports.items);
 
     // export * as ns 패턴 수집 (별도 처리 — 재귀 인라인 필요)
     const target = target_any;
@@ -1794,6 +1869,43 @@ fn needsPropertyQuoteForExport(name: []const u8) bool {
 // ================================================================
 // G1-step2: tryRewriteGetterObjToArrowExport 회귀 가드
 // ================================================================
+
+test "namespace rewrite index preserves export order and deduplicates sparse reads without allocating" {
+    var entries: [26]NsExportPair = undefined;
+    const reversed = "zyxwvutsrqponmlkjihgfedcba";
+    for (&entries, 0..) |*exp, i| exp.* = .{ .exported = reversed[i .. i + 1], .local = reversed[i..] };
+    var no_space = std.heap.FixedBufferAllocator.init(&.{});
+    const namespace: CachedNamespace = .{
+        .entries = &entries,
+        .order = try sortNamespaceExports(no_space.allocator(), &entries),
+    };
+    var buffer: [16]usize = undefined;
+    const indices = namespace.directPositions(&.{ "z", "missing", "c", "a", "c", "z" }, &buffer).?;
+    try std.testing.expectEqualSlices(usize, &.{ 0, 2, 25 }, indices);
+    try std.testing.expectEqualStrings("cba", entries[indices[1]].local);
+    try std.testing.expectEqual(@as(usize, 0), namespace.directPositions(&.{"zz"}, &buffer).?.len);
+
+    entries[7].ns_target_mod = 42;
+    const mixed: CachedNamespace = .{ .entries = &entries, .order = try sortNamespaceExports(no_space.allocator(), &entries) };
+    try std.testing.expect(mixed.directPositions(&.{"a"}, &buffer) == null);
+    try std.testing.expectEqual(@as(?usize, 7), mixed.find("h"));
+}
+
+test "namespace rewrite index preserves decoded UTF-16 order and exact syntax lookups" {
+    var entries = [_]NsExportPair{
+        .{ .exported = "\u{e000}", .local = "bmp" },
+        .{ .exported = "'\\u007a'", .local = "z" },
+        .{ .exported = "\u{10000}", .local = "supplementary" },
+        .{ .exported = "b", .local = "b" },
+    };
+    const namespace: CachedNamespace = .{ .entries = &entries, .order = try sortNamespaceExports(std.testing.allocator, &entries) };
+    var buffer: [16]usize = undefined;
+    try std.testing.expect(namespace.directPositions(&.{"b"}, &buffer) == null);
+    try std.testing.expectEqual(@as(?usize, 1), namespace.find("'\\u007a'"));
+    try std.testing.expect(namespace.find("z") == null);
+    try std.testing.expectEqualStrings("supplementary", entries[2].local);
+    try std.testing.expectEqualStrings("bmp", entries[3].local);
+}
 
 test "G1-step2: 순수 getter object ≥9 → arrow map 변환" {
     const a = std.testing.allocator;

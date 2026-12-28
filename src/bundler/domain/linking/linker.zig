@@ -481,9 +481,9 @@ pub const Linker = struct {
     /// `collectExportsRecursive` DFS 를 한 번만 수행하도록 linker 전역 공유.
     /// 값 slice 와 `owned=true` 인 local 문자열 모두 linker 소유 — deinit 에서 일괄 해제.
     /// Invariant: metadata 단계에서 append-only (put 만, remove/replace 없음).
-    /// 슬라이스는 `allocator.dupe` 한 독립 할당이라 다른 키의 put 으로도 무효화되지 않음 —
+    /// 슬라이스는 독립 할당이라 다른 키의 put 으로도 무효화되지 않음 —
     /// lock 해제 후에도 안전하게 읽기 가능.
-    ns_export_cache: std.AutoHashMapUnmanaged(u32, []NsExportPair) = .empty,
+    ns_export_cache: std.AutoHashMapUnmanaged(u32, shared_namespace.CachedNamespace) = .empty,
     /// buildInlineObjectStr 결과 캐시. 값 문자열 linker 소유.
     /// 키: `(emitter 청크 << 32) | target_mod_idx` (#4502). 같은 target 이라도 리터럴을
     /// **담는 청크가 다르면 getter 본문 이름이 달라진다** — 선언이 그 청크 안이면
@@ -8598,10 +8598,10 @@ pub const Linker = struct {
     fn freeNsExportCacheEntries(self: *Linker) void {
         var nec_it = self.ns_export_cache.iterator();
         while (nec_it.next()) |entry| {
-            for (entry.value_ptr.*) |exp| {
+            for (entry.value_ptr.entries) |exp| {
                 if (exp.owned) self.allocator.free(exp.local);
             }
-            self.allocator.free(entry.value_ptr.*);
+            self.allocator.free(entry.value_ptr.entries);
         }
     }
 

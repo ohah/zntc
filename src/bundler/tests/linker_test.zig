@@ -4649,6 +4649,28 @@ test "namespace rewrite: ns.prop resolved in ns_member_rewrites" {
     try std.testing.expectEqual(ImportBinding.Kind.namespace, entry.import_bindings[0].kind);
 }
 
+test "namespace rewrite index selects only the requested members of a large namespace" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.mjs", "import * as ns from './provider.mjs'; console.log(ns.z, ns.b, ns.z);");
+    try writeFile(tmp.dir, "provider.mjs", "export const z=0, b=1, a=2, c=3, d=4, e=5, f=6, g=7, h=8, i=9, j=10, k=11, l=12, m=13, n=14, o=15, p=16, q=17;");
+    var r = try buildAndLinkWithTransformOptions(std.testing.allocator, &tmp, "entry.mjs", .{}, true);
+    defer r.linker.deinit();
+    defer r.destroyGraph();
+    defer r.cache.deinit();
+    try r.linker.computeRenames();
+    r.linker.populateImportSymbols();
+
+    const entry_index = findModuleIdx(r.graph, "entry.mjs") orelse return error.MissingEntry;
+    const entry = r.graph.getModule(entry_index) orelse return error.MissingEntry;
+    const source_sid = entry.import_bindings[0].local_symbol.semanticIndex() orelse return error.MissingSourceSID;
+    var metadata = try buildMetadataForModule(&r, entry_index.toU32(), true);
+    defer metadata.deinit();
+    const members = metadata.ns_member_rewrites.get(source_sid) orelse return error.MissingNamespace;
+    try std.testing.expectEqual(@as(u32, if (r.graph.runtime.flags.ns_rewrite_disabled) 18 else 2), members.count());
+    try std.testing.expect(members.contains("z") and members.contains("b"));
+}
+
 test "namespace access analysis uses import identity anchors under hostile scope maps" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7166,7 +7188,7 @@ test "clearCanonicalNames: ns_export_cache 도 무효화 (non-owned local canoni
     const owned_local = try allocator.dupe(u8, "_default");
     const slice = try allocator.alloc(Linker.NsExportPair, 1);
     slice[0] = .{ .exported = "x", .local = owned_local, .owned = true };
-    try linker.ns_export_cache.put(allocator, 0, slice);
+    try linker.ns_export_cache.put(allocator, 0, .{ .entries = slice });
 
     linker.clearCanonicalNames();
 

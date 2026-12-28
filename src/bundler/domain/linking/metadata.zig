@@ -730,18 +730,71 @@ fn classSelfWasLowered(sem: *const @import("../graph/module.zig").ModuleSemantic
     return sem.scopes[scope_id.toIndex()].kind != .class_body;
 }
 
-/// record `rec_i` 에 속한 import binding 이 있는지 — `namespace_only=true` 면 namespace
-/// binding 한정. 대형 모듈은 precompute 된 비트셋으로 O(1), 작은 모듈(bitset=null)은
-/// import_bindings 선형 스캔(맵 alloc 회피). 두 호출처(has_binding/has_namespace)가 동일
-/// 분기 로직을 공유해 드리프트 차단.
-fn recordHasBindingAt(bitset: ?std.DynamicBitSet, import_bindings: []const ImportBinding, rec_i: usize, namespace_only: bool) bool {
-    if (bitset) |b| return b.isSet(rec_i);
-    for (import_bindings) |ib| {
-        if (ib.import_record_index != rec_i) continue;
-        if (!namespace_only or ib.kind == .namespace) return true;
+/// The source-order preamble and the decision to keep an import declaration use different
+/// facts about the same bindings. Gather both in one walk, without changing record order.
+const RecordBindings = packed struct {
+    any: bool = false,
+    namespace: bool = false,
+    eager: bool = false,
+    other: bool = false,
+
+    fn collect(records: []RecordBindings, bindings: []const ImportBinding) void {
+        @memset(records, .{});
+        for (bindings) |binding| {
+            if (binding.import_record_index >= records.len) continue;
+            const flags = &records[binding.import_record_index];
+            flags.any = true;
+            if (binding.guarded_eager_init_lowered) {
+                flags.eager = true;
+            } else {
+                if (!binding.guarded_lazy_calls_lowered) flags.other = true;
+                if (binding.kind == .namespace) flags.namespace = true;
+            }
+        }
     }
-    return false;
+
+    fn at(records: []const RecordBindings, index: usize) RecordBindings {
+        return if (records.len == 0) .{} else records[index];
+    }
+};
+
+test "namespace rewrite index keeps eager helpers, lazy calls and ordinary bindings separate" {
+    const ns: ImportBinding = .{ .kind = .namespace, .local_name = "ns", .imported_name = "*", .local_span = .EMPTY, .import_record_index = 64 };
+    var eager = ns;
+    eager.guarded_eager_init_lowered = true;
+    var lazy = ns;
+    lazy.guarded_lazy_calls_lowered = true;
+    var ordinary = ns;
+    ordinary.kind = .named;
+    var ignored = ns;
+    ignored.import_record_index = 65;
+    var records: [65]RecordBindings = undefined;
+    RecordBindings.collect(&records, &.{ eager, ignored });
+    try std.testing.expect(records[64].any and records[64].eager and !records[64].other and !records[64].namespace);
+    RecordBindings.collect(&records, &.{ eager, lazy });
+    try std.testing.expect(records[64].eager and !records[64].other and records[64].namespace);
+    RecordBindings.collect(&records, &.{ ordinary, eager });
+    try std.testing.expect(records[64].eager and records[64].other and !records[64].namespace);
+    try std.testing.expect(!RecordBindings.at(&records, 63).any);
+    try std.testing.expect(!RecordBindings.at(&.{}, 64).any);
 }
+
+/// Only inlineRequires and a namespace passed on without its own object need this set.
+const ExportedLocals = struct {
+    names: std.StringHashMapUnmanaged(void) = .empty,
+    ready: bool = false,
+
+    fn get(self: *ExportedLocals, allocator: std.mem.Allocator, m: *const Module) !*const std.StringHashMapUnmanaged(void) {
+        if (!self.ready) {
+            for (m.export_bindings) |eb| {
+                // Facades capture an expression, even when an unrelated import is spelled `_default`.
+                if (eb.kind == .local and !eb.has_default_export_facade) try self.names.put(allocator, m.exportBindingLocalName(eb), {});
+            }
+            self.ready = true;
+        }
+        return &self.names;
+    }
+};
 
 /// transformer 이후의 ast를 기반으로 LinkingMetadata를 생성한다.
 /// skip_nodes와 renames가 ast의 노드 인덱스와 일치.
@@ -999,14 +1052,13 @@ pub fn buildMetadataForAstWithHolderReservations(
         defer if (audit.on) self.graph.runtime.trace.print(.metadata_audit, "ib wrap={s} bindings={d} scopes={d} renames={d} preamble_bytes={d} ns={d}\n", .{ @tagName(m.wrap_kind), m.import_bindings.len, sem.scope_maps.len, renames.count(), preamble.buf.items.len - ib_preamble_start, audit.elapsedNs() });
         const module_scope = sem.scope_maps[0];
 
-        // export된 local name을 미리 수집 — namespace import가 re-export되는지 O(1) 확인용
-        var exported_locals: std.StringHashMapUnmanaged(void) = .empty;
-        defer exported_locals.deinit(self.allocator);
-        for (m.export_bindings) |eb| {
-            // Facades capture an expression; they are not source lexical
-            // exports, even when an unrelated import is spelled `_default`.
-            if (eb.kind == .local and !eb.has_default_export_facade) try exported_locals.put(self.allocator, m.exportBindingLocalName(eb), {});
-        }
+        var exported_locals: ExportedLocals = .{};
+        defer exported_locals.names.deinit(self.allocator);
+        var small: [64]RecordBindings = undefined;
+        const record_count = if (m.wrap_kind.isWrapped() and m.import_bindings.len != 0) m.import_records.len else 0;
+        const records = if (record_count <= small.len) small[0..record_count] else try self.allocator.alloc(RecordBindings, record_count);
+        defer if (records.len > small.len) self.allocator.free(records);
+        if (records.len > 0) RecordBindings.collect(records, m.import_bindings);
 
         // A module waiting on a top-level-await dependency (`in_async_cone`)
         // runs its imports in source order too: otherwise named-import inits
@@ -1021,13 +1073,8 @@ pub fn buildMetadataForAstWithHolderReservations(
             // 지점으로 내리는 named import 는 Metro 와 같이 여기서 선행 실행하지 않는다.
             for (m.import_records, 0..) |rec, rec_index| {
                 if (!rec.kind.isEagerEvalDependency() or rec.callsite_lowered) continue;
-                var owned_helpers: usize = 0;
-                var other_bindings: usize = 0;
-                for (m.import_bindings) |binding| {
-                    if (binding.import_record_index != rec_index) continue;
-                    if (binding.guarded_eager_init_lowered) owned_helpers += 1 else if (!binding.guarded_lazy_calls_lowered) other_bindings += 1;
-                }
-                if (owned_helpers != 0 and other_bindings == 0) continue;
+                const flags = RecordBindings.at(records, rec_index);
+                if (flags.eager and !flags.other) continue;
                 if (rec.resolved.isNone()) continue;
                 const target_mod = self.graph.getModule(rec.resolved) orelse continue;
                 if (self.tree_shaker_active and !target_mod.is_included) continue;
@@ -1040,7 +1087,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                         m,
                         @intCast(rec_index),
                         target_mod,
-                        &exported_locals,
+                        try exported_locals.get(self.allocator, m),
                     ))
                 {
                     continue;
@@ -1526,7 +1573,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     (m.checkedImportBindingIdentity(ib) catch return error.InvalidImportLocalSymbol).name
                 else
                     ib.local_name;
-                lazy_esm_import = classicLazyEligible(self, m, ib, rec, target_mod, value_init_mod, import_is_namespace_export, is_synthetic_binding, exported_locals.contains(import_local_name));
+                lazy_esm_import = self.inline_requires and classicLazyEligible(self, m, ib, rec, target_mod, value_init_mod, import_is_namespace_export, is_synthetic_binding, (try exported_locals.get(self.allocator, m)).contains(import_local_name));
                 if (lazy_esm_import) {
                     lazy_esm_import_mod = value_init_mod;
                 }
@@ -1691,7 +1738,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     if (self.ns_preamble_chunked and self.readsNamespaceObject(module_index, @intCast(canonical_mod)))
                         try shared_namespaces.put(self.allocator, @intCast(canonical_mod), {});
                 }
-                if (inline_name != null or !exported_locals.contains(local_name))
+                if (inline_name != null or !(try exported_locals.get(self.allocator, m)).contains(local_name))
                     try settled_namespaces.put(self.allocator, @intCast(ib.import_record_index), {});
                 continue;
             }
@@ -1994,25 +2041,6 @@ pub fn buildMetadataForAstWithHolderReservations(
             defer hoisted_specifiers.deinit(self.allocator);
             var linked_specifiers: std.StringHashMapUnmanaged(void) = .empty;
             defer linked_specifiers.deinit(self.allocator);
-            // record 별 binding/namespace-binding 존재 여부를 1회 precompute → 아래 record
-            // 루프가 record 마다 `import_bindings` 전체를 선형 스캔(O(records×bindings)=O(N²))
-            // 하지 않도록. mega-entry/대형 barrel 의 wrapped 경로 핫스팟(dev=전 모듈 wrap).
-            // **임계값 초과(대형 fan-out)만** 비트셋 — dev 의 수많은 작은 wrapped 모듈마다
-            // (병렬 emit 에서 locked) alloc 이 누적되지 않도록 작은 모듈은 inline 스캔 유지.
-            const REC_INDEX_THRESHOLD = 64;
-            var rec_has_binding: ?std.DynamicBitSet = null;
-            var rec_has_namespace: ?std.DynamicBitSet = null;
-            defer if (rec_has_binding) |*b| b.deinit();
-            defer if (rec_has_namespace) |*b| b.deinit();
-            if (m.import_records.len > REC_INDEX_THRESHOLD) {
-                rec_has_binding = try std.DynamicBitSet.initEmpty(self.allocator, m.import_records.len);
-                rec_has_namespace = try std.DynamicBitSet.initEmpty(self.allocator, m.import_records.len);
-                for (m.import_bindings) |ib| {
-                    if (ib.import_record_index >= m.import_records.len) continue;
-                    rec_has_binding.?.set(ib.import_record_index);
-                    if (ib.kind == .namespace) rec_has_namespace.?.set(ib.import_record_index);
-                }
-            }
             for (m.import_records, 0..) |rec, rec_i| {
                 try linked_specifiers.put(self.allocator, rec.specifier, {});
                 if (rec.resolved.isNone()) {
@@ -2039,7 +2067,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     // 처리한다. 원본 import_declaration을 남기면 body에서 raw
                     // require/destructuring이 다시 emit된다. side-effect-only import는
                     // binding 처리가 없으므로 유지한다.
-                    const has_binding = recordHasBindingAt(rec_has_binding, m.import_bindings, rec_i, false);
+                    const has_binding = RecordBindings.at(records, rec_i).any;
                     if (has_binding) {
                         try hoisted_specifiers.put(self.allocator, rec.specifier, {});
                     }
@@ -2050,11 +2078,7 @@ pub fn buildMetadataForAstWithHolderReservations(
                     // lowering 도 반드시 제거해야 한다. 그렇지 않으면 body 에
                     // `(init_removed(), __toCommonJS(exports_removed))` orphan 호출이 남아
                     // RN release 런타임에서 ReferenceError 가 난다.
-                    var has_namespace = false;
-                    for (m.import_bindings) |binding| {
-                        if (binding.import_record_index == rec_i and binding.kind == .namespace and !binding.guarded_eager_init_lowered and
-                            !settled_namespaces.contains(@intCast(rec_i))) has_namespace = true;
-                    }
+                    const has_namespace = RecordBindings.at(records, rec_i).namespace and !settled_namespaces.contains(@intCast(rec_i));
                     // The name of a namespace read from the exports object is the variable of its
                     // own module. An assignment here would replace it. The object that chunks share is
                     // imported or declared already, and a second declaration is a SyntaxError.
