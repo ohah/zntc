@@ -336,14 +336,15 @@ pub fn minify(ast: *Ast, ctx_in: MinifyCtx, scratch: std.mem.Allocator, root: No
     defer if (skip_for_binding) |*b| b.deinit();
     if (ctx.hasSemantic()) {
         skip_for_binding = std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch null;
-        if (skip_for_binding) |*b| markForLoopBindings(ast, b);
     }
 
     // Value-sensitive roots include conditional/logical slots that folding
     // will turn into sequences later in this pass. Collect once up front.
     var protected_sequences: ?std.DynamicBitSet = std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch null;
     defer if (protected_sequences) |*b| b.deinit();
-    if (protected_sequences) |*b| markCallCalleeSequences(ast, b);
+    if (protected_sequences) |*b| {
+        markProtectedSites(ast, b, if (skip_for_binding) |*skip| skip else null);
+    } else if (skip_for_binding) |*skip| markForLoopBindings(ast, skip);
 
     // live reachable set + BFS 큐: iter 간 재사용하여 watch 모드 누적 할당 회피.
     // fold pass 들이 var_declaration 을 새로 만들지 않고 paren/empty_statement 만 추가하므로
@@ -352,7 +353,7 @@ pub fn minify(ast: *Ast, ctx_in: MinifyCtx, scratch: std.mem.Allocator, root: No
     var live_nodes: ?LiveNodes = null;
     defer if (live_nodes) |*live| live.deinit(scratch);
     if (ctx.hasSemantic() and !root.isNone()) {
-        if (std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch null) |set| live_nodes = .{ .set = set };
+        live_nodes = .{ .set = std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch return };
     }
     var taken_reads: ?std.DynamicBitSet = if (ctx.hasSemantic()) std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch null else null;
     defer if (taken_reads) |*set| set.deinit();
@@ -363,27 +364,35 @@ pub fn minify(ast: *Ast, ctx_in: MinifyCtx, scratch: std.mem.Allocator, root: No
         const skip_ptr: ?*const std.DynamicBitSet = if (skip_for_binding) |*b| b else null;
         const protected_ptr: ?*const std.DynamicBitSet = if (protected_sequences) |*b| b else null;
         const known = if (i == 0) ctx.reachable else null;
-        const live_ptr: ?*LiveNodes = if (live_nodes) |*live| if (live.refresh(ast, root, known, scratch)) live else null else null;
+        const live_ptr: ?*LiveNodes = if (live_nodes) |*live| blk: {
+            if (!live.current and !live.refresh(ast, root, known, scratch)) return;
+            break :blk live;
+        } else null;
         if (!runOnce(ast, ctx, skip_ptr, live_ptr, protected_ptr, root, scratch)) break;
     }
 }
 
 /// The nodes that the program still contains. A fold makes some of them unreachable.
 const LiveNodes = struct {
+    // Folding refreshes this before inlining. If the declaration passes
+    // leave the tree as it is, the next iteration can use the same set.
+    current: bool = false,
     set: std.DynamicBitSet,
     queue: std.ArrayList(NodeIndex) = .empty,
 
     fn refresh(self: *LiveNodes, ast: *const Ast, root: NodeIndex, known: ?*const ast_walk.NodeMap(void), scratch: std.mem.Allocator) bool {
+        self.current = false;
         if (self.set.capacity() < ast.nodes.items.len) {
             self.set.resize(ast.nodes.items.len, false) catch return false;
         }
         clearBitSet(&self.set);
         if (known) |nodes| if (nodes.present.bit_length == self.set.capacity()) {
             self.set.unmanaged.setUnion(nodes.present);
+            self.current = true;
             return true;
         };
-        markReachableNodes(ast, root, &self.set, &self.queue, scratch);
-        return true;
+        self.current = markReachableNodes(ast, root, &self.set, &self.queue, scratch);
+        return self.current;
     }
 
     fn deinit(self: *LiveNodes, scratch: std.mem.Allocator) void {
@@ -416,10 +425,13 @@ fn runOnce(
     const live_nodes: ?*const std.DynamicBitSet = if (live) |known| &known.set else null;
     var hoisted: hoisted_vars.HoistedVars = .{ .scratch = scratch, .root = root };
     defer hoisted.deinit();
+    var has_declarations = false;
     var i: u32 = 0;
     while (i < ast.nodes.items.len) : (i += 1) {
-        if (!isLiveMinifyNode(live_nodes, i)) continue;
+        // The top-level constant pass examines detached declarations too.
         const node = ast.nodes.items[i];
+        if (node.tag == .variable_declaration) has_declarations = true;
+        if (!isLiveMinifyNode(live_nodes, i)) continue;
         switch (node.tag) {
             .binary_expression => foldBinary(ast, scratch, i, node, &changed),
             .logical_expression => {
@@ -458,6 +470,9 @@ fn runOnce(
         }
     }
     if (ctx.hasSemantic()) {
+        // All three remaining passes start at declarations. A rewrite can
+        // expose a declaration at an earlier index, so only skip a clean pass.
+        if (!changed and !has_declarations) return false;
         // The reads in a branch that was dropped above must not count for what follows.
         if (changed) if (live) |known| if (!known.refresh(ast, root, null, scratch)) return true;
         // 순서 고정 (#1631): inlineSingleUse → inlineTopLevelPrimitiveConstants.
@@ -465,9 +480,14 @@ fn runOnce(
         // 잔존 (e.g. `const kn="["; const out=\`<!--${kn}-->\`;` → `const e="["` 잔존).
         var sites: InlineSites = .{ .root = root };
         defer sites.deinit(scratch);
-        inlineSingleUse(ast, ctx, skip_for_binding, live_nodes, &sites, &changed, scratch);
-        inlineTopLevelPrimitiveConstants(ast, ctx, live_nodes, &sites, &changed, scratch);
-        removeDeadStores(ast, ctx, skip_for_binding, live_nodes, &changed, scratch);
+        var declarations_changed = false;
+        inlineSingleUse(ast, ctx, skip_for_binding, live_nodes, &sites, &declarations_changed, scratch);
+        inlineTopLevelPrimitiveConstants(ast, ctx, live_nodes, &sites, &declarations_changed, scratch);
+        removeDeadStores(ast, ctx, skip_for_binding, live_nodes, &sites, &declarations_changed, scratch);
+        if (declarations_changed) {
+            if (live) |known| known.current = false;
+            return true;
+        }
     }
     return changed;
 }
@@ -477,8 +497,9 @@ fn isLiveMinifyNode(live_nodes: ?*const std.DynamicBitSet, node_idx: u32) bool {
     return node_idx < lives.capacity() and lives.isSet(node_idx);
 }
 
-fn markCallCalleeSequences(ast: *const Ast, protected_sequences: *std.DynamicBitSet) void {
+fn markProtectedSites(ast: *const Ast, protected_sequences: *std.DynamicBitSet, skip: ?*std.DynamicBitSet) void {
     for (ast.nodes.items) |node| {
+        if (skip) |bits| markForLoopBinding(ast, node, bits);
         // Unwrapping `(0, function(){})` at a binding/assignment RHS adds a
         // NamedEvaluation name which that source value never had.
         const named_value: NodeIndex = switch (node.tag) {
@@ -537,10 +558,10 @@ fn markSequenceInCallee(ast: *const Ast, idx: NodeIndex, protected_sequences: *s
 
 /// root 에서 BFS 로 도달 가능한 노드 인덱스를 `live` 에 표시. `queue` 는 호출자가 재사용.
 /// transformer 가 orphan 으로 남긴 노드는 `live` 밖이라 dead-store 제거 대상에서 제외된다.
-fn markReachableNodes(ast: *const Ast, root: NodeIndex, live: *std.DynamicBitSet, queue: *std.ArrayList(NodeIndex), scratch: std.mem.Allocator) void {
-    if (root.isNone()) return;
+fn markReachableNodes(ast: *const Ast, root: NodeIndex, live: *std.DynamicBitSet, queue: *std.ArrayList(NodeIndex), scratch: std.mem.Allocator) bool {
+    if (root.isNone()) return false;
     queue.clearRetainingCapacity();
-    queue.append(scratch, root) catch return;
+    queue.append(scratch, root) catch return false;
 
     while (queue.items.len > 0) {
         const current = queue.pop() orelse break;
@@ -550,8 +571,9 @@ fn markReachableNodes(ast: *const Ast, root: NodeIndex, live: *std.DynamicBitSet
         live.set(ni);
 
         if (ni >= ast.nodes.items.len) continue;
-        ast_walk.pushChildren(scratch, ast, ast.nodes.items[ni], queue) catch return;
+        ast_walk.pushChildren(scratch, ast, ast.nodes.items[ni], queue) catch return false;
     }
+    return true;
 }
 
 // ================================================================
@@ -584,29 +606,20 @@ fn markReachableNodes(ast: *const Ast, root: NodeIndex, live: *std.DynamicBitSet
 /// orphan (transformer 가 visit 중 복제하고 root 에서 연결 안 한 원본) 을 건드리면
 /// `decrementRefsInExpr` 가 공유 symbol table 의 refcount 를 중복 감산해 live 선언이
 /// 잘못 dead 판정된다.
-fn removeDeadStores(ast: *Ast, ctx: MinifyCtx, skip_for_binding: ?*const std.DynamicBitSet, live_nodes: ?*const std.DynamicBitSet, changed: *bool, scratch: std.mem.Allocator) void {
+fn removeDeadStores(ast: *Ast, ctx: MinifyCtx, skip_for_binding: ?*const std.DynamicBitSet, live_nodes: ?*const std.DynamicBitSet, sites: *const InlineSites, changed: *bool, scratch: std.mem.Allocator) void {
     const skip = skip_for_binding orelse return;
 
     // inline 패스가 rewrite 하지 않는 shorthand object property key(=value) 위치에
     // 라이브 ref 를 가진 symbol 집합 (#3559). 이 symbol 들은 effectiveRefCount 가 0 으로
     // 보여도 — ref_deltas 누적과 base count 불일치로 — 실제로는 emit 되는 ref 가 살아
     // 있으므로 dead 제거에서 보호한다. 패스당 1회 O(n) 선계산 (per-decl O(n²) 회피).
-    var shorthand_ref_syms = std.DynamicBitSet.initEmpty(scratch, ctx.symbols.len) catch {
-        // OOM: 보수적으로 dead-store pass 자체를 skip (잘못된 제거보다 안전).
-        return;
+    var fallback: ?std.DynamicBitSet = null;
+    defer if (fallback) |*bits| bits.deinit();
+    const shorthand_ref_syms = if (sites.shorthand) |*bits| bits else blk: {
+        fallback = std.DynamicBitSet.initEmpty(scratch, ctx.symbols.len) catch return;
+        for (ast.nodes.items) |node| markShorthandSymbol(ast, node, ctx, live_nodes, &fallback.?);
+        break :blk &fallback.?;
     };
-    defer shorthand_ref_syms.deinit();
-    for (ast.nodes.items) |node| {
-        if (node.tag != .object_property) continue;
-        if (!node.data.binary.right.isNone()) continue; // shorthand 만
-        const key_ni = @backingInt(node.data.binary.left);
-        if (key_ni >= ast.nodes.items.len) continue;
-        if (ast.nodes.items[key_ni].tag != .identifier_reference) continue;
-        if (!isLiveMinifyNode(live_nodes, @intCast(key_ni))) continue;
-        if (key_ni >= ctx.symbol_ids.len) continue;
-        const sid = ctx.symbol_ids[key_ni] orelse continue;
-        if (sid < shorthand_ref_syms.capacity()) shorthand_ref_syms.set(sid);
-    }
 
     var catch_names: std.StringHashMapUnmanaged(void) = .empty;
     defer catch_names.deinit(scratch);
@@ -614,12 +627,21 @@ fn removeDeadStores(ast: *Ast, ctx: MinifyCtx, skip_for_binding: ?*const std.Dyn
         if (sym.kind == .catch_binding) catch_names.put(scratch, declaredName(ast, sym), {}) catch return;
     }
 
-    for (ast.nodes.items, 0..) |node, i| {
-        if (node.tag != .variable_declaration) continue;
-        if (i < skip.capacity() and skip.isSet(i)) continue;
-        if (!isLiveMinifyNode(live_nodes, @intCast(i))) continue;
-        removeDeadDeclarators(ast, ctx, @intCast(i), node, changed, &shorthand_ref_syms, &catch_names, scratch) catch return;
+    var declarations = sites.variables(ast);
+    while (declarations.next()) |raw| {
+        if (raw < skip.capacity() and skip.isSet(raw)) continue;
+        if (!isLiveMinifyNode(live_nodes, raw)) continue;
+        removeDeadDeclarators(ast, ctx, raw, ast.nodes.items[raw], changed, shorthand_ref_syms, &catch_names, scratch) catch return;
     }
+}
+
+fn markShorthandSymbol(ast: *const Ast, node: Node, ctx: MinifyCtx, live_nodes: ?*const std.DynamicBitSet, bits: *std.DynamicBitSet) void {
+    if (node.tag != .object_property or !node.data.binary.right.isNone()) return;
+    const key = @backingInt(node.data.binary.left);
+    if (key >= ast.nodes.items.len or key >= ctx.symbol_ids.len) return;
+    if (ast.nodes.items[key].tag != .identifier_reference or !isLiveMinifyNode(live_nodes, key)) return;
+    const sid = ctx.symbol_ids[key] orelse return;
+    if (sid < bits.capacity()) bits.set(sid);
 }
 
 fn declaredName(ast: *const Ast, sym: *const symbol_mod.Symbol) []const u8 {
@@ -630,30 +652,32 @@ fn declaredName(ast: *const Ast, sym: *const symbol_mod.Symbol) []const u8 {
 /// variable_declaration 노드 인덱스를 bitset 에 set. 해당 binding 은 body 에서
 /// 사용되지 않더라도 구문상 필수이므로 dead store 제거 대상이 아니다.
 fn markForLoopBindings(ast: *const Ast, skip: *std.DynamicBitSet) void {
-    for (ast.nodes.items) |node| {
-        switch (node.tag) {
-            .for_statement => {
-                // extra = [init, test, update, body] — init 이 자식 0
-                const ei = node.data.extra;
-                if (ei >= ast.extra_data.items.len) continue;
-                const raw = ast.extra_data.items[ei];
-                if (raw < ast.nodes.items.len and
-                    ast.nodes.items[raw].tag == .variable_declaration)
-                {
-                    skip.set(raw);
-                }
-            },
-            .for_in_statement, .for_of_statement, .for_await_of_statement => {
-                // ternary: a = LHS (variable_declaration 또는 assignment target)
-                const raw = @backingInt(node.data.ternary.a);
-                if (raw < ast.nodes.items.len and
-                    ast.nodes.items[raw].tag == .variable_declaration)
-                {
-                    skip.set(raw);
-                }
-            },
-            else => {},
-        }
+    for (ast.nodes.items) |node| markForLoopBinding(ast, node, skip);
+}
+
+fn markForLoopBinding(ast: *const Ast, node: Node, skip: *std.DynamicBitSet) void {
+    switch (node.tag) {
+        .for_statement => {
+            // extra = [init, test, update, body] — init 이 자식 0
+            const ei = node.data.extra;
+            if (ei >= ast.extra_data.items.len) return;
+            const raw = ast.extra_data.items[ei];
+            if (raw < ast.nodes.items.len and
+                ast.nodes.items[raw].tag == .variable_declaration)
+            {
+                skip.set(raw);
+            }
+        },
+        .for_in_statement, .for_of_statement, .for_await_of_statement => {
+            // ternary: a = LHS (variable_declaration 또는 assignment target)
+            const raw = @backingInt(node.data.ternary.a);
+            if (raw < ast.nodes.items.len and
+                ast.nodes.items[raw].tag == .variable_declaration)
+            {
+                skip.set(raw);
+            }
+        },
+        else => {},
     }
 }
 
@@ -932,24 +956,26 @@ fn decrementRefsImpl(ast: *const Ast, ctx: MinifyCtx, idx: NodeIndex, comptime s
 // evaluate-order 안전성을 별도로 증명해야 함 (esbuild 의 sequence-rewrite).
 
 pub fn markForbiddenInlineSites(ast: *const Ast, forbidden: *std.DynamicBitSet) void {
-    for (ast.nodes.items) |node| {
-        switch (node.tag) {
-            .object_property => {
-                if (!node.data.binary.right.isNone()) continue;
-                const key_ni = @backingInt(node.data.binary.left);
-                if (key_ni < forbidden.capacity()) forbidden.set(key_ni);
-            },
-            .export_specifier => {
-                // Local binding and public export name are lexical slots;
-                // neither accepts a value expression.
-                // Implicit exports can share their local/public identifier node.
-                for ([_]NodeIndex{ node.data.binary.left, node.data.binary.right }) |name| {
-                    const raw = @backingInt(name);
-                    if (raw < forbidden.capacity()) forbidden.set(raw);
-                }
-            },
-            else => {},
-        }
+    for (ast.nodes.items) |node| markForbiddenInlineSite(node, forbidden);
+}
+
+fn markForbiddenInlineSite(node: Node, forbidden: *std.DynamicBitSet) void {
+    switch (node.tag) {
+        .object_property => {
+            if (!node.data.binary.right.isNone()) return;
+            const key_ni = @backingInt(node.data.binary.left);
+            if (key_ni < forbidden.capacity()) forbidden.set(key_ni);
+        },
+        .export_specifier => {
+            // Local binding and public export name are lexical slots;
+            // neither accepts a value expression.
+            // Implicit exports can share their local/public identifier node.
+            for ([_]NodeIndex{ node.data.binary.left, node.data.binary.right }) |name| {
+                const raw = @backingInt(name);
+                if (raw < forbidden.capacity()) forbidden.set(raw);
+            }
+        },
+        else => {},
     }
 }
 
@@ -958,20 +984,24 @@ pub fn markForbiddenInlineSites(ast: *const Ast, forbidden: *std.DynamicBitSet) 
 /// pure compound inline 시 이 위치엔 paren wrap 불필요 — caller context 가
 /// statement 라 precedence 무관.
 pub fn markStatementRootExpressions(ast: *const Ast, roots: *std.DynamicBitSet) void {
+    for (ast.nodes.items) |node| markStatementRootExpression(ast, node, roots);
+}
+
+fn markStatementRootExpression(ast: *const Ast, node: Node, roots: *std.DynamicBitSet) void {
     const cap = roots.capacity();
-    for (ast.nodes.items) |node| switch (node.tag) {
+    switch (node.tag) {
         .return_statement, .expression_statement => {
             const operand_ni = @backingInt(node.data.unary.operand);
             if (operand_ni < cap) roots.set(operand_ni);
         },
         .variable_declarator => {
             const e = node.data.extra;
-            if (e + 2 >= ast.extra_data.items.len) continue;
+            if (e + 2 >= ast.extra_data.items.len) return;
             const init_ni = ast.extra_data.items[e + 2];
             if (init_ni < cap) roots.set(init_ni);
         },
         else => {},
-    };
+    }
 }
 
 /// 선언 뒤에 적힌 read 가 실제로도 선언 뒤에 실행되는지 (#4739).
@@ -986,6 +1016,12 @@ pub fn markStatementRootExpressions(ast: *const Ast, roots: *std.DynamicBitSet) 
 /// 노드별 가장 가까운 함수/클래스 경계와 문장 목록 부모는 처음 필요할 때 한 번 계산한다.
 const InlineSites = struct {
     root: NodeIndex,
+    // Filled after folding, for this iteration only. Inlining replaces reads
+    // and erases declarations. Neither inliner can rewrite a shorthand key
+    // or the names of an export, and neither creates a declaration.
+    declarations: ?std.DynamicBitSet = null,
+    forbidden: ?std.DynamicBitSet = null,
+    shorthand: ?std.DynamicBitSet = null,
     built: bool = false,
     /// 노드 → 가장 가까운 함수/클래스 경계 노드 (`none_owner` 는 최상위).
     owner: []u32 = &.{},
@@ -996,7 +1032,32 @@ const InlineSites = struct {
 
     const none_owner = std.math.maxInt(u32);
 
+    const Variables = struct {
+        ast: *const Ast,
+        indexed: ?std.DynamicBitSet.Iterator(.{}),
+        next_raw: usize = 0,
+
+        fn next(self: *Variables) ?u32 {
+            while (true) {
+                const raw = if (self.indexed) |*bits| bits.next() orelse return null else blk: {
+                    if (self.next_raw == self.ast.nodes.items.len) return null;
+                    self.next_raw += 1;
+                    break :blk self.next_raw - 1;
+                };
+                // An earlier pass may already have erased this declaration.
+                if (self.ast.nodes.items[raw].tag == .variable_declaration) return @intCast(raw);
+            }
+        }
+    };
+
+    fn variables(self: *const InlineSites, ast: *const Ast) Variables {
+        return .{ .ast = ast, .indexed = if (self.declarations) |*bits| bits.iterator(.{}) else null };
+    }
+
     fn deinit(self: *InlineSites, scratch: std.mem.Allocator) void {
+        if (self.declarations) |*bits| bits.deinit();
+        if (self.forbidden) |*bits| bits.deinit();
+        if (self.shorthand) |*bits| bits.deinit();
         if (self.owner.len > 0) scratch.free(self.owner);
         if (self.repeat.len > 0) scratch.free(self.repeat);
         if (self.stmt_parent.len > 0) scratch.free(self.stmt_parent);
@@ -1400,9 +1461,9 @@ fn inlineTopLevelPrimitiveConstants(ast: *Ast, ctx: MinifyCtx, live_nodes: ?*con
     var reads: PrimitiveReads = .{};
     defer reads.deinit(scratch);
 
-    for (ast.nodes.items, 0..) |node, node_index| {
-        if (node.tag != .variable_declaration) continue;
-        const node_i: u32 = @intCast(node_index);
+    var declarations = sites.variables(ast);
+    while (declarations.next()) |node_i| {
+        const node = ast.nodes.items[node_i];
         const kind = ast.variableDeclarationKind(node);
         if (kind == .@"var" or kind.isUsing()) continue;
 
@@ -1437,10 +1498,11 @@ fn inlineTopLevelPrimitiveConstants(ast: *Ast, ctx: MinifyCtx, live_nodes: ?*con
             const init_node = ast.nodes.items[init_ni];
             const decl_start = sourceSpanStart(node);
 
-            if (forbidden == null) {
+            if (sites.forbidden == null and forbidden == null) {
                 forbidden = std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch return;
                 markForbiddenInlineSites(ast, &forbidden.?);
             }
+            const blocked = if (sites.forbidden) |*bits| bits else &forbidden.?;
             const indexed = reads.lookup(ast, ctx, sym_id, scratch);
             const count = if (indexed) |list| list.len else ast.nodes.items.len;
             for (0..count) |pos| {
@@ -1449,7 +1511,7 @@ fn inlineTopLevelPrimitiveConstants(ast: *Ast, ctx: MinifyCtx, live_nodes: ?*con
                 if (read_node.tag != .identifier_reference) continue;
                 if (read_i >= ctx.symbol_ids.len) continue;
                 if ((ctx.symbol_ids[read_i] orelse continue) != sym_id) continue;
-                if (forbidden.?.isSet(read_i)) continue;
+                if (blocked.isSet(read_i)) continue;
                 if (!isLiveMinifyNode(live_nodes, @intCast(read_i))) continue;
                 if (sourceSpanStart(read_node) <= decl_start) continue;
                 if (!sites.readRunsAfterDecl(ast, scratch, @intCast(read_i), node_i)) continue;
@@ -1464,6 +1526,100 @@ fn inlineTopLevelPrimitiveConstants(ast: *Ast, ctx: MinifyCtx, live_nodes: ?*con
             }
         }
     }
+}
+
+test "minifier shared declaration scan preserves shorthand and export names with and without indexes" {
+    const input = "const key=1; const shared=2; const once=3; const publicValue=4; const dead=5;" ++
+        "sink({key},shared,shared,once); export {publicValue as renamed};";
+    for ([_]bool{ true, false }) |use_indexes| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var scanner = try @import("../lexer/scanner.zig").Scanner.init(a, input);
+        scanner.is_module = true;
+        var parser = @import("../parser/parser.zig").Parser.init(a, &scanner);
+        parser.is_module = true;
+        const root = try parser.parse();
+        try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+        const ast = &parser.ast;
+        var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, ast);
+        analyzer.is_module = true;
+        try analyzer.analyze();
+        const deltas = try a.alloc(u32, analyzer.symbols.items.len);
+        @memset(deltas, 0);
+        const key = analyzer.scope_maps.items[0].get("key").?;
+        // A count reduced by another pass must not erase a shorthand key.
+        deltas[key] = analyzer.symbols.items[key].reference_count;
+        const ctx: MinifyCtx = .{
+            .symbols = analyzer.symbols.items,
+            .symbol_ids = analyzer.symbol_ids.items,
+            .scopes = analyzer.scopes.items,
+            .unresolved_globals = null,
+            .ref_deltas = deltas,
+            .allow_top_level_inline = true,
+            .allow_top_level_dead = true,
+        };
+        var skip = try std.DynamicBitSet.initEmpty(a, ast.nodes.items.len);
+        var sites: InlineSites = .{ .root = root };
+        var changed = false;
+        inlineSingleUse(ast, ctx, &skip, null, &sites, &changed, a);
+        try std.testing.expect(changed);
+        try std.testing.expect(sites.shorthand.?.isSet(key));
+        var forbidden = try std.DynamicBitSet.initEmpty(a, ast.nodes.items.len);
+        markForbiddenInlineSites(ast, &forbidden);
+        try std.testing.expect(forbidden.unmanaged.eql(sites.forbidden.?.unmanaged));
+        // Exercise the scan fallback, also used if an index allocation failed.
+        if (!use_indexes) {
+            sites.declarations = null;
+            sites.shorthand = null;
+            sites.forbidden = null;
+        }
+        inlineTopLevelPrimitiveConstants(ast, ctx, null, &sites, &changed, a);
+        removeDeadStores(ast, ctx, &skip, null, &sites, &changed, a);
+        var cg = @import("../codegen/codegen.zig").Codegen.initWithOptions(a, ast, .{ .minify_whitespace = true });
+        const code = try cg.generate(root);
+        try std.testing.expect(std.mem.indexOf(u8, code, "const key=1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, code, "sink({key},2,2,3)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, code, "publicValue as renamed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, code, "dead") == null);
+        try std.testing.expect(std.mem.indexOf(u8, code, "once") == null);
+        try std.testing.expect(std.mem.indexOf(u8, code, "shared") == null);
+    }
+}
+
+test "minifier shared declaration scan invalidates reachability after inlining and incomplete walks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try @import("../lexer/scanner.zig").Scanner.init(a, "const n=1+2; sink(n);");
+    var parser = @import("../parser/parser.zig").Parser.init(a, &scanner);
+    const root = try parser.parse();
+    const ast = &parser.ast;
+    var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, ast);
+    try analyzer.analyze();
+    var ctx: MinifyCtx = .{
+        .symbols = analyzer.symbols.items,
+        .symbol_ids = analyzer.symbol_ids.items,
+        .scopes = analyzer.scopes.items,
+        .unresolved_globals = null,
+    };
+    var live: LiveNodes = .{ .set = try std.DynamicBitSet.initEmpty(a, ast.nodes.items.len) };
+    var skip = try std.DynamicBitSet.initEmpty(a, ast.nodes.items.len);
+    try std.testing.expect(live.refresh(ast, root, null, a));
+    try std.testing.expect(runOnce(ast, ctx, &skip, &live, null, root, a));
+    try std.testing.expect(live.current);
+    const actual = try ast_walk.reachableSet(a, ast, root);
+    try std.testing.expect(actual.present.eql(live.set.unmanaged));
+    ctx.allow_top_level_inline = true;
+    try std.testing.expect(runOnce(ast, ctx, &skip, &live, null, root, a));
+    try std.testing.expect(!live.current);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    live.queue = .empty;
+    try std.testing.expect(!live.refresh(ast, root, null, failing.allocator()));
+    try std.testing.expect(!live.current);
+    try std.testing.expect(live.refresh(ast, root, null, a));
+    const after = try ast_walk.reachableSet(a, ast, root);
+    try std.testing.expect(after.present.eql(live.set.unmanaged));
 }
 
 test "inline (top-level): primitive reads keep declaration order and survive index OOM" {
@@ -1548,55 +1704,47 @@ fn inlineSingleUse(ast: *Ast, ctx: MinifyCtx, skip_for_binding: ?*const std.Dyna
     if (!ctx.hasSemantic()) return;
     const skip = skip_for_binding orelse return;
 
-    // Pre-pass: replace 시 구문 깨지는 NodeIndex 를 forbidden 으로 마킹.
-    // 대표 케이스: shorthand object property `{ x }` — key(=value) 위치의
-    // identifier_reference 를 다른 tag 로 덮어쓰면 codegen 이 `{[1,2,3]}` 같은
-    // 잘못된 문법을 낸다. object_property 에서 right(value) 가 .none 인 경우
-    // left(key) NodeIndex 를 금지 목록에 추가.
-    var forbidden = std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch return;
-    defer forbidden.deinit();
-    markForbiddenInlineSites(ast, &forbidden);
-
-    // statement-root expression 위치 마킹 — `return X;` / `X;` (expression_statement)
-    // / `var x = X;` (variable_declarator init) 의 root X. pure compound inline 시
-    // 이 위치에 read 가 있으면 caller context 가 statement 라 precedence 무관
-    // → paren wrap 불필요 (`return ((x+1)*2)-3` → `return (x+1)*2-3`).
+    // Collect the three passes' inputs together. A parent marking a read
+    // forbidden can occur after the read in the node table. Check the mask
+    // only after the walk, when the unique read for a symbol is known.
     var stmt_roots = std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch return;
     defer stmt_roots.deinit();
-    markStatementRootExpressions(ast, &stmt_roots);
-
-    // symbol 별 identifier_reference 등장 횟수 + 첫 등장 NodeIndex 를 스캔.
-    // 오직 live 영역의 identifier_reference 만 집계한다 — transformer 가 남긴 orphan
-    // 을 세면 ref_count 미스매치로 inline 이 어긋난다.
-    const counts = scratch.alloc(u32, ctx.symbols.len) catch return;
+    const counts = scratch.alloc(u8, ctx.symbols.len) catch return;
     defer scratch.free(counts);
-    const first_loc = scratch.alloc(u32, ctx.symbols.len) catch return;
-    defer scratch.free(first_loc);
+    const locations = scratch.alloc(u32, ctx.symbols.len) catch return;
+    defer scratch.free(locations);
     @memset(counts, 0);
-    @memset(first_loc, std.math.maxInt(u32));
+    sites.forbidden = std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch return;
+    // If an auxiliary index cannot be allocated, keep the ordinary scans.
+    sites.declarations = std.DynamicBitSet.initEmpty(scratch, ast.nodes.items.len) catch null;
+    sites.shorthand = std.DynamicBitSet.initEmpty(scratch, ctx.symbols.len) catch null;
 
-    for (ast.nodes.items, 0..) |node, i| {
-        if (node.tag != .identifier_reference) continue;
-        if (!isLiveMinifyNode(live_nodes, @intCast(i))) continue;
-        if (i >= ctx.symbol_ids.len) continue;
-        const sid = ctx.symbol_ids[i] orelse continue;
-        if (sid >= counts.len) continue;
-        // shorthand key 위치의 identifier_reference 는 "read" 로 세되 inline 대상
-        // 으로는 쓰지 않는다 — replace 하면 syntax 깨짐. counts 는 증가시키고 (read 수
-        // 일치 보장), first_loc 는 non-forbidden 위치만 기록.
-        counts[sid] += 1;
-        if (first_loc[sid] == std.math.maxInt(u32) and !forbidden.isSet(i)) first_loc[sid] = @intCast(i);
-    }
+    for (ast.nodes.items, 0..) |node, i| switch (node.tag) {
+        .variable_declaration => if (sites.declarations) |*bits| bits.set(i),
+        .object_property, .export_specifier => {
+            markForbiddenInlineSite(node, &sites.forbidden.?);
+            if (sites.shorthand) |*bits| markShorthandSymbol(ast, node, ctx, live_nodes, bits);
+        },
+        .return_statement, .expression_statement, .variable_declarator => markStatementRootExpression(ast, node, &stmt_roots),
+        .identifier_reference => {
+            if (i >= ctx.symbol_ids.len or !isLiveMinifyNode(live_nodes, @intCast(i))) continue;
+            const sid = ctx.symbol_ids[i] orelse continue;
+            if (sid >= counts.len) continue;
+            counts[sid] +|= 1;
+            locations[sid] = @intCast(i);
+        },
+        else => {},
+    };
 
-    for (ast.nodes.items, 0..) |node, i| {
-        if (node.tag != .variable_declaration) continue;
-        if (i < skip.capacity() and skip.isSet(i)) continue;
-        if (!isLiveMinifyNode(live_nodes, @intCast(i))) continue;
-        tryInlineDecl(ast, ctx, counts, first_loc, &stmt_roots, sites, scratch, @intCast(i), node, changed);
+    var declarations = sites.variables(ast);
+    while (declarations.next()) |raw| {
+        if (raw < skip.capacity() and skip.isSet(raw)) continue;
+        if (!isLiveMinifyNode(live_nodes, raw)) continue;
+        tryInlineDecl(ast, ctx, counts, locations, &stmt_roots, sites, scratch, raw, ast.nodes.items[raw], changed);
     }
 }
 
-fn tryInlineDecl(ast: *Ast, ctx: MinifyCtx, counts: []const u32, first_loc: []const u32, stmt_roots: *const std.DynamicBitSet, sites: *InlineSites, scratch: std.mem.Allocator, decl_stmt_idx: u32, node: Node, changed: *bool) void {
+fn tryInlineDecl(ast: *Ast, ctx: MinifyCtx, counts: []const u8, locations: []const u32, stmt_roots: *const std.DynamicBitSet, sites: *InlineSites, scratch: std.mem.Allocator, decl_stmt_idx: u32, node: Node, changed: *bool) void {
     const kind = ast.variableDeclarationKind(node);
     if (kind.isUsing()) return;
     if (kind == .@"var") return;
@@ -1633,6 +1781,9 @@ fn tryInlineDecl(ast: *Ast, ctx: MinifyCtx, counts: []const u32, first_loc: []co
     if (sym.isExported()) return;
 
     if (ctx.effectiveRefCount(sym_id) != 1 or sym.write_count != 0) return;
+    if (counts[sym_id] != 1) return;
+    const read_ni = locations[sym_id];
+    if (sites.forbidden.?.isSet(read_ni)) return;
 
     const init_idx: NodeIndex = @fromBackingInt(@intCast(init_raw));
     if (init_idx.isNone()) return;
@@ -1669,12 +1820,6 @@ fn tryInlineDecl(ast: *Ast, ctx: MinifyCtx, counts: []const u32, first_loc: []co
     // Keep the existing pure-expression optimization, but require actual
     // preceding initialization before moving an immutable lexical dependency.
     if (!sites.initializerLexicalReadsInitialized(ast, ctx, scratch, init_idx, sym.scope_id, decl_stmt_idx)) return;
-
-    // 실측 identifier_reference 수 확인 — ref_deltas 를 감안한 ref_count 와 정확히 1 일치.
-    if (sym_id >= counts.len) return;
-    if (counts[sym_id] != 1) return;
-    const read_ni = first_loc[sym_id];
-    if (read_ni == std.math.maxInt(u32) or read_ni >= ast.nodes.items.len) return;
 
     // alias / pure compound inline: read 위치가 `x` 선언과 같은 scope 여야 안전 (위
     // 주석). read 의 scope 는 pre-minify `references` 에서 `node_index == read_ni` 인

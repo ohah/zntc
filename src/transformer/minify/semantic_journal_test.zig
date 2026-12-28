@@ -197,6 +197,58 @@ test "minifier semantic journal propagates recording OOM before publishing a gra
     try std.testing.expectEqual(@as(?u32, target_sid), f.editor.symbol_ids.items[target]);
 }
 
+test "minifier semantic journal materializes only changed references and keeps baseline order" {
+    const minify = @import("../minify.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixture.initWithStatements(a, "const left=1;const right=2;sink(left,(()=>right)());", true);
+    const first = (try f.editor.referenceForNode(@fromBackingInt(f.reference(f.declaredSid(0))))).?;
+    const second = (try f.editor.referenceForNode(@fromBackingInt(f.reference(f.declaredSid(1))))).?;
+    const ast = &f.parser.ast;
+    var journal = try f.createJournal(a);
+    try std.testing.expectEqual(@as(usize, 2), journal.references.initial.items.len);
+    try std.testing.expectEqual(@as(usize, 0), journal.references.edits.capacity);
+    minify.minify(ast, .{
+        .symbols = f.analyzer.symbols.items,
+        .symbol_ids = f.editor.symbol_ids.items,
+        .symbol_ids_mut = f.editor.symbol_ids.items,
+        .semantic_journal = &journal,
+        .scopes = f.analyzer.scopes.items,
+        .references = f.analyzer.references.items,
+        .unresolved_globals = &f.analyzer.unresolved_references,
+    }, a, f.root);
+    try std.testing.expect(journal.references.edits.items.len > 0);
+    const receipt = try journal.applyReferenceAndOwnerEdits(&f.editor, f.root, &try reference_walk.collectProgram(a, ast, f.root), null, null);
+    try std.testing.expectEqual(@as(usize, 2), receipt.identity_baseline.len);
+    try std.testing.expectEqualDeep(first, receipt.identity_baseline[0]);
+    try std.testing.expectEqualDeep(second, receipt.identity_baseline[1]);
+    try std.testing.expectEqual(first.scope_id, (try f.editor.referenceForNode(second.node_index)).?.scope_id);
+    try std.testing.expect(second.scope_id != first.scope_id);
+}
+
+test "minifier semantic journal rejects OOM on the first mutable reference without editing its source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixture.initWithStatements(a, "const value=1;sink((()=>value)());", true);
+    const read = f.reference(f.declaredSid(0));
+    const before = (try f.editor.referenceForNode(@fromBackingInt(read))).?;
+    var journal = try f.createJournal(a);
+    const owner: u32 = for (f.parser.ast.nodes.items, 0..) |node, i| {
+        if (node.tag == .arrow_function_expression) break @intCast(i);
+    } else return error.MissingArrow;
+    try journal.events.ensureUnusedCapacity(a, 1);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    journal.allocator = failing.allocator();
+    try std.testing.expect(!journal.recordInlineArrow(&f.parser.ast, owner, @backingInt(f.root)));
+    journal.allocator = a;
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectError(error.OutOfMemory, journal.apply(&f.editor, f.root, null, null));
+    try std.testing.expectEqualDeep(before, (try f.editor.referenceForNode(before.node_index)).?);
+    try std.testing.expectEqualDeep(before, journal.references.source[journal.references.initial.items[0]]);
+}
+
 test "minifier semantic journal elides actual arrow frames and preserves nested generator scope" {
     const minify = @import("../minify.zig");
     for ([_][]const u8{
