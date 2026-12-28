@@ -12969,3 +12969,22 @@ test "linker: unified import references stay with their module after growth and 
         }
     }
 }
+
+test "linker: mangle skips local names only for fully covered module symbols" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.js", "import {outer} from './left.js'; console.log(outer(1));");
+    try writeFile(tmp.dir, "left.js", "export function outer(longParameter) { return longParameter + 1; }");
+    var r = try buildAndLink(std.testing.allocator, &tmp, "entry.js");
+    defer r.cache.deinit();
+    defer r.destroyGraph();
+    defer r.linker.deinit();
+    const entry_index = findModuleIdx(r.graph, "entry.js").?.toUsize();
+    const left_index = findModuleIdx(r.graph, "left.js").?.toUsize();
+    r.linker.populateImportSymbols();
+    try r.linker.computeMangling();
+    const chosen = &r.linker.unified_result.?;
+    try std.testing.expectEqual(0, chosen.nested[entry_index].len);
+    try std.testing.expect(chosen.nested[left_index].len != 0);
+    try std.testing.expect(chosen.phase_b_modules[left_index].renamed_symbol_count != 0);
+}

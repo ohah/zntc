@@ -5233,6 +5233,15 @@ pub const Linker = struct {
         files: ?[]const u32,
         extra_reserved: []const []const u8,
     ) !UnifiedCollect {
+        return self.collectMangleInput(files, extra_reserved, false);
+    }
+
+    fn collectMangleInput(
+        self: *const Linker,
+        files: ?[]const u32,
+        extra_reserved: []const []const u8,
+        skip_empty_scopes: bool,
+    ) !UnifiedCollect {
         const um = @import("../../../codegen/unified_mangler.zig");
         // helper module / dead module / sem-less module 모두 같은 빈 입력으로
         // Phase B 를 skip 시킨다.
@@ -5662,8 +5671,12 @@ pub const Linker = struct {
                     }
                 }
 
+                // Only local name assignment and the optional audit consume
+                // the written import references. Phase A still sees the full
+                // symbol, scope and candidate tables for this module.
+                const skip_locals = skip_empty_scopes and bitsets[place].count() == sym_count;
                 const start = refs.items.len;
-                try @import("written_names.zig").append(self, m, &imports, &refs);
+                if (!skip_locals) try @import("written_names.zig").append(self, m, &imports, &refs);
                 counts[place] = refs.items.len - start;
 
                 modules[place] = .{
@@ -5674,6 +5687,7 @@ pub const Linker = struct {
                     .source = m.source,
                     .module_scope_symbols = bitsets[place],
                     .class_names = class_names,
+                    .skip_local_names = skip_locals,
                     // Without the pass over the whole graph a file is still transformed when it is written.
                     .references_are_final = m.transform_cache != null,
                     .block_scopes = !self.graph.transform_options_base.unsupported.block_scoping,
@@ -5773,7 +5787,8 @@ pub const Linker = struct {
         files: ?[]const u32,
         extra_reserved: []const []const u8,
     ) !void {
-        var collected = try self.collectUnifiedInput(files, extra_reserved);
+        const diagnostics = self.mangle_report != null or self.graph.runtime.trace.enabled(.mangle_audit);
+        var collected = try self.collectMangleInput(files, extra_reserved, !diagnostics);
         // takeBitsets transfers the only data kept by the linker.
         defer collected.deinit();
 

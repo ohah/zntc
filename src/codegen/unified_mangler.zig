@@ -44,6 +44,9 @@ pub const ModuleMangleInput = struct {
     module_scope_symbols: std.DynamicBitSet,
     /// 이 모듈이 import 한 cross-module symbol 의 source 위치.
     cross_module_imports: []const ImportRef = &.{},
+    /// All symbols are named at module scope. Only used when the caller
+    /// does not need per-file diagnostics from local name assignment.
+    skip_local_names: bool = false,
     class_names: []const scope_names.ClassName = &.{},
     /// See `scope_names.Input`.
     references_are_final: bool = true,
@@ -286,6 +289,7 @@ pub fn mangleAll(
         if (cand.found_by_text) try global_reserved_set.put(allocator, final_name, {});
         // Without a file there is no function that could hide the name.
         if (place) |file| {
+            if (input.modules[file].skip_local_names) continue;
             if (cand.written_anywhere)
                 try per_mod_reserved[file].put(allocator, final_name, {})
             else
@@ -337,6 +341,10 @@ pub fn mangleAll(
     defer arena.deinit();
     for (input.modules, 0..) |m, i| {
         phase_b_stats[i] = .{};
+        if (m.skip_local_names) {
+            std.debug.assert(m.module_scope_symbols.count() == m.symbols.len);
+            continue;
+        }
         if (m.scopes.len == 0 or m.symbols.len == 0) continue;
         _ = arena.reset(.retain_capacity);
         const numbers = try scope_names.assign(arena.allocator(), &table, .{
