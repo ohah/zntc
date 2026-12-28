@@ -1508,13 +1508,6 @@ pub fn buildIncremental(
                 // 매 rebuild reset → injectEmittedChunks 가 이번 emit_store.chunks 기준 재set
                 // (code-review: watch stale 플래그 방지, #1880 PR7-2b-i).
                 mod.is_emitted_chunk_entry = false;
-                // PR-Z3: 정상 경로에선 `addModuleWithResolveDir` 에서 이미 capacity 8 을
-                // 확보하므로 여기서는 no-op (saved_deps 는 그 capacity 를 그대로 캐리).
-                // 다만 disabled/external 같은 by-pass 경로가 미래에 cache-hit 분기로
-                // 흘러들어올 가능성에 대한 방어선이고, 이미 8 이상이면 비교 1번뿐이라
-                // 코스트는 무시 가능. (M8 측정 record_dep link 88%).
-                mod.dependencies.ensureTotalCapacity(self.allocator, 8) catch {};
-                mod.importers.ensureTotalCapacity(self.allocator, 8) catch {};
                 // parse_arena 소유권 이전: store → graph.
                 cached.module.parse_arena = null;
                 cached.module.codegen_output_domain = null;

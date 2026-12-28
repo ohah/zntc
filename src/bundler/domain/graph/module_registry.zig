@@ -151,11 +151,6 @@ pub fn addModuleWithResolveDir(self: *ModuleGraph, io: std.Io, abs_path: []const
     try self.modules.append(self.allocator, module);
     ownership_transferred = true;
     try self.path_to_module.put(self.allocator, path_owned, index);
-    // PR-Z3: lodash-es 평균 3-4 dep / module 로 ArrayList default grow (4→8→16) 가 매
-    // build 마다 alloc 1-2회. 사전 capacity 8 로 link 의 grow 회피 (M8 측정 link 98%).
-    const mod_ref = self.modules.at(@backingInt(index));
-    mod_ref.dependencies.ensureTotalCapacity(self.allocator, 8) catch {};
-    mod_ref.importers.ensureTotalCapacity(self.allocator, 8) catch {};
     s_put.end();
 
     // 신규 모듈 path 의 dir 를 source_read_cache 에 pre-warm — readModuleSource 단계의
@@ -256,8 +251,7 @@ pub fn linkDependency(self: *ModuleGraph, from: ModuleIndex, to: ModuleIndex) !v
     if (self.suppress_edge_link) return;
     const from_mod = self.moduleAtMut(from) orelse return;
     const to_mod = self.moduleAtMut(to) orelse return;
-    try from_mod.dependencies.append(self.allocator, to);
-    try to_mod.importers.append(self.allocator, from);
+    try appendEdge(self.allocator, &from_mod.dependencies, &to_mod.importers, from, to);
 }
 
 /// 양방향 dynamic import 등록. `linkDependency` 의 dynamic 버전.
@@ -266,6 +260,68 @@ pub fn linkDynamicImport(self: *ModuleGraph, from: ModuleIndex, to: ModuleIndex)
     if (self.suppress_edge_link) return;
     const from_mod = self.moduleAtMut(from) orelse return;
     const to_mod = self.moduleAtMut(to) orelse return;
-    try from_mod.dynamic_imports.append(self.allocator, to);
-    try to_mod.dynamic_importers.append(self.allocator, from);
+    try appendEdge(self.allocator, &from_mod.dynamic_imports, &to_mod.dynamic_importers, from, to);
+}
+
+// A normal ArrayList growth includes a cache line of spare elements. Most
+// modules have only a few neighbours, and a leaf needs no outgoing storage.
+// Use a small first allocation and leave subsequent growth to ArrayList.
+fn reserveEdge(allocator: std.mem.Allocator, list: *std.ArrayList(ModuleIndex)) !void {
+    if (list.capacity == 0) return list.ensureTotalCapacityPrecise(allocator, 4);
+    try list.ensureUnusedCapacity(allocator, 1);
+}
+
+fn appendEdge(
+    allocator: std.mem.Allocator,
+    forward: *std.ArrayList(ModuleIndex),
+    reverse: *std.ArrayList(ModuleIndex),
+    from: ModuleIndex,
+    to: ModuleIndex,
+) !void {
+    // Publish both directions together even if growing the second list fails.
+    try reserveEdge(allocator, forward);
+    try reserveEdge(allocator, reverse);
+    forward.appendAssumeCapacity(to);
+    reverse.appendAssumeCapacity(from);
+}
+
+test "graph adjacency allocates only the used directions and keeps repeated edges in order" {
+    const a = std.testing.allocator;
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = @import("../../tests/test_helpers.zig").inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    const root = try graph.addModule(std.testing.io, "root.js");
+    const leaf = try graph.addModule(std.testing.io, "leaf.js");
+    const parent = graph.moduleAtMut(root).?;
+    const child = graph.moduleAtMut(leaf).?;
+    try std.testing.expectEqual(0, parent.dependencies.capacity);
+    try std.testing.expectEqual(0, child.importers.capacity);
+    try graph.linkDependency(root, leaf);
+    try std.testing.expectEqual(4, parent.dependencies.capacity);
+    try std.testing.expectEqual(4, child.importers.capacity);
+    try graph.linkDynamicImport(root, leaf);
+    for (0..32) |i| {
+        try graph.linkDependency(root, if (i % 2 == 0) root else leaf);
+    }
+    try std.testing.expectEqual(33, parent.dependencies.items.len);
+    for (parent.dependencies.items, 0..) |dep, i| try std.testing.expectEqual(if (i % 2 == 0) leaf else root, dep);
+    try std.testing.expectEqual(17, child.importers.items.len);
+    try std.testing.expectEqual(16, parent.importers.items.len);
+    try std.testing.expectEqualSlices(ModuleIndex, &.{leaf}, parent.dynamic_imports.items);
+    try std.testing.expectEqualSlices(ModuleIndex, &.{root}, child.dynamic_importers.items);
+    try std.testing.expectEqual(0, child.dependencies.capacity);
+    try std.testing.expectEqual(0, child.dynamic_imports.capacity);
+}
+
+test "graph adjacency leaves no half-edge on allocation failure" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    const a = failing.allocator();
+    var forward: std.ArrayList(ModuleIndex) = .empty;
+    defer forward.deinit(a);
+    var reverse: std.ArrayList(ModuleIndex) = .empty;
+    defer reverse.deinit(a);
+    try std.testing.expectError(error.OutOfMemory, appendEdge(a, &forward, &reverse, .fromUsize(0), .fromUsize(1)));
+    try std.testing.expectEqual(0, forward.items.len);
+    try std.testing.expectEqual(0, reverse.items.len);
 }
