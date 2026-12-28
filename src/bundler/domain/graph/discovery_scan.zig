@@ -43,10 +43,86 @@ pub fn scanWorker(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, channel: *Mp
 pub fn scanRangeWorker(self: *ModuleGraph, io: std.Io, lo: usize, hi: usize, channel: *MpscChannel(ScanResult)) void {
     var scratch: parse.Scratch = .{};
     defer scratch.deinit(self.allocator);
-    var i = lo;
-    while (i < hi) : (i += 1) {
-        channel.send(io, scanWithScratch(self, io, .fromUsize(i), &scratch));
+    scanRange(self, io, channel, &scratch, lo, hi);
+}
+
+fn scanRange(self: *ModuleGraph, io: std.Io, channel: *MpscChannel(ScanResult), scratch: *parse.Scratch, lo: usize, hi: usize) void {
+    for (lo..hi) |i| channel.send(io, scanWithScratch(self, io, .fromUsize(i), scratch));
+}
+
+/// Workers can take more modules as soon as they finish parsing a group.
+/// The graph owner publishes only contiguous runs of unscanned modules.
+/// A single interval is enough for consecutive appends and never retains
+/// pointers into the graph. No thread waits for a future submission.
+pub const PendingScans = struct {
+    const Range = struct { lo: usize, hi: usize };
+    const batch_size = 4;
+
+    mutex: @import("../../../util/spin_lock.zig").SpinLock = .{},
+    next: usize = 0,
+    end: usize = 0,
+    active: usize = 0,
+
+    /// Reserve workers while holding the lock. The caller must start them
+    /// after unlocking since Group.async may execute the entire task inline.
+    /// A gap can contain ready modules. Dispatch that run independently.
+    pub fn submit(self: *PendingScans, lo: usize, hi: usize, limit: usize) ?usize {
+        std.debug.assert(lo < hi and limit > 0);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.next == self.end) {
+            self.next = lo;
+        } else if (lo != self.end) return null;
+        self.end = hi;
+        const count = @min(limit - self.active, hi - lo);
+        self.active += count;
+        return count;
     }
+
+    fn take(self: *PendingScans) ?Range {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        // Retire under the same lock as submit. New work either has a
+        // worker here to take it or reserves a replacement in submit.
+        if (self.next == self.end) {
+            self.active -= 1;
+            return null;
+        }
+        const lo = self.next;
+        self.next += @min(batch_size, self.end - lo);
+        return .{ .lo = lo, .hi = self.next };
+    }
+
+    pub fn run(self: *PendingScans, graph: *ModuleGraph, io: std.Io, channel: *MpscChannel(ScanResult)) void {
+        var scratch: parse.Scratch = .{};
+        defer scratch.deinit(graph.allocator);
+        while (self.take()) |range| scanRange(graph, io, channel, &scratch, range.lo, range.hi);
+    }
+};
+
+test "pending scans extend a busy range, skip holes and restart after retirement" {
+    const expect = std.testing.expect;
+    var pending: PendingScans = .{};
+    try expect(pending.submit(3, 10, 2).? == 2);
+    try expect(pending.submit(10, 12, 2).? == 0);
+    try expect(pending.submit(14, 20, 2) == null);
+    var expected: usize = 3;
+    // One worker can drain every range before the second worker starts.
+    while (pending.take()) |part| {
+        try expect(part.lo == expected and part.hi > part.lo and part.hi <= 12);
+        expected = part.hi;
+    }
+    try expect(expected == 12 and pending.active == 1);
+    try expect(pending.submit(20, 21, 2).? == 1);
+    const last = pending.take().?;
+    try expect(last.lo == 20 and last.hi == 21);
+    try expect(pending.take() == null);
+    try expect(pending.take() == null);
+    try expect(pending.active == 0);
+    try expect(pending.submit(30, 33, 2).? == 2);
+    try expect(pending.take().?.lo == 30);
+    try expect(pending.take() == null);
+    try expect(pending.take() == null);
 }
 
 pub fn scanModuleRangeSequential(self: *ModuleGraph, io: std.Io, start: usize, end: usize) !usize {

@@ -113,6 +113,8 @@ pub const Snapshot = struct {
     flags: Flags = .{},
     diagnostics: Diagnostics = .{},
     cpu_count: ?usize = null,
+    /// Zero keeps the fixed ranges used by hosts without a shared scan limit.
+    shared_scan_workers: usize = 0,
 
     /// Task granularity only. The I/O pool retains its independent worker cap.
     pub fn parallelism(self: Snapshot, max_threads: u32) usize {
@@ -121,6 +123,7 @@ pub const Snapshot = struct {
 };
 
 pub const Runtime = struct {
+    shared_scan_workers: usize = 0,
     diagnostics: Diagnostics = .{},
     flagsFn: ?*const fn () Flags = null,
     cpuCountFn: ?*const fn () ?usize = null,
@@ -162,6 +165,7 @@ pub const Runtime = struct {
             .trace = self.traceForBuild(names),
             .flags = if (self.flagsFn) |read| read() else .{},
             .cpu_count = if (max_threads == 0) self.cpuCount() else null,
+            .shared_scan_workers = if (max_threads == 0) self.shared_scan_workers else 0,
         };
     }
 };
@@ -175,13 +179,15 @@ test "runtime snapshot: missing CPU, explicit jobs, and independent flags" {
             return .{ .ns_rewrite_disabled = true, .debug_symbol_coverage = true };
         }
     };
-    const runtime: Runtime = .{ .cpuCountFn = Fake.cpuCount, .flagsFn = Fake.flags };
+    const runtime: Runtime = .{ .cpuCountFn = Fake.cpuCount, .flagsFn = Fake.flags, .shared_scan_workers = 6 };
     const automatic = runtime.snapshot(0);
     try std.testing.expectEqual(@as(usize, 12), automatic.parallelism(0));
     try std.testing.expect(automatic.flags.ns_rewrite_disabled and automatic.flags.debug_symbol_coverage);
     try std.testing.expect(!automatic.flags.import_sym_skip_disabled);
     const explicit = runtime.snapshot(1);
     try std.testing.expect(explicit.cpu_count == null);
+    try std.testing.expectEqual(6, automatic.shared_scan_workers);
+    try std.testing.expectEqual(0, explicit.shared_scan_workers);
     try std.testing.expectEqual(@as(usize, 1), explicit.parallelism(1));
     const missing = (Runtime{}).snapshot(0);
     try std.testing.expectEqual(@as(usize, 8), missing.parallelism(0));

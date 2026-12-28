@@ -129,6 +129,30 @@ test "workers that scan while names are requested from barrels write what one th
     }) |options| try project.expectSameWithThreads(options);
 }
 
+test "workers that share pending scans emit the same cyclic graph as a serial build" {
+    var project = try Project.init();
+    defer project.deinit();
+    const Probe = struct {
+        fn cores() ?usize {
+            return 16;
+        }
+    };
+    var options: BundleOptions = .{
+        .entry_points = &.{project.entry},
+        .platform = .browser,
+        .format = .esm,
+        .tree_shaking = true,
+        .scope_hoist = true,
+        .code_splitting = true,
+    };
+    options.runtime.cpuCountFn = Probe.cores;
+    const expected = try project.build(options, 1);
+    for ([_]usize{ 1, 3, 11 }) |workers| {
+        options.runtime.shared_scan_workers = workers;
+        try std.testing.expectEqualStrings(expected, try project.build(options, 0));
+    }
+}
+
 /// Hooks that look at every import, every file and every text, and change a few.
 const Hooks = struct {
     const HookContext = plugin_mod.HookContext;

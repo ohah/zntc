@@ -7,6 +7,9 @@ const port = @import("../ports/runtime.zig");
 pub const system: port.Runtime = .{
     .diagnostics = .{ .emitFn = emit, .auditFn = audit, .compilerAuditFn = compilerAudit },
     .cpuCountFn = cpuCount,
+    // On Darwin simultaneous opens contend in the kernel. Sharing scan
+    // work across 11 workers was faster than 14 on both large M4 Max builds.
+    .shared_scan_workers = if (@import("builtin").os.tag.isDarwin()) 11 else 0,
     .flagsFn = flags,
     .traceMaskFn = debug_log.snapshotMask,
     .clockIoFn = debug_log.clockIo,

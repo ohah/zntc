@@ -116,6 +116,7 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
         var channel = MpscChannel(graph_discovery_scan.ScanResult).init(self.allocator);
         defer channel.deinit();
 
+        var pending: graph_discovery_scan.PendingScans = .{};
         var group: std.Io.Group = .init;
         // #4009: discovery 가 어떤 경로로 빠져나가도(정상 / recv 의 error.SendFailed /
         // applyScanResult error) 워커를 먼저 reap 한 뒤 channel.deinit(아래 defer, LIFO 로
@@ -139,7 +140,7 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
         const parallelism = self.runtime.parallelism(self.max_threads);
 
         // 초기 알려진 모듈(entries/inject/run-before-main) 청크 dispatch.
-        dispatchPendingChunked(self, io, &group, &channel, &spawned_up_to, &inflight, parallelism);
+        dispatchPendingChunked(self, io, &pending, &group, &channel, &spawned_up_to, &inflight, parallelism);
 
         // #4003 회귀 fix: 한 번에 쌓인 결과를 *모두* drain 한 뒤 한 번만 dispatch 한다.
         // 이전엔 recv 1개 → 즉시 dispatch 라, fan-out(깊고 좁은) 그래프에서 pending tail 이
@@ -154,7 +155,7 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
             // 쌓인 결과 전체를 한 lock 으로 batch 로 옮긴다(최소 1개 대기).
             // recvBatch 는 큐에 쌓인 결과 전체를 한 lock 으로 batch 로 옮긴다(최소 1개 대기,
             // 내부에서 batch 를 clear 후 swap 하므로 별도 clear 불필요). n = 가져온 결과 수.
-            // 워커는 모듈당 결과 1개 send(discovery_scan.scanRangeWorker) → inflight(dispatch
+            // 워커는 모듈당 결과 1개 send(discovery_scan.scanRange) → inflight(dispatch
             // 시 per-module 누적)와 단위 일치 → `inflight -= n` 회계 불변.
             const n = try channel.recvBatch(io, &batch);
             inflight -= n;
@@ -163,7 +164,7 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
             for (batch.items) |result| {
                 try graph_discovery_scan.applyScanResult(self, io, result);
             }
-            dispatchPendingChunked(self, io, &group, &channel, &spawned_up_to, &inflight, parallelism);
+            dispatchPendingChunked(self, io, &pending, &group, &channel, &spawned_up_to, &inflight, parallelism);
         }
         // (정상 종료 시 group reap 은 상단 `defer group.await` 가 처리)
     }
@@ -192,12 +193,13 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
 /// 현재 pending(=spawned_up_to..modules.count()) 비-ready 모듈을 ~parallelism*4 청크의
 /// range-task 로 묶어 group.async dispatch 한다(#4007 — 0.16 Io.Group per-task dispatch
 /// 비용 amortize). disabled(.ready) 모듈은 메인 스레드가 단일스레드로 건너뛰며 *연속 비-ready
-/// 구간* 만 워커에 넘긴다 → scanRangeWorker 가 .state 를 안 읽어 applyScanResult(메인) 와 race
+/// 구간* 만 워커에 넘긴다 → scanRange 가 .state 를 안 읽어 applyScanResult(메인) 와 race
 /// 없음(#1779 worker race-safety 불변식 유지). inflight 는 per-module 누적(워커가 모듈당 결과
 /// 개별 send) → recv/applyScanResult 회계 불변. determinism(#3564)은 dispatch 단위와 무관.
 fn dispatchPendingChunked(
     self: *ModuleGraph,
     io: std.Io,
+    pending: *graph_discovery_scan.PendingScans,
     group: *std.Io.Group,
     channel: *MpscChannel(graph_discovery_scan.ScanResult),
     spawned_up_to: *usize,
@@ -215,15 +217,26 @@ fn dispatchPendingChunked(
         const lo = spawned_up_to.*;
         var hi = lo + 1;
         while (hi < count and self.modules.at(hi).state != .ready) hi += 1;
-        // ~parallelism*4 청크로 분할 (dispatch amortize ↔ load-balance 균형).
-        const chunk = util.chunkSize(hi - lo, parallelism);
-        var s = lo;
-        while (s < hi) {
-            const e = @min(s + chunk, hi);
-            group.async(io, graph_discovery_scan.scanRangeWorker, .{ self, io, s, e, channel });
-            inflight.* += (e - s);
-            s = e;
+        // Leave the owner free to apply results while workers share a
+        // growing frontier. The host can opt in for automatic job counts.
+        // Keep the existing chunk policy for small graphs, explicit job
+        // settings, and runs separated by already-ready modules.
+        const workers = if (self.runtime.shared_scan_workers != 0 and self.max_threads == 0 and parallelism >= 4 and count >= 64)
+            pending.submit(lo, hi, @min(self.runtime.shared_scan_workers, parallelism - 1))
+        else
+            null;
+        if (workers) |n| {
+            for (0..n) |_| group.async(io, graph_discovery_scan.PendingScans.run, .{ pending, self, io, channel });
+        } else {
+            const chunk = util.chunkSize(hi - lo, parallelism);
+            var s = lo;
+            while (s < hi) {
+                const e = @min(s + chunk, hi);
+                group.async(io, graph_discovery_scan.scanRangeWorker, .{ self, io, s, e, channel });
+                s = e;
+            }
         }
+        inflight.* += hi - lo;
         spawned_up_to.* = hi;
     }
 }
