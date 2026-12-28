@@ -129,6 +129,9 @@ pub const TreeShaker = struct {
     links: Links,
     included: std.DynamicBitSet,
     used_exports: std.StringHashMapUnmanaged(void) = .empty,
+    /// The output phase still reads the owned composite keys. Keep their
+    /// storage separate from the indexes released at the end of analysis.
+    used_export_keys: std.heap.ArenaAllocator,
     /// Exact folded-if/kept-assignment relations, scoped to this shake run.
     node_buffer_folded_exports: std.AutoHashMapUnmanaged(u64, cjs_patterns.FoldedNodeBufferExport) = .empty,
     entry_set: std.DynamicBitSet,
@@ -145,6 +148,7 @@ pub const TreeShaker = struct {
     pending_statements: std.DynamicBitSet,
     /// 모듈별 sym_idx → import_binding_index 맵. 크로스-모듈 BFS에서 사용.
     sym_to_ib: []?[]ImportSlot = &.{},
+    import_slot_storage: std.heap.ArenaAllocator,
     /// 모듈별 import_record_index → top-level stmt_index 맵. eval dependency 판정과
     /// require scan 이 같은 span search 를 반복하지 않도록 lazy 구축한다.
     import_record_stmt_indices: []?[]?u32 = &.{},
@@ -178,8 +182,10 @@ pub const TreeShaker = struct {
     /// 다시 훑지 않도록 module index -> exported namespace name -> source module index 를
     /// lazy 구축한다.
     re_export_namespace_sources: std.AutoHashMapUnmanaged(u32, std.StringHashMapUnmanaged(u32)) = .empty,
-    /// seedExport(target module, exported name) 중복 처리 방지용 per-BFS scratch.
-    /// 키 문자열은 모듈/바인딩 storage가 소유하므로 별도 복사하지 않는다.
+    /// Most files have only one requested export. Store that first visit
+    /// by module index, with further names in the shared overflow table.
+    /// Both borrow immutable strings only during this fixpoint.
+    first_seeds: []FirstSeed = &.{},
     seeded_exports: std.HashMapUnmanaged(SeededExportKey, void, SeededExportKeyContext, 80) = .empty,
     /// numeric const fact propagation 의 DFS 스크래치. propagateNumericExportConstFacts /
     /// nodeContainsNumericConstRef 가 매 호출마다 ArrayList 를 새로 만들지 않도록 재사용.
@@ -205,6 +211,19 @@ pub const TreeShaker = struct {
     };
 
     const max_fixpoint_iterations: u32 = 100;
+
+    const FirstSeed = struct {
+        text: ?[*]const u8 = null,
+        len: u32 = 0,
+        /// A visit can fail to resolve, or resolve to a different name.
+        /// Only a published mark can answer a usage query.
+        used: bool = false,
+
+        fn matches(self: FirstSeed, name: []const u8) bool {
+            const text = self.text orelse return false;
+            return self.len == name.len and std.mem.eql(u8, text[0..self.len], name);
+        }
+    };
 
     const SeededExportKey = struct {
         module_index: u32,
@@ -243,6 +262,8 @@ pub const TreeShaker = struct {
             .links = links,
             .included = included,
             .used_exports = .empty,
+            .used_export_keys = std.heap.ArenaAllocator.init(allocator),
+            .import_slot_storage = std.heap.ArenaAllocator.init(allocator),
             .entry_set = entry_set,
             .all_exports_expanded = all_exports_expanded,
             .pending_statements = pending_statements,
@@ -257,9 +278,8 @@ pub const TreeShaker = struct {
             m.reachable_stmts = null;
             m.symbol_to_stmt = null;
         }
-        var kit = self.used_exports.keyIterator();
-        while (kit.next()) |key| self.allocator.free(key.*);
         self.used_exports.deinit(self.allocator);
+        self.used_export_keys.deinit();
         self.included.deinit();
         self.entry_set.deinit();
         self.all_exports_expanded.deinit();
@@ -309,9 +329,7 @@ pub const TreeShaker = struct {
         while (maps.next()) |map| map.deinit(self.allocator);
         self.re_export_namespace_sources.clearAndFree(self.allocator);
         self.seeded_exports.clearAndFree(self.allocator);
-        for (self.sym_to_ib) |mapping| {
-            if (mapping) |indices| self.allocator.free(indices);
-        }
+        _ = self.import_slot_storage.reset(.free_all);
         self.allocator.free(self.sym_to_ib);
         self.sym_to_ib = &.{};
         self.numeric_dfs_stack.clearAndFree(self.allocator);
@@ -730,6 +748,13 @@ pub const TreeShaker = struct {
         // fixpoint 전체에서 visited set을 유지해 두 번째 pass가 같은 export를 다시
         // resolve/enqueue 하지 않고 새로 발견된 seed만 처리하게 한다.
         self.seeded_exports.clearRetainingCapacity();
+        const first_seeds: []FirstSeed = self.allocator.alloc(FirstSeed, mod_count) catch &.{};
+        defer {
+            self.first_seeds = &.{};
+            self.allocator.free(first_seeds);
+        }
+        @memset(first_seeds, .{});
+        self.first_seeds = first_seeds;
         self.pending_statements.unsetAll();
 
         var iteration: u32 = 0;
@@ -837,6 +862,7 @@ pub const TreeShaker = struct {
         // A numerical post-pass can rewrite a module. From here on use the
         // published export marks and current module edges directly.
         self.fixpoint = &.{};
+        self.first_seeds = &.{};
 
         // Numeric chain 축약은 번들 크기/그래프 성능에 직접 영향을 주므로 `--minify` 없이도
         // 실행한다. used_exports/reachability 판정이 끝난 뒤로 미루는 건 디버그용 tree-shaker
@@ -1027,6 +1053,10 @@ pub const TreeShaker = struct {
     pub fn isExportUsed(self: *const TreeShaker, module_index: u32, export_name: []const u8) bool {
         if (module_index < self.fixpoint.len and std.mem.eql(u8, export_name, ALL_EXPORTS_SENTINEL))
             return self.fixpoint[module_index].all_exports_used;
+        if (module_index < self.first_seeds.len) {
+            const first = self.first_seeds[module_index];
+            if (first.used and first.matches(export_name)) return true;
+        }
         return self.view().isExportUsed(module_index, export_name);
     }
 
@@ -1060,6 +1090,14 @@ pub const TreeShaker = struct {
     }
 
     fn markSeedExportVisited(self: *TreeShaker, module_index: u32, export_name: []const u8) !bool {
+        if (module_index < self.first_seeds.len and export_name.len <= std.math.maxInt(u32)) {
+            const first = &self.first_seeds[module_index];
+            if (first.text == null) {
+                first.* = .{ .text = export_name.ptr, .len = @intCast(export_name.len) };
+                return true;
+            }
+            if (first.matches(export_name)) return false;
+        }
         const entry = try self.seeded_exports.getOrPut(self.allocator, .{
             .module_index = module_index,
             .export_name = export_name,
@@ -1139,7 +1177,8 @@ pub const TreeShaker = struct {
         if (sem.scope_maps.len == 0) return &.{};
         var scope = profile.begin(.shake_fixpoint_sym_to_ib);
         defer scope.end();
-        const slots = try self.allocator.alloc(ImportSlot, importSlotCount(mod.import_bindings, sem.symbols.items.len));
+        // These small arrays all expire together after the last BFS.
+        const slots = try self.import_slot_storage.allocator().alloc(ImportSlot, importSlotCount(mod.import_bindings, sem.symbols.items.len));
         @memset(slots, .{});
         for (mod.import_bindings, 0..) |ib, ib_idx| {
             // The retained namespace metadata is for linker compatibility;
@@ -1224,9 +1263,7 @@ pub const TreeShaker = struct {
                             // A dynamic read observes the value after preceding
                             // assignments too, even though its identifier is
                             // hidden in source text. Preserve exact writer rows.
-                            for (infos.writerStmts(symbol)) |writer_stmt| {
-                                try self.enqueue(@intCast(i), writer_stmt, reachable_stmts, &queue);
-                            }
+                            try self.enqueueWriters(@intCast(i), symbol, infos.writerStmts(symbol), reachable_stmts, &queue);
                         }
                     }
                 }
@@ -1337,10 +1374,7 @@ pub const TreeShaker = struct {
                     // (1b) 같은 심볼에 대한 비선언 writer (예: TS 가 emit 하는 `var _a; ... _a = AST;`).
                     // declare 경로로는 var-only 선언만 살아남고 실제 값을 채우는 후속 할당이 누락되어
                     // `_a is not a constructor` 류 회귀가 발생한다.
-                    const writers = infos.writerStmts(ref_sym);
-                    if (try self.firstTime(.{ .kind = .writers, .mod = item.mod, .symbol = ref_sym }, writers)) for (writers) |writer_stmt| {
-                        try self.enqueue(item.mod, writer_stmt, reachable_stmts, &queue);
-                    };
+                    try self.enqueueWriters(item.mod, ref_sym, infos.writerStmts(ref_sym), reachable_stmts, &queue);
 
                     // (2) import binding: 타겟 모듈로 점프
                     if (ref_sym < slots.len and slots[ref_sym].state == .indexed) {
@@ -1485,9 +1519,21 @@ pub const TreeShaker = struct {
         if (infos.declaredStmtBySymbol(sym_idx)) |stmt_idx| {
             try self.enqueue(mod, stmt_idx, reachable, queue);
         }
-        for (infos.writerStmts(sym_idx)) |writer_stmt| {
-            try self.enqueue(mod, writer_stmt, reachable, queue);
-        }
+        try self.enqueueWriters(mod, sym_idx, infos.writerStmts(sym_idx), reachable, queue);
+    }
+
+    /// References and different re-export paths can lead to the same long
+    /// writer list. The owning symbol and statements are fixed for this BFS.
+    fn enqueueWriters(
+        self: *TreeShaker,
+        mod: u32,
+        symbol: u32,
+        writers: []const u32,
+        reachable: []?std.DynamicBitSet,
+        queue: *std.ArrayListUnmanaged(BfsItem),
+    ) std.mem.Allocator.Error!void {
+        if (!try self.firstTime(.{ .kind = .writers, .mod = mod, .symbol = symbol }, writers)) return;
+        for (writers) |writer_stmt| try self.enqueue(mod, writer_stmt, reachable, queue);
     }
 
     /// import binding을 따라 타겟 모듈의 export statement를 시드.
@@ -1857,13 +1903,15 @@ pub const TreeShaker = struct {
         self: *const TreeShaker,
         module: *const Module,
         semantic: *const module_mod.ModuleSemanticData,
-        exported_name: []const u8,
-        local_name: []const u8,
+        canonical: @import("../analysis/analysis_links.zig").SymbolRef,
+        binding: ?*const ExportBinding,
+        cached_local: ?[]const u8,
     ) ?u32 {
-        if (module.findExportBinding(exported_name)) |binding| {
-            if (module.exportBindingSemanticIndex(binding.*)) |index| return index;
+        if (binding) |row| {
+            if (module.exportBindingSemanticIndex(row.*)) |index| return index;
         }
         if (semantic.scope_maps.len == 0) return null;
+        const local_name = cached_local orelse self.links.getExportLocalName(canonical.module_index.toU32(), canonical.export_name) orelse canonical.export_name;
         const mapped_index = semantic.scope_maps[0].get(local_name) orelse return null;
         self.links.validateMetadataScopeMapOwnerIdentity(module, semantic, local_name, 0, mapped_index) catch return null;
         return @intCast(mapped_index);
@@ -1936,8 +1984,9 @@ pub const TreeShaker = struct {
         var step: ExportStep = .{ .module = module, .name = name };
         for (0..self.graph.moduleCount()) |_| {
             const file = self.getModule(step.module) orelse return;
-            const binding = file.findExportBinding(step.name);
-            if (!self.passed_files.?.isSet(step.module) and self.canStayOut(file, step.module) and (binding == null or self.passesOn(file, binding.?.*))) {
+            if (!self.passed_files.?.isSet(step.module) and self.canStayOut(file, step.module) and
+                self.forwardsBinding(file, file.findExportBinding(step.name)))
+            {
                 self.passed_files.?.set(step.module);
                 const infos = module_stmt_infos[step.module] orelse return;
                 for (infos.stmts, 0..) |statement, i| {
@@ -2095,8 +2144,11 @@ pub const TreeShaker = struct {
         }
 
         // `export * as ns` 는 변수가 없다. ns 의 모듈은 위에서 표시했고, 이 파일에서는 실행되는 문장만 필요하다.
-        const passed_on = self.onlyPassesOn(@intCast(canon_mod), canonical.export_name);
-        if (canon_m.findExportBinding(canonical.export_name)) |binding| if (binding.kind == .re_export_namespace) {
+        // The same first matching export decides forwarding, namespace
+        // handling and symbol identity. A valid SID needs no local spelling.
+        const canon_binding = canon_m.findExportBinding(canonical.export_name);
+        const passed_on = self.needsReason(canon_m, canon_mod) and self.forwardsBinding(canon_m, canon_binding);
+        if (canon_binding) |binding| if (binding.kind == .re_export_namespace) {
             if (passed_on) return;
             if (module_stmt_infos[canon_mod]) |infos|
                 try self.seedSideEffectStmts(@intCast(canon_mod), infos, queue, reachable_stmts)
@@ -2114,8 +2166,7 @@ pub const TreeShaker = struct {
             try self.seedOpaqueModule(@intCast(canon_mod), queue, module_stmt_infos, reachable_stmts);
             return;
         };
-        const local_name = cached_canon_local orelse (self.links.getExportLocalName(@intCast(canon_mod), canonical.export_name) orelse canonical.export_name);
-        const sym_idx = self.exportSeedSemanticIndex(target_module, &target_sem, canonical.export_name, local_name) orelse {
+        const sym_idx = self.exportSeedSemanticIndex(target_module, &target_sem, canonical, canon_binding, cached_canon_local) orelse {
             semantic_scope.end();
             try self.markAndSeedAllStmts(@intCast(canon_mod), queue, module_stmt_infos, reachable_stmts);
             return;
@@ -2343,9 +2394,7 @@ pub const TreeShaker = struct {
         if (infos.declaredStmtBySymbol(sym)) |dep_stmt| {
             try self.enqueue(mod_idx, dep_stmt, reachable_stmts, queue);
         }
-        for (infos.writerStmts(sym)) |writer_stmt| {
-            try self.enqueue(mod_idx, writer_stmt, reachable_stmts, queue);
-        }
+        try self.enqueueWriters(mod_idx, sym, infos.writerStmts(sym), reachable_stmts, queue);
     }
 
     /// StmtInfo 없는 모듈 (entry, CJS 등)의 import를 BFS로 전파.
@@ -2961,8 +3010,12 @@ pub const TreeShaker = struct {
     fn onlyPassesOn(self: *const TreeShaker, module_index: u32, name: []const u8) bool {
         const m = self.getModule(module_index) orelse return false;
         if (!self.needsReason(m, module_index)) return false;
+        return self.forwardsBinding(m, m.findExportBinding(name));
+    }
+
+    fn forwardsBinding(self: *const TreeShaker, m: *const Module, binding: ?*const ExportBinding) bool {
         // Without a binding the name comes from an `export *`.
-        return self.passesOn(m, (m.findExportBinding(name) orelse return true).*);
+        return self.passesOn(m, (binding orelse return true).*);
     }
 
     /// Whether an export belongs to another file: `export ... from`, or `export { ns }` of `import * as ns`.
@@ -3138,14 +3191,23 @@ pub const TreeShaker = struct {
     }
 
     fn markExportUsed(self: *TreeShaker, module_index: u32, export_name: []const u8) !void {
+        const first = if (module_index < self.first_seeds.len and self.first_seeds[module_index].matches(export_name))
+            &self.first_seeds[module_index]
+        else
+            null;
+        if (first) |seed| if (seed.used) return;
         var mk: types.ModuleKey = .{};
         defer mk.deinit(self.allocator);
         const lookup_key = try mk.make(self.allocator, module_index, export_name);
-        if (self.used_exports.contains(lookup_key)) return;
-
-        const key = try types.makeModuleKey(self.allocator, module_index, export_name);
-        errdefer self.allocator.free(key);
-        try self.used_exports.put(self.allocator, key, {});
+        const entry = try self.used_exports.getOrPut(self.allocator, lookup_key);
+        if (!entry.found_existing) {
+            // Never leave a borrowed stack key in the published map, even
+            // when allocating its permanent copy fails.
+            errdefer self.used_exports.removeByPtr(entry.key_ptr);
+            entry.key_ptr.* = try self.used_export_keys.allocator().dupe(u8, lookup_key);
+        }
+        if (first) |seed| seed.used = true;
+        if (entry.found_existing) return;
         if (module_index < self.fixpoint.len) {
             const state = &self.fixpoint[module_index];
             state.evaluation_scanned = false;
@@ -3431,4 +3493,124 @@ test "tree shaker fixpoint bounds import slots only with complete local identiti
     try std.testing.expectEqual(@as(usize, 10000), TreeShaker.importSlotCount(&.{ first, binding }, 10000));
     binding.local_symbol = .invalid;
     try std.testing.expectEqual(@as(usize, 10000), TreeShaker.importSlotCount(&.{binding}, 10000));
+}
+
+test "tree shaker first seed tracks visits separately from published names" {
+    const a = std.testing.allocator;
+    const helpers = @import("../../tests/test_helpers.zig");
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = helpers.inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    var linker = @import("../linking/linker.zig").Linker.init(a, &graph, .esm);
+    defer linker.deinit();
+    var shaker = try TreeShaker.init(a, &graph, linker.analysisLinks());
+    defer shaker.deinit();
+    var first: [3]TreeShaker.FirstSeed = @splat(.{});
+    shaker.first_seeds = &first;
+
+    var original = [_]u8{ 'n', 's' };
+    try std.testing.expect(try shaker.markSeedExportVisited(0, &original));
+    try std.testing.expect(!try shaker.markSeedExportVisited(0, "ns"));
+    try std.testing.expect(!shaker.isExportUsed(0, "ns"));
+    try std.testing.expect(try shaker.markSeedExportVisited(1, "ns"));
+    try std.testing.expect(try shaker.markSeedExportVisited(2, ""));
+    try std.testing.expect(!try shaker.markSeedExportVisited(2, ""));
+    try std.testing.expectEqual(0, shaker.seeded_exports.capacity());
+
+    // Another export of the same module gets its own visited entry, even
+    // when a different path has already published its usage.
+    const long_name: *const [300]u8 = &@splat('q');
+    try shaker.markExportUsed(0, long_name);
+    try std.testing.expect(try shaker.markSeedExportVisited(0, long_name));
+    try std.testing.expect(!try shaker.markSeedExportVisited(0, long_name));
+    try std.testing.expectEqual(1, shaker.seeded_exports.count());
+    try shaker.markExportUsed(0, &original);
+    try shaker.markExportUsed(0, "ns");
+    try std.testing.expect(first[0].used and !first[1].used);
+    try std.testing.expect(!shaker.isExportUsed(1, "ns"));
+    try std.testing.expectEqual(2, shaker.used_exports.count());
+
+    shaker.first_seeds = &.{};
+    shaker.releaseAnalysisScratch();
+    original[0] = 'x';
+    try std.testing.expect(shaker.isExportUsed(0, "ns"));
+    try std.testing.expect(shaker.isExportUsed(0, long_name));
+    try std.testing.expect(!shaker.isExportUsed(0, &original));
+}
+
+test "tree shaker first seed rolls back a failed export key copy" {
+    const a = std.testing.allocator;
+    const helpers = @import("../../tests/test_helpers.zig");
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = helpers.inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    var linker = @import("../linking/linker.zig").Linker.init(a, &graph, .esm);
+    defer linker.deinit();
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var shaker = try TreeShaker.init(a, &graph, linker.analysisLinks());
+    defer shaker.deinit();
+    var first = [_]TreeShaker.FirstSeed{.{}};
+    shaker.first_seeds = &first;
+    try std.testing.expect(try shaker.markSeedExportVisited(0, "value"));
+    shaker.used_export_keys = std.heap.ArenaAllocator.init(failing.allocator());
+    try std.testing.expectError(error.OutOfMemory, shaker.markExportUsed(0, "value"));
+    try std.testing.expect(!first[0].used and !shaker.isExportUsed(0, "value"));
+    try std.testing.expectEqual(0, shaker.used_exports.count());
+    failing.fail_index = std.math.maxInt(usize);
+    try shaker.markExportUsed(0, "value");
+    try std.testing.expect(first[0].used and shaker.view().isExportUsed(0, "value"));
+}
+
+test "tree shaker first seed keeps distinct deep re-exports and shared writers" {
+    const a = std.testing.allocator;
+    const helpers = @import("../../tests/test_helpers.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "package.json", "{\"sideEffects\":false}");
+    try helpers.writeFile(tmp.dir, "dep.mjs", "export function step(x) { return x + 1; }");
+    try helpers.writeFile(tmp.dir, "leaf.mjs",
+        \\import {step} from './dep.mjs';
+        \\export let value = 0;
+        \\value = step(value); value = step(value); value = step(value);
+        \\value = step(value); value = step(value); value = step(value);
+        \\value = step(value); value = step(value); value = step(value);
+        \\export function other() { return 9; }
+        \\export function unused() { return 37; }
+    );
+    try helpers.writeFile(tmp.dir, "one.mjs", "export { value as x, other as y, unused } from './leaf.mjs';");
+    try helpers.writeFile(tmp.dir, "two.mjs", "export * from './one.mjs';");
+    try helpers.writeFile(tmp.dir, "three.mjs", "export { x as alias, y as next, unused } from './two.mjs';");
+    try helpers.writeFile(tmp.dir, "entry.mjs",
+        \\import { alias, next } from './three.mjs';
+        \\import { x } from './two.mjs';
+        \\import { value } from './leaf.mjs';
+        \\console.log(alias, x, value, next());
+    );
+    const entry = try helpers.absPath(&tmp, "entry.mjs");
+    defer a.free(entry);
+    const leaf_path = try helpers.absPath(&tmp, "leaf.mjs");
+    defer a.free(leaf_path);
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = helpers.inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    try graph.build(std.testing.io, &.{entry});
+    var linker = @import("../linking/linker.zig").Linker.init(a, &graph, .esm);
+    defer linker.deinit();
+    try linker.link();
+    var shaker = try TreeShaker.init(a, &graph, linker.analysisLinks());
+    defer shaker.deinit();
+    try shaker.analyze(&.{entry});
+    const leaf = graph.findModuleByPath(leaf_path).?;
+    const index = leaf.index.toU32();
+    const value = leaf.findLocalExportSemanticIndex("value").?;
+    const writers = shaker.getModuleStmtInfos(index).?.writerStmts(value);
+    try std.testing.expect(writers.len > 8);
+    for (writers) |statement| try std.testing.expect(shaker.isStmtReachable(index, statement));
+    try std.testing.expectEqual(0, shaker.first_seeds.len);
+    try std.testing.expectEqual(0, shaker.import_slot_storage.queryCapacity());
+    try std.testing.expect(shaker.isExportUsed(index, "value") and shaker.isExportUsed(index, "other"));
+    try std.testing.expect(!shaker.isExportUsed(index, "unused"));
 }
