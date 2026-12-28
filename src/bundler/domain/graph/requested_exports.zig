@@ -270,14 +270,7 @@ pub fn requestedExportsForReExportRecord(
     }
 
     var s_star = profile.begin(.graph_discover_incr_re_export_entry_star_scan);
-    const has_star_for_rec = blk: {
-        for (importer.export_bindings) |eb| {
-            if (eb.kind != .re_export_star) continue;
-            const eb_rec = eb.import_record_index orelse continue;
-            if (eb_rec == rec_i) break :blk true;
-        }
-        break :blk false;
-    };
+    const has_star_for_rec = hasStarForRecord(importer, rec_i);
     s_star.end();
     s_entry.end();
 
@@ -335,37 +328,41 @@ pub fn requestedExportsForReExportRecord(
 /// 선형 스캔하던 것을 제거하기 위한 per-importer CSR 인덱스(record_index → binding 인덱스)를
 /// 보장한다. importer 가 바뀔 때만 1회 O(bindings) 재구축하고, `resolveModuleImports` 가 한
 /// 모듈의 record 를 연속 처리하므로 전체적으로 O(total bindings) (과거 O(records×bindings)).
-/// scatter 는 binding 인덱스 오름차순으로 채워 record 내 원래 순서를 보존 → 출력 byte-identical.
+/// 각 레코드 안에서는 원래 바인딩 순서를 유지한다.
 fn ensureBindingsByRecord(self: anytype, importer_idx: usize, importer: *const Module) !void {
     if (self.rdx_cache_owner) |owner| {
         if (owner == importer_idx) return;
     }
     const num_records = importer.import_records.len;
-    self.rdx_offsets.clearRetainingCapacity();
-    self.rdx_order.clearRetainingCapacity();
-    try self.rdx_offsets.appendNTimes(self.allocator, 0, num_records + 1);
-    // record 별 binding 개수 → offsets[rec+1] 에 누적
+    // Reserve both arrays before invalidating the previous importer's index.
+    try self.rdx_offsets.ensureTotalCapacity(self.allocator, num_records + 1);
+    try self.rdx_order.ensureTotalCapacity(self.allocator, importer.import_bindings.len);
+    self.rdx_offsets.items.len = num_records + 1;
+    const offsets = self.rdx_offsets.items;
+    @memset(offsets, 0);
     for (importer.import_bindings) |ib| {
-        if (ib.import_record_index < num_records)
-            self.rdx_offsets.items[ib.import_record_index + 1] += 1;
+        if (ib.import_record_index < num_records) offsets[ib.import_record_index] += 1;
     }
-    // prefix sum → offsets[rec] = record rec 구간의 시작 위치
-    for (1..num_records + 1) |k|
-        self.rdx_offsets.items[k] += self.rdx_offsets.items[k - 1];
-    const valid_total = self.rdx_offsets.items[num_records];
-    try self.rdx_order.appendNTimes(self.allocator, 0, valid_total);
-    // counting-sort scatter — cursor 는 offsets 복사본(record 당 다음 쓰기 위치)
-    const cursor = try self.allocator.alloc(u32, num_records);
-    defer self.allocator.free(cursor);
-    @memcpy(cursor, self.rdx_offsets.items[0..num_records]);
-    for (importer.import_bindings, 0..) |ib, bi| {
-        if (ib.import_record_index < num_records) {
-            const rec = ib.import_record_index;
-            self.rdx_order.items[cursor[rec]] = @intCast(bi);
-            cursor[rec] += 1;
-        }
+    // Start with exclusive ends. Scatter backwards to preserve source
+    // order and turn those ends into starts without a cursor allocation.
+    for (1..num_records + 1) |k| offsets[k] += offsets[k - 1];
+    self.rdx_order.items.len = offsets[num_records];
+    var i = importer.import_bindings.len;
+    while (i != 0) {
+        i -= 1;
+        const rec = importer.import_bindings[i].import_record_index;
+        if (rec >= num_records) continue;
+        offsets[rec] -= 1;
+        self.rdx_order.items[offsets[rec]] = @intCast(i);
     }
     self.rdx_cache_owner = importer_idx;
+}
+
+fn requestBinding(self: anytype, dep_idx: ModuleIndex, ib: *const ImportBinding) !bool {
+    return switch (ib.kind) {
+        .namespace => requestAll(self, dep_idx),
+        .default, .named => requestNamed(self, dep_idx, ib.imported_name),
+    };
 }
 
 pub fn requestDependencyExports(
@@ -381,23 +378,25 @@ pub fn requestDependencyExports(
             var s = profile.begin(.graph_discover_incr_req_static_import);
             defer s.end();
             var changed = false;
-            var found_binding = false;
-            // O(records×bindings) → O(bindings): record rec_i 에 속한 binding 만 순회.
-            try ensureBindingsByRecord(self, importer_idx, importer);
-            if (rec_i + 1 < self.rdx_offsets.items.len) {
+            if (rec_i >= importer.import_records.len) return requestAll(self, dep_idx);
+            // Only large binding lists benefit from indexing. The bound
+            // keeps this path linear even on modules with many records.
+            if (importer.import_bindings.len <= 8 or importer.import_records.len == 1) {
+                var found_binding = false;
+                for (importer.import_bindings) |*ib| {
+                    if (ib.import_record_index != rec_i) continue;
+                    found_binding = true;
+                    changed = try requestBinding(self, dep_idx, ib) or changed;
+                }
+                if (!found_binding) return requestAll(self, dep_idx);
+            } else {
+                try ensureBindingsByRecord(self, importer_idx, importer);
                 const start = self.rdx_offsets.items[rec_i];
                 const end = self.rdx_offsets.items[rec_i + 1];
+                if (start == end) return requestAll(self, dep_idx);
                 for (self.rdx_order.items[start..end]) |bi| {
-                    const ib = importer.import_bindings[bi];
-                    found_binding = true;
-                    switch (ib.kind) {
-                        .namespace => changed = (try requestAll(self, dep_idx)) or changed,
-                        .default, .named => changed = (try requestNamed(self, dep_idx, ib.imported_name)) or changed,
-                    }
+                    changed = try requestBinding(self, dep_idx, &importer.import_bindings[bi]) or changed;
                 }
-            }
-            if (!found_binding) {
-                changed = (try requestAll(self, dep_idx)) or changed;
             }
             return changed;
         },
@@ -418,18 +417,23 @@ pub fn requestDependencyExports(
     }
 }
 
+fn hasStarForRecord(m: *const Module, rec_i: usize) bool {
+    // Only non-star exports enter the index. A full index proves there
+    // cannot be a star, avoiding a scan of the barrel for every import.
+    if (m.export_index_by_name) |map| {
+        if (map.count() == m.export_bindings.len) return false;
+    }
+    for (m.export_bindings) |eb| {
+        if (eb.kind == .re_export_star and (eb.import_record_index orelse continue) == rec_i) return true;
+    }
+    return false;
+}
+
 pub fn reExportRecordMatchesRequest(m: *const Module, rec_i: usize, req: *const RequestedExports) bool {
     if (req.* == .all) return true;
     if (req.names().len == 0) return false;
     // PR-Y2: requestedExportsForReExportRecord 와 동일 패턴 — index lookup O(1) + star check.
-    const has_star_for_rec = blk: {
-        for (m.export_bindings) |eb| {
-            if (eb.kind != .re_export_star) continue;
-            const eb_rec = eb.import_record_index orelse continue;
-            if (eb_rec == rec_i) break :blk true;
-        }
-        break :blk false;
-    };
+    const has_star_for_rec = hasStarForRecord(m, rec_i);
 
     for (req.names()) |requested_name| {
         if (m.export_index_by_name) |map| {
@@ -624,4 +628,53 @@ test "requested exports keep a single borrowed name through moves and failed pro
     try testing.expect(!try requestNamed(&stub, idx, "another"));
     try testing.expect(!try requestAll(&stub, idx));
     try testing.expect(stub.requested_exports.get(0).? == .all);
+}
+
+test "request index handles empty records and invalid binding positions without a cursor allocation" {
+    const a = std.testing.allocator;
+    var m = Module.init(.fromUsize(0), "app.js");
+    defer m.deinit(a);
+    var records: [5]ImportRecord = @splat(std.mem.zeroes(ImportRecord));
+    m.import_records = &records;
+    var bindings: [10]ImportBinding = undefined;
+    for (&bindings, [_]u32{ 3, 1, 3, 4, 1, 9, 4, 4, 3, 99 }) |*b, index| {
+        b.* = .{ .kind = .named, .local_name = "value", .imported_name = "value", .local_span = Span.EMPTY, .import_record_index = index };
+    }
+    m.import_bindings = &bindings;
+    var stub = RdxStub{ .allocator = a };
+    defer stub.rdx_offsets.deinit(a);
+    defer stub.rdx_order.deinit(a);
+    try ensureBindingsByRecord(&stub, 0, &m);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    stub.allocator = failing.allocator();
+    try ensureBindingsByRecord(&stub, 1, &m);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 2, 2, 5, 8 }, stub.rdx_offsets.items);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 4, 0, 2, 8, 3, 6, 7 }, stub.rdx_order.items);
+    m.import_records = &.{};
+    try ensureBindingsByRecord(&stub, 2, &m);
+    try std.testing.expectEqualSlices(u32, &.{0}, stub.rdx_offsets.items);
+    try std.testing.expectEqual(0, stub.rdx_order.items.len);
+}
+
+test "request index checks wildcard exports with and without a populated name index" {
+    const a = std.testing.allocator;
+    var m = Module.init(.fromUsize(0), "barrel.js");
+    defer m.deinit(a);
+    var exports = [_]ExportBinding{
+        .{ .local_name = "x", .exported_name = "x", .local_span = Span.EMPTY, .kind = .re_export, .import_record_index = 0 },
+        .{ .local_name = "", .exported_name = "", .local_span = Span.EMPTY, .kind = .re_export_star, .import_record_index = 1 },
+    };
+    m.export_bindings = &exports;
+    const direct = RequestedExports{ .one = "x" };
+    const missing = RequestedExports{ .one = "y" };
+    for (0..2) |i| {
+        if (i == 1) try populateExportIndexByName(&m, a);
+        try std.testing.expect(reExportRecordMatchesRequest(&m, 0, &direct));
+        try std.testing.expect(!reExportRecordMatchesRequest(&m, 1, &direct));
+        try std.testing.expect(reExportRecordMatchesRequest(&m, 1, &missing));
+        try std.testing.expect(!reExportRecordMatchesRequest(&m, 0, &missing));
+    }
+    m.export_bindings = exports[0..1];
+    try populateExportIndexByName(&m, a);
+    try std.testing.expect(!reExportRecordMatchesRequest(&m, 0, &missing));
 }
