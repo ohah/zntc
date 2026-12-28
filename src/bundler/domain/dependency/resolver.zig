@@ -98,9 +98,8 @@ fn matchTsPathEntry(entry: @import("../../../config.zig").TsConfig.PathEntry, sp
 /// 멀티스레드 resolve 에서 공유된다. 두 가지 contention 회피:
 ///   1. **읽기는 `RwLock` 의 shared lock** — 캐시 hit 가 압도적으로 많고(워밍업 후
 ///      readdir 거의 없음) 서로 막지 않게.
-///   2. **readdir + EntrySet 빌드는 lock 을 안 쥔 채** 수행하고, 다 만든 뒤 짧게
-///      exclusive lock 을 잡아 삽입. 예전엔 첫 스레드가 느린 readdir syscall 을
-///      global mutex 를 쥔 채로 돌려서 나머지 worker 를 전부 막았다.
+///   2. 같은 경로의 첫 조회는 한 작업자만 디렉터리를 읽는다. 느린 I/O 동안
+///      전역 잠금을 놓아 다른 경로의 캐시 조회와 등록이 계속 진행된다.
 ///
 /// `EntrySet` 은 heap 에 두고 map 에는 `*EntrySet` 만 저장 — `getOrLoad` 가 돌려준
 /// 포인터가 이후 다른 스레드의 삽입(map rehash)에도 dangling 되지 않게 한다.
@@ -109,6 +108,7 @@ pub const DirEntryCache = struct {
     /// 디렉토리 절대 경로 → 엔트리 집합. null이면 디렉토리가 존재하지 않음 (negative 캐시).
     cache: std.StringHashMapUnmanaged(?*EntrySet) = .empty,
     rwlock: spin.SpinRwLock = .{},
+    loaders: [64]std.Io.Mutex = @splat(.init),
     allocator: std.mem.Allocator,
     /// For a session that uses the answers again. An import finds a name first that it looked for
     /// in vain as soon as it exists, so every folder outside of node_modules keeps such names.
@@ -262,33 +262,34 @@ pub const DirEntryCache = struct {
         return self.hasDir(io, parent, name);
     }
 
+    // A cached null means the directory was missing. Only the outer null
+    // requires a filesystem lookup.
+    fn lookup(self: *DirEntryCache, dir_path: []const u8) ??*EntrySet {
+        self.rwlock.lockShared();
+        defer self.rwlock.unlockShared();
+        return self.cache.get(dir_path);
+    }
+
     fn getOrLoad(self: *DirEntryCache, io: std.Io, dir_path: []const u8) ?*EntrySet {
-        // 1. fast path — shared lock 으로 조회.
-        {
-            self.rwlock.lockShared();
-            defer self.rwlock.unlockShared();
-            if (self.cache.get(dir_path)) |maybe_set| return maybe_set;
-        }
+        if (self.lookup(dir_path)) |cached| return cached;
 
-        // 2. 캐시 미스 — lock 없이 readdir + EntrySet 빌드.
-        const built: ?*EntrySet = self.buildEntrySet(io, dir_path);
+        // Recheck after waiting for the worker loading this directory.
+        // No map slot or spin lock survives the call to listDir.
+        const loader = &self.loaders[std.hash_map.hashString(dir_path) % self.loaders.len];
+        loader.lockUncancelable(io);
+        defer loader.unlock(io);
+        if (self.lookup(dir_path)) |cached| return cached;
 
-        // 3. exclusive lock 으로 삽입. 그 사이 다른 스레드가 먼저 넣었을 수 있다.
+        const key = self.allocator.dupe(u8, dir_path) catch return null;
+        const built = self.buildEntrySet(io, dir_path);
         self.rwlock.lock();
-        defer self.rwlock.unlock();
-        if (self.cache.get(dir_path)) |existing| {
-            if (built) |b| self.destroyEntrySet(b);
-            return existing;
-        }
-        const key = self.allocator.dupe(u8, dir_path) catch {
-            if (built) |b| self.destroyEntrySet(b);
-            return null;
-        };
-        self.cache.put(self.allocator, key, built) catch {
+        self.cache.putNoClobber(self.allocator, key, built) catch {
+            self.rwlock.unlock();
             self.allocator.free(key);
-            if (built) |b| self.destroyEntrySet(b);
+            if (built) |set| self.destroyEntrySet(set);
             return null;
         };
+        self.rwlock.unlock();
         return built;
     }
 

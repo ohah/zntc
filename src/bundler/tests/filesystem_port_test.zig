@@ -12,6 +12,7 @@ const entry = root ++ "/main.js";
 
 const Memory = struct {
     version: u8,
+    listings: ?*std.atomic.Value(usize) = null,
     const names = [_][]const u8{ "main.js", "shared.js", "worker.js", "poly.js", "package.json", "dev.js" };
 
     fn contents(self: *const Memory, path: []const u8) fs.FsError![]const u8 {
@@ -44,7 +45,8 @@ const Memory = struct {
         const stat = try self.statFile(io, path);
         return .{ .loaded = try self.readFile(io, a, path, limit +| 1), .stat = stat };
     }
-    pub fn listDir(_: *const Memory, _: std.Io, a: Allocator, path: []const u8) fs.FsError![]fs.DirEntry {
+    pub fn listDir(self: *const Memory, _: std.Io, a: Allocator, path: []const u8) fs.FsError![]fs.DirEntry {
+        if (self.listings) |counter| _ = counter.fetchAdd(1, .monotonic);
         const top = std.mem.eql(u8, path, "/");
         if (!top and !std.mem.eql(u8, path, root)) return error.NotFound;
         const items = try a.alloc(fs.DirEntry, if (top) 1 else names.len);
@@ -194,4 +196,28 @@ test "filesystem port switching a persistent build requires reset even at the au
         try t.expect(ib.persistent_graph.?.filesystem.sameBackend(ib.options.filesystem));
         try t.expect(ib.persistent_graph.?.resolve_cache == &ib.resolve_cache.?);
     }
+}
+
+test "concurrent resolution shares both positive and missing directory listings" {
+    const Cache = @import("../domain/dependency/resolver.zig").DirEntryCache;
+    var listings: std.atomic.Value(usize) = .init(0);
+    const source: Memory = .{ .version = 1, .listings = &listings };
+    var cache = Cache.init(t.allocator, fs.FileSystem.init(&source));
+    defer cache.deinit();
+
+    const Worker = struct {
+        fn run(c: *Cache, ok: *bool) void {
+            ok.* = c.hasFile(t.io, root, "main.js") and
+                !c.hasFile(t.io, root ++ "/missing", "main.js") and
+                c.hasDir(t.io, "/", root[1..]) and
+                !c.hasDir(t.io, root ++ "/missing", "sub");
+        }
+    };
+    var ok: [32]bool = @splat(false);
+    var group: std.Io.Group = .init;
+    defer group.cancel(t.io);
+    for (&ok) |*result| group.async(t.io, Worker.run, .{ &cache, result });
+    try group.await(t.io);
+    for (ok) |result| try t.expect(result);
+    try t.expectEqual(3, listings.load(.monotonic));
 }
