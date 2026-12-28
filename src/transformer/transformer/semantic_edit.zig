@@ -6343,12 +6343,12 @@ fn retireErasedImportBindings(self: *Transformer, editor: *SemanticEditor, live:
 }
 
 pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.Result {
-    return finishSemanticEditWithProgramAllocator(self, self.allocator);
+    return finishSemanticEditWithProgramAllocator(self, null);
 }
 
 /// The caller owns the output walk until its last use. The semantic result and a
 /// standalone output_reachable set still belong to the transformer's allocator.
-pub fn finishSemanticEditWithProgramAllocator(self: *Transformer, program_allocator: std.mem.Allocator) Transformer.Error!?SemanticEditor.Result {
+pub fn finishSemanticEditWithProgramAllocator(self: *Transformer, program_allocator: ?std.mem.Allocator) Transformer.Error!?SemanticEditor.Result {
     if (!self.semantic_edit_enabled) return null;
     // Most lenient-JS const enums erase without changing the transform graph.
     // The narrow free-name-read proof still needs an editor to remove stale
@@ -6366,7 +6366,10 @@ pub fn finishSemanticEditWithProgramAllocator(self: *Transformer, program_alloca
     var own: ast_walk.NodeMap(void) = .empty;
     defer own.deinit(self.allocator);
     if (self.output_program) |program|
-        program.* = try reference_walk.collectProgram(program_allocator, self.ast, output_root)
+        program.* = if (program_allocator) |scratch|
+            try reference_walk.collectOutputProgram(scratch, self.ast, output_root)
+        else
+            try reference_walk.collectProgram(self.allocator, self.ast, output_root)
     else
         own = try ast_walk.reachableSet(self.allocator, self.ast, output_root);
     const live = if (self.output_program) |program| &program.reachable else &own;
@@ -6591,6 +6594,7 @@ test "semantic edit output walk can expire before published bindings and referen
     try std.testing.expectEqual(root, program.root);
     try std.testing.expect(program.reachable.contains(ref) and program.uses.contains(ref));
     try std.testing.expect(work.ownsSlice(@constCast(std.mem.sliceAsBytes(program.nodes))));
+    try std.testing.expect(work.ownsSlice(@constCast(std.mem.sliceAsBytes(program.identifiers.?))));
     try std.testing.expect(work.ownsPtr(@ptrCast(program.reachable.present.masks)));
     try std.testing.expect(work.ownsPtr(@ptrCast(program.uses.present.masks)));
 

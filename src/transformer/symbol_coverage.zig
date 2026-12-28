@@ -3990,6 +3990,8 @@ pub fn checkExactWithNamespaceMetadataAndDeclarationAnchors(
 /// Same exact walker and report as the diagnostic entries. Only incidental
 /// stderr details are suppressed; no invariant or finding is filtered.
 pub const ExactQuietOptions = struct {
+    /// From the same output walk as reachable, before any further edits.
+    output_program: ?*const reference_walk.Program = null,
     /// What the root contains, when the caller knows it already.
     reachable: ?*const std.DynamicBitSet = null,
     known_output_names: ?*const std.AutoHashMapUnmanaged(u32, []const u8) = null,
@@ -4376,6 +4378,7 @@ test "output binding-scope delegation requires exact proof from the same node an
             .reference_origin_map = &origins,
         },
         true,
+        null,
         null,
         null,
         null,
@@ -4986,7 +4989,12 @@ pub fn checkOutputNormalFormQuiet(
     const valid = runtime_valid and frame_index.valid and lowered_proof != null and try @import("../semantic/source_owned_retirement.zig").validateWithIndex(allocator, ast, retirements, &reachable, symbols, symbol_ids, scopes, scope_maps, scope_owner_map, references, helper_scope_map, retirement_roots, &frame_index) and
         try validateNodeScopeProvenance(allocator, ast, root, scope_owner_map, retirement_roots.node_scope_provenance, &reachable.unmanaged) and
         @import("../semantic/source_external_origin.zig").validate(ast, parser_node_count, symbol_ids, scopes, unresolved_nodes, retirement_roots.node_scope_provenance, &frame_index);
-    var strict = try checkStrictImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_owner_map, references, null, .{ .unresolved_reference_nodes = unresolved_nodes, .explicit_global_reference_nodes = explicit_global_nodes, .reference_origin_map = origins, .output_external_origins = if (valid) retirement_roots.node_scope_provenance else null }, true, options.known_output_names, if (valid) retirements else null, if (valid) runtime_proof else null);
+    const identifiers = if (options.output_program) |program| blk: {
+        if (program.root != root or program.reachable.values.len != ast.nodes.items.len or
+            program.reachable.present.masks != reachable.unmanaged.masks) break :blk null;
+        break :blk program.identifiers;
+    } else null;
+    var strict = try checkStrictImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_owner_map, references, null, .{ .unresolved_reference_nodes = unresolved_nodes, .explicit_global_reference_nodes = explicit_global_nodes, .reference_origin_map = origins, .output_external_origins = if (valid) retirement_roots.node_scope_provenance else null }, true, options.known_output_names, if (valid) retirements else null, if (valid) runtime_proof else null, identifiers);
     errdefer strict.deinit(allocator);
     if (options.minified and strict.orphan_symbols != 0)
         try dropRemovedOrphans(allocator, &strict, symbols, symbol_ids, &reachable, references, retirement_roots.symbol_ids);
@@ -8292,6 +8300,7 @@ pub fn checkStrict(
         null,
         null,
         null,
+        null,
     );
 }
 
@@ -8324,6 +8333,7 @@ pub fn checkStrictWithExactExternalEvidence(
         null,
         null,
         null,
+        null,
     );
 }
 
@@ -8344,7 +8354,7 @@ pub fn checkOutputSymbolIdentity(
     external_evidence: StrictExternalEvidence,
     output_names: ?*const std.AutoHashMapUnmanaged(u32, []const u8),
 ) std.mem.Allocator.Error!StrictReport {
-    return checkStrictImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_owner_map, references, null, external_evidence, true, output_names, null, null);
+    return checkStrictImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_owner_map, references, null, external_evidence, true, output_names, null, null, null);
 }
 
 fn checkStrictImpl(
@@ -8363,6 +8373,7 @@ fn checkStrictImpl(
     output_names: ?*const std.AutoHashMapUnmanaged(u32, []const u8),
     retired_symbols: ?*const @import("../semantic/source_owned_retirement.zig").Map,
     runtime_proof: ?@import("../semantic/output_runtime_coverage.zig").Proof,
+    known_identifiers: ?[]const NodeIndex,
 ) std.mem.Allocator.Error!StrictReport {
     var report: StrictReport = .{};
     errdefer report.deinit(allocator);
@@ -8424,8 +8435,13 @@ fn checkStrictImpl(
             var nodes = node_scopes.keyIterator();
             while (nodes.next()) |raw| _ = strictBindingVisit(&ctx, @fromBackingInt(raw.*), ast.nodes.items[raw.*]);
         }
-        const refs = try reference_walk.collectIdentifierReferences(allocator, ast, root);
-        defer allocator.free(refs);
+        const refs = known_identifiers orelse try reference_walk.collectIdentifierReferences(allocator, ast, root);
+        defer if (known_identifiers == null) allocator.free(refs);
+        if (std.debug.runtime_safety and known_identifiers != null) {
+            const fresh = try reference_walk.collectIdentifierReferences(allocator, ast, root);
+            defer allocator.free(fresh);
+            std.debug.assert(std.mem.eql(NodeIndex, fresh, refs));
+        }
         for (refs) |idx| ctx.add(idx, ast.getNode(idx));
     }
     if (ctx.oom) return error.OutOfMemory;
@@ -9446,7 +9462,7 @@ test "exact identity audit keeps standalone strict binding leaves and duplicate 
         .{ .node_index = read, .scope_id = @fromBackingInt(0), .symbol_id = @fromBackingInt(0), .flags = .{ .read = true } },
         .{ .node_index = read, .scope_id = @fromBackingInt(1), .symbol_id = @fromBackingInt(1), .flags = .{ .read = true } },
     };
-    var strict = try checkStrictImpl(a, &ast, root, 3, &.{ null, 0, null }, &symbols, &scopes, &owners, &references, null, null, true, null, null, null);
+    var strict = try checkStrictImpl(a, &ast, root, 3, &.{ null, 0, null }, &symbols, &scopes, &owners, &references, null, null, true, null, null, null, null);
     defer strict.deinit(a);
     try std.testing.expectEqual(@as(usize, 2), strict.findings.items.len);
     try std.testing.expectEqual(StrictStatus.missing_binding, strict.findings.items[0].status);

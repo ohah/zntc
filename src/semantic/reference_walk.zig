@@ -56,11 +56,15 @@ pub const Program = struct {
     /// The nodes that can use a name: those of `collectIdentifierReferences`, and the tags of JSX,
     /// which are still there when JSX stays as it is.
     uses: ast_walk.NodeMap(void) = .empty,
+    /// Preorder names only, without the JSX tags in uses. Kept only when a
+    /// later identity check will visit the same final output tree.
+    identifiers: ?[]const NodeIndex = null,
     /// The statement of each node (`statement_coordinates.collect`), when somebody has asked for it.
     positions: ?[]const ?@import("statement_coordinates.zig").Context = null,
 
     pub fn deinit(self: *Program, allocator: std.mem.Allocator) void {
         allocator.free(self.nodes);
+        if (self.identifiers) |ids| allocator.free(ids);
         if (self.positions) |positions| allocator.free(positions);
         self.reachable.deinit(allocator);
         self.uses.deinit(allocator);
@@ -74,6 +78,16 @@ const no_use: u32 = 1 << 31;
 const only_use: u32 = 1 << 30;
 
 pub fn collectProgram(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex) error{OutOfMemory}!Program {
+    return walkProgram(false, allocator, ast, root);
+}
+
+pub fn collectOutputProgram(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex) error{OutOfMemory}!Program {
+    return walkProgram(true, allocator, ast, root);
+}
+
+fn walkProgram(comptime keep_identifiers: bool, allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex) error{OutOfMemory}!Program {
+    var identifiers: std.ArrayList(NodeIndex) = .empty;
+    errdefer identifiers.deinit(allocator);
     const total = ast.nodes.items.len;
     std.debug.assert(total < only_use);
     var result: Program = .{ .root = root };
@@ -104,7 +118,10 @@ pub fn collectProgram(allocator: std.mem.Allocator, ast: *const Ast, root: NodeI
         }
         if (searches) {
             searched.set(raw);
-            if (isUse(node.tag)) try result.uses.put(allocator, raw, {});
+            if (isUse(node.tag)) {
+                try result.uses.put(allocator, raw, {});
+                if (keep_identifiers) try identifiers.append(allocator, @fromBackingInt(raw));
+            }
         }
         const has_uses = searches and !endsSearch(ast, node);
         if (!is_new and !has_uses) continue;
@@ -117,6 +134,9 @@ pub fn collectProgram(allocator: std.mem.Allocator, ast: *const Ast, root: NodeI
         }
         const first = stack.items.len;
         try appendExtraEdges(ast, node, &stack, allocator);
+        // collectReferences visits extra edges after the structural children,
+        // in source order. Here the stack pops the last entry first.
+        if (keep_identifiers) std.mem.reverse(NodeIndex, stack.items[first..]);
         markEdges(stack.items[first..], only_use);
         children.clearRetainingCapacity();
         var it = ast_walk.children(ast, node);
@@ -131,6 +151,7 @@ pub fn collectProgram(allocator: std.mem.Allocator, ast: *const Ast, root: NodeI
             try stack.append(allocator, children.items[i]);
         }
     }
+    if (keep_identifiers) result.identifiers = try identifiers.toOwnedSlice(allocator);
     result.nodes = try nodes.toOwnedSlice(allocator);
     return result;
 }
@@ -468,7 +489,8 @@ test "#4819 reference walk: allocation failures propagate without leaks" {
             const refs = try collectIdentifierReferences(allocator, ast, subtree);
             defer allocator.free(refs);
             try std.testing.expectEqual(@as(usize, 3), refs.len);
-            var program = try collectProgram(allocator, ast, subtree);
+            var program = try collectOutputProgram(allocator, ast, subtree);
+            try std.testing.expectEqualSlices(NodeIndex, refs, program.identifiers.?);
             defer program.deinit(allocator);
             try std.testing.expectEqual(@as(usize, 3), program.uses.count());
         }
@@ -515,8 +537,9 @@ fn expectNamesWithMode(source: []const u8, expected: []const []const u8, flow: b
 
 fn expectOneWalkFindsTheSame(ast: *const Ast, root: NodeIndex, refs: []const NodeIndex) !void {
     const allocator = std.testing.allocator;
-    var program = try collectProgram(allocator, ast, root);
+    var program = try collectOutputProgram(allocator, ast, root);
     defer program.deinit(allocator);
+    try std.testing.expectEqualSlices(NodeIndex, refs, program.identifiers.?);
     const nodes = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root);
     defer allocator.free(nodes);
     try std.testing.expectEqualSlices(u32, nodes, program.nodes);
@@ -599,6 +622,11 @@ test "#4819 reference walk: computed keys and assignment writes" {
         if (ast.getNode(idx).tag == .assignment_target_identifier) saw_write = true;
     }
     try std.testing.expect(saw_write);
+}
+
+test "output reference walk preserves the order of multiple decorator and export edges" {
+    try expectNames("@first @second class C { @one @two [key]() { return read; } }", &.{ "first", "second", "one", "two", "key", "read" });
+    try expectNames("export { a as x, b as y, c as z };", &.{ "a", "b", "c" });
 }
 
 test "#4819 reference walk: decorators and nested closures" {

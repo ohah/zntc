@@ -21931,6 +21931,7 @@ fn genericPreparedOutputHasNormalForm(
             .namespace_member_owners = &semantic.namespace_member_owners,
             .namespace_declaration_owners = &semantic.namespace_declaration_owners,
             .reachable = &reachable,
+            .output_program = if (known_reachable != null) transformer.output_program else null,
         },
         &semantic.source_owned_retirements,
         .{
@@ -22215,7 +22216,7 @@ fn minifyGenericPrepassGraph(
         var candidate_origins = try transformer.reference_origin_map.clone(work);
         var candidate_class_self = try transformer.class_self_symbol_map.clone(work);
 
-        var output = try reference_walk.collectProgram(work, transformer.ast, root);
+        var output = try reference_walk.collectOutputProgram(work, transformer.ast, root);
         output.positions = statement_owner_projection.collect(work, transformer.ast, root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction null,
