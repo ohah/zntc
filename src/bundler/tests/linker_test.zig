@@ -12922,3 +12922,22 @@ test "wrapper re-export order stays stable when a second importer asks for a nam
     try t.expectEqualSlices(ModuleIndex, &.{ handlers, render }, shared.dependencies.items);
     try t.expect(graph.getModule(handlers).?.exec_index < graph.getModule(base).?.exec_index);
 }
+
+test "linker: chunk runtime facts are scoped to one graph emission" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.js", "export const value = 1;");
+    var r = try buildAndLink(std.testing.allocator, &tmp, "entry.js");
+    defer r.linker.deinit();
+    defer r.destroyGraph();
+    defer r.cache.deinit();
+
+    var facts: Linker.ChunkRenameFacts = .{};
+    const chunk = [_]ModuleIndex{.fromUsize(0)};
+    try r.linker.computeChunkRenames(&chunk, &.{}, &facts);
+    try std.testing.expect(facts.no_class_provider);
+    try r.linker.computeChunkRenames(&chunk, &.{"value"}, &facts);
+    try std.testing.expect(facts.no_class_provider);
+    const next: Linker.ChunkRenameFacts = .{};
+    try std.testing.expect(!next.no_class_provider and next.interop_shadow == null);
+}

@@ -2449,6 +2449,7 @@ fn emitChunksWithoutFacades(
         }
     }
 
+    var rename_facts: Linker.ChunkRenameFacts = .{};
     // splitting / manualChunks 모드에서도 namespace import 의 object literal 을
     // referrer 모듈 self-preamble 이 아닌 정의자 청크 preamble 로 분리해야 entry
     // 청크에 vendor 코드가 누출되지 않음. `use_shared_ns_preamble = true` 면
@@ -3722,7 +3723,7 @@ fn emitChunksWithoutFacades(
         // per-chunk 리네임 계산: 각 청크는 독립된 네임스페이스이므로
         // 청크 내 모듈들만 대상으로 이름 충돌을 감지한다.
         if (linker) |l| {
-            try l.computeRenamesForModules(sorted_mods, occupied.items);
+            try l.computeChunkRenames(sorted_mods, occupied.items, &rename_facts);
         }
 
         // The names that this chunk has chosen by now.

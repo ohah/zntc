@@ -2188,7 +2188,8 @@ pub const Linker = struct {
             break;
         }
         if (self.esm_interop_runtime_names != null or self.graphMayNeedEsmInteropRuntimeUncached()) {
-            try self.reserveEsmInteropRuntimeNames();
+            var facts: ChunkRenameFacts = .{};
+            try self.reserveEsmInteropRuntimeNames(&facts);
         }
         if (self.dev_mode) try self.reserveHmrRuntimeInternalNames();
 
@@ -3791,9 +3792,9 @@ pub const Linker = struct {
         try self.selectEsmInteropRuntimeNames();
     }
 
-    fn reserveEsmInteropRuntimeNames(self: *Linker) !void {
+    fn reserveEsmInteropRuntimeNames(self: *Linker, facts: *ChunkRenameFacts) !void {
         if (self.graph.interop_ast_provider) |provider| {
-            if (self.esm_interop_runtime_names == null and self.interopHelperIsShadowedForGood()) try self.selectInteropProviderNames(provider.module_index);
+            if (self.esm_interop_runtime_names == null and facts.shadowsInteropHelper(self)) try self.selectInteropProviderNames(provider.module_index);
             if (self.esm_interop_runtime_names) |names| {
                 try self.reserved_globals.put(self.allocator, "Object", {});
                 inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS, 0..) |helper, i| {
@@ -4065,15 +4066,19 @@ pub const Linker = struct {
         // 4. 주입된 래퍼 참조(require_x())가 소비자의 스코프 바인딩에 가려지는 것 방지 (#4533).
         try self.resolveWrapperConsumerShadows(&name_to_owners, null);
         try self.renameStrictReservedBindings(&name_to_owners, null);
-        try self.preparePinnedClassDescriptorHelperNames();
+        var facts: ChunkRenameFacts = .{};
+        try self.preparePinnedClassDescriptorHelperNames(&facts);
     }
 
     /// A new descriptor helper must stay absent from statically named eval
     /// observations even when no source binding collides with its spelling.
-    fn preparePinnedClassDescriptorHelperNames(self: *Linker) !void {
+    fn preparePinnedClassDescriptorHelperNames(self: *Linker, facts: *ChunkRenameFacts) !void {
+        if (facts.no_class_provider) return;
+        var found = false;
         var modules = self.graph.modulesIterator();
         while (modules.next()) |provider| {
             if (!std.mem.eql(u8, provider.path, @import("../../../runtime_helper_modules.zig").ID_PREFIX ++ "class-define-property")) continue;
+            found = true;
             const exported = provider.findExportBinding("__classDefineProperty") orelse return error.BundlerRuntimeHelperIdentityMissing;
             const anchor = exported.local_symbol_node orelse return error.BundlerRuntimeHelperIdentityMissing;
             const sem = provider.semantic orelse return error.BundlerRuntimeHelperIdentityMissing;
@@ -4088,6 +4093,7 @@ pub const Linker = struct {
             const selected = try self.calculateGraphWideRuntimeHelperNameImpl(identity, base, "__classDefineProperty", true);
             self.allocator.free(selected);
         }
+        facts.no_class_provider = !found;
     }
 
     /// A preserved JSX import can be written with an uppercase local alias while
@@ -8848,6 +8854,29 @@ pub const Linker = struct {
         module_indices: []const ModuleIndex,
         occupied_names: []const []const u8,
     ) !void {
+        var facts: ChunkRenameFacts = .{};
+        return self.computeChunkRenames(module_indices, occupied_names, &facts);
+    }
+
+    /// One instance per emission, shared by its chunks. Only the graph's
+    /// immutable scope maps and provider paths are shared. Each chunk still
+    /// selects and installs names using its own reservations.
+    pub const ChunkRenameFacts = struct {
+        no_class_provider: bool = false,
+        interop_shadow: ?bool = null,
+
+        fn shadowsInteropHelper(facts: *ChunkRenameFacts, linker: *const Linker) bool {
+            if (facts.interop_shadow == null) facts.interop_shadow = linker.interopHelperIsShadowedForGood();
+            return facts.interop_shadow.?;
+        }
+    };
+
+    pub fn computeChunkRenames(
+        self: *Linker,
+        module_indices: []const ModuleIndex,
+        occupied_names: []const []const u8,
+        facts: *ChunkRenameFacts,
+    ) !void {
         // 이전 청크의 리네임 결과 제거
         self.clearCanonicalNames();
         // Clearing the previous chunk removed the HMR runtime rows as well.
@@ -8902,7 +8931,7 @@ pub const Linker = struct {
         if (needs_cjs_runtime) try self.reserveCjsRuntimeName();
         if (needs_esm_runtime) try self.reserveEsmRuntimeName();
         if (needs_to_binary_runtime) try self.reserveToBinaryRuntimeName();
-        if ((self.graph.interop_ast_provider != null and self.esm_interop_runtime_names != null) or self.chunkMayNeedEsmInteropRuntime(module_indices)) try self.reserveEsmInteropRuntimeNames();
+        if ((self.graph.interop_ast_provider != null and self.esm_interop_runtime_names != null) or self.chunkMayNeedEsmInteropRuntime(module_indices)) try self.reserveEsmInteropRuntimeNames(facts);
         self.clearCjsMemberLocals();
         for (module_indices) |mod_idx| {
             const m = self.graph.getModule(mod_idx) orelse continue;
@@ -8967,7 +8996,7 @@ pub const Linker = struct {
         // 바인딩을 리네임하는 방식이라 그 소비자가 이 청크에 있어야 반영된다 → module_indices 대상.
         try self.resolveWrapperConsumerShadows(&name_to_owners, module_indices);
         try self.renameStrictReservedBindings(&name_to_owners, module_indices);
-        try self.preparePinnedClassDescriptorHelperNames();
+        try self.preparePinnedClassDescriptorHelperNames(facts);
 
         // Lazy entry exports have their own property keys. Forcing such a key
         // back onto a local here can undo calculateRenames and replace another
