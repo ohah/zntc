@@ -1643,6 +1643,7 @@ pub const Transformer = struct {
     pub const declareSyntheticCatch = @import("transformer/semantic_edit.zig").declareSyntheticCatch;
     pub const addSyntheticRef = @import("transformer/semantic_edit.zig").addSyntheticRef;
     pub const finishSemanticEdit = @import("transformer/semantic_edit.zig").finishSemanticEdit;
+    pub const finishSemanticEditWithProgramAllocator = @import("transformer/semantic_edit.zig").finishSemanticEditWithProgramAllocator;
     pub const readNodeIdx = node_helpers.readNodeIdx;
     pub const readU32 = node_helpers.readU32;
     pub const addExtraNode = node_helpers.addExtraNode;

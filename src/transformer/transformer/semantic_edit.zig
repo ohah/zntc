@@ -6343,6 +6343,12 @@ fn retireErasedImportBindings(self: *Transformer, editor: *SemanticEditor, live:
 }
 
 pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.Result {
+    return finishSemanticEditWithProgramAllocator(self, self.allocator);
+}
+
+/// The caller owns the output walk until its last use. The semantic result and a
+/// standalone output_reachable set still belong to the transformer's allocator.
+pub fn finishSemanticEditWithProgramAllocator(self: *Transformer, program_allocator: std.mem.Allocator) Transformer.Error!?SemanticEditor.Result {
     if (!self.semantic_edit_enabled) return null;
     // Most lenient-JS const enums erase without changing the transform graph.
     // The narrow free-name-read proof still needs an editor to remove stale
@@ -6360,7 +6366,7 @@ pub fn finishSemanticEdit(self: *Transformer) Transformer.Error!?SemanticEditor.
     var own: ast_walk.NodeMap(void) = .empty;
     defer own.deinit(self.allocator);
     if (self.output_program) |program|
-        program.* = try reference_walk.collectProgram(self.allocator, self.ast, output_root)
+        program.* = try reference_walk.collectProgram(program_allocator, self.ast, output_root)
     else
         own = try ast_walk.reachableSet(self.allocator, self.ast, output_root);
     const live = if (self.output_program) |program| &program.reachable else &own;
@@ -6569,6 +6575,59 @@ const HoistedTempHostileFixture = struct {
         return editor;
     }
 };
+
+test "semantic edit output walk can expire before published bindings and references" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try HoistedTempHostileFixture.init(arena.allocator());
+    const tr = &fixture.transformer;
+    const root = try tr.transform();
+    var storage: [8192]u8 = undefined;
+    var work = std.heap.FixedBufferAllocator.init(&storage);
+    var program: reference_walk.Program = .{};
+    tr.output_program = &program;
+    const result = (try tr.finishSemanticEditWithProgramAllocator(work.allocator())).?;
+    const ref = @backingInt(fixture.reference_node);
+    try std.testing.expectEqual(root, program.root);
+    try std.testing.expect(program.reachable.contains(ref) and program.uses.contains(ref));
+    try std.testing.expect(work.ownsSlice(@constCast(std.mem.sliceAsBytes(program.nodes))));
+    try std.testing.expect(work.ownsPtr(@ptrCast(program.reachable.present.masks)));
+    try std.testing.expect(work.ownsPtr(@ptrCast(program.uses.present.masks)));
+
+    tr.output_program = null;
+    work.reset();
+    @memset(&storage, 0xa5);
+    const target = @backingInt(fixture.target_id);
+    try std.testing.expectEqual(target, result.symbol_ids[ref].?);
+    try std.testing.expectEqual(target, result.scope_maps[fixture.program_scope.toIndex()].get("target").?);
+    try std.testing.expectEqualStrings("target", result.symbols.items[target].nameText(tr.ast.source));
+    for (result.references) |reference| {
+        if (reference.node_index != fixture.reference_node) continue;
+        try std.testing.expectEqual(fixture.target_id, reference.symbol_id);
+        try std.testing.expectEqual(fixture.function_scope, reference.scope_id);
+        break;
+    } else return error.MissingTargetReference;
+}
+
+test "semantic edit output walk allocation failure leaves standalone reachability available" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fixture = try HoistedTempHostileFixture.init(arena.allocator());
+    const tr = &fixture.transformer;
+    const root = try tr.transform();
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    var program: reference_walk.Program = .{};
+    tr.output_program = &program;
+    try std.testing.expectError(error.OutOfMemory, tr.finishSemanticEditWithProgramAllocator(empty.allocator()));
+    try std.testing.expect(program.root.isNone());
+    tr.output_program = null;
+    var live: ast_walk.NodeMap(void) = .empty;
+    tr.output_reachable = &live;
+    const result = (try tr.finishSemanticEditWithProgramAllocator(empty.allocator())).?;
+    try std.testing.expect(live.contains(@backingInt(root)));
+    try std.testing.expect(live.contains(@backingInt(fixture.reference_node)));
+    try std.testing.expectEqual(@backingInt(fixture.target_id), result.symbol_ids[@backingInt(fixture.reference_node)].?);
+}
 
 fn expectInvalidSemanticEditPanic(mode: []const u8, expected_error: []const u8) !void {
     const allocator = std.testing.allocator;

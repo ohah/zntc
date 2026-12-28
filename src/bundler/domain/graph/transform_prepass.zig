@@ -22767,7 +22767,7 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     }
     var output_program: reference_walk.Program = .{};
     transformer.output_program = &output_program;
-    const semantic_edit = transformer.finishSemanticEdit() catch {
+    const semantic_edit = transformer.finishSemanticEditWithProgramAllocator(work) catch {
         candidate_diagnosed.* = reportFailure(self, module, &transformer);
         return;
     };
