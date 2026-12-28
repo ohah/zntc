@@ -49,15 +49,15 @@ pub fn encodeVLQ(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: i
 // five. Mapping segments reserve all four or five fields together.
 const max_vlq_bytes = 7;
 
-inline fn writeVLQ(buf: *std.ArrayList(u8), value: i32) void {
+inline fn signedVLQ(value: i32) u64 {
     // 부호 처리: bit 0 = sign, 나머지 = magnitude. @abs(i32)→u32 라 minInt 도 안전(기존
     // @intCast(-value) 는 -minInt 가 i32 초과로 overflow panic). magnitude<<1 은 minInt 시
     // 2^32 라 u32 를 넘으므로 v 를 u64 로 — VLQ 는 continuation bit 로 임의 폭 인코딩 가능.
-    var v: u64 = if (value < 0)
-        (@as(u64, @abs(value)) << 1) | 1
-    else
-        @as(u64, @abs(value)) << 1;
+    return (@as(u64, @abs(value)) << 1) | @as(u64, @intFromBool(value < 0));
+}
 
+inline fn writeVLQ(buf: *std.ArrayList(u8), value: i32) void {
+    var v = signedVLQ(value);
     // 5비트씩 잘라서 base64 인코딩
     while (true) {
         var digit: u8 = @truncate(v & 0x1F); // 하위 5비트
@@ -574,15 +574,21 @@ pub const SourceMapBuilder = struct {
             } else if (!first) self.buf.appendAssumeCapacity(',');
             first = false;
 
-            // 4개 필드 VLQ 인코딩 (name_index 가 있으면 5번째 필드까지)
-            // 1. 출력 열 (이전 세그먼트 대비 상대값)
-            writeVLQ(&self.buf, @as(i32, @intCast(m.generated_column)) - prev_gen_col);
-            // 2. 소스 인덱스 (상대값)
-            writeVLQ(&self.buf, @as(i32, @intCast(m.source_index)) - prev_src_idx);
-            // 3. 소스 줄 (상대값)
-            writeVLQ(&self.buf, @as(i32, @intCast(m.original_line)) - prev_src_line);
-            // 4. 소스 열 (상대값)
-            writeVLQ(&self.buf, @as(i32, @intCast(m.original_column)) - prev_src_col);
+            const deltas = [4]i32{
+                @as(i32, @intCast(m.generated_column)) - prev_gen_col,
+                @as(i32, @intCast(m.source_index)) - prev_src_idx,
+                @as(i32, @intCast(m.original_line)) - prev_src_line,
+                @as(i32, @intCast(m.original_column)) - prev_src_col,
+            };
+            // Most adjacent mappings fit four single-digit VLQs. Test all
+            // four magnitudes together and advance the buffer length once.
+            if ((@abs(deltas[0]) | @abs(deltas[1]) | @abs(deltas[2]) | @abs(deltas[3])) < 16) {
+                const digits = self.buf.addManyAsArrayAssumeCapacity(4);
+                inline for (deltas, digits) |delta, *digit|
+                    digit.* = base64_chars[@intCast(signedVLQ(delta))];
+            } else {
+                inline for (deltas) |delta| writeVLQ(&self.buf, delta);
+            }
             // 5. names 인덱스 (옵션) — mangler rename 발생 시만 발행. spec: prev_name_idx 는
             // mapping 단위가 아니라 file 전체에 걸쳐 누적 (5-segment mapping 끼리만 chain).
             if (m.nameIndex()) |ni| {
@@ -601,6 +607,34 @@ pub const SourceMapBuilder = struct {
 // ============================================================
 // 테스트
 // ============================================================
+
+test "encodeMappings handles one- and two-digit boundaries in every field" {
+    var builder = SourceMapBuilder.init(std.testing.allocator);
+    defer builder.deinit();
+    // line, column, source, original line, original column, name
+    const points = [_][6]u32{
+        .{ 0, 0, 17, 17, 17, 17 },
+        .{ 0, 15, 2, 2, 2, 2 }, // +15 and -15 fit a single digit
+        .{ 0, 30, 17, 17, 17, Mapping.no_name },
+        .{ 0, 46, 17, 17, 17, Mapping.no_name }, // +16 needs two digits
+        .{ 0, 60, 1, 17, 17, Mapping.no_name }, // -16 in each original field
+        .{ 0, 75, 1, 1, 17, Mapping.no_name },
+        .{ 0, 90, 1, 1, 1, Mapping.no_name },
+        .{ 2, 15, 16, 16, 16, 18 }, // only the generated column resets
+        .{ 2, 30, 16, 16, 16, Mapping.no_name },
+        .{ 2, 31, 15, 15, 15, 3 },
+    };
+    for (points) |p| try builder.addMapping(.{
+        .generated_line = p[0],
+        .generated_column = p[1],
+        .source_index = p[2],
+        .original_line = p[3],
+        .original_column = p[4],
+        .name_index = p[5],
+    });
+    try builder.encodeMappings();
+    try std.testing.expectEqualStrings("AiBiBiBiB,effff,eeee,gBAAA,chBAA,eAhBA,eAAhB;;eeeegB,eAAA,CDDDf", builder.buf.items);
+}
 
 test "sourceRoot — default empty string" {
     var sm = SourceMapBuilder.init(std.testing.allocator);
