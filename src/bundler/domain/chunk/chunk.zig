@@ -852,6 +852,65 @@ test "chunk reachability handles empty dimensions, overflow and allocation failu
     try std.testing.expectError(error.OutOfMemory, ModuleReachability.init(a, 1, 8));
 }
 
+/// DFS numbers modules from zero. Invert that numbering in one pass.
+/// Unvisited modules sort last, in input order, so fill their suffix backwards.
+fn moduleExecutionOrder(allocator: std.mem.Allocator, graph: *const ModuleGraph) ![]usize {
+    const order = try allocator.alloc(usize, graph.moduleCount());
+    const empty = std.math.maxInt(usize);
+    @memset(order, empty);
+    var tail = order.len;
+    var i = order.len;
+    while (i != 0) {
+        i -= 1;
+        const position = graph.getModule(ModuleIndex.fromUsize(i)).?.exec_index;
+        const slot: usize = if (position == std.math.maxInt(u32)) blk: {
+            tail -= 1;
+            break :blk tail;
+        } else position;
+        if (slot >= order.len or order[slot] != empty) break;
+        order[slot] = i;
+    } else return order;
+
+    // A sparse or repeated execution index needs the original stable sort.
+    for (order, 0..) |*idx, index| idx.* = index;
+    std.mem.sort(usize, order, graph, struct {
+        fn lessThan(g: *const ModuleGraph, a: usize, b: usize) bool {
+            return g.getModule(ModuleIndex.fromUsize(a)).?.exec_index <
+                g.getModule(ModuleIndex.fromUsize(b)).?.exec_index;
+        }
+    }.lessThan);
+    return order;
+}
+
+test "chunk execution order handles dense, unset, sparse and repeated indices" {
+    const a = std.testing.allocator;
+    const unset = std.math.maxInt(u32);
+    const Case = struct { positions: []const u32, expected: []const usize };
+    for ([_]Case{
+        .{ .positions = &.{}, .expected = &.{} },
+        .{ .positions = &.{ 2, 0, 3, 1 }, .expected = &.{ 1, 3, 0, 2 } },
+        .{ .positions = &.{ unset, 1, unset, 0 }, .expected = &.{ 3, 1, 0, 2 } },
+        .{ .positions = &.{ 2, unset, 0, 2 }, .expected = &.{ 2, 0, 3, 1 } },
+        .{ .positions = &.{ 7, 2, 1, 2 }, .expected = &.{ 2, 1, 3, 0 } },
+        .{ .positions = &.{ unset, 3, 0, 1 }, .expected = &.{ 2, 3, 1, 0 } },
+    }) |case| {
+        var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{
+            .inputs = @import("../../tests/test_helpers.zig").inputs,
+        });
+        defer cache.deinit();
+        var graph = ModuleGraph.init(a, &cache);
+        defer graph.deinit();
+        for (case.positions, 0..) |position, index| {
+            var module = Module.init(ModuleIndex.fromUsize(index), "fixture.js");
+            module.exec_index = position;
+            try graph.modules.append(a, module);
+        }
+        const order = try moduleExecutionOrder(a, &graph);
+        defer a.free(order);
+        try std.testing.expectEqualSlices(usize, case.expected, order);
+    }
+}
+
 pub fn generateChunks(
     allocator: std.mem.Allocator,
     graph: *const ModuleGraph,
@@ -1367,18 +1426,8 @@ pub fn generateChunks(
     // 동일한 BitSet을 가진 모듈들은 같은 청크에 묶인다.
     // 엔트리 청크의 BitSet과 일치하지 않는 새로운 BitSet 패턴이 나오면
     // 공통 청크(common chunk)를 새로 생성한다.
-    const sorted_indices = try allocator.alloc(usize, module_count);
+    const sorted_indices = try moduleExecutionOrder(allocator, graph);
     defer allocator.free(sorted_indices);
-    for (sorted_indices, 0..) |*idx, i| idx.* = i;
-    const SortCtx = struct {
-        graph: *const ModuleGraph,
-        fn lessThan(ctx: @This(), a: usize, b: usize) bool {
-            const ma = ctx.graph.getModule(ModuleIndex.fromUsize(a)).?;
-            const mb = ctx.graph.getModule(ModuleIndex.fromUsize(b)).?;
-            return ma.exec_index < mb.exec_index;
-        }
-    };
-    std.mem.sort(usize, sorted_indices, SortCtx{ .graph = graph }, SortCtx.lessThan);
 
     for (sorted_indices) |mi| {
         // tree-shaking: 미포함 모듈 스킵
@@ -1479,18 +1528,8 @@ pub fn generatePreserveModulesChunks(
     }
 
     // exec_index 순으로 정렬하여 결정론적 청크 순서 보장
-    const sorted_indices = try allocator.alloc(usize, module_count);
+    const sorted_indices = try moduleExecutionOrder(allocator, graph);
     defer allocator.free(sorted_indices);
-    for (sorted_indices, 0..) |*idx, i| idx.* = i;
-    const SortCtx = struct {
-        graph: *const ModuleGraph,
-        fn lessThan(ctx: @This(), a: usize, b: usize) bool {
-            const ma = ctx.graph.getModule(ModuleIndex.fromUsize(a)).?;
-            const mb = ctx.graph.getModule(ModuleIndex.fromUsize(b)).?;
-            return ma.exec_index < mb.exec_index;
-        }
-    };
-    std.mem.sort(usize, sorted_indices, SortCtx{ .graph = graph }, SortCtx.lessThan);
 
     var shared_dir: ?[]const u8 = null;
     for (sorted_indices) |mi| {
