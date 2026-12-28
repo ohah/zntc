@@ -102,6 +102,17 @@ pub const Collector = struct {
         try self.add(meaningOf(self.linker, module, name));
     }
 
+    /// Name reservation only asks whether exactly one variable replaces an
+    /// import. An ordinary export already has that answer. Namespace objects
+    /// still need the full cycle-aware walk, with scratch shared across queries.
+    pub fn singleVariable(self: *Collector, module: ModuleIndex, name: []const u8) std.mem.Allocator.Error!?Variable {
+        const meaning = meaningOf(self.linker, module, name);
+        if (meaning.object.isNone()) return meaning.variable;
+        self.clear();
+        try self.add(meaning);
+        return if (self.found.items.len == 1) self.found.items[0] else null;
+    }
+
     fn add(self: *Collector, meaning: Meaning) std.mem.Allocator.Error!void {
         if (!meaning.commonjs.isNone()) try self.objects.append(self.linker.allocator, meaning.commonjs);
         if (meaning.variable) |variable| try self.found.append(self.linker.allocator, variable);

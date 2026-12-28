@@ -5205,16 +5205,19 @@ pub const Linker = struct {
 
     /// Whether the output has another name wherever this file uses the import, so that its own name
     /// is free.
-    fn importIsReplaced(self: *const Linker, m: *const Module, binding: ImportBinding, symbol: bundler_symbol.SymbolRef) !bool {
+    fn importIsReplaced(
+        self: *const Linker,
+        m: *const Module,
+        binding: ImportBinding,
+        symbol: bundler_symbol.SymbolRef,
+        imports: *@import("namespace_names.zig").Collector,
+    ) !bool {
         if (self.graph.preserve_modules or self.dev_mode) return false;
         const local = symbol.semanticIndex() orelse return false;
         if (self.shared_cjs_imports.readers.contains(bundler_symbol.SymbolID.make(m.index, local))) return true;
         if (binding.kind == .namespace) return false;
-        var variable: @import("namespace_names.zig").Collector = .{ .linker = self };
-        defer variable.deinit();
-        try variable.export_(m.import_records[binding.import_record_index].resolved, binding.imported_name);
-        if (variable.found.items.len != 1) return false;
-        const found = variable.found.items[0].symbol.semantic;
+        const variable = try imports.singleVariable(m.import_records[binding.import_record_index].resolved, binding.imported_name) orelse return false;
+        const found = variable.symbol.semantic;
         const owner = self.graph.getModule(found.module) orelse return false;
         const semantic = owner.semantic orelse return false;
         const id = @backingInt(found.symbol);
@@ -5350,7 +5353,7 @@ pub const Linker = struct {
                 const local_name = if (identity) |known| known.name else ib.local_name;
                 if (m.import_records[ib.import_record_index].is_external or self.externalImport(m, ib) != null) {
                     try exported.put(self.allocator, local_name, {});
-                } else if (identity) |known| if (try self.importIsReplaced(m, ib, known.symbol)) continue;
+                } else if (identity) |known| if (try self.importIsReplaced(m, ib, known.symbol, &imports)) continue;
                 try reserved.put(self.allocator, local_name, {});
             }
         }
@@ -5706,12 +5709,12 @@ pub const Linker = struct {
         }
         std.debug.assert(remaining.len == 0);
 
-        for (candidates.items) |*candidate| {
+        if (jsx_component_sources.count() != 0) for (candidates.items) |*candidate| {
             if (jsx_component_sources.contains(.{
                 .module_index = candidate.module_index,
                 .symbol_id = candidate.symbol_id,
             })) candidate.requires_uppercase_first_char = true;
-        }
+        };
 
         // reserved 를 owned slice 로 직접 alloc — ArrayList 중간단계 생략.
         // string 자체는 module source 가 소유, slice 만 새 array 로 복사.
@@ -10074,4 +10077,57 @@ test "linker provider pass fingerprints only the winning import for a repeated s
     try std.testing.expectEqual(expected, reader.import_targets);
     try linker.resolveImports();
     try std.testing.expectEqual(expected, reader.import_targets);
+}
+
+test "mangle input selects exactly one variable across alternating namespace and ordinary exports" {
+    const helpers = @import("../../tests/test_helpers.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "pair.mjs", "export const x = 1, y = 2;");
+    try helpers.writeFile(tmp.dir, "one.mjs", "export const z = 3;");
+    try helpers.writeFile(tmp.dir, "middle.mjs",
+        \\export * as pair from "./pair.mjs";
+        \\export * as one from "./one.mjs";
+        \\export { x as renamed } from "./pair.mjs";
+        \\export const local = 4;
+    );
+    try helpers.writeFile(tmp.dir, "entry.mjs",
+        \\import {pair, one, local, renamed} from "./middle.mjs";
+        \\console.log(pair, one, local, renamed);
+    );
+    const entry = try helpers.absPath(&tmp, "entry.mjs");
+    defer a.free(entry);
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = helpers.inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    try graph.build(std.testing.io, &.{entry});
+    var linker = Linker.init(a, &graph, .esm);
+    defer linker.deinit();
+    try linker.link();
+    linker.populateImportSymbols();
+    const reader = graph.findModuleByPath(entry).?;
+    const mid = reader.import_records[reader.import_bindings[0].import_record_index].resolved;
+    const Collector = @import("namespace_names.zig").Collector;
+    var scratch: Collector = .{ .linker = &linker };
+    defer scratch.deinit();
+    for ([_][]const u8{ "local", "pair", "renamed", "one", "missing", "one", "pair", "local" }, 0..) |name, i| {
+        var reference: Collector = .{ .linker = &linker };
+        defer reference.deinit();
+        try reference.export_(mid, name);
+        const actual = try scratch.singleVariable(mid, name);
+        try std.testing.expectEqual(reference.found.items.len == 1, actual != null);
+        if (actual) |got| {
+            const want = reference.found.items[0];
+            try std.testing.expect(got.symbol.eql(want.symbol));
+            try std.testing.expectEqual(want.owner, got.owner);
+            try std.testing.expectEqualStrings(want.exported, got.exported);
+        }
+        if (i == 0) {
+            try std.testing.expect(actual != null);
+            try std.testing.expectEqual(0, scratch.found.capacity);
+        }
+        if (i == 1) try std.testing.expect(reference.found.items.len >= 2);
+    }
 }
