@@ -23354,8 +23354,9 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
                     failRetainedGraphRefresh(self, module, "Transformed reference statement coordinates could not be completed.");
                     return;
                 };
-                const positioned = (statement_owner_projection.projectAt(
+                const positioned = (statement_owner_projection.projectAtIfChanged(
                     arena_alloc,
+                    work,
                     &module.ast.?,
                     positions,
                     semantic,

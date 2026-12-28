@@ -225,9 +225,38 @@ pub fn projectAt(
     contexts: []const ?Context,
     semantic: anytype,
 ) !?[]SemanticReference {
-    const updated = try allocator.dupe(SemanticReference, semantic.references);
+    return projectRows(false, allocator, allocator, ast, contexts, semantic);
+}
+
+/// The prepass already owns the input rows in the module arena. Keep them if every
+/// coordinate agrees. A changed slice lives in that same arena, independent of work.
+pub fn projectAtIfChanged(
+    module_allocator: std.mem.Allocator,
+    work: std.mem.Allocator,
+    ast: *const ast_mod.Ast,
+    contexts: []const ?Context,
+    semantic: anytype,
+) !?[]const SemanticReference {
+    return projectRows(true, module_allocator, work, ast, contexts, semantic);
+}
+
+fn ProjectedRows(comptime reuse: bool) type {
+    return if (reuse) []const SemanticReference else []SemanticReference;
+}
+
+fn projectRows(
+    comptime reuse: bool,
+    output: std.mem.Allocator,
+    allocator: std.mem.Allocator,
+    ast: *const ast_mod.Ast,
+    contexts: []const ?Context,
+    semantic: anytype,
+) !?ProjectedRows(reuse) {
+    var updated: ?[]SemanticReference = if (reuse) null else try output.dupe(SemanticReference, semantic.references);
     var updated_transferred = false;
-    defer if (!updated_transferred) allocator.free(updated);
+    defer if (!updated_transferred) {
+        if (updated) |rows| output.free(rows);
+    };
     var entry_contexts = (try @import("implicit_arguments_statement_owner.zig").collect(
         allocator,
         ast,
@@ -240,7 +269,7 @@ pub fn projectAt(
     defer entry_contexts.deinit(allocator);
     var anchorless_contexts: std.AutoHashMapUnmanaged(u32, ?Context) = .empty;
     defer anchorless_contexts.deinit(allocator);
-    for (updated) |reference| {
+    for (semantic.references) |reference| {
         if (reference.flags.declare and reference.declaration_node_index.isNone()) {
             try anchorless_contexts.put(allocator, @backingInt(reference.symbol_id), null);
         }
@@ -324,7 +353,7 @@ pub fn projectAt(
         }
     }
     if (anchorless_contexts.count() != 0 and !try projectNativeAnnexBEntries(allocator, ast, contexts, semantic, &anchorless_contexts)) return null;
-    for (updated) |*reference| {
+    for (semantic.references, 0..) |reference, i| {
         const node = if (reference.flags.declare) reference.declaration_node_index else reference.node_index;
         const context = if (node.isNone() and reference.flags.declare)
             (anchorless_contexts.get(@backingInt(reference.symbol_id)) orelse return null) orelse return null
@@ -334,11 +363,97 @@ pub fn projectAt(
             return null;
         if (node.isNone() and reference.flags.declare and semantic.symbols.items[@backingInt(reference.symbol_id)].decl_flags.is_default_export and
             reference.scope_id.toIndex() != 0) return null;
-        reference.stmt_idx = context.stmt_idx;
-        reference.scope_stmt_idx = context.scope_stmt_idx;
+        // Validate even unchanged rows. A later rejection discards the private copy.
+        if (reuse and reference.stmt_idx == context.stmt_idx and reference.scope_stmt_idx == context.scope_stmt_idx) continue;
+        if (updated == null) updated = try output.dupe(SemanticReference, semantic.references);
+        updated.?[i].stmt_idx = context.stmt_idx;
+        updated.?[i].scope_stmt_idx = context.scope_stmt_idx;
     }
     updated_transferred = true;
-    return updated;
+    if (reuse) {
+        if (updated == null) return semantic.references;
+    }
+    return updated.?;
+}
+
+fn checkProjectionReuse(scenario: enum { unchanged, moved, rejected }) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The class-self declaration needs an owner map even when no references moved.
+    var scanner = try @import("../../../lexer/scanner.zig").Scanner.init(a, "class Named {} const value = 1; consume(value);");
+    var parser = @import("../../../parser/parser.zig").Parser.init(a, &scanner);
+    parser.configureFromExtension(".mjs");
+    const root = try parser.parse();
+    var analyzer = @import("../../../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
+    analyzer.is_module = true;
+    analyzer.enable_exact_declaration_anchors = true;
+    try analyzer.analyze();
+    try std.testing.expect(analyzer.class_self_symbol_map.count() != 0);
+    var semantic = .{
+        .symbols = analyzer.symbols,
+        .scopes = analyzer.scopes.items,
+        .scope_owner_map = analyzer.scope_owner_map,
+        .class_self_symbol_map = analyzer.class_self_symbol_map,
+        .symbol_ids = analyzer.symbol_ids.items,
+        .references = analyzer.references.items,
+    };
+    const contexts = try collect(a, &parser.ast, root);
+    const expected = (try projectAt(a, &parser.ast, contexts, &semantic)).?;
+    const input = try a.dupe(SemanticReference, expected);
+    semantic.references = input;
+    try std.testing.expect(input.len >= 3);
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    switch (scenario) {
+        .unchanged => {
+            const rows = (try projectAtIfChanged(empty.allocator(), std.testing.allocator, &parser.ast, contexts, &semantic)).?;
+            try std.testing.expect(rows.ptr == input.ptr);
+            try std.testing.expectEqualSlices(SemanticReference, expected, rows);
+            // Ordinary callers still receive an independently owned, writable result.
+            const owned = (try projectAt(std.testing.allocator, &parser.ast, contexts, &semantic)).?;
+            defer std.testing.allocator.free(owned);
+            try std.testing.expect(owned.ptr != input.ptr);
+            owned[0].stmt_idx +%= 1;
+            try std.testing.expectEqualSlices(SemanticReference, expected, input);
+        },
+        .moved => {
+            input[1].scope_stmt_idx +%= 1;
+            input[2].stmt_idx +%= 1;
+            const before = try a.dupe(SemanticReference, input);
+            try std.testing.expectError(error.OutOfMemory, projectAtIfChanged(empty.allocator(), std.testing.allocator, &parser.ast, contexts, &semantic));
+            var scratch: [16384]u8 = undefined;
+            var work = std.heap.FixedBufferAllocator.init(&scratch);
+            const rows = (try projectAtIfChanged(std.testing.allocator, work.allocator(), &parser.ast, contexts, &semantic)).?;
+            defer std.testing.allocator.free(rows);
+            try std.testing.expect(rows.ptr != input.ptr);
+            @memset(&scratch, 0xa5);
+            try std.testing.expectEqualSlices(SemanticReference, expected, rows);
+            try std.testing.expectEqualSlices(SemanticReference, before, input);
+        },
+        .rejected => {
+            input[0].stmt_idx +%= 1;
+            const before = try a.dupe(SemanticReference, input);
+            for (input[1..]) |ref| {
+                if (ref.flags.declare or ref.node_index.isNone()) continue;
+                contexts[@backingInt(ref.node_index)] = null;
+                break;
+            } else return error.MissingRead;
+            try std.testing.expect(try projectAtIfChanged(std.testing.allocator, std.testing.allocator, &parser.ast, contexts, &semantic) == null);
+            try std.testing.expectEqualSlices(SemanticReference, before, input);
+        },
+    }
+}
+
+test "statement projection reuse keeps matching rows without an output allocation" {
+    try checkProjectionReuse(.unchanged);
+}
+
+test "statement projection reuse copies only changed coordinates into module storage" {
+    try checkProjectionReuse(.moved);
+}
+
+test "statement projection reuse discards a partial copy when a later context is missing" {
+    try checkProjectionReuse(.rejected);
 }
 
 test "anchorless class self follows the exact current class body owner" {
