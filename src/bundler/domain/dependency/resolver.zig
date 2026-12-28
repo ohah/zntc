@@ -170,20 +170,52 @@ pub const DirEntryCache = struct {
         return set.files.contains(name) and set.dirs.contains(name);
     }
 
+    /// One stack-local directory lookup across the exact name and its
+    /// extension candidates. Entry sets survive map growth and are only
+    /// replaced between builds, after all resolver workers have stopped.
+    const Directory = struct {
+        path: []const u8,
+        // Outer null means not looked up yet, inner null means missing.
+        listing: ??*EntrySet = null,
+
+        fn parentOf(path: []const u8) Directory {
+            // A path without a directory component is relative to cwd (#4645).
+            return .{ .path = std.fs.path.dirname(path) orelse "." };
+        }
+
+        fn entries(dir: *Directory, cache: *DirEntryCache, io: std.Io) ?*EntrySet {
+            if (dir.listing) |known| return known;
+            const found = cache.getOrLoad(io, dir.path);
+            dir.listing = found;
+            return found;
+        }
+    };
+
     fn has(self: *DirEntryCache, io: std.Io, dir_path: []const u8, kind: Kind, name: []const u8) bool {
-        if (self.getOrLoad(io, dir_path)) |set| if (switch (kind) {
+        var dir = Directory{ .path = dir_path };
+        return self.hasIn(io, &dir, kind, name);
+    }
+
+    fn hasIn(self: *DirEntryCache, io: std.Io, dir: *Directory, kind: Kind, name: []const u8) bool {
+        if (dir.entries(self, io)) |set| if (switch (kind) {
             .file => set.files.contains(name),
             .dir => set.dirs.contains(name),
         }) return true;
-        self.keepAbsent(io, dir_path, kind, name);
+        self.keepAbsentIn(io, dir, kind, name);
         return false;
     }
 
     /// An import looked for this name in vain.
     fn keepAbsent(self: *DirEntryCache, io: std.Io, dir_path: []const u8, kind: Kind, name: []const u8) void {
+        var dir = Directory{ .path = dir_path };
+        self.keepAbsentIn(io, &dir, kind, name);
+    }
+
+    fn keepAbsentIn(self: *DirEntryCache, io: std.Io, dir: *Directory, kind: Kind, name: []const u8) void {
+        const dir_path = dir.path;
         if (!self.keeps_absent or std.mem.eql(u8, name, "node_modules") or
             std.mem.indexOf(u8, dir_path, std.fs.path.sep_str ++ "node_modules") != null) return;
-        const set = self.getOrLoad(io, dir_path) orelse {
+        const set = dir.entries(self, io) orelse {
             // The folder has to come first.
             const parent = std.fs.path.dirname(dir_path) orelse return;
             return self.keepAbsent(io, parent, .dir, std.fs.path.basename(dir_path));
@@ -785,8 +817,13 @@ pub const Resolver = struct {
     /// pnpm symlink package root alias 처럼 file 과 dir 양쪽으로 보이는 경우는
     /// `tryDirectoryIndex` 를 먼저 시도해 package entry(index/main/exports) 로 간다.
     fn tryResolvePathLike(self: *Resolver, abs_path: []const u8) ResolveError!?ResolveResult {
-        const maybe_dir = self.dirExists(abs_path);
-        const maybe_file = self.fileExists(abs_path);
+        var dir = DirEntryCache.Directory.parentOf(abs_path);
+        const stem = std.fs.path.basename(abs_path);
+        const maybe_dir = if (self.dir_cache) |cache|
+            stem.len > 0 and cache.hasIn(self.io, &dir, .dir, stem)
+        else
+            self.dirExists(abs_path);
+        const maybe_file = self.fileExistsIn(&dir, stem);
 
         // DirEntryCache 는 symlink target 을 readdir 만으로 알 수 없어 file+dir
         // 양쪽에 등록한다. pnpm package symlink root 를 alias 로 직접 가리키면
@@ -805,7 +842,7 @@ pub const Resolver = struct {
         if (maybe_file and self.confirmNotDirectory(abs_path, maybe_dir))
             return try self.makeResult(abs_path);
         if (try self.tryReactNativeScaleAssetFallback(abs_path)) |result| return result;
-        if (try self.tryExtensions(abs_path)) |result| return result;
+        if (try self.tryExtensionsIn(&dir, stem, abs_path)) |result| return result;
         if (try self.tryTsExtensionMapping(abs_path)) |result| return result;
         // 순수 디렉토리는 확장자 후보를 **전부 본 뒤에** index 로 간다.
         // (이 자리는 이전에 `!maybe_dir` 조건이었는데, tryDirectoryIndex 자신이 dirExists
@@ -960,10 +997,11 @@ pub const Resolver = struct {
         if (hasScaleSuffix(name_without_ext)) return null;
 
         // Metro 기본 assetResolutions. base 파일은 위 fileExists에서 이미 확인했다.
+        var folder = DirEntryCache.Directory{ .path = dir };
         for ([_][]const u8{ "1", "1.5", "2", "3", "4" }) |scale| {
             const variant_name = try std.fmt.allocPrint(self.allocator, "{s}@{s}x{s}", .{ name_without_ext, scale, ext });
             defer self.allocator.free(variant_name);
-            if (!self.fileExistsIn(dir, variant_name)) continue;
+            if (!self.fileExistsIn(&folder, variant_name)) continue;
 
             const variant_path = try std.fs.path.join(self.allocator, &.{ dir, variant_name });
             defer self.allocator.free(variant_path);
@@ -1212,26 +1250,32 @@ pub const Resolver = struct {
     /// 확장자를 하나씩 붙여서 존재하는 파일을 찾는다.
     /// custom_extensions가 설정되어 있으면 그것을 사용, 아니면 default_extensions.
     fn tryExtensions(self: *Resolver, base: []const u8) ResolveError!?ResolveResult {
+        var dir = DirEntryCache.Directory.parentOf(base);
+        return self.tryExtensionsIn(&dir, std.fs.path.basename(base), base);
+    }
+
+    fn tryExtensionsIn(self: *Resolver, dir: *DirEntryCache.Directory, stem: []const u8, base: []const u8) ResolveError!?ResolveResult {
         var scope = profile.begin(.resolve_extensions);
         defer scope.end();
 
         const extensions = if (self.custom_extensions.len > 0) self.custom_extensions else default_extensions;
-        // dir_cache 멤버십 체크는 (dir, name) 으로 한다 — 후보마다 full path 를 alloc 하지 않고
-        // basename 만 stack 버퍼에서 조립해 확인, hit 일 때만 full path 를 1회 alloc.
-        // dirname 없음 = 디렉토리 성분 없는 경로 (`a`) → cwd 기준 (#4645).
-        const dir = std.fs.path.dirname(base) orelse ".";
-        const stem = std.fs.path.basename(base);
         // stem 이 비면 후보가 확장자뿐(`.ts`)이 되어 의도치 않은 매칭이 된다.
-        if (stem.len == 0) return null;
         var name_buf: [std.fs.max_name_bytes]u8 = undefined;
+        if (stem.len == 0 or stem.len > name_buf.len) return null;
+        @memcpy(name_buf[0..stem.len], stem);
         for (extensions) |ext| {
             if (stem.len + ext.len > name_buf.len) continue; // NAME_MAX 초과 — 실존 불가
-            @memcpy(name_buf[0..stem.len], stem);
             @memcpy(name_buf[stem.len..][0..ext.len], ext);
             if (!self.fileExistsIn(dir, name_buf[0 .. stem.len + ext.len])) continue;
 
-            const path = std.mem.concat(self.allocator, u8, &.{ base, ext }) catch return error.OutOfMemory;
-            defer self.allocator.free(path);
+            // makeResult owns its result. Only unusually long input paths
+            // need a second allocation while it canonicalizes the name.
+            var buf: [512]u8 = undefined;
+            const len = base.len + ext.len;
+            const path = if (len <= buf.len) buf[0..len] else try self.allocator.alloc(u8, len);
+            defer if (len > buf.len) self.allocator.free(path);
+            @memcpy(path[0..base.len], base);
+            @memcpy(path[base.len..], ext);
             return self.makeResult(path);
         }
         return null;
@@ -1281,6 +1325,7 @@ pub const Resolver = struct {
         const extensions = if (self.custom_extensions.len > 0) self.custom_extensions else default_extensions;
         // `index<ext>` 후보는 짧으니 stack 버퍼에서 조립 → dir_cache 멤버십만 확인,
         // hit 일 때만 full path 를 1회 alloc (cf. tryExtensions).
+        var dir = DirEntryCache.Directory{ .path = path };
         const idx_prefix = "index";
         var name_buf: [std.fs.max_name_bytes]u8 = undefined;
         @memcpy(name_buf[0..idx_prefix.len], idx_prefix);
@@ -1288,7 +1333,7 @@ pub const Resolver = struct {
             if (idx_prefix.len + ext.len > name_buf.len) continue;
             @memcpy(name_buf[idx_prefix.len..][0..ext.len], ext);
             const index_name = name_buf[0 .. idx_prefix.len + ext.len];
-            if (!self.fileExistsIn(path, index_name)) continue;
+            if (!self.fileExistsIn(&dir, index_name)) continue;
             const index_path = std.fs.path.resolve(self.allocator, &.{ path, index_name }) catch
                 return error.OutOfMemory;
             defer self.allocator.free(index_path);
@@ -1670,28 +1715,28 @@ pub const Resolver = struct {
     }
 
     fn fileExists(self: *const Resolver, path: []const u8) bool {
-        const dir_path = std.fs.path.dirname(path) orelse ".";
-        const file_name = std.fs.path.basename(path);
-        return self.fileExistsIn(dir_path, file_name);
+        var dir = DirEntryCache.Directory.parentOf(path);
+        return self.fileExistsIn(&dir, std.fs.path.basename(path));
     }
 
     /// `dir_path` 안에 `file_name` 이 있는지. 후보 확장자 탐색 등에서 full path 를 매번
     /// alloc 했다가 `fileExists` 가 다시 dirname/basename 으로 쪼개던 낭비를 피한다 — caller 가
     /// dir + name 을 직접 넘긴다. (DirEntryCache 자체가 dir 단위 readdir 캐시라 이게 자연스럽다.)
-    fn fileExistsIn(self: *const Resolver, dir_path: []const u8, file_name: []const u8) bool {
+    fn fileExistsIn(self: *const Resolver, dir: *DirEntryCache.Directory, file_name: []const u8) bool {
+        const dir_path = dir.path;
         var scope = profile.begin(.resolve_file_exists);
         defer scope.end();
         if (file_name.len == 0) return false;
         var audit = self.trace.auditScope(.resolve_audit);
         const result: bool = if (self.dir_cache) |cache|
-            @constCast(cache).hasFile(self.io, dir_path, file_name)
+            cache.hasIn(self.io, dir, .file, file_name)
         else blk: {
             var buf: [std.fs.max_path_bytes]u8 = undefined;
             const joined = std.fmt.bufPrint(&buf, "{s}{c}{s}", .{ dir_path, std.fs.path.sep, file_name }) catch break :blk false;
             const stat = self.filesystem.statFile(self.io, joined) catch break :blk false;
             break :blk stat.kind == .file;
         };
-        if (!result and self.dir_cache == null) if (self.absent) |cache| cache.keepAbsent(self.io, dir_path, .file, file_name);
+        if (!result and self.dir_cache == null) if (self.absent) |cache| cache.keepAbsentIn(self.io, dir, .file, file_name);
         // `look.css` can also be what the host has made of `look.scss`.
         const found = result or (std.mem.endsWith(u8, file_name, ".css") and self.isCompiled(dir_path, file_name));
         if (audit.on) self.trace.print(.resolve_audit, "exists cache={d} hit={d} dir_len={d} name_len={d} ns={d}\n", .{ @intFromBool(self.dir_cache != null), @intFromBool(result), dir_path.len, file_name.len, audit.elapsedNs() });
@@ -1828,4 +1873,59 @@ pub fn splitBareSpecifier(specifier: []const u8) BareSpecifierSplit {
     }
 
     return .{ .pkg_name = specifier, .subpath = "." };
+}
+
+test "extension candidates keep missing names and allocate only the short result path" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const filesystem = @import("../../tests/test_helpers.zig").filesystem;
+    var cache = DirEntryCache.init(allocator, filesystem);
+    defer cache.deinit();
+    cache.keeps_absent = true;
+
+    const sep = std.fs.path.sep_str;
+    const component = @as([128]u8, @splat('d')) ++ sep;
+    const long = component ++ component ++ component ++ component ++ "project";
+    inline for (.{ "project", long }) |dir| {
+        const entries = try allocator.create(DirEntryCache.EntrySet);
+        entries.* = .{};
+        try cache.cache.put(allocator, try allocator.dupe(u8, dir), entries);
+        try entries.dirs.put(allocator, try allocator.dupe(u8, "item"), {});
+        try entries.files.put(allocator, try allocator.dupe(u8, "item.tsx"), {});
+
+        var counting = testing.FailingAllocator.init(allocator, .{});
+        var resolver = Resolver.init(counting.allocator(), filesystem);
+        resolver.io = testing.io;
+        resolver.dir_cache = &cache;
+        resolver.preserve_symlinks = true;
+        resolver.custom_extensions = &.{ ".js", ".ts", ".tsx", ".json" };
+        const result = (try resolver.tryResolvePathLike(dir ++ sep ++ "item")).?;
+        defer resolver.allocator.free(result.path);
+        try testing.expectEqualStrings(dir ++ sep ++ "item.tsx", result.path);
+        try testing.expectEqual(ModuleType.tsx, result.module_type);
+        for ([_][]const u8{ "item", "item.js", "item.ts" }) |name| {
+            try testing.expect(entries.absent.contains(DirEntryCache.EntrySet.hash(.file, name)));
+        }
+        try testing.expectEqual(3, entries.absent.count());
+        if (dir.len == "project".len) try testing.expectEqual(1, counting.allocations);
+    }
+}
+
+test "extension candidates remember a missing folder and watch its parent" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var cache = DirEntryCache.init(allocator, @import("../../tests/test_helpers.zig").filesystem);
+    defer cache.deinit();
+    cache.keeps_absent = true;
+    const parent = try allocator.create(DirEntryCache.EntrySet);
+    parent.* = .{};
+    try cache.cache.put(allocator, try allocator.dupe(u8, "project"), parent);
+    var dir = DirEntryCache.Directory{ .path = "project" ++ std.fs.path.sep_str ++ "new" };
+    try cache.cache.put(allocator, try allocator.dupe(u8, dir.path), null);
+
+    try testing.expect(!cache.hasIn(testing.io, &dir, .file, "item.ts"));
+    try testing.expect(dir.listing != null and dir.listing.? == null);
+    try testing.expect(!cache.hasIn(testing.io, &dir, .file, "item.js"));
+    try testing.expectEqual(1, parent.absent.count());
+    try testing.expect(parent.absent.contains(DirEntryCache.EntrySet.hash(.dir, "new")));
 }
