@@ -204,6 +204,7 @@ test {
     _ = @import("domain/dependency/semver.zig"); // #3437 P3-2 inline test (satisfies)
     _ = @import("domain/federation/federation_emit.zig"); // #3436/#3437 P3-1/2 inline test (verifyHostContract)
     _ = @import("tests/statement_shaker_test.zig");
+    _ = runtime;
     _ = @import("tests/graph_test.zig");
     _ = @import("domain/graph/transform_prepass.zig"); // const materialization semantic graph retention
     _ = @import("domain/graph/project_root.zig");
