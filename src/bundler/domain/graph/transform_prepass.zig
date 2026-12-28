@@ -22348,15 +22348,11 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
     const merged_plugins = builtin_plugins.collect(.{
         .worklet = self.worklet_transform and !exclude_worklet,
     }, self.plugins, arena_alloc) catch return;
-    const has_nested_worklet_function_scopes = if (module.semantic) |*semantic|
-        hasNestedWorkletFunctionScope(ast_ptr, semantic)
-    else
-        true;
     const safe_builtin_worklet = self.worklet_transform and !hasAstTransformHooks(self.plugins) and
         !self.styled_components and !self.emotion and
         !moduleUnsupported(self.transform_options_base.unsupported, module).hasAny() and !ast_ptr.has_jsx and !ast_ptr.has_decorator and
-        !has_nested_worklet_function_scopes and
-        isBuiltinWorkletPluginSet(merged_plugins);
+        isBuiltinWorkletPluginSet(merged_plugins) and
+        (if (module.semantic) |*semantic| !hasNestedWorkletFunctionScope(ast_ptr, semantic) else false);
 
     const parser_node_count: u32 = @intCast(ast_ptr.nodes.items.len);
     const source_root: ?ast_mod.NodeIndex = ast_ptr.transformed_root orelse if (parser_node_count > 0)
@@ -27769,6 +27765,13 @@ const KnownOfTree = struct {
     nodes: ?[]const u32 = null,
 };
 
+// Named imports rarely resolve to a namespace. The linker can build the
+// same index once it finds one.
+fn deferNamedNamespaceIndex(ast: *const ast_mod.Ast, bindings: []const ImportBinding) bool {
+    for (bindings) |binding| if (binding.kind != .named) return false;
+    return bindings.len > 0 and @import("parser_metadata.zig").canIndexNamespaceWithoutArena(ast);
+}
+
 fn resyncModuleGraphMetadata(
     self: anytype,
     module: *Module,
@@ -27839,26 +27842,30 @@ fn resyncModuleGraphMetadata(
         );
         module.import_bindings = refreshed_import_bindings;
 
-        // PR #3738 (C6 perf): namespace 외 모든 import local 도 interest 에 추가 — linker 의
-        // .named / cjs default / esm wrapper default 분석에 share. transform_prepass 시점에는
-        // resolve 미완료라 정확한 4 kind 판별 불가, 보수적으로 모든 import local 색인.
-        // 일반 모듈은 import binding 수가 작아 (수개~수십개) 색인 size 영향 무시 가능.
-        var extra_locals: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer extra_locals.deinit(arena_alloc);
-        for (module.import_bindings) |ib_extra| {
-            if (ib_extra.kind == .namespace) continue;
-            if (ib_extra.local_name.len > 0) try extra_locals.append(arena_alloc, ib_extra.local_name);
+        if (known.nodes != null and deferNamedNamespaceIndex(ast, module.import_bindings)) {
+            module.namespace_access_index = null;
+        } else {
+            // PR #3738 (C6 perf): namespace 외 모든 import local 도 interest 에 추가 — linker 의
+            // .named / cjs default / esm wrapper default 분석에 share. transform_prepass 시점에는
+            // resolve 미완료라 정확한 4 kind 판별 불가, 보수적으로 모든 import local 색인.
+            // 일반 모듈은 import binding 수가 작아 (수개~수십개) 색인 size 영향 무시 가능.
+            var extra_locals: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer extra_locals.deinit(arena_alloc);
+            for (module.import_bindings) |ib_extra| {
+                if (ib_extra.kind == .namespace) continue;
+                if (ib_extra.local_name.len > 0) try extra_locals.append(arena_alloc, ib_extra.local_name);
+            }
+            // index 를 module 에 store — linker 가 fetch (모듈당 build 1회 절약).
+            const ns_idx = try binding_scanner_mod.collectNamespaceAccessesAndBuildIndex(
+                arena_alloc,
+                ast,
+                module.import_bindings,
+                extra_locals.items,
+                .{ .reachable_only = false }, // linker 호환 (orphan node 포함)
+            );
+            // 옛 index 는 parse_arena 소유 — 별도 deinit 불필요 (arena 통째 free). null 으로만 덮어씀.
+            module.namespace_access_index = ns_idx;
         }
-        // index 를 module 에 store — linker 가 fetch (모듈당 build 1회 절약).
-        const ns_idx = try binding_scanner_mod.collectNamespaceAccessesAndBuildIndex(
-            arena_alloc,
-            ast,
-            module.import_bindings,
-            extra_locals.items,
-            .{ .reachable_only = false }, // linker 호환 (orphan node 포함)
-        );
-        // 옛 index 는 parse_arena 소유 — 별도 deinit 불필요 (arena 통째 free). null 으로만 덮어씀.
-        module.namespace_access_index = ns_idx;
 
         // 1차 결과와 union: 2차 가 못 잡은 access 도 keep.
         for (module.import_bindings) |*ib_new| {
@@ -35910,4 +35917,41 @@ test "class sidecar fresh wrapper receipts reject crossed producer edges" {
     try std.testing.expectError(error.DuplicateSourceClass, duplicate.insert(a, &t.wrapper_class_self_bindings));
     try std.testing.expect(std.meta.eql(saved, t.wrapper_class_self_bindings.getPtr(selected_key).?.*));
     try std.testing.expect(try Check.run(a, module, source, &receipt, &t, root, &output, &original));
+}
+
+test "graph prepass preserves direct namespace uses and resolves deferred named imports" {
+    const helpers = @import("../../tests/test_helpers.zig");
+    const a = std.testing.allocator;
+    const Form = enum { direct, named, escaped };
+    for ([_]Form{ .named, .direct, .escaped }) |form| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try helpers.writeFile(tmp.dir, "provider.mjs", "export const value = 3; export const other = 4;");
+        try helpers.writeFile(tmp.dir, "barrel.mjs", "export * as ns from './provider.mjs';");
+        try helpers.writeFile(tmp.dir, "entry.mjs", switch (form) {
+            .direct => "import * as ns from './provider.mjs'; console.log(ns.value);",
+            .named => "import {ns} from './barrel.mjs'; console.log(ns.value);",
+            .escaped => "import {ns} from './barrel.mjs'; console.log(ns.value, '\\u0061');",
+        });
+        const entry = try helpers.absPath(&tmp, "entry.mjs");
+        defer a.free(entry);
+        var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = helpers.inputs, .platform = .node });
+        defer cache.deinit();
+        var graph = @import("graph.zig").ModuleGraph.init(a, &cache);
+        defer graph.deinit();
+        graph.minify_identifiers = true;
+        graph.transform_options_base.minify_syntax = true;
+        try graph.build(std.testing.io, &.{entry});
+        const importer = graph.findModuleByPath(entry) orelse return error.MissingEntry;
+        try std.testing.expect(importer.transform_cache != null);
+        try std.testing.expectEqual(form != .named, importer.namespace_access_index != null);
+        var linker = @import("../linking/linker.zig").Linker.init(a, &graph, .esm);
+        defer linker.deinit();
+        try linker.link();
+        linker.populateImportSymbols();
+        linker.populateNamespaceAccesses();
+        const props = importer.import_bindings[0].namespace_used_properties orelse return error.MissingNamespaceUses;
+        try std.testing.expectEqual(@as(usize, 1), props.len);
+        try std.testing.expectEqualStrings("value", props[0]);
+    }
 }

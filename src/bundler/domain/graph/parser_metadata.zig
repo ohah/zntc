@@ -52,6 +52,13 @@ fn dropLocalRequires(allocator: std.mem.Allocator, parser: *Parser, symbol_ids: 
     parser.scan_result.has_cjs_require = local_require.hasRequire(records.items);
 }
 
+/// The linker can rebuild a missing index. Keep escaped identifiers in
+/// the module arena because decoding their names can allocate strings.
+pub fn canIndexNamespaceWithoutArena(ast: *const @import("../../../parser/ast.zig").Ast) bool {
+    return std.mem.indexOfScalar(u8, ast.source, '\\') == null and
+        std.mem.indexOfScalar(u8, ast.string_table.items, '\\') == null;
+}
+
 pub fn materialize(
     self: anytype,
     module: *Module,
@@ -190,8 +197,16 @@ pub fn materialize(
         ) catch module.import_records;
     }
 
-    // namespace access 수집은 별도 AST walk 필요
-    {
+    // Identifier minification always runs the JS prepass and rebuilds the
+    // index from its output. Only direct namespace imports feed source uses
+    // into that rebuild. Named and default imports have no source-side data.
+    const needs_source_index = blk: {
+        if (!self.minify_identifiers or !module.module_type.isJavaScriptLike()) break :blk true;
+        for (module.import_bindings) |binding| if (binding.kind == .namespace) break :blk true;
+        break :blk module.import_bindings.len != 0 and !canIndexNamespaceWithoutArena(&parser.ast);
+    };
+    module.namespace_access_index = null;
+    if (needs_source_index) {
         var namespace_scope = profile.begin(.graph_discover_pm_post_namespace_access);
         defer namespace_scope.end();
         // PR #3738: index 를 module 에 store — linker 가 fetch (build 1회 절약).

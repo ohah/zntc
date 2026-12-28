@@ -1134,6 +1134,15 @@ pub fn collectDeclarationNodes(
     ast: *const Ast,
     reachable: anytype,
 ) std.mem.Allocator.Error!NodeSet {
+    return collectDeclarationNodesImpl(allocator, ast, reachable, false);
+}
+
+fn collectDeclarationNodesImpl(
+    allocator: std.mem.Allocator,
+    ast: *const Ast,
+    reachable: anytype,
+    include_binding_identifiers: bool,
+) std.mem.Allocator.Error!NodeSet {
     var bindings: NodeSet = .empty;
     errdefer bindings.deinit(allocator);
     try bindings.ensureNodes(allocator, ast.nodes.items.len);
@@ -1142,6 +1151,7 @@ pub fn collectDeclarationNodes(
         const raw = entry.key_ptr.*;
         const node = ast.nodes.items[raw];
         switch (node.tag) {
+            .binding_identifier => if (include_binding_identifiers) try bindings.put(allocator, raw, {}),
             .function_declaration, .function_expression, .function => {
                 if (ast.hasExtra(node.data.extra, 0)) {
                     const name: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[node.data.extra]));
@@ -5001,7 +5011,7 @@ fn checkExactImpl(
     const ReferenceNodeUseEdges = struct {
         first_parent: u32,
         additional_parent: u32,
-        count: usize = 1,
+        count: usize,
     };
 
     var report: ExactReport = .{};
@@ -5023,10 +5033,10 @@ fn checkExactImpl(
     defer aliased_statement_parents.deinit(allocator);
     var aliased_scope_statement_parents: std.AutoHashMapUnmanaged(u32, AliasedScopeStatementParents) = .empty;
     defer aliased_scope_statement_parents.deinit(allocator);
-    var reference_node_use_edges: ast_walk.NodeMap(ReferenceNodeUseEdges) = .empty;
+    // Each reference leaf's first incoming edge is already recorded by
+    // parent_by_node. Only shared leaves need a second parent and a count.
+    var reference_node_use_edges: std.AutoHashMapUnmanaged(u32, ReferenceNodeUseEdges) = .empty;
     defer reference_node_use_edges.deinit(allocator);
-    var aliased_specifier_edges: std.AutoHashMapUnmanaged(u64, void) = .empty;
-    defer aliased_specifier_edges.deinit(allocator);
     // Noted on the way down, so that no question has to climb up again.
     var statement_of: ast_walk.NodeMap(u32) = .empty;
     defer statement_of.deinit(allocator);
@@ -5052,7 +5062,7 @@ fn checkExactImpl(
         report.first_invalid_ast_root = @backingInt(root);
         return report;
     }
-    inline for (.{ &reachable_nodes, &parent_by_node, &reference_node_use_edges, &statement_of, &scope_above }) |map| try map.ensureNodes(allocator, ast.nodes.items.len);
+    inline for (.{ &reachable_nodes, &parent_by_node, &statement_of, &scope_above }) |map| try map.ensureNodes(allocator, ast.nodes.items.len);
     try reachable_stack.append(allocator, root);
     if (scope_owner_map.get(@backingInt(root))) |scope| try scope_above.put(allocator, @backingInt(root), .{ .node = @backingInt(root), .scope = scope });
     const root_is_program = ast.getNode(root).tag == .program;
@@ -5095,30 +5105,6 @@ fn checkExactImpl(
                 };
                 continue;
             }
-            if (isExactReferenceNodeTag(ast.nodes.items[child_raw].tag)) {
-                const parent_node = ast.nodes.items[raw];
-                var count_as_use_edge = true;
-                if (isAliasedImportExportNamePair(parent_node, child)) {
-                    // Shorthand import/export specifiers can intentionally use
-                    // one AST node for both the local identifier and the
-                    // external name. Count that pair as one lexical use.
-                    const pair_key = (@as(u64, raw) << 32) | child_raw;
-                    const pair_gop = try aliased_specifier_edges.getOrPut(allocator, pair_key);
-                    count_as_use_edge = !pair_gop.found_existing;
-                }
-                if (count_as_use_edge) {
-                    const use_gop = try reference_node_use_edges.getOrPut(allocator, child_raw);
-                    if (use_gop.found_existing) {
-                        use_gop.value_ptr.count += 1;
-                        if (use_gop.value_ptr.count == 2) use_gop.value_ptr.additional_parent = raw;
-                    } else {
-                        use_gop.value_ptr.* = .{
-                            .first_parent = raw,
-                            .additional_parent = raw,
-                        };
-                    }
-                }
-            }
             if (child_raw == @backingInt(root)) {
                 report.ambiguous_ast_parent += 1;
                 if (report.first_ambiguous_ast_parent == null) report.first_ambiguous_ast_parent = .{
@@ -5129,6 +5115,23 @@ fn checkExactImpl(
             } else {
                 const parent_gop = try parent_by_node.getOrPut(allocator, child_raw);
                 if (parent_gop.found_existing) {
+                    // Each binary specifier is expanded once. When both
+                    // children share a leaf, position 1 repeats the external
+                    // name of the same lexical use, even across shared parents.
+                    if (isExactReferenceNodeTag(ast.nodes.items[child_raw].tag) and
+                        !(position == 1 and isAliasedImportExportNamePair(ast.nodes.items[raw], child)))
+                    {
+                        const use_gop = try reference_node_use_edges.getOrPut(allocator, child_raw);
+                        if (use_gop.found_existing) {
+                            use_gop.value_ptr.count += 1;
+                        } else {
+                            use_gop.value_ptr.* = .{
+                                .first_parent = parent_gop.value_ptr.*,
+                                .additional_parent = raw,
+                                .count = 2,
+                            };
+                        }
+                    }
                     if (parent_gop.value_ptr.* != raw) {
                         const first_scope_position = scopeStatementPosition(
                             ast,
@@ -5320,6 +5323,9 @@ fn checkExactImpl(
     defer declaration_anchor_symbols.deinit();
     var references_by_node: ast_walk.NodeMap(IndexedReference) = .empty;
     defer references_by_node.deinit(allocator);
+    // A large module usually has references right up to its last statement.
+    // Avoid copying an exponentially growing dense table into the scratch arena.
+    if (references.len > 0) try references_by_node.ensureNodes(allocator, ast.nodes.items.len);
     var helper_refs: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer helper_refs.deinit(allocator);
     for (helper_reference_nodes) |node| try helper_refs.put(allocator, node, {});
@@ -6212,9 +6218,10 @@ fn checkExactImpl(
     var aliased_reference_uses = reference_node_use_edges.iterator();
     while (aliased_reference_uses.next()) |entry| {
         const node = entry.key_ptr.*;
-        if (entry.value_ptr.count <= 1 or !references_by_node.contains(node)) continue;
+        if (!references_by_node.contains(node)) continue;
         report.reference_node_use_alias += entry.value_ptr.count - 1;
-        if (report.first_reference_node_use_alias == null) {
+        // Preserve the old ordered NodeMap's first diagnostic regardless of hash order.
+        if (report.first_reference_node_use_alias == null or node < report.first_reference_node_use_alias.?.node_index) {
             report.first_reference_node_use_alias = .{
                 .node_index = node,
                 .name = ast.getText(ast.nodes.items[node].span),
@@ -7568,12 +7575,12 @@ const StrictCtx = struct {
             .marked_synthetic = marked,
             .is_binding = is_binding,
             .symbol_id = sid,
-            .reference_symbol_id = if (reference) |e| @backingInt(e.reference.symbol_id) else null,
+            .reference_symbol_id = if (reference) |e| @backingInt(e.symbol_id) else null,
             .expected_scope_id = if (trace) |s| s.scope_id else null,
             .binding_required_scope_id = if (is_binding) self.bindingRequiredScope(sid, trace) else null,
             .symbol_scope_id = if (sid) |id| if (id < self.symbols.len) @backingInt(self.symbols[id].scope_id) else null else null,
             .symbol_origin_scope_id = if (sid) |id| if (id < self.symbols.len) @backingInt(self.symbols[id].origin_scope) else null else null,
-            .reference_scope_id = if (reference) |e| @backingInt(e.reference.scope_id) else null,
+            .reference_scope_id = if (reference) |e| @backingInt(e.scope_id) else null,
         };
         if (!self.list_accepted and (status == .bound or status == .external) and strictFindingEvidenceIsConsistent(finding)) {
             self.report.unlisted[@backingInt(status)] += 1;
@@ -7671,14 +7678,14 @@ const StrictCtx = struct {
 
         const evidence = reference orelse return .missing_reference;
         if (evidence.count != 1) return .duplicate_reference;
-        if (@backingInt(evidence.reference.symbol_id) != id) return .identity_mismatch;
-        if (!validScope(evidence.reference.scope_id, self.scopes) or !validScope(symbol.scope_id, self.scopes)) return .invalid_scope;
+        if (@backingInt(evidence.symbol_id) != id) return .identity_mismatch;
+        if (!validScope(evidence.scope_id, self.scopes) or !validScope(symbol.scope_id, self.scopes)) return .invalid_scope;
         const expected = trace orelse return .scope_unknown;
         if (expected.ambiguous) return .scope_ambiguous;
         if (!expected.valid) return .invalid_scope;
         const expected_scope = expected.scope_id orelse return .scope_unknown;
-        if (@backingInt(evidence.reference.scope_id) != expected_scope) return .scope_mismatch;
-        if (!visibleFrom(symbol.scope_id, evidence.reference.scope_id, self.scopes)) return .invisible_reference;
+        if (@backingInt(evidence.scope_id) != expected_scope) return .scope_mismatch;
+        if (!visibleFrom(symbol.scope_id, evidence.scope_id, self.scopes)) return .invisible_reference;
         if (symbol.synthetic_kind == .implicit_arguments) {
             const native_owner = nativeArgumentsOwnerScope(self.ast, raw, self.scope_owner_map, self.parent_traces, self.frame_bindings) orelse return .scope_unknown;
             if (native_owner != @backingInt(symbol.scope_id)) return .invisible_reference;
@@ -7701,8 +7708,10 @@ pub const ParentTrace = struct {
 pub const ScopeTraces = ast_walk.NodeMap(ScopeTrace);
 pub const ParentTraces = ast_walk.NodeMap(ParentTrace);
 
+// Strict classification reads only these two fields of the first reference.
 const ReferenceEvidence = struct {
-    reference: Reference,
+    symbol_id: SymbolId,
+    scope_id: ScopeId,
     count: u8 = 1,
 };
 
@@ -8034,7 +8043,7 @@ fn collectReferenceEvidence(
         if (result.getPtr(raw)) |evidence| {
             evidence.count = if (evidence.count == std.math.maxInt(u8)) evidence.count else evidence.count + 1;
         } else {
-            try result.put(allocator, raw, .{ .reference = reference });
+            try result.put(allocator, raw, .{ .symbol_id = reference.symbol_id, .scope_id = reference.scope_id });
         }
     }
     return result;
@@ -8334,8 +8343,9 @@ fn checkStrictImpl(
     var output_bindings: NodeSet = .empty;
     defer output_bindings.deinit(allocator);
     if (include_source_identifiers and report.cyclic_ast_edges == 0) {
-        // Every reachable node has a trace.
-        output_bindings = try collectDeclarationNodes(allocator, ast, &node_scopes);
+        // Collect standalone binding leaves along with declaration patterns so
+        // the untyped path can visit just the bindings in the same node order.
+        output_bindings = try collectDeclarationNodesImpl(allocator, ast, &node_scopes, !seen.has_types);
     }
     var frame_bindings = try FrameBindings.collect(allocator, ast, symbols);
     defer frame_bindings.deinit(allocator);
@@ -8368,6 +8378,11 @@ fn checkStrictImpl(
     if (report.cyclic_ast_edges == 0) {
         if (seen.has_types) {
             try ast_walk.walkPreorderIterative(allocator, ast, root, &ctx, strictBindingVisit);
+        } else if (include_source_identifiers) {
+            var nodes = output_bindings.keyIterator();
+            while (nodes.next()) |raw| {
+                if (node_scopes.contains(raw.*)) _ = strictBindingVisit(&ctx, @fromBackingInt(raw.*), ast.nodes.items[raw.*]);
+            }
         } else {
             var nodes = node_scopes.keyIterator();
             while (nodes.next()) |raw| _ = strictBindingVisit(&ctx, @fromBackingInt(raw.*), ast.nodes.items[raw.*]);
@@ -9377,6 +9392,33 @@ test "exact identity audit rejects a reference node shared by block statements" 
     try std.testing.expect(!aliased.isClean());
 }
 
+test "exact identity audit keeps standalone strict binding leaves and duplicate reference evidence" {
+    const a = std.testing.allocator;
+    var ast = Ast.init(a, "");
+    defer ast.deinit();
+    const name = try ast.addString("x");
+    const leaf = try makeTestIdentifierNode(&ast, .binding_identifier, name);
+    const read = try makeTestIdentifierNode(&ast, .identifier_reference, name);
+    const root = try ast.addListNode(.program, name, try ast.addNodeList(&.{ leaf, read }));
+    var owners: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer owners.deinit(a);
+    try owners.put(a, @backingInt(root), 0);
+    const scopes = [_]Scope{.{ .parent = .none, .kind = .global, .is_strict = false }};
+    const symbols = [_]Symbol{.{ .name = name, .scope_id = @fromBackingInt(0), .kind = .variable_let, .declaration_span = name }};
+    const references = [_]Reference{
+        .{ .node_index = read, .scope_id = @fromBackingInt(0), .symbol_id = @fromBackingInt(0), .flags = .{ .read = true } },
+        .{ .node_index = read, .scope_id = @fromBackingInt(1), .symbol_id = @fromBackingInt(1), .flags = .{ .read = true } },
+    };
+    var strict = try checkStrictImpl(a, &ast, root, 3, &.{ null, 0, null }, &symbols, &scopes, &owners, &references, null, null, true, null, null, null);
+    defer strict.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), strict.findings.items.len);
+    try std.testing.expectEqual(StrictStatus.missing_binding, strict.findings.items[0].status);
+    const finding = strict.findings.items[1];
+    try std.testing.expectEqual(StrictStatus.duplicate_reference, finding.status);
+    try std.testing.expectEqual(@as(?u32, 0), finding.reference_scope_id);
+    try std.testing.expectEqual(@as(?u32, 0), finding.reference_symbol_id);
+}
+
 test "exact identity audit rejects one reference node used twice in one statement" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -9439,6 +9481,40 @@ test "exact identity audit rejects one reference node used twice in one statemen
     );
     try std.testing.expectEqual(@as(usize, 1), report.reference_node_use_alias);
     try std.testing.expect(!report.isClean());
+    const alias = report.first_reference_node_use_alias orelse return error.MissingAlias;
+    try std.testing.expectEqual(@backingInt(binary), alias.first_parent);
+    try std.testing.expectEqual(@backingInt(binary), alias.additional_parent);
+
+    // A shorthand export uses a single node for its two names. Each
+    // additional specifier using the same leaf counts once.
+    ast.nodes.items[@backingInt(binary)].tag = .export_specifier;
+    const second = try ast.addNode(ast.getNode(binary));
+    const third = try ast.addNode(ast.getNode(binary));
+    const shared = try ast.addListNode(.program, name, try ast.addNodeList(&.{ binding, binary, second, third }));
+    try scope_owner_map.put(allocator, @backingInt(shared), 0);
+    const shared_ids = [_]?u32{ 0, 0, null, null, null, null, null, null };
+    const aliases = try checkExact(
+        allocator,
+        &ast,
+        shared,
+        @intCast(ast.nodes.items.len),
+        &shared_ids,
+        &symbols,
+        &scopes,
+        &scope_maps,
+        &scope_owner_map,
+        &references,
+        &.{},
+        &.{},
+        &unresolved,
+        &explicit_globals,
+        &origins,
+    );
+    try std.testing.expectEqual(@as(usize, 2), aliases.reference_node_use_alias);
+    const shared_alias = aliases.first_reference_node_use_alias orelse return error.MissingAlias;
+    try std.testing.expectEqual(@as(usize, 2), shared_alias.additional_uses);
+    try std.testing.expectEqual(@backingInt(third), shared_alias.first_parent);
+    try std.testing.expectEqual(@backingInt(second), shared_alias.additional_parent);
 }
 
 test "exact identity audit rejects a copied external reference shadowed in its output scope" {
