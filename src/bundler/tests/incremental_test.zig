@@ -2570,7 +2570,8 @@ test "Phase B: 보존 경로가 requested_exports 를 reset — parse_arena dang
         // reset 이 매 빌드 names 를 비우고 변경 모듈 재resolve 가 'a' 하나만 재등록 → len 1 유지.
         // (reset 누락 시 dangling slice 가 0xaa fill 로 eql=false 되어 append 누적 → len 증가.)
         if (graph.requested_exports.get(dep_key)) |req| {
-            try std.testing.expectEqual(@as(usize, 1), req.names.items.len);
+            try std.testing.expectEqual(@as(usize, 1), req.names().len);
+            try std.testing.expectEqualStrings("a", req.names()[0]);
         }
     }
 }

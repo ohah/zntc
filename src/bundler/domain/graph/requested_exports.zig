@@ -23,12 +23,11 @@ pub fn requestAll(self: anytype, idx: ModuleIndex) !bool {
     const gop = try self.requested_exports.getOrPut(self.allocator, key);
     s_om.end();
     if (!gop.found_existing) {
-        gop.value_ptr.* = .{};
+        gop.value_ptr.* = .none;
     }
-    if (gop.value_ptr.all) return false;
-    gop.value_ptr.names.deinit(self.allocator);
-    gop.value_ptr.names = .empty;
-    gop.value_ptr.all = true;
+    if (gop.value_ptr.* == .all) return false;
+    gop.value_ptr.deinit(self.allocator);
+    gop.value_ptr.* = .all;
     return true;
 }
 
@@ -48,16 +47,16 @@ pub fn requestNamed(self: anytype, idx: ModuleIndex, name: []const u8) !bool {
     const gop = try self.requested_exports.getOrPut(self.allocator, key);
     s_om.end();
     if (!gop.found_existing) {
-        gop.value_ptr.* = .{};
+        gop.value_ptr.* = .none;
     }
-    if (gop.value_ptr.all) return false;
+    if (gop.value_ptr.* == .all) return false;
     var s_ic = profile.begin(.graph_discover_incr_req_inner_contains);
     const already = gop.value_ptr.contains(name);
     s_ic.end();
     if (already) return false;
     var s_ip = profile.begin(.graph_discover_incr_req_inner_put);
     defer s_ip.end();
-    try gop.value_ptr.names.append(self.allocator, name);
+    try gop.value_ptr.appendNew(self.allocator, name);
     return true;
 }
 
@@ -174,9 +173,9 @@ pub fn shouldLinkResolvedRecordForModule(self: anytype, mod_idx: usize, rec_i: u
     const key: u32 = @intCast(mod_idx);
     self.requested_exports_mutex.lock();
     defer self.requested_exports_mutex.unlock();
-    const req = self.requested_exports.get(key) orelse return true;
-    if (req.all) return true;
-    return reExportRecordMatchesRequest(m, rec_i, &req);
+    const req = self.requested_exports.getPtr(key) orelse return true;
+    if (req.* == .all) return true;
+    return reExportRecordMatchesRequest(m, rec_i, req);
 }
 
 pub fn shouldResolveRecordForModule(self: anytype, mod_idx: usize, rec_i: usize, record: ImportRecord) bool {
@@ -219,14 +218,14 @@ pub fn requestedExportsForReExportRecord(
     var s_get = profile.begin(.graph_discover_incr_re_export_entry_get);
     const maybe_req = self.requested_exports.get(importer_key);
     s_get.end();
-    const request_all = if (maybe_req) |req| req.all else true;
+    const request_all = if (maybe_req) |req| req == .all else true;
     if (!request_all) {
         if (maybe_req) |req| {
             var s_copy = profile.begin(.graph_discover_incr_re_export_entry_copy);
             defer s_copy.end();
             // PR-Z2: flat array iter — HashMap.keyIterator 의 bucket scan 회피.
             // 작은 batch (≤ 32) 는 stack-only @memcpy, overflow 시 heap spillover.
-            const src = req.names.items;
+            const src = req.names();
             if (src.len <= REQUESTED_NAMES_STACK_CAP) {
                 @memcpy(stack_buf[0..src.len], src);
                 stack_len = src.len;
@@ -420,8 +419,8 @@ pub fn requestDependencyExports(
 }
 
 pub fn reExportRecordMatchesRequest(m: *const Module, rec_i: usize, req: *const RequestedExports) bool {
-    if (req.all) return true;
-    if (req.names.items.len == 0) return false;
+    if (req.* == .all) return true;
+    if (req.names().len == 0) return false;
     // PR-Y2: requestedExportsForReExportRecord 와 동일 패턴 — index lookup O(1) + star check.
     const has_star_for_rec = blk: {
         for (m.export_bindings) |eb| {
@@ -432,7 +431,7 @@ pub fn reExportRecordMatchesRequest(m: *const Module, rec_i: usize, req: *const 
         break :blk false;
     };
 
-    for (req.names.items) |requested_name| {
+    for (req.names()) |requested_name| {
         if (m.export_index_by_name) |map| {
             if (map.get(requested_name)) |eb_idx| {
                 const eb = m.export_bindings[eb_idx];
@@ -587,4 +586,42 @@ test "populateExportIndexByName: resync 시 stale idx 회피 (재build, 누수 �
     // 재build 되어 새 idx 가 반영되어야 함 (stale 0/1 가 아닌 1/0).
     try testing.expectEqual(@as(u32, 1), module.export_index_by_name.?.get("x").?);
     try testing.expectEqual(@as(u32, 0), module.export_index_by_name.?.get("y").?);
+}
+
+test "requested exports keep a single borrowed name through moves and failed promotion" {
+    const testing = std.testing;
+    const Stub = struct {
+        allocator: std.mem.Allocator,
+        requested_exports: std.AutoHashMapUnmanaged(u32, RequestedExports) = .empty,
+        requested_exports_mutex: @import("../../../util/spin_lock.zig").SpinLock = .{},
+    };
+    var stub: Stub = .{ .allocator = testing.allocator };
+    defer {
+        var it = stub.requested_exports.valueIterator();
+        while (it.next()) |v| v.deinit(testing.allocator);
+        stub.requested_exports.deinit(testing.allocator);
+    }
+    const idx = ModuleIndex.fromUsize(0);
+    try stub.requested_exports.ensureTotalCapacity(testing.allocator, 3);
+    var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    stub.allocator = fail.allocator();
+    try testing.expect(try requestNamed(&stub, idx, "first"));
+    try testing.expect(!try requestNamed(&stub, idx, "first"));
+    try testing.expectError(error.OutOfMemory, requestNamed(&stub, idx, "second"));
+    stub.allocator = testing.allocator;
+    // Force a move of the table after storing the inline name.
+    try stub.requested_exports.ensureTotalCapacity(testing.allocator, 1024);
+    const one = stub.requested_exports.getPtr(0).?;
+    try testing.expect(one.* == .one);
+    try testing.expectEqualStrings("first", one.names()[0]);
+    try testing.expect(try requestNamed(&stub, idx, "second"));
+    try testing.expect(!try requestNamed(&stub, idx, "first"));
+    try testing.expect(try requestNamed(&stub, idx, "third"));
+    const many = stub.requested_exports.getPtr(0).?.names();
+    try testing.expectEqual(@as(usize, 3), many.len);
+    for (many, [_][]const u8{ "first", "second", "third" }) |actual, expected| try testing.expectEqualStrings(expected, actual);
+    try testing.expect(try requestAll(&stub, idx));
+    try testing.expect(!try requestNamed(&stub, idx, "another"));
+    try testing.expect(!try requestAll(&stub, idx));
+    try testing.expect(stub.requested_exports.get(0).? == .all);
 }

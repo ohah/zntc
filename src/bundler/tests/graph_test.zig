@@ -3101,6 +3101,7 @@ test "pkg_info_cache: type and sideEffects share a nearest directory until rebui
 test {
     _ = @import("../domain/graph/module_registry.zig");
     _ = @import("../domain/graph/resolve_imports.zig");
+    _ = @import("../domain/graph/requested_exports.zig");
 }
 
 test "graph adjacency allocates only the used directions and keeps repeated edges in order" {

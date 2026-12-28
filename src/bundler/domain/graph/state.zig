@@ -21,23 +21,50 @@ pub const WorkerEntry = struct {
     record_index: u32,
 };
 
-pub const RequestedExports = struct {
-    all: bool = false,
-    /// PR-Z2: flat array (≈10 평균 names) — HashMap 의 keyIterator bucket scan 보다 빠름.
-    /// M7 측정에서 caller copy 가 entry 의 91% (5.4ms). flat array iter 는 contiguous
-    /// memcpy + cache locality 로 ~50% 절감 가설.
-    names: std.ArrayListUnmanaged([]const u8) = .empty,
+/// A dependency usually needs just one export. Borrow the name from the
+/// importer's parse arena and allocate a list only for a second distinct name.
+/// No pointers into the table itself survive a rehash or graph renumbering.
+pub const RequestedExports = union(enum) {
+    none,
+    all,
+    one: []const u8,
+    many: std.ArrayListUnmanaged([]const u8),
 
     pub fn deinit(self: *RequestedExports, allocator: std.mem.Allocator) void {
-        self.names.deinit(allocator);
+        if (self.* == .many) self.many.deinit(allocator);
+        self.* = .none;
     }
 
-    /// O(N) linear scan — N 평균 ~10. HashMap.contains 보다 cache locality 이득.
+    /// The one-element view borrows the receiver. Use it only while the
+    /// caller holds the table lock and before any mutation of the request.
+    pub fn names(self: *const RequestedExports) []const []const u8 {
+        return switch (self.*) {
+            .none, .all => &.{},
+            .one => |*name| @as(*const [1][]const u8, name),
+            .many => |list| list.items,
+        };
+    }
+
     pub fn contains(self: *const RequestedExports, name: []const u8) bool {
-        for (self.names.items) |n| {
+        for (self.names()) |n| {
             if (std.mem.eql(u8, n, name)) return true;
         }
         return false;
+    }
+
+    /// The caller has checked for duplicates and handled wildcard requests.
+    pub fn appendNew(self: *RequestedExports, allocator: std.mem.Allocator, name: []const u8) !void {
+        switch (self.*) {
+            .none => self.* = .{ .one = name },
+            .one => |first| {
+                var list: std.ArrayListUnmanaged([]const u8) = .empty;
+                // Keep the first name intact if promotion fails.
+                try list.appendSlice(allocator, &.{ first, name });
+                self.* = .{ .many = list };
+            },
+            .many => |*list| try list.append(allocator, name),
+            .all => unreachable,
+        }
     }
 };
 
