@@ -22,6 +22,8 @@ pub const ModuleMappingArgs = struct {
     /// 원본 이름들 — chunk builder 로 옮길 때 module-local 인덱스를 chunk-global
     /// 인덱스로 재매핑.
     module_names: []const []const u8 = &.{},
+    /// Optional scratch shared by successive modules using the builder's allocator.
+    name_scratch: ?*std.ArrayList(u32) = null,
     /// Where the module's text starts, its marker lines included.
     start: TextPosition,
     sources_content: bool,
@@ -73,8 +75,13 @@ pub fn addModuleMappings(args: ModuleMappingArgs) !void {
     // first occurrence to preserve the order of names in the final map.
     var small: [64]u32 = undefined;
     const count = @min(args.module_names.len, args.maps.len);
-    const indices = if (count <= small.len) small[0..count] else try args.sm.allocator.alloc(u32, count);
-    defer if (count > small.len) args.sm.allocator.free(indices);
+    var local: std.ArrayList(u32) = .empty;
+    defer local.deinit(args.sm.allocator);
+    const indices = if (count <= small.len) small[0..count] else blk: {
+        const scratch = args.name_scratch orelse &local;
+        try scratch.resize(args.sm.allocator, count);
+        break :blk scratch.items;
+    };
     @memset(indices, std.math.maxInt(u32));
     try args.sm.mappings.ensureUnusedCapacity(args.sm.allocator, args.maps.len);
 
@@ -344,18 +351,22 @@ test "addModuleMappings remaps repeated names in first-use order across modules"
                     else => 64,
                 },
             };
-            try addModuleMappings(.{
+            var scratch: std.ArrayList(u32) = .empty;
+            defer scratch.deinit(a);
+            var args: ModuleMappingArgs = .{
                 .sm = &sm,
                 .module_id = "mod.js",
                 .source = "",
                 .maps = &points,
                 .module_names = &names,
+                .name_scratch = &scratch,
                 .start = .{ .line = 7 },
                 .sources_content = false,
                 .pre_lines = 0,
                 .total_code_lines = 0,
                 .post_lines = 0,
-            });
+            };
+            try addModuleMappings(args);
             try testing.expectEqual(3, sm.names.items.len);
             try testing.expectEqualStrings("first", sm.names.items[1]);
             try testing.expectEqualStrings("last", sm.names.items[2]);
@@ -366,6 +377,15 @@ test "addModuleMappings remaps repeated names in first-use order across modules"
                     3 => null,
                     else => 1,
                 }), point.name_index);
+            const storage = scratch.items.ptr;
+            names[64] = "other";
+            args.module_id = "another.js";
+            args.start.line += 1;
+            try addModuleMappings(args);
+            try testing.expect(storage == scratch.items.ptr);
+            try testing.expectEqual(4, sm.names.items.len);
+            try testing.expectEqualStrings("other", sm.names.items[3]);
+            try testing.expectEqual(3, sm.mappings.items[points.len].name_index.?);
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{});

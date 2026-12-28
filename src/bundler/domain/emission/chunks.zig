@@ -718,6 +718,7 @@ const ModuleLiterals = std.AutoHashMapUnmanaged(ModuleIndex, CompilerLiterals);
 const ChunkModuleEmitResult = struct {
     code: ?[]const u8 = null,
     mappings: ?[]const SourceMap.Mapping = null,
+    extent: TextPosition = .{},
     names: []const []const u8 = &.{},
     native_self_import: bool = false,
     weight: u16 = 0,
@@ -730,6 +731,101 @@ const ChunkModuleEmitResult = struct {
         if (self.names.len > 0) allocator.free(self.names);
     }
 };
+
+// The workers already know the sizes of all the bodies about to be joined.
+// Reserve once per batch, before the serial join can repeatedly copy a large
+// prefix. Headers, import rewrites and gap mappings can still grow the lists.
+fn prepareBatchJoin(
+    allocator: std.mem.Allocator,
+    output: *std.ArrayList(u8),
+    builder: ?*SourceMap.SourceMapBuilder,
+    results: []const ChunkModuleEmitResult,
+) !void {
+    var bytes: usize = 0;
+    var mappings: usize = 0;
+    for (results) |result| {
+        if (result.err) |err| return err;
+        if (result.code) |code| bytes +|= code.len;
+        if (result.mappings) |points| mappings +|= points.len;
+    }
+    if (results.len < 2) return;
+    try output.ensureUnusedCapacity(allocator, bytes);
+    if (builder) |sm| try sm.mappings.ensureUnusedCapacity(sm.allocator, mappings);
+}
+
+test "chunk batch join reserves output and mappings before consuming any result" {
+    var tracking = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = tracking.allocator();
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(a);
+    var sm = SourceMap.SourceMapBuilder.init(a);
+    defer sm.deinit();
+    const point = SourceMap.Mapping{ .generated_line = 0, .generated_column = 0, .original_line = 0, .original_column = 0 };
+    var results: [256]ChunkModuleEmitResult = @splat(.{ .code = "console.log('a');", .mappings = &.{point} });
+    results[255].err = error.BadModule;
+    try std.testing.expectError(error.BadModule, prepareBatchJoin(a, &output, &sm, &results));
+    try std.testing.expectEqual(0, tracking.allocations);
+    results[255].err = null;
+    try prepareBatchJoin(a, &output, &sm, &results);
+    const allocations = tracking.allocations;
+    for (&results) |result| {
+        try output.appendSlice(a, result.code.?);
+        try sm.mappings.appendSlice(a, result.mappings.?);
+    }
+    try std.testing.expectEqual(allocations, tracking.allocations);
+    try std.testing.expectEqual(results.len, sm.mappings.items.len);
+}
+
+test "chunk batch join traces minified Unicode bodies after a rewritten dynamic import" {
+    const helper = @import("../../tests/test_helpers.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var entry: std.ArrayList(u8) = .empty;
+    defer entry.deinit(a);
+    try helper.writeFile(tmp.dir, "lazy.mjs", "console.log('lazy');");
+    const count = 36;
+    for (0..count) |i| {
+        var path: [40]u8 = undefined;
+        var source: [128]u8 = undefined;
+        const name = try std.fmt.bufPrint(&path, "mod{d}.mjs", .{i});
+        const body = try std.fmt.bufPrint(&source, "globalThis.probe{d}('가😀');{s}", .{ i, if (i == 12) "import('./lazy.mjs');" else "" });
+        try helper.writeFile(tmp.dir, name, body);
+        try entry.print(a, "import './{s}';\n", .{name});
+    }
+    try helper.writeFile(tmp.dir, "entry.mjs", entry.items);
+    const path = try helper.absPath(&tmp, "entry.mjs");
+    defer a.free(path);
+    for ([_]u32{ 1, 2 }) |threads| {
+        var bundle: helper.GraphBundle = undefined;
+        _ = try bundle.build(.{
+            .entry_points = &.{path},
+            .format = .esm,
+            .code_splitting = true,
+            .max_threads = threads,
+            .minify_whitespace = true,
+            .sourcemap = .{ .enable = true },
+        });
+        defer bundle.deinit();
+        const files = bundle.result.outputs orelse return error.MissingOutput;
+        const file = for (files) |candidate| {
+            if (std.mem.indexOf(u8, candidate.contents, "globalThis.probe0(") != null) break candidate;
+        } else return error.MissingEntry;
+        try std.testing.expect(std.mem.indexOf(u8, file.contents, "lazy.mjs") == null);
+        var map = try @import("../../../codegen/source_map_trace.zig").parse(a, file.sourcemap.?);
+        defer map.deinit();
+        for (0..count) |i| {
+            var buf: [40]u8 = undefined;
+            const marker = try std.fmt.bufPrint(&buf, "globalThis.probe{d}(", .{i});
+            const at = std.mem.indexOf(u8, file.contents, marker) orelse return error.MissingMarker;
+            const position = (TextPosition{}).after(file.contents[0..at]);
+            const hit = map.lookup(position.line, position.column) orelse return error.MissingMapping;
+            const expected = try std.fmt.bufPrint(&buf, "mod{d}.mjs", .{i});
+            try std.testing.expectEqualStrings(expected, std.fs.path.basename(hit.source));
+            try std.testing.expectEqual(0, hit.column);
+        }
+    }
+}
 
 // Adjacent modules in execution order often belong to the same package.
 // Group by estimated printing work so a run of large modules isn't assigned
@@ -841,6 +937,10 @@ fn emitChunkModuleRange(
             results[i].err = err;
             continue;
         };
+        if (results[i].mappings != null and options.minify_whitespace)
+            if (results[i].code) |code| {
+                results[i].extent = (TextPosition{}).after(code);
+            };
     }
 }
 
@@ -3895,6 +3995,8 @@ fn emitChunksWithoutFacades(
         // chunk_output 의 끝 위치. 매핑이 있는 module 앞에서만 읽는다 → sourcemap 비활성이면
         // 추적 비용 0. 여기서부터 chunk_output 은 뒤로만 늘어난다.
         var module_end: text_moves.EndPosition = .{};
+        var mapping_names: std.ArrayList(u32) = .empty;
+        defer mapping_names.deinit(allocator);
 
         // CommonJS modules this chunk's hoisted modules import run at their
         // import position (#5666).
@@ -4141,7 +4243,7 @@ fn emitChunksWithoutFacades(
                     batch_mods.len,
                 );
             }
-            for (module_results) |result| if (result.err) |err| return err;
+            try prepareBatchJoin(allocator, &chunk_output, if (chunk_sm) |*sm| sm else null, module_results);
 
             for (batch_mods, 0..) |mod_idx, batch_pos| {
                 const module_result = &pending[0];
@@ -4220,6 +4322,11 @@ fn emitChunksWithoutFacades(
                     try moved_mappings.replaceStart(code, code.len - stripped.len, "");
                 if (chunk_sm) |*sm| if (module_mappings != null) {
                     const marker_lines: u32 = if (options.minify_whitespace) 0 else 1;
+                    // The worker measured the unchanged minified body. A
+                    // rewrite or region markers invalidate that measurement.
+                    const measured = marker_lines == 0 and pm_instantiation_owner == null and
+                        published_code == null and rewritten_code == null and stripped.len == emitted_code.len;
+                    if (measured) module_end.advance(stripped.len, module_result.extent);
                     try parent.addModuleMappings(.{
                         .sm = sm,
                         .module_id = parent.sourcemapSourcePath(m.path, options),
@@ -4227,10 +4334,11 @@ fn emitChunksWithoutFacades(
                         .borrow_source = !options.dev_mode and !options.sourcemap.lazy,
                         .maps = moved_mappings.items,
                         .module_names = module_names,
+                        .name_scratch = &mapping_names,
                         .start = module_start,
                         .sources_content = options.sourcemap.sources_content,
                         .pre_lines = marker_lines,
-                        .total_code_lines = @intCast(std.mem.count(u8, stripped, "\n")),
+                        .total_code_lines = if (measured) module_result.extent.line else @intCast(std.mem.count(u8, stripped, "\n")),
                         .post_lines = marker_lines,
                         .plugin_source_maps = m.plugin_source_maps,
                     });
@@ -7488,6 +7596,42 @@ const ExportUses = struct {
     entries: []Entry,
 
     fn init(allocator: std.mem.Allocator, graph: *const ModuleGraph, s: *const Reachability) !ExportUses {
+        return build(allocator, graph, s, null);
+    }
+
+    // A split ESM build only reads lists for selected fallback providers.
+    // Re-exports must still see named namespace consumers anywhere, including
+    // in other chunks and even when the corresponding import is dead.
+    const Role = enum { skip, provider, namespace };
+
+    fn forSplit(allocator: std.mem.Allocator, graph: *const ModuleGraph, s: *const Reachability, split: UsedNamesOrder.Split) !ExportUses {
+        const roles = try allocator.alloc(Role, graph.moduleCount());
+        defer allocator.free(roles);
+        var modules = graph.modulesIterator();
+        for (roles, 0..) |*role, i| {
+            const m = modules.next() orelse return init(allocator, graph, s);
+            if (m.index != ModuleIndex.fromUsize(i)) return init(allocator, graph, s);
+            const ci = split.chunks.getModuleChunk(m.index);
+            if ((!split.for_emit or needsFallback(m)) and !ci.isNone() and
+                !chunkRestrictSkip(split.chunks.getChunk(ci), @backingInt(ci), split.only))
+            {
+                role.* = .provider;
+                continue;
+            }
+            role.* = .skip;
+            for (m.export_bindings) |eb| if (eb.kind == .re_export_namespace) {
+                role.* = .namespace;
+                break;
+            };
+        }
+        return build(allocator, graph, s, roles);
+    }
+
+    fn needsFallback(m: *const Module) bool {
+        return m.semantic == null or m.wrap_kind == .cjs;
+    }
+
+    fn build(allocator: std.mem.Allocator, graph: *const ModuleGraph, s: *const Reachability, roles: ?[]const Role) !ExportUses {
         const offsets = try allocator.alloc(usize, graph.moduleCount() + 1);
         errdefer allocator.free(offsets);
         @memset(offsets, 0);
@@ -7504,6 +7648,7 @@ const ExportUses = struct {
                     if (record >= importer.import_records.len) continue;
                     const target = importer.import_records[record].resolved;
                     if (target.isNone() or target.toUsize() >= graph.moduleCount()) continue;
+                    if (roles) |r| if (r[target.toUsize()] != .provider) continue;
                     const cursor = &offsets[target.toUsize() + 1];
                     if (fill) entries[cursor.*] = .{
                         .importer_module_index = importer.index.toU32(),
@@ -7520,12 +7665,14 @@ const ExportUses = struct {
                     if (ib.import_record_index >= importer.import_records.len) continue;
                     const target = importer.import_records[ib.import_record_index].resolved;
                     if (target.isNone() or target.toUsize() >= graph.moduleCount()) continue;
+                    const role = if (roles) |r| r[target.toUsize()] else Role.provider;
+                    if (role == .skip or (role == .namespace and (ib.kind != .named or ib.usedNames() != null))) continue;
                     const cursor = &offsets[target.toUsize() + 1];
                     if (fill) entries[cursor.*] = .{
                         .importer_module_index = importer.index.toU32(),
                         .name = ib.imported_name,
                         .kind = if (ib.kind == .named) .import_binding_named else .import_binding_other,
-                        .live = s.isImportBindingLive(importer, ib),
+                        .live = role == .provider and s.isImportBindingLive(importer, ib),
                         .opaque_consumer = ib.kind == .named and ib.usedNames() == null,
                     };
                     cursor.* += 1;
@@ -7567,7 +7714,9 @@ const ExportUses = struct {
 
 const UsedNamesOrder = union(enum) {
     sorted: []*const Module,
-    split: struct { chunks: *const ChunkGraph, only: ?usize, for_emit: bool = false },
+    split: Split,
+
+    const Split = struct { chunks: *const ChunkGraph, only: ?usize, for_emit: bool = false };
 };
 
 /// Single-file emission consumes names in module order.
@@ -7615,7 +7764,7 @@ fn collectUsedNames(
                 break :blk graph.getModule(id) orelse continue;
             },
         };
-        if (fallbacks_only and m.semantic != null and m.wrap_kind != .cjs) continue;
+        if (fallbacks_only and !ExportUses.needsFallback(m)) continue;
         const mod_idx = m.index.toU32();
         // #1961: ZNTC runtime helper virtual module 은 모든 export 가 항상 used.
         // tree_shaker 의 export-use 추적이 transformer 가 추가한 import_binding 을
@@ -7628,7 +7777,10 @@ fn collectUsedNames(
             list = try allocator.alloc(UsedNamesEntry, count);
             @memset(list, .{ .names = &.{}, .all_used = true });
         }
-        if (reverse == null) reverse = try ExportUses.init(allocator, graph, s);
+        if (reverse == null) reverse = if (order == .split and (fallbacks_only or !order.split.for_emit))
+            try ExportUses.forSplit(allocator, graph, s, order.split)
+        else
+            try ExportUses.init(allocator, graph, s);
         const uses = reverse.?;
 
         var names_buf: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -7817,6 +7969,14 @@ test "used output export names distinguish same-spelled namespace re-exports acr
         try std.testing.expectEqual(i == 1, uses.hasOpaqueConsumer(edges[0].importer_module_index, "M"));
     }
     // The importers aren't being emitted, yet the selected chunk needs their uses.
+    const limited = try ExportUses.forSplit(a, &graph, &view, .{ .chunks = &chunks, .only = @backingInt(ci) });
+    defer limited.deinit(a);
+    try std.testing.expect(limited.entries.len < uses.entries.len);
+    for (sources, 0..) |source, i| {
+        const edge = limited.of(source.toU32())[0];
+        try std.testing.expectEqualStrings("M", edge.name);
+        try std.testing.expectEqual(i == 1, limited.hasOpaqueConsumer(edge.importer_module_index, edge.name));
+    }
     const names = try collectUsedNames(a, .{ .split = .{ .chunks = &chunks, .only = @backingInt(ci) } }, &graph, &view);
     defer {
         for (names) |entry| a.free(entry.names);

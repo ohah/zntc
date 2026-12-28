@@ -53,6 +53,13 @@ pub const EndPosition = struct {
         self.length = text.len;
         return self.position;
     }
+
+    /// Append a text measured independently from line and column zero.
+    pub fn advance(self: *EndPosition, len: usize, extent: TextPosition) void {
+        self.length += len;
+        self.position.line += extent.line;
+        self.position.column = if (extent.line == 0) self.position.column + extent.column else extent.column;
+    }
 };
 
 /// Replacements in one text, added from its start to its end.
@@ -223,6 +230,19 @@ test "EndPosition: follows a text that grows" {
     try testing.expectEqual(TextPosition{ .column = 2 }, end.of("ab"));
     try testing.expectEqual(TextPosition{ .line = 1, .column = 1 }, end.of("ab\nc"));
     try testing.expectEqual(TextPosition{ .line = 1, .column = 3 }, end.of("ab\ncde"));
+}
+
+test "EndPosition: measured module bodies alternate with generated text" {
+    var end: EndPosition = .{};
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    for ([_][]const u8{ "가😀", "two\nlines", "next", "x\n\n", "", "끝" }) |body| {
+        try buf.appendSlice(testing.allocator, "();");
+        _ = end.of(buf.items);
+        try buf.appendSlice(testing.allocator, body);
+        end.advance(body.len, (TextPosition{}).after(body));
+        try testing.expectEqual((TextPosition{}).after(buf.items), end.of(buf.items));
+    }
 }
 
 test "TextEdits: mappings follow several replacements on one line" {
