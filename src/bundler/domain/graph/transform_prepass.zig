@@ -22126,22 +22126,7 @@ fn minifyGenericPrepassGraph(
             if (folded and self.runtime.flags.debug_symbol_coverage)
                 self.runtime.diagnostics.emit(.raw, "zntc: symbol-identity-minify-refused {s}\n", .{module.path});
         };
-        var editor = SemanticEditor.init(work, transformer.ast, semantic.symbols.items, semantic.scopes, semantic.scope_maps, semantic.scope_owner_map, semantic.references, transformer.symbol_ids.items, semantic.helper_scope_map) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction null,
-        };
-        editor.importScopeHistory(semantic.scope_history) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction null,
-        };
-        editor.importSourceOwnedRetirements(semantic.source_owned_retirements) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction null,
-        };
-        editor.importNodeScopeProvenance(semantic.node_scope_provenance) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => break :minify_transaction null,
-        };
+        if (semantic.scopes.len != semantic.scope_maps.len) break :minify_transaction null;
         var source_functions: std.ArrayList(KnownFunction) = .empty;
         const source = try reference_walk.reuseProgram(work, transformer.ast, root, transformer.output_program);
         for (source.nodes) |raw| {
@@ -22151,14 +22136,14 @@ fn minifyGenericPrepassGraph(
                 .arrow_function_expression => 0,
                 else => continue,
             };
-            const scope = editor.scope_owner_map.get(raw) orelse continue;
+            const scope = semantic.scope_owner_map.get(raw) orelse continue;
             const body = transformer.ast.readExtraNode(node.data.extra, slot + 1);
             try source_functions.append(work, .{
                 .owner = @fromBackingInt(raw),
                 .scope = @fromBackingInt(scope),
                 .params = transformer.ast.readExtraNode(node.data.extra, slot),
                 .body = body,
-                .body_scope = if (editor.scope_owner_map.get(@backingInt(body))) |value| @fromBackingInt(value) else .none,
+                .body_scope = if (semantic.scope_owner_map.get(@backingInt(body))) |value| @fromBackingInt(value) else .none,
             });
         }
         // Until this publishes, the original stays as it is: it is what a refusal goes back to.
@@ -22179,20 +22164,23 @@ fn minifyGenericPrepassGraph(
                 else => break :minify_transaction null,
             },
         };
-        const retirement = if (source_functions.items.len != 0) editor.borrowFunctionRetirementSources(work, source_functions.items, &before) catch |err| switch (err) {
+        // Check the source owners before the minifier edits the tree. The
+        // plan targets this candidate header and reads the frozen snapshot.
+        var source_view = before;
+        source_view.ast = transformer.ast;
+        const retirement = if (source_functions.items.len != 0) source_view.borrowFunctionRetirementCandidates(work, source_functions.items, &before) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction null,
         } else null;
-        var candidate_origins = try transformer.reference_origin_map.clone(work);
-        var candidate_class_self = try transformer.class_self_symbol_map.clone(work);
         var journal = minify_mod.SemanticJournal.init(work, semantic.references, .{ .domain = transformer.ast, .root = root, .symbol_ids = transformer.symbol_ids.items, .owners = &semantic.scope_owner_map, .expressions = &semantic.node_scope_provenance, .class_self = &transformer.class_self_symbol_map, .symbols = semantic.symbols.items, .scopes = semantic.scopes, .source_scope_count = semantic.scope_history.source_scopes.len, .source_epoch = @intCast(semantic.scope_history.events.len), .scope_maps = semantic.scope_maps, .program = &source }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidReferenceIdentity,
         };
-        var ctx = minify_mod.MinifyCtx.fromSemantic(semantic, editor.symbol_ids.items, self.transform_options_base.minify_syntax);
-        // Keep the existing unresolved-global and local-reference optimization
-        // policy, while publishing mutable IDs only through the private editor.
-        ctx.symbol_ids_mut = editor.symbol_ids.items;
+        // Syntax folding only writes the per-node IDs and its own journal.
+        // Leave all other semantic tables untouched until there is an edit.
+        const ids = try work.dupe(?u32, transformer.symbol_ids.items);
+        var ctx = minify_mod.MinifyCtx.fromSemantic(semantic, ids, self.transform_options_base.minify_syntax);
+        ctx.symbol_ids_mut = ids;
         ctx.semantic_journal = &journal;
         ctx.reachable = &source.reachable;
         ctx.preserve_inferred_names = self.transform_options_base.keep_names or !self.minify_identifiers;
@@ -22201,6 +22189,29 @@ fn minifyGenericPrepassGraph(
         if (std.mem.eql(u8, std.mem.sliceAsBytes(transformer.ast.nodes.items), std.mem.sliceAsBytes(original_ast.nodes.items)) and
             std.mem.eql(u32, transformer.ast.extra_data.items, original_ast.extra_data.items)) break :minify_transaction null;
         folded = true;
+        // Provenance import can capture a source scope. Give it the tree as
+        // it was before the edit, then apply the journal to the actual tree.
+        var editor = SemanticEditor.init(work, &original_ast, semantic.symbols.items, semantic.scopes, semantic.scope_maps, semantic.scope_owner_map, semantic.references, &.{}, semantic.helper_scope_map) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :minify_transaction null,
+        };
+        editor.importScopeHistory(semantic.scope_history) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :minify_transaction null,
+        };
+        editor.importSourceOwnedRetirements(semantic.source_owned_retirements) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :minify_transaction null,
+        };
+        editor.importNodeScopeProvenance(semantic.node_scope_provenance) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :minify_transaction null,
+        };
+        editor.ast = transformer.ast;
+        editor.symbol_ids = .fromOwnedSlice(ids);
+        var candidate_origins = try transformer.reference_origin_map.clone(work);
+        var candidate_class_self = try transformer.class_self_symbol_map.clone(work);
+
         var output = try reference_walk.collectProgram(work, transformer.ast, root);
         output.positions = statement_owner_projection.collect(work, transformer.ast, root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -35589,6 +35600,44 @@ test "class sidecar ordinary storage rejects foreign valid origins without chang
         try std.testing.expect(tested > 0);
         try std.testing.expectEqual(birth, source.semantic.symbols.items[sid].origin_scope);
         try std.testing.expect(try sidecarProofCheck(a, module, source, &receipt, root, &output, &original));
+    }
+}
+
+test "a minified module publishes a private editor only for a changed tree" {
+    for ([_]bool{ false, true }) |fold| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var work = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer work.deinit();
+        const a = arena.allocator();
+        const input = if (fold) "export function add(x){return x+(1+2);}" else "export function add(x){return x+3;}";
+        const fixture = try genericPrepassTestFixture(a, input, true);
+        var module = Module.init(@fromBackingInt(0), "add.js");
+        module.source = input;
+        module.module_type = .js;
+        module.ast = fixture.ast;
+        module.semantic = fixture.semantic;
+        const original = fixture.semantic;
+        const original_ids = try a.dupe(?u32, original.symbol_ids);
+        const original_refs = try a.dupe(@import("../../../semantic/symbol.zig").Reference, original.references);
+        var t = try Transformer.init(a, &module.ast.?, .{ .minify_syntax = true });
+        try t.initSymbolIds(original.symbol_ids);
+        const count: u32 = @intCast(t.ast.nodes.items.len);
+        const root: ast_mod.NodeIndex = @fromBackingInt(count - 1);
+        var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(std.testing.allocator, .{
+            .inputs = @import("../../tests/test_helpers.zig").inputs,
+        });
+        defer cache.deinit();
+        var graph = @import("graph.zig").ModuleGraph.init(std.testing.allocator, &cache);
+        defer graph.deinit();
+        graph.transform_options_base.minify_syntax = true;
+        const result = try minifyGenericPrepassGraph(&graph, &module, &t, root, a, &work, false, count, &fixture.unresolved_nodes, original.scopes.len);
+        try std.testing.expectEqual(fold, result != null);
+        try std.testing.expectEqual(fold, original.references.ptr != module.semantic.?.references.ptr);
+        try std.testing.expectEqual(fold, original.symbol_ids.ptr != module.semantic.?.symbol_ids.ptr);
+        try std.testing.expectEqualSlices(?u32, original_ids, original.symbol_ids);
+        try std.testing.expectEqualDeep(original_refs, original.references);
+        try std.testing.expectEqualSlices(?u32, t.symbol_ids.items, module.semantic.?.symbol_ids);
     }
 }
 

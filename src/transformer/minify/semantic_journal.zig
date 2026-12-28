@@ -150,23 +150,38 @@ pub const SemanticJournal = struct {
         }
         // Only source declaration-shaped anchors already detached before minify.
         // This is a snapshot, not permission to sweep unrelated inactive IDs.
-        var row_nodes = try std.DynamicBitSet.initEmpty(allocator, maps.domain.nodes.items.len);
-        defer row_nodes.deinit();
-        for (references) |row| {
-            if (!row.node_index.isNone() and @backingInt(row.node_index) < maps.domain.nodes.items.len) row_nodes.set(@backingInt(row.node_index));
-            if (!row.declaration_node_index.isNone() and @backingInt(row.declaration_node_index) < maps.domain.nodes.items.len) row_nodes.set(@backingInt(row.declaration_node_index));
-        }
-        for (maps.domain.nodes.items, 0..) |node, raw| {
-            if (program.reachable.contains(@intCast(raw)) or raw >= maps.symbol_ids.len) continue;
+        // Visit only holes in the reachable set. A caller may supply a
+        // shorter set, in which case the tail is also detached. Most files
+        // never need the extra index of historical reference rows.
+        const limit = @min(maps.domain.nodes.items.len, maps.symbol_ids.len);
+        var row_nodes: ?std.DynamicBitSet = null;
+        defer if (row_nodes) |*rows| rows.deinit();
+        var detached = program.reachable.present.iterator(.{ .kind = .unset });
+        var tail = program.reachable.values.len;
+        while (true) {
+            const raw = detached.next() orelse blk: {
+                if (tail >= limit) break;
+                tail += 1;
+                break :blk tail - 1;
+            };
+            if (raw >= limit) break;
             const sid = maps.symbol_ids[raw] orelse continue;
             if (sid >= maps.symbols.len) continue;
+            const node = maps.domain.nodes.items[raw];
             const symbol = maps.symbols[sid];
             if ((symbol.kind != .variable_let and symbol.kind != .variable_const) or !std.meta.eql(node.span, symbol.name)) continue;
             switch (node.tag) {
                 .binding_identifier, .identifier_reference => {},
                 else => continue,
             }
-            if (row_nodes.isSet(raw)) continue;
+            if (row_nodes == null) {
+                row_nodes = try std.DynamicBitSet.initEmpty(allocator, limit);
+                for (references) |row| {
+                    if (!row.node_index.isNone() and @backingInt(row.node_index) < limit) row_nodes.?.set(@backingInt(row.node_index));
+                    if (!row.declaration_node_index.isNone() and @backingInt(row.declaration_node_index) < limit) row_nodes.?.set(@backingInt(row.declaration_node_index));
+                }
+            }
+            if (row_nodes.?.isSet(raw)) continue;
             try self.inactive_bindings.append(allocator, .{ .node = @fromBackingInt(@intCast(raw)), .symbol_id = @fromBackingInt(sid), .before_node = node });
         }
         self.owners = try maps.owners.clone(allocator);

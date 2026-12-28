@@ -77,6 +77,24 @@ const Fixture = struct {
     }
 };
 
+test "minifier semantic journal records only detached binding anchors without a row" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixture.init(a, "const value=42;");
+    const sid = f.declaredSid(0);
+    const ast = &f.parser.ast;
+    const declaration = f.analyzer.references.items[0].declaration_node_index;
+    const copied = try ast.addNode(ast.getNode(declaration));
+    try f.analyzer.symbol_ids.append(a, sid);
+    // Both binding nodes are detached, but the first is still accounted for.
+    ast.nodes.items[@backingInt(f.root)].data.list.len = 0;
+    const journal = try f.createJournal(a);
+    try std.testing.expectEqual(@as(usize, 1), journal.inactive_bindings.items.len);
+    try std.testing.expectEqual(copied, journal.inactive_bindings.items[0].node);
+    try std.testing.expectEqual(sid, @backingInt(journal.inactive_bindings.items[0].symbol_id));
+}
+
 test "minifier semantic journal preserves chained reference copies and retires dead children" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

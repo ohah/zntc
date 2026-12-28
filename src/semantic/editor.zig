@@ -50,6 +50,8 @@ pub const SourceOwnedFunction = struct {
     source: *const Ast,
     graph: *const SemanticEditor,
     functions: []const KnownUnreachableFunction,
+    /// Empty for selection only. A complete retirement needs the exact
+    /// disjoint union of the selected functions' source nodes.
     subtree: []const u32,
 
     /// Select from the original tree. A partially live or transferred parent
@@ -57,11 +59,15 @@ pub const SourceOwnedFunction = struct {
     pub fn selectDead(self: *const SourceOwnedFunction, allocator: std.mem.Allocator, live: *const @import("../parser/ast_walk.zig").NodeMap(void), receipt: @import("function_retirement_receipt.zig").ApplicationReceipt) ![]NodeIndex {
         var selected: std.ArrayList(NodeIndex) = .empty;
         errdefer selected.deinit(allocator);
+        // Most folds leave every function alive.
+        const first = for (self.functions, 0..) |known, i| {
+            if (!live.contains(@backingInt(known.owner))) break i;
+        } else return &.{};
         var selected_nodes = try std.DynamicBitSet.initEmpty(allocator, self.source.nodes.items.len);
         defer selected_nodes.deinit();
         var walker: ?@import("../parser/ast_walk.zig").SubtreeWalker = null;
         defer if (walker) |*w| w.deinit();
-        candidates: for (self.functions) |known| {
+        candidates: for (self.functions[first..]) |known| {
             const raw = @backingInt(known.owner);
             if (live.contains(raw) or selected_nodes.isSet(raw)) continue;
             if (walker == null) walker = try @import("../parser/ast_walk.zig").SubtreeWalker.init(allocator, self.source);
@@ -2187,10 +2193,25 @@ pub const SemanticEditor = struct {
     /// `before` is the graph that this editor was made from, with its tree. The caller leaves
     /// both as they are until the plan is used.
     pub fn borrowFunctionRetirementSources(self: *const SemanticEditor, allocator: std.mem.Allocator, functions: []const KnownUnreachableFunction, before: *const SemanticEditor) Error!*const SourceOwnedFunction {
-        if (functions.len == 0) return error.InvalidNode;
+        const plan = try self.prepareFunctionRetirementCandidates(allocator, functions, before);
         var subtree: std.ArrayList(u32) = .empty;
         var visited = try std.DynamicBitSet.initEmpty(allocator, before.ast.nodes.items.len);
         defer visited.deinit();
+        for (functions) |known|
+            try @import("../parser/ast_walk.zig").appendReachable(allocator, before.ast, known.owner, &visited, &subtree);
+        plan.subtree = try subtree.toOwnedSlice(allocator);
+        return plan;
+    }
+
+    /// Validate all candidates against the unmodified input. A producer
+    /// selecting a subset after folding only needs the descendants of that
+    /// subset. retireSelectedSourceOwnedFunctions computes those from before.
+    pub fn borrowFunctionRetirementCandidates(self: *const SemanticEditor, allocator: std.mem.Allocator, functions: []const KnownUnreachableFunction, before: *const SemanticEditor) Error!*const SourceOwnedFunction {
+        return self.prepareFunctionRetirementCandidates(allocator, functions, before);
+    }
+
+    fn prepareFunctionRetirementCandidates(self: *const SemanticEditor, allocator: std.mem.Allocator, functions: []const KnownUnreachableFunction, before: *const SemanticEditor) Error!*SourceOwnedFunction {
+        if (functions.len == 0) return error.InvalidNode;
         var owners = try std.DynamicBitSet.initEmpty(allocator, before.ast.nodes.items.len);
         defer owners.deinit();
         for (functions) |known| {
@@ -2205,9 +2226,6 @@ pub const SemanticEditor = struct {
             if (!before.ast.hasExtra(node.data.extra, slot + 1) or
                 before.ast.readExtraNode(node.data.extra, slot) != known.params or before.ast.readExtraNode(node.data.extra, slot + 1) != known.body or
                 self.scope_owner_map.get(@backingInt(known.body)) != (if (known.body_scope.isNone()) @as(?u32, null) else @backingInt(known.body_scope))) return error.InvalidNode;
-            // Functions may be nested. Selection, made from this unchanged
-            // source after transformation, must be disjoint.
-            try @import("../parser/ast_walk.zig").appendReachable(allocator, before.ast, known.owner, &visited, &subtree);
         }
         const plan = try allocator.create(SourceOwnedFunction);
         plan.* = .{
@@ -2216,7 +2234,7 @@ pub const SemanticEditor = struct {
             .source = before.ast,
             .graph = before,
             .functions = try allocator.dupe(KnownUnreachableFunction, functions),
-            .subtree = try subtree.toOwnedSlice(allocator),
+            .subtree = &.{},
         };
         return plan;
     }
@@ -2255,7 +2273,7 @@ pub const SemanticEditor = struct {
     /// Consume only after the domain-bound journal has applied references and
     /// owners, and before it retires any generic declaration anchors.
     pub fn retireSourceOwnedFunction(self: *SemanticEditor, plan: *const SourceOwnedFunction, receipt: @import("function_retirement_receipt.zig").ApplicationReceipt) Error!bool {
-        if (self.ast != plan.domain or receipt.domain != plan.domain or
+        if (plan.subtree.len == 0 or self.ast != plan.domain or receipt.domain != plan.domain or
             self.ast.source.ptr != plan.source_backing.ptr or self.ast.source.len != plan.source_backing.len or
             !std.mem.eql(u8, self.ast.source, plan.source.source) or
             self.symbols.items.len != plan.graph.symbols.items.len or self.scopes.items.len != plan.graph.scopes.items.len or
@@ -5625,7 +5643,14 @@ fn sourceFunctionSelectionForTest(mutation: SourceFunctionSelectionMutation) !vo
         if (node.tag == .function_expression) dead_owner = owner else live_owner = owner;
     }
     try std.testing.expectEqual(@as(usize, 2), functions.items.len);
-    const plan = try editor.captureFunctionRetirementSources(functions.items);
+    const full = try editor.captureFunctionRetirementSources(functions.items);
+    try std.testing.expect(full.subtree.len != 0);
+    const plan = try editor.borrowFunctionRetirementCandidates(a, functions.items, full.graph);
+    try std.testing.expectEqual(@as(usize, 0), plan.subtree.len);
+    try std.testing.expectError(error.InvalidNode, editor.borrowFunctionRetirementCandidates(a, &.{ functions.items[0], functions.items[0] }, full.graph));
+    var invalid = functions.items[0];
+    invalid.body = .none;
+    try std.testing.expectError(error.InvalidNode, editor.borrowFunctionRetirementCandidates(a, &.{invalid}, full.graph));
     const dead = try @import("../parser/ast_walk.zig").collectReachableNodeIndicesFrom(a, plan.source, dead_owner);
     const dead_scope: ScopeId = @fromBackingInt(editor.scope_owner_map.get(@backingInt(dead_owner)).?);
     var materialized_row: ?Reference = null;
@@ -5702,6 +5727,16 @@ fn sourceFunctionSelectionForTest(mutation: SourceFunctionSelectionMutation) !vo
     const before_symbols = try a.dupe(Symbol, editor.symbols.items);
     const before_scopes = try a.dupe(Scope, editor.scopes.items);
     const owner_count = editor.scope_owner_map.count();
+    // The lightweight selection must never authorize a whole-function edit.
+    try std.testing.expect(!try editor.retireSourceOwnedFunction(plan, receipt));
+    if (mutation == .none) {
+        const walk = @import("../parser/ast_walk.zig");
+        const root_idx: NodeIndex = @fromBackingInt(@intCast(parser.ast.nodes.items.len - 1));
+        var all = try walk.reachableSet(a, plan.source, root_idx);
+        try std.testing.expectEqual(@as(usize, 0), (try plan.selectDead(a, &all, receipt)).len);
+        for (dead) |raw| _ = all.remove(raw);
+        try std.testing.expectEqualSlices(NodeIndex, &.{dead_owner}, try plan.selectDead(a, &all, receipt));
+    }
     const accepted = try editor.retireSelectedSourceOwnedFunctions(plan, owners, receipt);
     if (mutation == .none) {
         try std.testing.expect(accepted);

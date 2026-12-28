@@ -2500,6 +2500,9 @@ const ExactCtx = struct {
     allocator: std.mem.Allocator,
     ast: *const Ast,
     root: NodeIndex,
+    // Parameters of one function normally arrive together. Even a simple
+    // list needs a full scan to rule out defaults and destructuring.
+    last_parameters: ?struct { node: u32, scope: ?u32 } = null,
     parser_node_count: u32,
     parent_by_node: *const Parents,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
@@ -2984,7 +2987,8 @@ const ExactCtx = struct {
             // `\u0078` 와 `x` 는 같은 이름 — escape 를 풀어 비교한다 (#5667).
             if (!Scanner.identifierNamesEqual(baseName(name), baseName(symbol_name))) ctx.report.identity_mismatch += 1;
             if (node.tag == .binding_identifier) {
-                const expected_scope = expectedBindingScope(ctx, raw, symbol.kind);
+                const parameter_scope = if (symbol.kind == .parameter) nonSimpleParameterScope(ctx, raw) else null;
+                const expected_scope = parameter_scope orelse expectedBindingScope(ctx, raw, symbol.kind);
                 if (expected_scope) |expected| {
                     const lexical_scope = functionExpressionNameBindingScope(ctx, raw, raw_id) orelse ctx.expectedScope(raw);
                     const resolved = resolveInScopes(ctx.scopes, ctx.scope_maps, symbol_name, @fromBackingInt(@intCast(expected)));
@@ -2997,11 +3001,10 @@ const ExactCtx = struct {
                     else
                         null;
                     const lexical_binding_matches = lexical_binding != null and lexical_binding.? == raw_id;
-                    const separate_parameter_environment = symbol.kind == .parameter and
-                        if (nonSimpleParameterScope(ctx, raw)) |parameter_scope|
-                            parameter_scope == symbol.scope_id.toIndex()
-                        else
-                            false;
+                    const separate_parameter_environment = if (parameter_scope) |scope|
+                        scope == symbol.scope_id.toIndex()
+                    else
+                        false;
                     const shadowed_lexical_owner = lexical_binding != null and lexical_binding.? != raw_id and
                         !separate_parameter_environment;
                     const shadowed_storage_owner = owner_binding != null and owner_binding.? != raw_id and
@@ -3499,6 +3502,32 @@ test "non-simple parameter scope discovery tolerates malformed formal parameter 
     };
 
     try std.testing.expect(!formalParametersAreNonSimple(&ctx, params));
+
+    const argument = try ast.addListNode(.array_pattern, span, try ast.addNodeList(&.{}));
+    const list = try ast.addNodeList(&.{ argument, parameter });
+    const owner = try ast.addListNode(.formal_parameters, span, list);
+    const copied = try ast.addListNode(.formal_parameters, span, list);
+    const conflicting = try ast.addListNode(.formal_parameters, span, list);
+    var owners: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer owners.deinit(allocator);
+    try owners.put(allocator, @backingInt(owner), 5);
+    try owners.put(allocator, std.math.maxInt(u32), 1);
+    var parents: Parents = .empty;
+    defer parents.deinit(allocator);
+    try parents.put(allocator, @backingInt(argument), @backingInt(copied));
+    try parents.put(allocator, @backingInt(parameter), @backingInt(copied));
+    var audit = ctx;
+    audit.parent_by_node = &parents;
+    audit.scope_owner_map = &owners;
+    try std.testing.expectEqual(@as(?u32, 5), nonSimpleParameterScope(&audit, @backingInt(argument)));
+    try std.testing.expectEqual(@as(?u32, 5), nonSimpleParameterScope(&audit, @backingInt(parameter)));
+    // A different audit must reconsider the same node in its new owner map.
+    var next = ctx;
+    next.parent_by_node = &parents;
+    next.scope_owner_map = &owners;
+    try owners.put(allocator, @backingInt(conflicting), 7);
+    try std.testing.expectEqual(@as(?u32, null), nonSimpleParameterScope(&next, @backingInt(argument)));
+    try std.testing.expectEqual(@as(?u32, null), nonSimpleParameterScope(&next, @backingInt(parameter)));
 }
 
 fn sameFormalParameterNodes(
@@ -3518,29 +3547,17 @@ fn sameFormalParameterNodes(
 /// A transform may copy the formal-parameters list container while retaining
 /// the original parameter nodes. Resolve its parameter environment through the
 /// exact source container that owns the same NodeIndex sequence.
-fn nonSimpleParameterScope(ctx: *const ExactCtx, node: u32) ?u32 {
+fn nonSimpleParameterScope(ctx: *ExactCtx, node: u32) ?u32 {
     var parent = ctx.parent_by_node.get(node);
     var hops: usize = 0;
     while (parent) |raw| : (hops += 1) {
         if (hops >= ctx.ast.nodes.items.len or raw >= ctx.ast.nodes.items.len) return null;
         const ancestor = ctx.ast.nodes.items[raw];
         if (ancestor.tag == .formal_parameters) {
-            const params = ancestor.data.list;
-            if (!formalParametersAreNonSimple(ctx, params)) return null;
-            if (ctx.scope_owner_map.get(raw)) |scope| return scope;
-
-            var matching_scope: ?u32 = null;
-            for (ctx.ast.nodes.items, 0..) |candidate, candidate_raw| {
-                if (candidate.tag != .formal_parameters or
-                    !sameFormalParameterNodes(ctx, params, candidate.data.list)) continue;
-                const scope = ctx.scope_owner_map.get(@intCast(candidate_raw)) orelse continue;
-                if (matching_scope) |existing| {
-                    if (existing != scope) return null;
-                } else {
-                    matching_scope = scope;
-                }
-            }
-            return matching_scope;
+            if (ctx.last_parameters) |last| if (last.node == raw) return last.scope;
+            const scope = parameterListScope(ctx, raw, ancestor.data.list);
+            ctx.last_parameters = .{ .node = raw, .scope = scope };
+            return scope;
         }
         switch (ancestor.tag) {
             .function_declaration, .function_expression, .function, .arrow_function_expression, .method_definition => return null,
@@ -3549,6 +3566,29 @@ fn nonSimpleParameterScope(ctx: *const ExactCtx, node: u32) ?u32 {
         parent = ctx.parent_by_node.get(raw);
     }
     return null;
+}
+
+fn parameterListScope(ctx: *const ExactCtx, raw: u32, params: ast_mod.NodeList) ?u32 {
+    if (!formalParametersAreNonSimple(ctx, params)) return null;
+    if (ctx.scope_owner_map.get(raw)) |scope| return scope;
+
+    // Only a scope owner can supply the missing environment. Include detached
+    // source lists, and keep rejecting conflicting matches in any order.
+    var matching_scope: ?u32 = null;
+    var owners = ctx.scope_owner_map.iterator();
+    while (owners.next()) |entry| {
+        if (entry.key_ptr.* >= ctx.ast.nodes.items.len) continue;
+        const candidate = ctx.ast.nodes.items[entry.key_ptr.*];
+        if (candidate.tag != .formal_parameters or
+            !sameFormalParameterNodes(ctx, params, candidate.data.list)) continue;
+        const scope = entry.value_ptr.*;
+        if (matching_scope) |existing| {
+            if (existing != scope) return null;
+        } else {
+            matching_scope = scope;
+        }
+    }
+    return matching_scope;
 }
 
 /// A lowered class constructor keeps the class's own name as its function name.
@@ -3583,9 +3623,6 @@ fn expectedBindingScope(ctx: *const ExactCtx, node: u32, kind: @import("../seman
     if (node >= ctx.ast.nodes.items.len) return null;
     const binding_name = ctx.ast.nodes.items[node];
     if (binding_name.tag != .binding_identifier) return null;
-    if (kind == .parameter) {
-        if (nonSimpleParameterScope(ctx, node)) |scope| return scope;
-    }
     // A named function expression's self-binding lives in the synthetic block
     // scope immediately surrounding its function scope.
     if (ctx.parent_by_node.get(node)) |raw| {
