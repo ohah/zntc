@@ -394,8 +394,10 @@ const LiveNodes = struct {
             self.current = true;
             return true;
         };
-        self.current = markReachableNodes(ast, root, &self.set, &self.queue, scratch);
-        return self.current;
+        if (root.isNone()) return false;
+        ast_walk.markReachable(scratch, ast, root, &self.set.unmanaged, &self.queue) catch return false;
+        self.current = true;
+        return true;
     }
 
     fn deinit(self: *LiveNodes, scratch: std.mem.Allocator) void {
@@ -636,26 +638,6 @@ fn markSequenceInCallee(ast: *const Ast, idx: NodeIndex, protected_sequences: *s
         .parenthesized_expression => markSequenceInCallee(ast, node.data.unary.operand, protected_sequences),
         else => {},
     }
-}
-
-/// root 에서 BFS 로 도달 가능한 노드 인덱스를 `live` 에 표시. `queue` 는 호출자가 재사용.
-/// transformer 가 orphan 으로 남긴 노드는 `live` 밖이라 dead-store 제거 대상에서 제외된다.
-fn markReachableNodes(ast: *const Ast, root: NodeIndex, live: *std.DynamicBitSet, queue: *std.ArrayList(NodeIndex), scratch: std.mem.Allocator) bool {
-    if (root.isNone()) return false;
-    queue.clearRetainingCapacity();
-    queue.append(scratch, root) catch return false;
-
-    while (queue.items.len > 0) {
-        const current = queue.pop() orelse break;
-        const ni = @backingInt(current);
-        if (ni >= live.capacity()) continue;
-        if (live.isSet(ni)) continue;
-        live.set(ni);
-
-        if (ni >= ast.nodes.items.len) continue;
-        ast_walk.pushChildren(scratch, ast, ast.nodes.items[ni], queue) catch return false;
-    }
-    return true;
 }
 
 // ================================================================
@@ -2382,12 +2364,16 @@ pub fn convertConstToLetPreserving(ast: *Ast, preserved_declarations: []const u3
 /// Collect the complete live walk before editing, so allocation failure leaves
 /// every declaration unchanged.
 pub fn convertConstToLetPreservingFromRoot(ast: *Ast, root: NodeIndex, preserved_declarations: []const u32, scratch: std.mem.Allocator) std.mem.Allocator.Error!void {
+    if (@backingInt(root) >= ast.nodes.items.len) return;
     for (ast.nodes.items) |node| {
         if (isConstDeclaration(ast, node)) break;
     } else return;
-    const nodes = try @import("../parser/ast_walk.zig").collectReachableNodeIndicesFrom(scratch, ast, root);
-    defer scratch.free(nodes);
-    for (nodes) |raw| convertConstDeclaration(ast, raw, preserved_declarations);
+    // Changing a declaration kind leaves the edges intact. Keep just the
+    // membership bits and finish the walk before changing any declaration.
+    var live = try ast_walk.reachableSet(scratch, ast, root);
+    defer live.deinit(scratch);
+    var nodes = live.present.iterator(.{});
+    while (nodes.next()) |raw| convertConstDeclaration(ast, raw, preserved_declarations);
 }
 
 fn isConstDeclaration(ast: *const Ast, node: Node) bool {
@@ -2450,10 +2436,8 @@ pub fn mergeDeclsWithPolicy(ast: *Ast, root: NodeIndex, skip_nodes: ?*const std.
             .program, .block_statement, .function_body => parents.append(scratch, raw) catch return,
             else => {},
         }
-        const first = stack.items.len;
-        ast_walk.pushChildren(scratch, ast, node, &stack) catch return;
-        // The last child comes first here.
-        std.mem.reverse(NodeIndex, stack.items[first..]);
+        // Visit the last child first, as before.
+        if (node.tag.dataKind() != .leaf) ast_walk.appendChildren(scratch, ast, node, &stack) catch return;
     }
     for (preserved_declarations) |declaration| {
         if (!declaration.isNone() and @backingInt(declaration) < shared.capacity()) shared.set(@backingInt(declaration));

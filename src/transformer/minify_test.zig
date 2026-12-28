@@ -993,6 +993,15 @@ test "const conversion follows the actual output root and preserves detached sou
     const root = try ast.addNode(.{ .tag = .program, .span = ast.getNode(original).span, .data = .{ .list = try ast.addNodeList(&.{ live, preserved }) } });
     // An unrelated later program cannot choose which declarations are output.
     _ = try ast.addNode(ast.getNode(original));
+    // Losing either the live set or its work stack must leave every
+    // declaration untouched, including those seen before the failure.
+    for (0..2) |fail_index| {
+        var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, minify_mod.convertConstToLetPreservingFromRoot(ast, root, &.{@backingInt(preserved)}, fail.allocator()));
+        try std.testing.expect(frozen.matches(ast));
+        try std.testing.expectEqual(.@"const", ast.variableDeclarationKind(ast.getNode(live)));
+        try std.testing.expectEqual(.@"const", ast.variableDeclarationKind(ast.getNode(preserved)));
+    }
     try minify_mod.convertConstToLetPreservingFromRoot(ast, root, &.{@backingInt(preserved)}, std.testing.allocator);
     try std.testing.expect(frozen.matches(ast));
     try std.testing.expectEqual(.@"const", ast.variableDeclarationKind(ast.getNode(removed)));

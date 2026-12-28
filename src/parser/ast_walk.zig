@@ -235,41 +235,58 @@ pub fn NodeMap(comptime T: type) type {
 /// Puts the children of `node` on a stack so that the first one comes off first. These are the
 /// children of `children` in its order, without a step per child and without empty slots.
 pub fn pushChildren(allocator: std.mem.Allocator, ast: *const Ast, node: Node, stack: *std.ArrayList(NodeIndex)) std.mem.Allocator.Error!void {
+    try appendOrdered(.reversed, allocator, ast, node, stack);
+}
+
+/// Appends the same children in source order. A caller can inspect the new
+/// edges in that order and then pop the last child first, without a copy.
+pub fn appendChildren(allocator: std.mem.Allocator, ast: *const Ast, node: Node, stack: *std.ArrayList(NodeIndex)) std.mem.Allocator.Error!void {
+    try appendOrdered(.source, allocator, ast, node, stack);
+}
+
+const Order = enum { source, reversed };
+
+fn appendOrdered(comptime order: Order, allocator: std.mem.Allocator, ast: *const Ast, node: Node, stack: *std.ArrayList(NodeIndex)) std.mem.Allocator.Error!void {
     const extras = ast.extra_data.items;
     switch (node.tag.dataKind()) {
         .leaf => {},
         .unary => try pushChild(allocator, node.data.unary.operand, stack),
         .binary => {
-            try pushChild(allocator, node.data.binary.right, stack);
-            try pushChild(allocator, node.data.binary.left, stack);
+            const pair = node.data.binary;
+            try pushChild(allocator, if (order == .source) pair.left else pair.right, stack);
+            try pushChild(allocator, if (order == .source) pair.right else pair.left, stack);
         },
         .ternary => {
-            try pushChild(allocator, node.data.ternary.c, stack);
-            try pushChild(allocator, node.data.ternary.b, stack);
-            try pushChild(allocator, node.data.ternary.a, stack);
+            const triple = node.data.ternary;
+            try pushChild(allocator, if (order == .source) triple.a else triple.c, stack);
+            try pushChild(allocator, triple.b, stack);
+            try pushChild(allocator, if (order == .source) triple.c else triple.a, stack);
         },
         .list => {
-            const start = @min(node.data.list.start, extras.len);
-            try pushList(allocator, extras[start..@min(@as(usize, node.data.list.start) + node.data.list.len, extras.len)], stack);
+            try pushList(order, allocator, listItems(extras, node.data.list), stack);
         },
         .extra => {
-            const base: usize = node.data.extra;
+            if (node.data.extra >= extras.len) return;
+            const fields = extras[node.data.extra..];
+            if (order == .source) try appendFields(order, allocator, node.tag, fields, stack);
             const lists = Node.Tag.extraListOffsets(node.tag);
-            var i = lists.len;
-            while (i > 0) {
-                i -= 1;
-                if (base + lists[i][0] >= extras.len or base + lists[i][1] >= extras.len) continue;
-                const start: usize = extras[base + lists[i][0]];
-                const end = start + extras[base + lists[i][1]];
-                if (end <= extras.len) try pushList(allocator, extras[start..end], stack);
+            for (0..lists.len) |i| {
+                const pair = lists[if (order == .source) i else lists.len - 1 - i];
+                if (pair[0] >= fields.len or pair[1] >= fields.len) continue;
+                const start = fields[pair[0]];
+                const len = fields[pair[1]];
+                if (start <= extras.len and len <= extras.len - start) try pushList(order, allocator, extras[start..][0..len], stack);
             }
-            const offsets = Node.Tag.extraChildOffsets(node.tag);
-            i = offsets.len;
-            while (i > 0) {
-                i -= 1;
-                if (base + offsets[i] < extras.len) try pushChild(allocator, @fromBackingInt(extras[base + offsets[i]]), stack);
-            }
+            if (order == .reversed) try appendFields(order, allocator, node.tag, fields, stack);
         },
+    }
+}
+
+fn appendFields(comptime order: Order, allocator: std.mem.Allocator, tag: Node.Tag, fields: []const u32, stack: *std.ArrayList(NodeIndex)) std.mem.Allocator.Error!void {
+    const offsets = tag.extraChildOffsets();
+    for (0..offsets.len) |i| {
+        const offset = offsets[if (order == .source) i else offsets.len - 1 - i];
+        if (offset < fields.len) try pushChild(allocator, @fromBackingInt(fields[offset]), stack);
     }
 }
 
@@ -277,9 +294,15 @@ fn pushChild(allocator: std.mem.Allocator, child: NodeIndex, stack: *std.ArrayLi
     if (!child.isNone()) try stack.append(allocator, child);
 }
 
-fn pushList(allocator: std.mem.Allocator, list: []const u32, stack: *std.ArrayList(NodeIndex)) std.mem.Allocator.Error!void {
+fn listItems(extras: []const u32, list: ast_mod.NodeList) []const u32 {
+    const start = @min(list.start, extras.len);
+    return extras[start..][0..@min(list.len, extras.len - start)];
+}
+
+fn pushList(comptime order: Order, allocator: std.mem.Allocator, list: []const u32, stack: *std.ArrayList(NodeIndex)) std.mem.Allocator.Error!void {
+    if (list.len == 0) return;
     const slots = try stack.addManyAsSlice(allocator, list.len);
-    for (list, 0..) |raw, i| slots[list.len - 1 - i] = @fromBackingInt(raw);
+    for (list, 0..) |raw, i| slots[if (order == .source) i else list.len - 1 - i] = @fromBackingInt(raw);
 }
 
 /// node 의 직계 자식 NodeIndex 를 순회하는 iterator 를 만든다.
@@ -742,13 +765,15 @@ pub fn reachableSet(allocator: std.mem.Allocator, ast: *const Ast, root_idx: Nod
     try visited.ensureNodes(allocator, ast.nodes.items.len);
     var stack: std.ArrayList(NodeIndex) = .empty;
     defer stack.deinit(allocator);
-    try stack.append(allocator, root_idx);
-    while (stack.pop()) |idx| {
-        if (idx.isNone() or @backingInt(idx) >= ast.nodes.items.len) continue;
-        if ((try visited.getOrPut(allocator, @backingInt(idx))).found_existing) continue;
-        try pushChildren(allocator, ast, ast.nodes.items[@backingInt(idx)], &stack);
-    }
+    try markReachable(allocator, ast, root_idx, &visited.present, &stack);
+    visited.len = visited.present.count();
     return visited;
+}
+
+/// Fill a cleared set using a reusable work stack. Only membership matters
+/// here, so a list of children can be copied in its original order.
+pub fn markReachable(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex, live: *std.DynamicBitSetUnmanaged, stack: *std.ArrayList(NodeIndex)) std.mem.Allocator.Error!void {
+    try walkReachable(.membership, allocator, ast, root, live, stack, null);
 }
 
 /// Appends what is reachable from `root_idx` and not in `visited` yet, in the same order as
@@ -756,16 +781,54 @@ pub fn reachableSet(allocator: std.mem.Allocator, ast: *const Ast, root_idx: Nod
 pub fn appendReachable(allocator: std.mem.Allocator, ast: *const Ast, root_idx: NodeIndex, visited: *std.DynamicBitSet, result: *std.ArrayList(u32)) !void {
     var stack: std.ArrayList(NodeIndex) = .empty;
     defer stack.deinit(allocator);
-    try appendWithStack(allocator, ast, root_idx, visited, result, &stack);
+    try walkReachable(.structural, allocator, ast, root_idx, &visited.unmanaged, &stack, result);
 }
 
-fn appendWithStack(allocator: std.mem.Allocator, ast: *const Ast, root_idx: NodeIndex, visited: *std.DynamicBitSet, result: *std.ArrayList(u32), stack: *std.ArrayList(NodeIndex)) !void {
-    try stack.append(allocator, root_idx);
-    while (stack.pop()) |idx| {
-        if (idx.isNone() or @backingInt(idx) >= ast.nodes.items.len or visited.isSet(@backingInt(idx))) continue;
-        try result.append(allocator, @backingInt(idx));
-        visited.set(@backingInt(idx));
-        try pushChildren(allocator, ast, ast.nodes.items[@backingInt(idx)], stack);
+const Reachability = enum { membership, structural, with_decorators };
+
+fn walkReachable(
+    comptime mode: Reachability,
+    allocator: std.mem.Allocator,
+    ast: *const Ast,
+    root: NodeIndex,
+    visited: *std.DynamicBitSetUnmanaged,
+    stack: *std.ArrayList(NodeIndex),
+    result: ?*std.ArrayList(u32),
+) std.mem.Allocator.Error!void {
+    std.debug.assert(visited.capacity() >= ast.nodes.items.len);
+    stack.clearRetainingCapacity();
+    const first = @backingInt(root);
+    if (first >= ast.nodes.items.len or visited.isSet(first)) return;
+
+    // A program can have many more statements than the depth of any of
+    // them. Visit a list root's children in place rather than stacking them
+    // all. Mark the root first so a back edge cannot start another pass.
+    const single = [_]u32{first};
+    const start = ast.nodes.items[first];
+    const roots: []const u32 = if (start.tag.dataKind() == .list) blk: {
+        if (mode != .membership) try result.?.append(allocator, first);
+        visited.set(first);
+        break :blk listItems(ast.extra_data.items, start.data.list);
+    } else &single;
+    for (roots) |entry| {
+        try stack.append(allocator, @fromBackingInt(entry));
+        while (stack.pop()) |idx| {
+            const raw = @backingInt(idx);
+            if (raw >= ast.nodes.items.len or visited.isSet(raw)) continue;
+            // A reusable walker resets precisely the entries in result,
+            // including after a partial failure. Append before marking.
+            if (mode != .membership) try result.?.append(allocator, raw);
+            visited.set(raw);
+            const node = ast.nodes.items[raw];
+            if (node.tag.dataKind() == .leaf) continue;
+            if (mode == .membership) {
+                try appendChildren(allocator, ast, node, stack);
+            } else {
+                // Decorators follow the structural children in preorder.
+                if (mode == .with_decorators) try pushList(.reversed, allocator, decoratorList(ast, node), stack);
+                try pushChildren(allocator, ast, node, stack);
+            }
+        }
     }
 }
 
@@ -791,8 +854,7 @@ pub const SubtreeWalker = struct {
     pub fn walk(self: *SubtreeWalker, root: NodeIndex) ![]const u32 {
         for (self.nodes.items) |raw| self.visited.unset(raw);
         self.nodes.clearRetainingCapacity();
-        self.stack.clearRetainingCapacity();
-        try appendWithStack(self.visited.allocator, self.ast, root, &self.visited, &self.nodes, &self.stack);
+        try walkReachable(.structural, self.visited.allocator, self.ast, root, &self.visited.unmanaged, &self.stack, &self.nodes);
         return self.nodes.items;
     }
 
@@ -819,7 +881,7 @@ fn decoratorList(ast: *const Ast, node: Node) []const u32 {
     return extras[start..][0..len];
 }
 
-fn collectReachable(allocator: std.mem.Allocator, ast: *const Ast, root_idx: NodeIndex, edges: enum { structural, with_decorators }) ![]u32 {
+fn collectReachable(allocator: std.mem.Allocator, ast: *const Ast, root_idx: NodeIndex, comptime edges: Reachability) ![]u32 {
     if (ast.nodes.items.len == 0 or root_idx.isNone()) return &.{};
 
     var visited = try std.DynamicBitSet.initEmpty(allocator, ast.nodes.items.len);
@@ -830,22 +892,7 @@ fn collectReachable(allocator: std.mem.Allocator, ast: *const Ast, root_idx: Nod
 
     var stack: std.ArrayList(NodeIndex) = .empty;
     defer stack.deinit(allocator);
-    try stack.append(allocator, root_idx);
-
-    while (stack.pop()) |idx| {
-        if (idx.isNone()) continue;
-        const ni: u32 = @backingInt(idx);
-        if (ni >= ast.nodes.items.len) continue;
-        if (visited.isSet(ni)) continue;
-        visited.set(ni);
-
-        try result.append(allocator, ni);
-
-        // They come after the other children, so they go on the stack first.
-        if (edges == .with_decorators) try pushList(allocator, decoratorList(ast, ast.nodes.items[ni]), &stack);
-        try pushChildren(allocator, ast, ast.nodes.items[ni], &stack);
-    }
-
+    try walkReachable(edges, allocator, ast, root_idx, &visited.unmanaged, &stack, &result);
     return result.toOwnedSlice(allocator);
 }
 
@@ -1050,6 +1097,19 @@ test "pushChildren gives the children of the iterator in its order" {
         while (expected.next()) |child| if (!child.isNone()) try std.testing.expectEqual(child, stack.pop().?);
         try std.testing.expectEqual(marker, stack.pop().?);
         try std.testing.expectEqual(@as(usize, 0), stack.items.len);
+
+        try stack.append(a, marker);
+        try appendChildren(a, &parser.ast, node, &stack);
+        try std.testing.expectEqual(marker, stack.items[0]);
+        expected = children(&parser.ast, node);
+        var position: usize = 1;
+        while (expected.next()) |child| {
+            if (child.isNone()) continue;
+            try std.testing.expectEqual(child, stack.items[position]);
+            position += 1;
+        }
+        try std.testing.expectEqual(position, stack.items.len);
+        stack.clearRetainingCapacity();
     }
     for (kinds) |count| try std.testing.expect(count > 0);
 }
@@ -1139,4 +1199,56 @@ test "subtree walker resets rejected parents and walks overlapping roots indepen
     try std.testing.expectEqual(@as(usize, 0), (try walker.walk(.none)).len);
     try std.testing.expect(!walker.contains(inner));
     try std.testing.expectEqualSlices(u32, whole, try walker.walk(root));
+}
+
+test "reachability streams a wide list root without losing preorder or following back edges" {
+    const a = std.testing.allocator;
+    var ast = Ast.init(a, "");
+    defer ast.deinit();
+    const span = try ast.addString("x");
+    const left = try ast.addLeafNode(.empty_statement, span, .{ .none = 0 });
+    const right = try ast.addLeafNode(.empty_statement, span, .{ .none = 0 });
+    const branch = try ast.addBinaryNode(.binary_expression, span, left, right, 0);
+    const slots = try a.alloc(NodeIndex, 8192);
+    defer a.free(slots);
+    @memset(slots, branch);
+    slots[1] = .none;
+    slots[2] = @fromBackingInt(999);
+    slots[3] = right;
+    const list = try ast.addNodeList(slots);
+    const root = try ast.addListNode(.program, span, list);
+    ast.extra_data.items[list.start + 4] = @backingInt(root);
+
+    // A copy of the root's child slots would take 32 KiB.
+    var bytes: [1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&bytes);
+    const s = fixed.allocator();
+    const order = try collectReachableNodeIndicesFrom(s, &ast, root);
+    try std.testing.expectEqualSlices(u32, &.{ @backingInt(root), @backingInt(branch), @backingInt(left), @backingInt(right) }, order);
+    var members = try reachableSet(s, &ast, root);
+    try std.testing.expectEqual(order.len, members.count());
+    for (order) |raw| try std.testing.expect(members.contains(raw));
+}
+
+test "reachability resets a partial deep walk before retrying" {
+    const a = std.testing.allocator;
+    var ast = Ast.init(a, "");
+    defer ast.deinit();
+    const span = try ast.addString("x");
+    const leaf = try ast.addLeafNode(.empty_statement, span, .{ .none = 0 });
+    var root = leaf;
+    for (0..16384) |_| root = try ast.addBinaryNode(.binary_expression, span, root, leaf, 0);
+
+    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 3, .resize_fail_index = 0 });
+    var walker = try SubtreeWalker.init(fail.allocator(), &ast);
+    defer walker.deinit();
+    try std.testing.expectError(error.OutOfMemory, walker.walk(root));
+    try std.testing.expect(walker.contains(root));
+    fail.fail_index = std.math.maxInt(usize);
+    const order = try walker.walk(root);
+    try std.testing.expectEqual(ast.nodes.items.len, order.len);
+    for (order, 0..) |raw, i| try std.testing.expectEqual(order.len - 1 - i, raw);
+    var members = try reachableSet(a, &ast, root);
+    defer members.deinit(a);
+    try std.testing.expect(members.present.eql(walker.visited.unmanaged));
 }

@@ -9081,6 +9081,21 @@ test "strict inventory checks emitted storage scopes and accepts relocated sourc
     try std.testing.expectEqual(@as(usize, 1), wrong_function_report.counts[@backingInt(coverage.StrictStatus.scope_mismatch)]);
 }
 
+test "exact coverage keeps edge diagnostics in order for a shared subtree" {
+    const a = std.testing.allocator;
+    var ast = Ast.init(a, "");
+    defer ast.deinit();
+    const span = try ast.addString("x");
+    const leaf = try ast.addLeafNode(.empty_statement, span, .{ .none = 0 });
+    const shared = try ast.addListNode(.block_statement, span, try ast.addNodeList(&.{leaf}));
+    const list = try ast.addNodeList(&.{ shared, @fromBackingInt(75), shared, @fromBackingInt(52) });
+    const root = try ast.addListNode(.program, span, list);
+    const report = try checkEmptyExactGraph(a, &ast, root);
+    try std.testing.expectEqual(2, report.invalid_ast_edge);
+    try std.testing.expectEqual(75, report.first_invalid_ast_edge.?.child_node_index);
+    try std.testing.expectEqual(0, report.cyclic_ast_edges);
+}
+
 test "exact coverage detects AST cycles without treating shared children as cycles" {
     const allocator = std.testing.allocator;
     var ast = Ast.init(allocator, "");

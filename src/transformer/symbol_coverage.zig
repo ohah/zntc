@@ -5091,8 +5091,6 @@ fn checkExactImpl(
     defer scope_owners.deinit(allocator);
     var reachable_stack: std.ArrayList(NodeIndex) = .empty;
     defer reachable_stack.deinit(allocator);
-    var children: std.ArrayList(NodeIndex) = .empty;
-    defer children.deinit(allocator);
     // The few nodes that the questions below are about.
     var owner_nodes: std.ArrayList(u32) = .empty;
     defer owner_nodes.deinit(allocator);
@@ -5135,10 +5133,12 @@ fn checkExactImpl(
         const owned_scope = if (scope_owners.contains(raw)) scope_owner_map.get(raw) else null;
         const above = scope_above.get(raw);
         const statement = statement_of.get(raw);
-        children.clearRetainingCapacity();
-        try ast_walk.pushChildren(allocator, ast, ast.getNode(node_idx), &children);
-        var position: u32 = 0;
-        while (children.pop()) |child| : (position += 1) {
+        // Record incoming edges left to right, then visit the last child
+        // first. No child is expanded until all its siblings have a parent.
+        const first = reachable_stack.items.len;
+        try ast_walk.appendChildren(allocator, ast, ast.getNode(node_idx), &reachable_stack);
+        for (reachable_stack.items[first..], 0..) |child, offset| {
+            const position: u32 = @intCast(offset);
             if (child.isNone()) continue;
             const child_raw = @backingInt(child);
             if (child_raw >= ast.nodes.items.len) {
@@ -5281,7 +5281,6 @@ fn checkExactImpl(
                     if (place) |index| try statement_of.put(allocator, child_raw, index);
                 }
             }
-            try reachable_stack.append(allocator, child);
         }
     }
     // Only a node that is not a leaf and has several parents can close a cycle.
@@ -6354,33 +6353,13 @@ fn checkExactImpl(
     return report;
 }
 
-/// Only a node that has children and several ways to it can close a cycle.
-fn sharesNodesWithChildren(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex) std.mem.Allocator.Error!bool {
-    var visited: NodeSet = .empty;
-    defer visited.deinit(allocator);
-    try visited.ensureNodes(allocator, ast.nodes.items.len);
-    var stack: std.ArrayList(NodeIndex) = .empty;
-    defer stack.deinit(allocator);
-    try stack.append(allocator, root);
-    while (stack.pop()) |idx| {
-        if (idx.isNone() or @backingInt(idx) >= ast.nodes.items.len) continue;
-        const node = ast.getNode(idx);
-        if (node.tag.dataKind() == .leaf) continue;
-        if ((try visited.getOrPut(allocator, @backingInt(idx))).found_existing) return true;
-        try ast_walk.pushChildren(allocator, ast, node, &stack);
-    }
-    return false;
-}
-
-/// Count reachable back edges without invoking a tree-only walker. The
-/// synthetic coverage audit uses this preflight before its identifier walkers
-/// so debug diagnostics also fail closed on malformed cyclic ASTs.
+/// Both callers already found a repeated non-leaf on the walk that
+/// collected parents. Count actual back edges before any tree-only walk.
 fn countCyclicAstEdges(
     allocator: std.mem.Allocator,
     ast: *const Ast,
     root: NodeIndex,
 ) std.mem.Allocator.Error!usize {
-    if (!try sharesNodesWithChildren(allocator, ast, root)) return 0;
     const VisitState = enum { visiting, visited };
     const VisitFrame = struct {
         node_index: NodeIndex,
