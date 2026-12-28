@@ -275,7 +275,7 @@ pub const DirEntryCache = struct {
 
         // Recheck after waiting for the worker loading this directory.
         // No map slot or spin lock survives the call to listDir.
-        const loader = &self.loaders[std.hash_map.hashString(dir_path) % self.loaders.len];
+        const loader = &self.loaders[@intCast(std.hash_map.hashString(dir_path) % self.loaders.len)];
         loader.lockUncancelable(io);
         defer loader.unlock(io);
         if (self.lookup(dir_path)) |cached| return cached;
