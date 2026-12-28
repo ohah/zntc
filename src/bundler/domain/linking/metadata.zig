@@ -637,8 +637,9 @@ fn mergeUnifiedPhaseB(
 ) !void {
     const ur = &(self.unified_result orelse return);
     const place = ur.placeOf(module_index) orelse return;
-    if (place >= self.unified_module_scopes.len) return;
-    const module_bits = &self.unified_module_scopes[place];
+    const masks = self.unified_module_scopes orelse return;
+    if (place >= masks.items.len) return;
+    const module_bits = &masks.items[place];
 
     for (0..ur.nested[place].len) |i| {
         const name = ur.nestedName(place, i) orelse continue;

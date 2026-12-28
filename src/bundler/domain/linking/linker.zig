@@ -138,16 +138,34 @@ pub inline fn isMetroNonInlinedRequireSpecifier(specifier: []const u8) bool {
     return METRO_NON_INLINED_REQUIRE_SPECIFIERS.has(specifier);
 }
 
-/// `Linker.collectUnifiedInput` 반환 컨테이너. unified_mangler.mangleAll 에
-/// 그대로 넘길 수 있는 형태.
-///
-/// 수명 주의: `bitsets[i]` 는 `modules[i].module_scope_symbols` 의 backing
-/// store. caller 는 `modules` 를 계속 사용하는 동안 `bitsets` 를 먼저
-/// 해제해서는 안 된다. `deinit()` 이 올바른 순서로 처리.
+/// A chunk keeps its top-level symbol masks through local-name emission.
+/// One stable arena owns the directory and the masks. ModuleMangleInput
+/// borrows them, so moving the collected input must not move the allocator.
+const ModuleScopeMasks = struct {
+    arena: std.heap.ArenaAllocator,
+    items: []std.DynamicBitSet,
+
+    fn init(allocator: std.mem.Allocator, count: usize) !*ModuleScopeMasks {
+        const masks = try allocator.create(ModuleScopeMasks);
+        errdefer allocator.destroy(masks);
+        masks.arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer masks.arena.deinit();
+        masks.items = try masks.arena.allocator().alloc(std.DynamicBitSet, count);
+        return masks;
+    }
+
+    fn deinit(self: *ModuleScopeMasks) void {
+        const allocator = self.arena.child_allocator;
+        self.arena.deinit();
+        allocator.destroy(self);
+    }
+};
+
+/// The collected input owns its masks until the linker takes them.
 pub const UnifiedCollect = struct {
     top_level_candidates: []@import("../../../codegen/unified_mangler.zig").TopLevelCandidate,
     modules: []@import("../../../codegen/unified_mangler.zig").ModuleMangleInput,
-    bitsets: []std.DynamicBitSet,
+    scopes: ?*ModuleScopeMasks,
     /// Phase A 의 base54 부여 시 회피해야 할 이름 (#2971): entry export name,
     /// import binding local name 등.
     /// string 자체는 module source 가 소유 — slice 만 owned.
@@ -165,16 +183,13 @@ pub const UnifiedCollect = struct {
         self.import_refs.deinit(self.allocator);
         for (self.class_name_slices) |s| self.allocator.free(s);
         self.allocator.free(self.class_name_slices);
-        for (self.bitsets) |*b| b.deinit();
-        self.allocator.free(self.bitsets);
+        if (self.scopes) |masks| masks.deinit();
     }
 
-    /// bitsets 소유권을 이전. 이후 `deinit` 이 bitsets 를 건드리지 않음.
-    /// caller 가 각 bitset 과 slice 자체를 해제해야 함.
-    pub fn takeBitsets(self: *UnifiedCollect) []std.DynamicBitSet {
-        const b = self.bitsets;
-        self.bitsets = &.{};
-        return b;
+    fn takeScopes(self: *UnifiedCollect) *ModuleScopeMasks {
+        const masks = self.scopes.?;
+        self.scopes = null;
+        return masks;
     }
 };
 
@@ -463,7 +478,7 @@ pub const Linker = struct {
     unified_result: ?@import("../../../codegen/unified_mangler.zig").UnifiedMangleResult = null,
     /// 각 모듈의 module scope symbol bitset. `unified_result.renames` 의 entry 가
     /// Phase A (top-level) 인지 Phase B (nested) 인지 이 bitset 으로 판정.
-    unified_module_scopes: []std.DynamicBitSet = &.{},
+    unified_module_scopes: ?*ModuleScopeMasks = null,
 
     /// resolveExportChain 메모이제이션 캐시.
     /// 키: ModuleKey 형식 (4바이트 module_index + 0x00 + name).
@@ -676,8 +691,7 @@ pub const Linker = struct {
 
     pub fn deinit(self: *Linker) void {
         if (self.unified_result) |*ur| ur.deinit();
-        for (self.unified_module_scopes) |*b| b.deinit();
-        if (self.unified_module_scopes.len > 0) self.allocator.free(self.unified_module_scopes);
+        if (self.unified_module_scopes) |masks| masks.deinit();
 
         // 키 name 은 borrow(export_bindings 소유) → 개별 free 불필요.
         self.export_map.deinit(self.allocator);
@@ -5266,15 +5280,11 @@ pub const Linker = struct {
         const modules = try self.allocator.alloc(um.ModuleMangleInput, mod_count);
         errdefer self.allocator.free(modules);
 
-        const bitsets = try self.allocator.alloc(std.DynamicBitSet, mod_count);
-        var created: usize = 0;
-        errdefer {
-            for (bitsets[0..created]) |*b| b.deinit();
-            self.allocator.free(bitsets);
-        }
+        const scopes = try ModuleScopeMasks.init(self.allocator, mod_count);
+        errdefer scopes.deinit();
+        const bitsets = scopes.items;
 
-        // modules[i].cross_module_imports 의 backing slice 들. 각 모듈마다 별도
-        // alloc — deinit 시 일괄 free. emptyInput 케이스는 default &.{} 라 미할당.
+        // Store offsets until refs no longer grows, then publish slices.
         var imports: @import("namespace_names.zig").Collector = .{ .linker = self };
         defer imports.deinit();
         var refs: std.ArrayList(um.ImportRef) = .empty;
@@ -5414,8 +5424,7 @@ pub const Linker = struct {
             const m = self.getModule(@intCast(mi)).?;
             const sem_opt = m.semantic;
             const sym_count = if (sem_opt) |s| s.symbols.items.len else 0;
-            bitsets[created] = try std.DynamicBitSet.initEmpty(self.allocator, sym_count);
-            created += 1;
+            bitsets[place] = try std.DynamicBitSet.initEmpty(scopes.arena.allocator(), sym_count);
 
             // tree-shake 후 dead 로 판정된 모듈은 후보에서 제외 — 짧은 이름 풀이
             // emit 안 될 binding 으로 잠식되는 회귀 방지. tree_shaker_active=false
@@ -5729,7 +5738,7 @@ pub const Linker = struct {
         return .{
             .top_level_candidates = top_level,
             .modules = modules,
-            .bitsets = bitsets,
+            .scopes = scopes,
             .reserved_names = reserved_names,
             .import_refs = refs,
             .class_name_slices = try class_name_slices.toOwnedSlice(self.allocator),
@@ -5792,7 +5801,7 @@ pub const Linker = struct {
     ) !void {
         const diagnostics = self.mangle_report != null or self.graph.runtime.trace.enabled(.mangle_audit);
         var collected = try self.collectMangleInput(files, extra_reserved, !diagnostics);
-        // takeBitsets transfers the only data kept by the linker.
+        // takeScopes transfers the only data kept by the linker.
         defer collected.deinit();
 
         var result = try unified_mangler.mangleAll(self.allocator, .{
@@ -5845,7 +5854,7 @@ pub const Linker = struct {
         }
 
         self.unified_result = result;
-        self.unified_module_scopes = collected.takeBitsets();
+        self.unified_module_scopes = collected.takeScopes();
     }
 
     /// `mangleAll` 의 Phase A(top-level) 결과를 `rename_table` 에 주입한다.
@@ -8642,9 +8651,8 @@ pub const Linker = struct {
             ur.deinit();
             self.unified_result = null;
         }
-        for (self.unified_module_scopes) |*b| b.deinit();
-        if (self.unified_module_scopes.len > 0) self.allocator.free(self.unified_module_scopes);
-        self.unified_module_scopes = &.{};
+        if (self.unified_module_scopes) |masks| masks.deinit();
+        self.unified_module_scopes = null;
     }
 
     /// link() 이후 호출 — rename / mangling / populate* 시퀀스를 한 번에 실행.
@@ -10130,4 +10138,28 @@ test "mangle input selects exactly one variable across alternating namespace and
         }
         if (i == 1) try std.testing.expect(reference.found.items.len >= 2);
     }
+}
+
+test "mangle input keeps independent symbol masks after ownership transfer" {
+    const a = std.testing.allocator;
+    const masks = try ModuleScopeMasks.init(a, 3);
+    defer masks.deinit();
+    for (masks.items, [_]usize{ 0, 65, 130 }) |*bits, n| bits.* = try .initEmpty(masks.arena.allocator(), n);
+    masks.items[1].set(64);
+    masks.items[2].set(129);
+    var collected: UnifiedCollect = .{
+        .allocator = a,
+        .modules = &.{},
+        .scopes = masks,
+        .reserved_names = &.{},
+        .top_level_candidates = &.{},
+        .import_refs = .empty,
+        .class_name_slices = &.{},
+    };
+    const retained = collected.takeScopes();
+    collected.deinit();
+    try std.testing.expectEqual(0, retained.items[0].capacity());
+    try std.testing.expect(retained.items[1].isSet(64));
+    try std.testing.expect(!retained.items[2].isSet(64));
+    try std.testing.expect(retained.items[2].isSet(129));
 }
