@@ -44,7 +44,7 @@ pub const BitSet = struct {
 
     /// max_bits 크기의 빈 BitSet을 생성한다.
     pub fn init(allocator: std.mem.Allocator, max_bits: u32) !BitSet {
-        const byte_count = (max_bits + 7) / 8;
+        const byte_count = @divCeil(max_bits, 8);
         const entries = try allocator.alloc(u8, byte_count);
         @memset(entries, 0);
         return .{ .entries = entries };
@@ -798,6 +798,60 @@ pub fn hasKnownExports(graph: *const ModuleGraph, index: ModuleIndex, depth: u8)
     return true;
 }
 
+/// Each module borrows one row while the graph is being split. Only a
+/// distinct new chunk needs a copy that survives generateChunks.
+const ModuleReachability = struct {
+    bytes: []u8,
+    stride: usize,
+
+    fn init(allocator: std.mem.Allocator, count: usize, bits: u32) !ModuleReachability {
+        const stride = @divCeil(bits, 8);
+        const size = std.math.mul(usize, count, stride) catch return error.OutOfMemory;
+        const bytes = try allocator.alloc(u8, size);
+        @memset(bytes, 0);
+        return .{ .bytes = bytes, .stride = stride };
+    }
+
+    fn row(self: ModuleReachability, index: usize) BitSet {
+        return .{ .entries = self.bytes[index * self.stride ..][0..self.stride] };
+    }
+};
+
+test "chunk reachability shares storage but keeps each module and chunk independent" {
+    const a = std.testing.allocator;
+    var one = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+    const table = try ModuleReachability.init(one.allocator(), 10_000, 9);
+    defer one.allocator().free(table.bytes);
+    try std.testing.expectEqual(1, one.allocations);
+    try std.testing.expectEqual(20_000, table.bytes.len);
+    var first = table.row(0);
+    var last = table.row(9999);
+    first.setBit(8);
+    last.setBit(0);
+    try std.testing.expect(table.row(0).hasBit(8));
+    try std.testing.expect(!table.row(0).hasBit(0));
+    try std.testing.expect(table.row(1).isEmpty());
+    try std.testing.expect(!last.hasBit(8));
+    var chunk = try last.clone(a);
+    defer chunk.deinit(a);
+    last.clearBit(0);
+    try std.testing.expect(table.row(9999).isEmpty());
+    try std.testing.expect(chunk.hasBit(0));
+}
+
+test "chunk reachability handles empty dimensions, overflow and allocation failure" {
+    var fail = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const a = fail.allocator();
+    const empty = try ModuleReachability.init(a, 0, std.math.maxInt(u32));
+    defer a.free(empty.bytes);
+    try std.testing.expectEqual(0, empty.bytes.len);
+    const zero = try ModuleReachability.init(a, 3, 0);
+    defer a.free(zero.bytes);
+    try std.testing.expect(zero.row(2).isEmpty());
+    try std.testing.expectError(error.OutOfMemory, ModuleReachability.init(std.testing.allocator, std.math.maxInt(usize), 9));
+    try std.testing.expectError(error.OutOfMemory, ModuleReachability.init(a, 1, 8));
+}
+
 pub fn generateChunks(
     allocator: std.mem.Allocator,
     graph: *const ModuleGraph,
@@ -998,25 +1052,16 @@ pub fn generateChunks(
     }
 
     const manual_count = effective_names.items.len;
-    const total_bits = entry_count + manual_count;
+    const width = std.math.add(usize, entry_count, manual_count) catch return error.OutOfMemory;
+    const total_bits = std.math.cast(u32, width) orelse return error.OutOfMemory;
 
     // ChunkGraph 생성 — 모듈→청크 매핑 배열을 module_count 크기로 할당.
     var chunk_graph = try ChunkGraph.init(allocator, module_count);
     chunk_graph.reachability = shaker;
     errdefer chunk_graph.deinit();
 
-    // 모듈별 도달 가능성 BitSet — splitting_info[module_index]는
-    // 그 모듈이 어떤 엔트리/manual 청크에서 도달 가능한지를 나타낸다.
-    var splitting_info = try allocator.alloc(BitSet, module_count);
-    // 안전한 초기값 — init 실패 시 defer에서 deinit 호출해도 안전
-    @memset(splitting_info, .{ .entries = &.{} });
-    defer {
-        for (splitting_info) |*bs| bs.deinit(allocator);
-        allocator.free(splitting_info);
-    }
-    for (splitting_info) |*bs| {
-        bs.* = try BitSet.init(allocator, @intCast(total_bits));
-    }
+    const splitting_info = try ModuleReachability.init(allocator, module_count, total_bits);
+    defer allocator.free(splitting_info.bytes);
 
     // BitSet → ChunkIndex HashMap (Phase 3에서 O(1) 청크 lookup에 사용).
     // 주의: HashMap key의 BitSet.entries 포인터가 Chunk.bits와 동일한 메모리를 가리킴 (aliased).
@@ -1027,7 +1072,7 @@ pub fn generateChunks(
 
     // Phase 1c: 엔트리별 Chunk 생성
     for (entries.items, 0..) |entry, bit_idx| {
-        var bits = try BitSet.init(allocator, @intCast(total_bits));
+        var bits = try BitSet.init(allocator, total_bits);
         errdefer bits.deinit(allocator);
         bits.setBit(@intCast(bit_idx));
 
@@ -1135,7 +1180,7 @@ pub fn generateChunks(
     for (effective_names.items, 0..) |name, i| {
         if (manual_seeds[i].items.len == 0) continue;
         const manual_bit: u32 = @intCast(entry_count + i);
-        var bits = try BitSet.init(allocator, @intCast(total_bits));
+        var bits = try BitSet.init(allocator, total_bits);
         errdefer bits.deinit(allocator);
         bits.setBit(manual_bit);
 
@@ -1149,7 +1194,7 @@ pub fn generateChunks(
     // ── Phase 2: BFS 도달 가능성 마킹 ──
     // 각 엔트리에서 정적 import(dependencies)만 따라가며 BFS 순회.
     // dynamic import는 청크 경계이므로 따라가지 않는다.
-    // 결과: splitting_info[모듈]에 도달 가능한 엔트리 비트가 설정됨.
+    // 결과: splitting_info.row(모듈)에 도달 가능한 엔트리 비트가 설정됨.
     var queue: std.ArrayList(ModuleIndex) = .empty;
     defer queue.deinit(allocator);
 
@@ -1165,22 +1210,23 @@ pub fn generateChunks(
             if (m.is_external) continue;
 
             // 이미 이 비트가 설정되어 있으면 스킵 (순환 참조 방지)
-            if (splitting_info[mi].hasBit(@intCast(bit_idx))) continue;
-            splitting_info[mi].setBit(@intCast(bit_idx));
+            var row = splitting_info.row(mi);
+            if (row.hasBit(@intCast(bit_idx))) continue;
+            row.setBit(@intCast(bit_idx));
 
             // 정적 의존성 + (inline_dynamic_imports 일 때) dynamic edge 도 따라감.
             // 후자는 dynamic target 이 별도 entry 가 아니기 때문에 importer 경로로
             // 흡수시키기 위함.
             for (m.dependencies.items) |dep_idx| {
                 const dep_i = @backingInt(dep_idx);
-                if (dep_i < module_count and !splitting_info[dep_i].hasBit(@intCast(bit_idx))) {
+                if (dep_i < module_count and !splitting_info.row(dep_i).hasBit(@intCast(bit_idx))) {
                     try queue.append(allocator, dep_idx);
                 }
             }
             if (inline_dynamic_imports) {
                 for (m.dynamic_imports.items) |dep_idx| {
                     const dep_i = @backingInt(dep_idx);
-                    if (dep_i < module_count and !splitting_info[dep_i].hasBit(@intCast(bit_idx))) {
+                    if (dep_i < module_count and !splitting_info.row(dep_i).hasBit(@intCast(bit_idx))) {
                         try queue.append(allocator, dep_idx);
                     }
                 }
@@ -1217,7 +1263,8 @@ pub fn generateChunks(
                 const m = graph.getModule(mod_idx) orelse continue;
                 const mi = @backingInt(mod_idx);
                 if (m.is_external) continue;
-                if (splitting_info[mi].hasBit(manual_bit)) continue;
+                var row = splitting_info.row(mi);
+                if (row.hasBit(manual_bit)) continue;
                 // (#4553) user entry 는 manual bit 를 받지 않는다 — seed 로 안 걸러졌어도(vendor seed 의
                 // transitive dep 로 도달) 여기서 막아 entry 가 manual 청크로 빨려가지 않게 한다. entry 를
                 // 통해 dep 로 전파도 중단(entry 의 exclusive dep 는 entry 청크에 남음).
@@ -1227,17 +1274,17 @@ pub fn generateChunks(
                 if (module_primary_slot[mi]) |other| {
                     if (other != i) continue;
                 }
-                splitting_info[mi].setBit(manual_bit);
+                row.setBit(manual_bit);
                 for (m.dependencies.items) |dep_idx| {
                     const dep_i = @backingInt(dep_idx);
-                    if (dep_i < module_count and !splitting_info[dep_i].hasBit(manual_bit)) {
+                    if (dep_i < module_count and !splitting_info.row(dep_i).hasBit(manual_bit)) {
                         try queue.append(allocator, dep_idx);
                     }
                 }
                 if (inline_dynamic_imports) {
                     for (m.dynamic_imports.items) |dep_idx| {
                         const dep_i = @backingInt(dep_idx);
-                        if (dep_i < module_count and !splitting_info[dep_i].hasBit(manual_bit)) {
+                        if (dep_i < module_count and !splitting_info.row(dep_i).hasBit(manual_bit)) {
                             try queue.append(allocator, dep_idx);
                         }
                     }
@@ -1248,7 +1295,8 @@ pub fn generateChunks(
         // manual bit 가 켜진 모듈은 entry bit 를 모두 제거 — Phase 3 BitSet lookup 이
         // `{entry=n, manual=1}` 이 아닌 정확히 `{manual=1}` 패턴으로 manual 청크에 귀속.
         // dynamic import target 도 여기서 async chunk 에서 빠져나와 manual 청크로 합류.
-        for (splitting_info) |*bs| {
+        for (0..module_count) |mi| {
+            var bs = splitting_info.row(mi);
             if (!bs.hasAnyBitInRange(@intCast(entry_count), @intCast(manual_count))) continue;
             bs.clearBitRange(0, @intCast(entry_count));
         }
@@ -1280,7 +1328,8 @@ pub fn generateChunks(
             // parent 는 eager(non-dynamic user entry)여야 E 보다 먼저 로드됨이 보장된다. lazy(dynamic
             // import / 다른 emit chunk) parent 는 자기도 로드 안 될 수 있어 흡수가 unsound → skip.
             if (entries.items[p_bit].is_dynamic) continue;
-            for (splitting_info, 0..) |*bs, mi| {
+            for (0..module_count) |mi| {
+                var bs = splitting_info.row(mi);
                 if (mi == ei) continue; // E facade 모듈은 e_bit 유지(E 청크 보존)
                 if (!bs.hasBit(e_bit)) continue;
                 if (!bs.hasBit(p_bit)) continue;
@@ -1297,7 +1346,8 @@ pub fn generateChunks(
     // 불변(결정론) → on-demand 단일청크가 초기 entry 와 정합. entry 에 없는 동적 전용 deps 는
     // 그대로 동적 청크에 남는다(on-demand 는 seed 1개만 parse 라 dynamic-dynamic 공유 미발생).
     if (graph.lazy_compilation) {
-        for (splitting_info) |*bs| {
+        for (0..module_count) |mi| {
+            var bs = splitting_info.row(mi);
             var has_static = false;
             for (entries.items, 0..) |e, b| {
                 if (!e.is_dynamic and bs.hasBit(@intCast(b))) {
@@ -1341,12 +1391,13 @@ pub fn generateChunks(
         if (!m.module_type.emitsJavaScript()) continue;
 
         // 비트가 비어있으면 어떤 엔트리에서도 도달 불가 → 스킵
-        if (splitting_info[mi].isEmpty()) continue;
+        const row = splitting_info.row(mi);
+        if (row.isEmpty()) continue;
 
         // BitSet → ChunkIndex O(1) lookup (esbuild/rolldown 패턴)
-        const chunk_idx = if (bits_to_chunk.get(splitting_info[mi])) |ci| ci else blk: {
+        const chunk_idx = if (bits_to_chunk.get(row)) |ci| ci else blk: {
             // 새로운 BitSet 패턴 → 공통 청크 생성
-            var bits = try splitting_info[mi].clone(allocator);
+            var bits = try row.clone(allocator);
             errdefer bits.deinit(allocator);
             const new_chunk = Chunk.init(.none, .common, bits);
             const ci = try chunk_graph.addChunk(new_chunk);
