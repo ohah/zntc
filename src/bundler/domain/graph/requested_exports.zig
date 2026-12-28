@@ -132,7 +132,13 @@ pub fn populateExportIndexByName(m: *Module, allocator: std.mem.Allocator) !void
         old.deinit(allocator);
         m.export_index_by_name = null;
     }
-    if (m.export_bindings.len == 0) return;
+    // findExportBinding scans short lists directly. Only re-exports have
+    // another use for the map here, when forwarding requests to a dependency.
+    if (m.export_bindings.len < Module.export_lookup_threshold) {
+        for (m.export_bindings) |binding| {
+            if (binding.kind != .local) break;
+        } else return;
+    }
     var map: std.StringHashMapUnmanaged(u32) = .empty;
     errdefer map.deinit(allocator);
     try map.ensureTotalCapacity(allocator, @intCast(m.export_bindings.len));
@@ -144,9 +150,7 @@ pub fn populateExportIndexByName(m: *Module, allocator: std.mem.Allocator) !void
 }
 
 pub fn nameHasDirectNonStarExport(m: *const Module, name: []const u8) bool {
-    // PR-Y2: index 가 있으면 O(1) lookup. map 은 non-star eb 만 포함하므로 hit 자체가
-    // "non-star export 존재" 증거. populate 안 된 edge (test fixture / asset module) 만
-    // linear fallback.
+    // Only non-star bindings enter the index. Small local lists use the scan below.
     if (m.export_index_by_name) |map| return map.contains(name);
     for (m.export_bindings) |eb| {
         if (eb.kind == .re_export_star) continue;
@@ -542,6 +546,37 @@ test "ensureBindingsByRecord: record 별 그룹화 + 원래 순서 보존 + 캐�
     try testing.expectEqual(@as(usize, recmap.len), stub.rdx_order.items.len); // 999 제거됨
 }
 
+test "populateExportIndexByName scans small local exports without allocating and clears an old index" {
+    const testing = std.testing;
+    var counting = testing.FailingAllocator.init(testing.allocator, .{});
+    const allocator = counting.allocator();
+    var module = Module.init(.fromUsize(0), "leaf.ts");
+    defer module.deinit(allocator);
+    const names = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" };
+    var bindings: [names.len]ExportBinding = undefined;
+    for (&bindings, names) |*binding, name| {
+        binding.* = .{ .exported_name = name, .local_name = name, .local_span = Span.EMPTY, .kind = .local };
+    }
+    for (1..bindings.len) |n| {
+        module.export_bindings = bindings[0..n];
+        try populateExportIndexByName(&module, allocator);
+        try testing.expect(module.export_index_by_name == null);
+        try testing.expect(module.findExportBinding(names[n - 1]) == &bindings[n - 1]);
+        try testing.expect(nameHasDirectNonStarExport(&module, names[n - 1]));
+        try testing.expect(!nameHasDirectNonStarExport(&module, names[n]));
+    }
+    try testing.expectEqual(0, counting.allocations);
+
+    module.export_bindings = &bindings;
+    try populateExportIndexByName(&module, allocator);
+    try testing.expectEqual(7, module.export_index_by_name.?.get("h").?);
+    module.export_bindings = bindings[0..1];
+    try populateExportIndexByName(&module, allocator);
+    try testing.expect(module.export_index_by_name == null);
+    try testing.expectEqual(counting.allocated_bytes, counting.freed_bytes);
+    try testing.expect(module.findExportBinding("h") == null);
+}
+
 test "populateExportIndexByName: 빈 export_bindings 면 null" {
     const testing = std.testing;
     var module = Module.init(@fromBackingInt(@intCast(0)), "empty.ts");
@@ -579,7 +614,7 @@ test "populateExportIndexByName: resync 시 stale idx 회피 (재build, 누수 �
     // build 1
     var ebs1 = try testing.allocator.alloc(ExportBinding, 2);
     defer testing.allocator.free(ebs1);
-    ebs1[0] = .{ .exported_name = "x", .local_name = "x", .local_span = Span.EMPTY, .kind = .local };
+    ebs1[0] = .{ .exported_name = "x", .local_name = "x", .local_span = Span.EMPTY, .kind = .re_export, .import_record_index = 0 };
     ebs1[1] = .{ .exported_name = "y", .local_name = "y", .local_span = Span.EMPTY, .kind = .local };
     module.export_bindings = ebs1;
     try populateExportIndexByName(&module, testing.allocator);
@@ -590,7 +625,7 @@ test "populateExportIndexByName: resync 시 stale idx 회피 (재build, 누수 �
     const ebs2 = try testing.allocator.alloc(ExportBinding, 2);
     defer testing.allocator.free(ebs2);
     ebs2[0] = .{ .exported_name = "y", .local_name = "y", .local_span = Span.EMPTY, .kind = .local };
-    ebs2[1] = .{ .exported_name = "x", .local_name = "x", .local_span = Span.EMPTY, .kind = .local };
+    ebs2[1] = .{ .exported_name = "x", .local_name = "x", .local_span = Span.EMPTY, .kind = .re_export, .import_record_index = 0 };
     module.export_bindings = ebs2;
     try populateExportIndexByName(&module, testing.allocator);
     // 재build 되어 새 idx 가 반영되어야 함 (stale 0/1 가 아닌 1/0).

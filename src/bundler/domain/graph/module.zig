@@ -800,7 +800,7 @@ pub const Module = struct {
     /// **non-star eb 의 exported_name 은 unique 보장** → caller fallback 불필요. re_export_star
     /// (exported_name="") 는 *어떤* name 도 export 가능해 별도 path 로 처리 (caller).
     ///
-    /// graph allocator 소유. PR-Y1 = populate 만 + caller 미사용 (dormant). PR-Y2 = caller 적용.
+    /// Graph-owned. Short lists of local bindings have no index.
     export_index_by_name: ?std.StringHashMapUnmanaged(u32) = null,
     /// Bundler-local 합성 심볼 테이블 (cross-module linking용). #1328 Phase 1.
     /// graph allocator 소유. null = 미초기화 (asset/disabled 모듈 등).
@@ -1486,12 +1486,14 @@ pub const Module = struct {
         return self.isStatementAliveBySym(sym_idx);
     }
 
+    pub const export_lookup_threshold = 8;
+
     /// A barrel can be queried once for every name it exports. Use the
     /// scanner's index when every binding has a unique key. Stars are left
     /// out of that index, and duplicate names must keep first-match order.
     pub fn findExportBinding(self: *const Module, exported_name: []const u8) ?*const ExportBinding {
         if (self.export_index_by_name) |*index| indexed: {
-            if (self.export_bindings.len < 8 or index.count() != self.export_bindings.len) break :indexed;
+            if (self.export_bindings.len < export_lookup_threshold or index.count() != self.export_bindings.len) break :indexed;
             const slot = index.get(exported_name) orelse break :indexed;
             if (slot >= self.export_bindings.len) break :indexed;
             const binding = &self.export_bindings[slot];
