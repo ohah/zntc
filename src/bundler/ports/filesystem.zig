@@ -92,6 +92,11 @@ pub const ReadFileCache = struct {
     }
 
     pub fn create(comptime Cache: type, allocator: Allocator) !ReadFileCache {
+        return createInitialized(allocator, Cache{});
+    }
+
+    pub fn createInitialized(allocator: Allocator, initial: anytype) !ReadFileCache {
+        const Cache = @TypeOf(initial);
         const Bridge = struct {
             fn get(ctx: *anyopaque) *Cache {
                 return @ptrCast(@alignCast(ctx));
@@ -108,7 +113,7 @@ pub const ReadFileCache = struct {
             }
         };
         const cache = try allocator.create(Cache);
-        cache.* = .{};
+        cache.* = initial;
         return .{ .context = cache, .destroyFn = Bridge.destroy, .readFn = Bridge.read, .readStatFn = Bridge.readStat };
     }
 };

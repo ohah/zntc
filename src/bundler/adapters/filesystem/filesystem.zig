@@ -54,11 +54,12 @@ pub const RealReadFileCache = struct {
         mutex: std.Io.Mutex = .init,
         io: std.Io = undefined,
 
-        fn get(self: *Shard, io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Lookup {
+        fn get(self: *Shard, io: std.Io, allocator: std.mem.Allocator, path: []const u8, limit: usize) !?Lookup {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
             if (self.dirs.get(path)) |dir| return .{ .dir = dir, .hit = true };
 
+            if (self.dirs.count() >= limit) return null;
             // Reserve everything before opening. A failed open is retryable.
             try self.dirs.ensureUnusedCapacity(allocator, 1);
             const key = try allocator.dupe(u8, path);
@@ -71,13 +72,24 @@ pub const RealReadFileCache = struct {
     };
 
     const Lookup = struct { dir: std.Io.Dir, hit: bool };
-    shards: [32]Shard = @splat(.{}),
+    const shard_count = 32;
+    shards: [shard_count]Shard = @splat(.{}),
+    max_dirs_per_shard: usize = std.math.maxInt(usize),
     opening: std.Io.Semaphore = .{ .permits = max_opening orelse 0 },
 
-    fn getOrOpenDir(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Lookup {
+    // Directory handles stay open for the life of the graph. Leave at
+    // least half the process limit for the host, files and other workers.
+    // A full shard still serves hits. Other files use their original path.
+    fn directoryLimit() usize {
+        if (std.posix.rlimit_resource == void) return std.math.maxInt(usize);
+        const limit = std.posix.getrlimit(.NOFILE) catch return 0;
+        return @intCast(@min(std.math.maxInt(usize), limit.cur / 2 / shard_count));
+    }
+
+    fn getOrOpenDir(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, path: []const u8) !?Lookup {
         // The map uses the low bits to index its buckets.
         const index = (std.hash_map.hashString(path) >> 32) % self.shards.len;
-        return self.shards[@intCast(index)].get(io, allocator, path);
+        return self.shards[@intCast(index)].get(io, allocator, path, self.max_dirs_per_shard);
     }
 
     pub fn deinit(self: *RealReadFileCache, allocator: std.mem.Allocator) void {
@@ -174,13 +186,22 @@ pub const RealReadFileCache = struct {
         if (file_name.len == 0) return error.FileNotFound;
 
         const audit = trace.auditScope(.graph_io_audit);
-        const lookup, const f = blk: {
+        const hit, const f = blk: {
             if (max_opening != null) self.opening.waitUncancelable(io);
             defer if (max_opening != null) self.opening.post(io);
-            const lookup = try self.getOrOpenDir(io, allocator, dir_path);
-            break :blk .{ lookup, try lookup.dir.openFile(io, file_name, .{}) };
+            if (try self.getOrOpenDir(io, allocator, dir_path)) |lookup| {
+                break :blk .{ lookup.hit, try lookup.dir.openFile(io, file_name, .{}) };
+            }
+            // An otherwise usable directory and basename can exceed the
+            // platform's path limit when joined. Borrow one transient handle.
+            if (path.len >= std.Io.Dir.max_path_bytes) {
+                const dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+                defer dir.close(io);
+                break :blk .{ false, try dir.openFile(io, file_name, .{}) };
+            }
+            break :blk .{ false, try std.Io.Dir.cwd().openFile(io, path, .{}) };
         };
-        if (audit.on) trace.print(.graph_io_audit, "open path_len={d} dir_cache_hit={d} ns={d}\n", .{ path.len, @intFromBool(lookup.hit), audit.elapsedNs() });
+        if (audit.on) trace.print(.graph_io_audit, "open path_len={d} dir_cache_hit={d} ns={d}\n", .{ path.len, @intFromBool(hit), audit.elapsedNs() });
         return f;
     }
 };
@@ -188,7 +209,9 @@ pub const RealReadFileCache = struct {
 /// 호스트 OS 의 std.fs.cwd() 를 wrapping. NAPI / CLI 빌드의 default 구현.
 pub const RealFS = struct {
     pub fn newCache(_: RealFS, a: std.mem.Allocator) ?ReadFileCache {
-        return ReadFileCache.create(RealReadFileCache, a) catch null;
+        return ReadFileCache.createInitialized(a, RealReadFileCache{
+            .max_dirs_per_shard = RealReadFileCache.directoryLimit(),
+        }) catch null;
     }
 
     pub fn init() RealFS {
@@ -527,7 +550,7 @@ test "concurrent source readers share the first directory open and retry missing
         ok: bool = false,
         fn run(self: *@This(), shared: *RealReadFileCache, file: []const u8) void {
             const lookup = shared.getOrOpenDir(std.testing.io, std.testing.allocator, std.fs.path.dirname(file).?) catch return;
-            self.opened = !lookup.hit;
+            self.opened = !(lookup orelse return).hit;
             const source = shared.readFile(std.testing.io, std.testing.allocator, std.testing.allocator, file, 64, &.{}) catch return;
             defer std.testing.allocator.free(source.contents);
             self.ok = std.mem.eql(u8, source.contents, "export default 3;");
@@ -544,4 +567,26 @@ test "concurrent source readers share the first directory open and retry missing
         opened += @intFromBool(result.opened);
     }
     try std.testing.expectEqual(1, opened);
+}
+
+test "a full directory cache reads uncached paths without retaining more handles" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "file.js", .data = "abc" });
+    const file = try tmp.dir.realPathFileAlloc(io, "file.js", a);
+    defer a.free(file);
+    var cache: RealReadFileCache = .{ .max_dirs_per_shard = 0 };
+    defer cache.deinit(a);
+    const first = try cache.readFile(io, a, a, file, 3, &.{});
+    defer a.free(first.contents);
+    try std.testing.expectEqualStrings("abc", first.contents);
+    try tmp.dir.writeFile(io, .{ .sub_path = "file.js", .data = "updated" });
+    const second = try cache.readFileWithStat(io, a, a, file, 7, &.{});
+    defer a.free(second.loaded.contents);
+    try std.testing.expectEqualStrings("updated", second.loaded.contents);
+    try std.testing.expectEqual(7, second.stat.size);
+    try std.testing.expectError(error.IoError, cache.readFile(io, a, a, file, 6, &.{}));
+    for (&cache.shards) |*shard| try std.testing.expectEqual(0, shard.dirs.count());
 }
