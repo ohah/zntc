@@ -16,7 +16,7 @@ const WrapperNameError = @import("../graph/module.zig").WrapperNameError;
 const rt = @import("../emission/runtime/runtime_helpers.zig");
 const profile = @import("../../../profile.zig");
 
-const NsExportPair = Linker.NsExportPair;
+const NamespaceMember = Linker.NamespaceMember;
 const SharedNsInline = Linker.SharedNsInline;
 const max_chain_depth = 100;
 
@@ -124,7 +124,7 @@ fn sharedNamespaceEmittedNameLocked(self: *const Linker, reference: @import("../
 /// namespace import/re-export에 대해 ns_member_rewrites + ns_inline_objects를 등록.
 /// buildMetadataForAst 내 3곳에서 동일 패턴을 공유. 캐시는 linker 전역
 /// (`self.ns_export_cache` / `self.ns_inline_cache`) — 같은 target 을 여러
-/// importer 가 namespace import 할 때 collectExportsRecursive DFS 를 단 한 번만 수행.
+/// importer 가 namespace import 할 때 collectNamespaceMembers DFS 를 단 한 번만 수행.
 ///
 /// `force_inline`: caller 가 isNamespaceUsedAsValue / exported_locals 등으로 결정한
 /// 강제 inline 신호. shadow 충돌은 함수 안에서 자체 감지하여 ns_inline_list 를 활성화.
@@ -147,7 +147,7 @@ fn sharedNamespaceEmittedNameLocked(self: *const Linker, reference: @import("../
 /// canonical→cross-chunk-global 매핑**을 한다(이미 resolved 된 `rb.canonical` 로 시작하는 점만 다름).
 /// 게이트/전역명 키/synthetic 형식을 바꾸면 **양쪽 같이** 고쳐야 namespace-멤버와 named-import 가
 /// 어긋나지 않는다(#4101/#4492/#4502 계열 드리프트). 통합 헬퍼화는 후속.
-fn sortNamespaceExports(allocator: std.mem.Allocator, exports: []NsExportPair) std.mem.Allocator.Error!CachedNamespace.Order {
+fn sortNamespaceExports(allocator: std.mem.Allocator, exports: []NamespaceMember) std.mem.Allocator.Error!CachedNamespace.Order {
     // For raw ASCII identifiers, byte order already is ModuleNamespaceCreate's UTF-16 order.
     // A quoted key can contain escapes, so even an ASCII spelling needs the decoder below.
     var plain = true;
@@ -157,15 +157,15 @@ fn sortNamespaceExports(allocator: std.mem.Allocator, exports: []NsExportPair) s
             for (pair.exported) |c| if (c >= 128) break :raw;
             if (pair.ns_target_mod != null or pair.cjs_interop != null) plain = false;
         }
-        // collectExportsRecursive admits each spelling once.
-        std.mem.sortUnstable(NsExportPair, exports, {}, struct {
-            fn lessThan(_: void, a: NsExportPair, b: NsExportPair) bool {
+        // collectNamespaceMembers admits each spelling once.
+        std.mem.sortUnstable(NamespaceMember, exports, {}, struct {
+            fn lessThan(_: void, a: NamespaceMember, b: NamespaceMember) bool {
                 return std.mem.lessThan(u8, a.exported, b.exported);
             }
         }.lessThan);
         return if (plain) .plain else .mixed;
     }
-    const Entry = struct { pair: NsExportPair, key: []u16 };
+    const Entry = struct { pair: NamespaceMember, key: []u16 };
     const entries = try allocator.alloc(Entry, exports.len);
     defer allocator.free(entries);
     var initialized: usize = 0;
@@ -192,7 +192,7 @@ fn sortNamespaceExports(allocator: std.mem.Allocator, exports: []NsExportPair) s
     return .decoded;
 }
 
-fn selectedNamespaceGetter(self: *const Linker, importer: u32, source: u32, exp: NsExportPair) std.mem.Allocator.Error!?[]const u8 {
+fn selectedNamespaceGetter(self: *const Linker, importer: u32, source: u32, exp: NamespaceMember) std.mem.Allocator.Error!?[]const u8 {
     if (exp.owned or exp.cjs_interop != null or exp.ns_target_mod != null) return null;
     if (!self.graph.preserve_modules and self.format == .esm) return null;
     const canonical = self.resolveExportChain(@fromBackingInt(source), exp.exported, 0) orelse return null;
@@ -256,7 +256,7 @@ fn crossChunkNsMemberName(
 }
 
 /// The default export of a CommonJS module is no variable. A namespace reads it from the module.
-fn cjsDefaultMember(self: *const Linker, target: u32, exp: NsExportPair, owned_values: *std.ArrayListUnmanaged([]const u8)) WrapperNameError!?[]const u8 {
+fn cjsDefaultMember(self: *const Linker, target: u32, exp: NamespaceMember, owned_values: *std.ArrayListUnmanaged([]const u8)) WrapperNameError!?[]const u8 {
     const ref = exp.cjs_interop orelse return null;
     if (!std.mem.eql(u8, ref.export_name, "default")) return null;
     const module = self.getModule(ref.module_index.toU32()) orelse return null;
@@ -279,7 +279,7 @@ fn cjsDefaultMember(self: *const Linker, target: u32, exp: NsExportPair, owned_v
 /// survive map growth and are released together with the canonical names that they borrow.
 pub const CachedNamespace = struct {
     const Order = enum { decoded, mixed, plain };
-    entries: []const NsExportPair,
+    entries: []const NamespaceMember,
     order: Order = .decoded,
     ambiguity_possible: bool = false,
 
@@ -332,7 +332,7 @@ fn namespaceExports(self: *const Linker, target_mod_idx: u32) WrapperNameError!C
 
     if (cache_hit) |cached| return cached;
     {
-        var exports: std.ArrayList(NsExportPair) = .empty;
+        var exports: std.ArrayList(NamespaceMember) = .empty;
         // 에러 시에만 정리 — 정상 경로에서는 캐시로 소유권 이동
         errdefer {
             for (exports.items) |exp| {
@@ -340,11 +340,7 @@ fn namespaceExports(self: *const Linker, target_mod_idx: u32) WrapperNameError!C
             }
             exports.deinit(self.allocator);
         }
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
-        defer seen.deinit(self.allocator);
-        var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        defer visited.deinit(self.allocator);
-        try self.collectExportsRecursive(&exports, &seen, &visited, @fromBackingInt(@intCast(target_mod_idx)), 0);
+        try self.collectNamespaceMembers(&exports, @fromBackingInt(target_mod_idx));
         // Module namespace keys are sorted by code unit (ModuleNamespaceCreate);
         // the getter object's key order is what `Object.keys(ns)` returns (#5633).
         const order = try sortNamespaceExports(self.allocator, exports.items);
@@ -372,7 +368,7 @@ fn namespaceExports(self: *const Linker, target_mod_idx: u32) WrapperNameError!C
 }
 
 /// A read of the importer: the member `exp` of the file `source`, under the name `key`.
-const MemberRead = struct { key: []const u8, source: u32, exp: NsExportPair };
+const MemberRead = struct { key: []const u8, source: u32, exp: NamespaceMember };
 
 /// The members of inner namespaces (namespace_path.zig) that the importer reads. A read that has no
 /// variable of its own needs the object, whose name goes to `objects`.
@@ -405,7 +401,7 @@ fn innerReads(
 /// The complete set is needed only to look for unknown CommonJS names or
 /// to allocate a namespace variable without colliding with any export.
 const ExportNames = struct {
-    exports: []const NsExportPair,
+    exports: []const NamespaceMember,
     names: std.StringHashMapUnmanaged(void) = .empty,
 
     fn get(self: *ExportNames, allocator: std.mem.Allocator) std.mem.Allocator.Error!*std.StringHashMapUnmanaged(void) {
@@ -792,16 +788,12 @@ pub fn ensureSharedNsVar(
         mutable_self.ns_cache_mutex.unlock();
         if (cached) |entry| return self.sharedNamespaceEmittedName(entry.output_ref orelse return error.MissingWrapperSymbol) orelse return error.MissingWrapperSymbol;
     }
-    var exports: std.ArrayList(NsExportPair) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var exports: std.ArrayList(NamespaceMember) = .empty;
     defer {
         for (exports.items) |e| if (e.owned) self.allocator.free(e.local);
         exports.deinit(self.allocator);
-        seen.deinit(self.allocator);
-        visited.deinit(self.allocator);
     }
-    try self.collectExportsRecursive(&exports, &seen, &visited, target, 0);
+    try self.collectNamespaceMembers(&exports, target);
     var seen_exports: ExportNames = .{ .exports = exports.items };
     defer seen_exports.names.deinit(self.allocator);
     return getOrCreateSharedNamespaceVar(self, target_mod_idx, &seen_exports, null);
@@ -892,16 +884,12 @@ fn getOrCreateSharedNamespaceVar(
 /// The namespaces that are members of the namespace of `target`, as far as they are objects of the
 /// same file. Their variables have to be declared next to it.
 fn declareNestedNamespaces(self: *const Linker, target: u32) WrapperNameError!void {
-    var exports: std.ArrayList(NsExportPair) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(self.allocator);
-    var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    defer visited.deinit(self.allocator);
+    var exports: std.ArrayList(NamespaceMember) = .empty;
     defer {
         for (exports.items) |pair| if (pair.owned) self.allocator.free(pair.local);
         exports.deinit(self.allocator);
     }
-    try self.collectExportsRecursive(&exports, &seen, &visited, @fromBackingInt(@intCast(target)), 0);
+    try self.collectNamespaceMembers(&exports, @fromBackingInt(target));
     for (exports.items) |pair| if (nestedNamespace(self, target, pair)) |nested| {
         if (!self.exportsAreNamespace(nested)) _ = try ensureSharedNsVar(self, @fromBackingInt(@intCast(nested)));
     };
@@ -954,7 +942,7 @@ fn ownExportsNamespace(self: *const Linker, target: u32, owned: *std.ArrayListUn
 
 /// The module whose shared object the member `pair` is, for an object that is written in the file
 /// of `emitter`. A file that cannot read the shared one gets a copy.
-fn nestedNamespace(self: *const Linker, emitter: u32, pair: NsExportPair) ?u32 {
+fn nestedNamespace(self: *const Linker, emitter: u32, pair: NamespaceMember) ?u32 {
     const target = pair.ns_target_mod orelse return null;
     const module = self.getModule(target) orelse return null;
     if (module.wrap_kind == .cjs or !self.readsNamespaceObject(emitter, target)) return null;
@@ -962,10 +950,10 @@ fn nestedNamespace(self: *const Linker, emitter: u32, pair: NsExportPair) ?u32 {
 }
 
 /// The name under which the preserved file of `importer` imports the namespace that `source`
-/// exports as `pair`. The importer has no other variable for it.
-pub fn importedNamespace(self: *const Linker, importer: u32, source: u32, pair: NsExportPair) ?[]const u8 {
-    if (!self.graph.preserve_modules or pair.ns_target_mod == null) return null;
-    const canonical = self.resolveExportChain(@fromBackingInt(source), pair.exported, 0) orelse return null;
+/// exports under this name. The importer has no other variable for it.
+pub fn importedNamespace(self: *const Linker, importer: u32, source: u32, name: []const u8, namespace_target: ?u32) ?[]const u8 {
+    if (!self.graph.preserve_modules or namespace_target == null) return null;
+    const canonical = self.resolveExportChain(@fromBackingInt(source), name, 0) orelse return null;
     if (canonical.module_index.toU32() == importer) return null;
     const target = self.getConsumerImportTarget(canonical.module_index.toU32(), canonical.export_name) orelse return null;
     return target.text;
@@ -1559,18 +1547,14 @@ pub fn buildInlineObjectStr(
         return try self.allocator.dupe(u8, cached_str);
     }
 
-    var exports: std.ArrayList(NsExportPair) = .empty;
+    var exports: std.ArrayList(NamespaceMember) = .empty;
     defer {
         for (exports.items) |exp| {
             if (exp.owned) self.allocator.free(exp.local);
         }
         exports.deinit(self.allocator);
     }
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(self.allocator);
-    var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    defer visited.deinit(self.allocator);
-    try self.collectExportsRecursive(&exports, &seen, &visited, @fromBackingInt(@intCast(target_mod_idx)), 0);
+    try self.collectNamespaceMembers(&exports, @fromBackingInt(target_mod_idx));
     // Module namespace keys are sorted by code unit (ModuleNamespaceCreate);
     // the getter object's key order is what `Object.keys(ns)` returns (#5633).
     _ = try sortNamespaceExports(self.allocator, exports.items);
@@ -1636,7 +1620,7 @@ pub fn buildInlineObjectStr(
         if (!first) try buf.appendSlice(self.allocator, list_sep);
         first = false;
         const needs_quote = needsPropertyQuoteForExport(exp.exported);
-        const variable = if (importedNamespace(self, emitter_mod_idx, target_mod_idx, exp)) |name|
+        const variable = if (importedNamespace(self, emitter_mod_idx, target_mod_idx, exp.exported, exp.ns_target_mod)) |name|
             name
         else if (nestedNamespace(self, emitter_mod_idx, exp)) |nested|
             try namespaceRead(self, nested, &owned_member_exprs)
@@ -1724,7 +1708,7 @@ pub fn buildInlineObjectStr(
     return try self.allocator.dupe(u8, result);
 }
 
-fn allocNamespaceGetterValue(self: *const Linker, exp: NsExportPair, member_name: []const u8) WrapperNameError!?[]const u8 {
+fn allocNamespaceGetterValue(self: *const Linker, exp: NamespaceMember, member_name: []const u8) WrapperNameError!?[]const u8 {
     const init_mod_idx = exp.init_mod orelse return null;
     const init_mod = self.graph.getModule(@fromBackingInt(@intCast(init_mod_idx))) orelse return null;
     if (init_mod.wrap_kind != .esm) return null;
@@ -1746,7 +1730,7 @@ fn allocNamespaceMemberRewriteValue(
     self: *const Linker,
     target_init: ?[]const u8,
     target_mod_idx: u32,
-    exp: NsExportPair,
+    exp: NamespaceMember,
     // (#4564) 참조할 멤버명 — caller 가 crossChunkNsMemberName 으로 해석한 cross-chunk 전역명
     // (또는 exp.local). init 식 뒤 comma-expr 의 값 자리에 embed 된다.
     member_name: []const u8,
@@ -1871,7 +1855,7 @@ fn needsPropertyQuoteForExport(name: []const u8) bool {
 // ================================================================
 
 test "namespace rewrite index preserves export order and deduplicates sparse reads without allocating" {
-    var entries: [26]NsExportPair = undefined;
+    var entries: [26]NamespaceMember = undefined;
     const reversed = "zyxwvutsrqponmlkjihgfedcba";
     for (&entries, 0..) |*exp, i| exp.* = .{ .exported = reversed[i .. i + 1], .local = reversed[i..] };
     var no_space = std.heap.FixedBufferAllocator.init(&.{});
@@ -1892,7 +1876,7 @@ test "namespace rewrite index preserves export order and deduplicates sparse rea
 }
 
 test "namespace rewrite index preserves decoded UTF-16 order and exact syntax lookups" {
-    var entries = [_]NsExportPair{
+    var entries = [_]NamespaceMember{
         .{ .exported = "\u{e000}", .local = "bmp" },
         .{ .exported = "'\\u007a'", .local = "z" },
         .{ .exported = "\u{10000}", .local = "supplementary" },

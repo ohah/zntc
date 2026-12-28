@@ -3154,6 +3154,59 @@ test "metadata external IIFE import preamble uses exact source anchor when cache
     binding.local_symbol_node = source_anchor;
 }
 
+test "namespace members omit final import snapshots but preserve barrel bindings and order" {
+    const a = std.testing.allocator;
+    try std.testing.expect(@sizeOf(Linker.NamespaceMember) < @sizeOf(Linker.NsExportPair));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "source.js", "export const live = 1, viaStar = 2; export default 3;");
+    try writeFile(tmp.dir, "left.js", "export * from './source.js';");
+    try writeFile(tmp.dir, "right.js", "export * from './source.js';");
+    try writeFile(tmp.dir, "barrel.js",
+        \\export {live as alias} from './source.js';
+        \\export * as child from './source.js';
+        \\export * from './left.js';
+        \\export * from './right.js';
+    );
+    try writeFile(tmp.dir, "entry.js", "import * as ns from './barrel.js'; console.log(ns);");
+    var result = try buildAndLink(a, &tmp, "entry.js");
+    defer result.linker.deinit();
+    defer result.destroyGraph();
+    defer result.cache.deinit();
+    const barrel = findModuleIdx(result.graph, "barrel.js") orelse return error.MissingBarrel;
+    const source = findModuleIdx(result.graph, "source.js") orelse return error.MissingSource;
+    var members: std.ArrayList(Linker.NamespaceMember) = .empty;
+    defer {
+        for (members.items) |pair| if (pair.owned) a.free(pair.local);
+        members.deinit(a);
+    }
+    try result.linker.collectNamespaceMembers(&members, barrel);
+    var full: std.ArrayList(Linker.NsExportPair) = .empty;
+    defer {
+        for (full.items) |pair| if (pair.owned) a.free(pair.local);
+        full.deinit(a);
+    }
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(a);
+    var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer visited.deinit(a);
+    try result.linker.collectExportsRecursive(&full, &seen, &visited, barrel, 0);
+    try std.testing.expectEqual(4, members.items.len);
+    try std.testing.expectEqual(full.items.len, members.items.len);
+    for (members.items, full.items) |member, pair| {
+        try std.testing.expectEqualStrings(pair.exported, member.exported);
+        try std.testing.expectEqualStrings(pair.local, member.local);
+        try std.testing.expectEqual(pair.binding_symbol, member.binding_symbol);
+        try std.testing.expectEqual(pair.init_mod, member.init_mod);
+        try std.testing.expectEqual(pair.ns_target_mod, member.ns_target_mod);
+        try std.testing.expectEqual(pair.owned, member.owned);
+    }
+    try std.testing.expectEqualStrings("alias", members.items[0].exported);
+    try std.testing.expectEqual(source, members.items[0].binding_symbol.moduleIndex());
+    try std.testing.expectEqual(source, full.items[0].canonical_import.?.canonical.module_index);
+    try std.testing.expectEqual(source.toU32(), members.items[1].ns_target_mod.?);
+}
+
 test "namespace export collection carries exact SID through local and aliased exports" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7264,7 +7317,7 @@ test "clearCanonicalNames: ns_export_cache 도 무효화 (non-owned local canoni
     // ns_export_cache 의 non-owned local 은 canonical_strings 를 borrow → clearCanonicalNames 가
     // canonical_strings 를 free 하면 stale. 캐시도 무효화돼야 한다. owned 엔트리로 free 까지 검증.
     const owned_local = try allocator.dupe(u8, "_default");
-    const slice = try allocator.alloc(Linker.NsExportPair, 1);
+    const slice = try allocator.alloc(Linker.NamespaceMember, 1);
     slice[0] = .{ .exported = "x", .local = owned_local, .owned = true };
     try linker.ns_export_cache.put(allocator, 0, .{ .entries = slice });
 

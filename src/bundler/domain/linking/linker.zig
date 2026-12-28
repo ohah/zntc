@@ -607,34 +607,42 @@ pub const Linker = struct {
         provider: @import("../chunk/cross_chunk_export.zig").Provider,
     };
 
-    /// namespace 객체 preamble 생성 시 사용하는 export 쌍.
-    pub const NsExportPair = struct {
-        exported: []const u8,
-        local: []const u8,
-        /// Canonical local declaration identity used by namespace tree-shaking. This may be
-        /// invalid for graphless/CJS/namespace-expression exports; those stay conservative.
-        binding_symbol: bundler_symbol.SymbolRef = bundler_symbol.SymbolRef.invalid,
-        canonical_import: ?CanonicalImportTarget = null,
-        /// buildInlineObjectStr에서 할당된 문자열인 경우 true.
-        /// exports ArrayList 해제 시 owned=true인 local만 free.
-        owned: bool = false,
-        /// `import * as ns from './barrel'` 값 사용 시 namespace getter가 실제
-        /// export source 모듈을 lazy init하기 위한 모듈 인덱스.
-        init_mod: ?u32 = null,
-        /// re_export_namespace (`export * as Foo from './src'`) / `import * as X; export {X}`
-        /// 패턴에서 source 모듈 인덱스. registerNamespaceRewrites 가 이 정보로
-        /// hoisted ns_var (예: `Foo_ns`) 를 한 번 declare 하고 inner_map 매핑을
-        /// 변수명으로 둔다 (per-access inline literal 중복 emit 방지, #1928).
-        ns_target_mod: ?u32 = null,
-        /// (#4120) re-export 의 canonical 이 CJS 모듈인 경우 그 (module, export) ref. default/named
-        /// 모두 런타임 interop 멤버라 진짜 로컬 바인딩이 없다(default=`_default` 미정의, named=
-        /// `require_X().m` 표현식). `buildFinalExports`(entry/dynamic)가 이 ref 로 `var <syn> =
-        /// <interop>;` materialize + 식별자 export 한다. 다른 caller(shared ns / fan-out)는 무시
-        /// (기존 `local` 사용) — 순수 additive.
-        cjs_interop: ?SymbolRef = null,
-        /// `export { x } from` or `export * as x from` an external package.
-        external: ?struct { record: *const @import("../types.zig").ImportRecord, namespace: bool, name: []const u8, file: ModuleIndex, several: ?ModuleIndex = null } = null,
-    };
+    // Only final exports consume a snapshot of the canonical import provider and
+    // the external export record. Namespace readers use the resolved expression
+    // and binding identity instead, including when they sort a large barrel.
+    pub const NsExportPair = ExportPair(true);
+    pub const NamespaceMember = ExportPair(false);
+    const ExternalExport = struct { record: *const @import("../types.zig").ImportRecord, namespace: bool, name: []const u8, file: ModuleIndex, several: ?ModuleIndex = null };
+
+    fn ExportPair(comptime final: bool) type {
+        return struct {
+            exported: []const u8,
+            local: []const u8,
+            /// Canonical local declaration identity used by namespace tree-shaking. This may be
+            /// invalid for graphless/CJS/namespace-expression exports; those stay conservative.
+            binding_symbol: bundler_symbol.SymbolRef = bundler_symbol.SymbolRef.invalid,
+            canonical_import: if (final) ?CanonicalImportTarget else void = if (final) null else {},
+            /// buildInlineObjectStr에서 할당된 문자열인 경우 true.
+            /// exports ArrayList 해제 시 owned=true인 local만 free.
+            owned: bool = false,
+            /// `import * as ns from './barrel'` 값 사용 시 namespace getter가 실제
+            /// export source 모듈을 lazy init하기 위한 모듈 인덱스.
+            init_mod: ?u32 = null,
+            /// re_export_namespace (`export * as Foo from './src'`) / `import * as X; export {X}`
+            /// 패턴에서 source 모듈 인덱스. registerNamespaceRewrites 가 이 정보로
+            /// hoisted ns_var (예: `Foo_ns`) 를 한 번 declare 하고 inner_map 매핑을
+            /// 변수명으로 둔다 (per-access inline literal 중복 emit 방지, #1928).
+            ns_target_mod: ?u32 = null,
+            /// (#4120) re-export 의 canonical 이 CJS 모듈인 경우 그 (module, export) ref. default/named
+            /// 모두 런타임 interop 멤버라 진짜 로컬 바인딩이 없다(default=`_default` 미정의, named=
+            /// `require_X().m` 표현식). `buildFinalExports`(entry/dynamic)가 이 ref 로 `var <syn> =
+            /// <interop>;` materialize + 식별자 export 한다. 다른 caller(shared ns / fan-out)는 무시
+            /// (기존 `local` 사용) — 순수 additive.
+            cjs_interop: ?SymbolRef = null,
+            /// `export { x } from` or `export * as x from` an external package.
+            external: if (final) ?ExternalExport else void = if (final) null else {},
+        };
+    }
 
     /// re-export 체인 순환 방지 깊이 제한.
     const max_chain_depth = 100;
@@ -8285,12 +8293,35 @@ pub const Linker = struct {
         module_idx: ModuleIndex,
         depth: u32,
     ) WrapperNameError!void {
+        return self.collectExports(true, exports, seen, visited, module_idx, depth);
+    }
+
+    pub fn collectNamespaceMembers(
+        self: *const Linker,
+        exports: *std.ArrayList(NamespaceMember),
+        module_idx: ModuleIndex,
+    ) WrapperNameError!void {
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(self.allocator);
+        var visited: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer visited.deinit(self.allocator);
+        return self.collectExports(false, exports, &seen, &visited, module_idx, 0);
+    }
+
+    fn collectExports(
+        self: *const Linker,
+        comptime final: bool,
+        exports: *std.ArrayList(ExportPair(final)),
+        seen: *std.StringHashMapUnmanaged(void),
+        visited: *std.AutoHashMapUnmanaged(u32, void),
+        module_idx: ModuleIndex,
+        depth: u32,
+    ) WrapperNameError!void {
         if (depth > max_chain_depth) return;
         const mod_i = @backingInt(module_idx);
         const m = self.graph.getModule(module_idx) orelse return;
         // diamond export * 패턴에서 동일 모듈 재방문 방지
-        if (visited.contains(mod_i)) return;
-        try visited.put(self.allocator, mod_i, {});
+        if ((try visited.getOrPut(self.allocator, mod_i)).found_existing) return;
 
         // namespace import를 O(1) 조회용 맵으로 수집 (local_name → import_record_index)
         var ns_imports: std.StringHashMapUnmanaged(u32) = .empty;
@@ -8305,8 +8336,7 @@ pub const Linker = struct {
             // 일반 export * from (exported_name == "*") → 재귀로 처리 (skip)
             // export * as ns (exported_name != "*") → named export로 포함
             if (eb.kind == .re_export_star) continue;
-            if (seen.contains(eb.exported_name)) continue;
-            try seen.put(self.allocator, eb.exported_name, {});
+            if ((try seen.getOrPut(self.allocator, eb.exported_name)).found_existing) continue;
             if (eb.kind != .re_export_namespace and self.exportIsTsType(module_idx, eb.exported_name, 0)) continue;
 
             const eb_local = m.exportBindingLocalName(eb);
@@ -8319,7 +8349,7 @@ pub const Linker = struct {
             var cjs_interop: ?SymbolRef = null;
             var binding_symbol: bundler_symbol.SymbolRef = .invalid;
             var canonical_import: ?CanonicalImportTarget = null;
-            var external: @FieldType(NsExportPair, "external") = null;
+            var external: ?ExternalExport = null;
             if (eb.kind == .re_export or eb.kind == .re_export_namespace) if (eb.import_record_index) |record_index| {
                 if (record_index < m.import_records.len and m.import_records[record_index].is_external) external = .{
                     .record = &m.import_records[record_index],
@@ -8347,13 +8377,14 @@ pub const Linker = struct {
             else
                 try external_reexport.read(self, value.record, value.name, value.file)) |expression|
             {
+                errdefer self.allocator.free(expression);
                 try exports.append(self.allocator, .{
                     .exported = eb.exported_name,
                     .local = expression,
                     .owned = true,
                     .init_mod = null,
                     .ns_target_mod = null,
-                    .external = external,
+                    .external = if (final) external else {},
                 });
                 continue;
             };
@@ -8411,7 +8442,7 @@ pub const Linker = struct {
                         }
                     }
                     if (ns_target_mod == null) {
-                        canonical_import = self.ordinaryCanonicalImportTarget(canonical);
+                        if (final) canonical_import = self.ordinaryCanonicalImportTarget(canonical);
                         // (#4120) canonical 이 CJS 모듈이면 default/named 모두 런타임 interop 멤버라
                         // 진짜 로컬 바인딩이 없다. cjs_interop 에 ref 만 *additive* 기록 →
                         // buildFinalExports(entry/dynamic)가 ESM 은 `var <syn> = <interop>;` materialize +
@@ -8446,7 +8477,7 @@ pub const Linker = struct {
                                 const record = m.import_records[imported.import_record_index];
                                 if (record.is_external or record.resolved.isNone()) continue;
                                 const canonical = self.resolveExportChain(record.resolved, imported.imported_name, 0) orelse continue;
-                                canonical_import = self.ordinaryCanonicalImportTarget(canonical);
+                                if (final) canonical_import = self.ordinaryCanonicalImportTarget(canonical);
                                 break;
                             }
                         }
@@ -8465,6 +8496,7 @@ pub const Linker = struct {
                 break :blk eb_local;
             };
 
+            errdefer if (owns_actual_local) self.allocator.free(actual_local);
             const safe_local = if (owns_actual_local)
                 actual_local
             else
@@ -8474,12 +8506,12 @@ pub const Linker = struct {
                 .exported = eb.exported_name,
                 .local = safe_local,
                 .binding_symbol = binding_symbol,
-                .canonical_import = canonical_import,
+                .canonical_import = if (final) canonical_import else {},
                 .owned = owns_actual_local,
                 .init_mod = init_mod,
                 .ns_target_mod = ns_target_mod,
                 .cjs_interop = cjs_interop,
-                .external = external,
+                .external = if (final) external else {},
             });
         }
 
@@ -8495,7 +8527,7 @@ pub const Linker = struct {
                 if (rec_idx < m.import_records.len) {
                     const source_mod = m.import_records[rec_idx].resolved;
                     if (!source_mod.isNone()) {
-                        try self.collectExportsRecursive(exports, seen, visited, source_mod, depth + 1);
+                        try self.collectExports(final, exports, seen, visited, source_mod, depth + 1);
                     }
                 }
             }

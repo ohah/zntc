@@ -2736,7 +2736,7 @@ pub fn buildFinalExports(
         // ns_var 은 ns_shared_inline_cache 가 소유(linker deinit 까지 유효) —
         // entries 는 borrow, owned_strings 불필요 (#3321 후속).
         if (self.use_shared_ns_preamble) {
-            if (@import("shared_namespace.zig").importedNamespace(self, module_index, module_index, p.*)) |local| {
+            if (@import("shared_namespace.zig").importedNamespace(self, module_index, module_index, p.exported, p.ns_target_mod)) |local| {
                 entries.appendAssumeCapacity(.{ .local = local, .exported = p.exported });
                 continue;
             }
