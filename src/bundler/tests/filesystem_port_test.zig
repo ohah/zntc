@@ -14,6 +14,12 @@ const Memory = struct {
     version: u8,
     listings: ?*std.atomic.Value(usize) = null,
     realpath_probe: ?*RealpathProbe = null,
+    manifest: ?*ManifestProbe = null,
+    const ManifestProbe = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        bytes: ?[]const u8,
+        fail_first: bool = false,
+    };
     const RealpathProbe = struct {
         calls: std.atomic.Value(usize) = .init(0),
         directory: ?[]const u8 = null,
@@ -47,7 +53,16 @@ const Memory = struct {
         return a.dupe(u8, path);
     }
     pub fn readFile(self: *const Memory, _: std.Io, a: Allocator, path: []const u8, limit: usize) fs.FsError!fs.LoadedModule {
-        const bytes = try self.contents(path);
+        const bytes = read: {
+            if (self.manifest) |probe| {
+                if (std.mem.eql(u8, std.fs.path.basename(path), "package.json")) {
+                    const n = probe.calls.fetchAdd(1, .monotonic);
+                    if (probe.fail_first and n == 0) return error.OutOfMemory;
+                    break :read probe.bytes orelse return error.NotFound;
+                }
+            }
+            break :read try self.contents(path);
+        };
         if (bytes.len >= limit) return error.IoError;
         return .{ .contents = try a.dupe(u8, bytes), .path = path };
     }
@@ -206,6 +221,126 @@ test "filesystem port switching a persistent build requires reset even at the au
         try t.expect(ib.persistent_graph.?.filesystem.sameBackend(ib.options.filesystem));
         try t.expect(ib.persistent_graph.?.resolve_cache == &ib.resolve_cache.?);
     }
+}
+
+test "package manifest: resolver workers share a read and the graph owns a separate copy of the patterns" {
+    var probe: Memory.ManifestProbe = .{ .bytes =
+        \\{"type":"module","sideEffects":["*.css","./load.js"]}
+    };
+    const source: Memory = .{ .version = 1, .manifest = &probe };
+    var rc = api.Bundler.initResolveCacheFromOptions(t.allocator, options(&source));
+    defer rc.deinit();
+    const Worker = struct {
+        fn run(cache: *@import("../domain/dependency/resolve_cache.zig").ResolveCache, ok: *bool) void {
+            const parsed = cache.pkg_json_cache.getOrParse(t.io, root, &cache.inputs) catch return;
+            ok.* = parsed.pkg.isModule() and parsed.pkg.side_effects == .patterns;
+        }
+    };
+    var ok: [32]bool = @splat(false);
+    var group: std.Io.Group = .init;
+    defer group.cancel(t.io);
+    for (&ok) |*result| group.async(t.io, Worker.run, .{ &rc, result });
+    try group.await(t.io);
+    for (ok) |result| try t.expect(result);
+    try t.expectEqual(1, probe.calls.load(.monotonic));
+    const cached = try rc.pkg_json_cache.getOrParse(t.io, root, &rc.inputs);
+    {
+        var graph = Graph.init(t.allocator, &rc);
+        defer graph.deinit();
+        const info = graph.lookupPkgInfo(t.io, root);
+        try t.expect(info.found and info.is_module and info.side_effects == .patterns);
+        const patterns = info.side_effects.patterns;
+        try t.expectEqual(2, patterns.len);
+        try t.expect(patterns.ptr != cached.pkg.side_effects.patterns.ptr);
+        for (patterns, cached.pkg.side_effects.patterns) |own, original| {
+            try t.expectEqualStrings(original, own);
+            try t.expect(own.ptr != original.ptr);
+        }
+    }
+    try t.expectEqualStrings("./load.js", cached.pkg.side_effects.patterns[1]);
+    try t.expectEqual(1, probe.calls.load(.monotonic));
+}
+
+test "package manifest: graph workers share absent, broken and present reads without retaining JSON" {
+    const Worker = struct {
+        fn run(graph: *Graph, info: *Graph.PkgInfo) void {
+            info.* = graph.lookupPkgInfo(t.io, root);
+        }
+    };
+    for ([_]?[]const u8{ null, "{broken", "{\"type\":\"module\"}" }, 0..) |contents, i| {
+        var probe: Memory.ManifestProbe = .{ .bytes = contents };
+        const source: Memory = .{ .version = 1, .manifest = &probe };
+        var rc = api.Bundler.initResolveCacheFromOptions(t.allocator, options(&source));
+        defer rc.deinit();
+        var graph = Graph.init(t.allocator, &rc);
+        defer graph.deinit();
+        var results: [16]Graph.PkgInfo = undefined;
+        var group: std.Io.Group = .init;
+        defer group.cancel(t.io);
+        for (&results) |*result| group.async(t.io, Worker.run, .{ &graph, result });
+        try group.await(t.io);
+        for (results) |info| {
+            try t.expectEqual(contents != null, info.found);
+            try t.expectEqual(i == 2, info.is_module);
+        }
+        try t.expectEqual(1, probe.calls.load(.monotonic));
+        try t.expectEqual(0, rc.pkg_json_cache.cache.count());
+        try t.expectEqual(1, (try rc.inputs.ordered()).len);
+        try t.expectEqual(@as(usize, @intFromBool(i == 1)), rc.inputs.broken.count());
+    }
+}
+
+test "package manifest: a failed load can retry and another backend or a rebuild must read again" {
+    var probe: Memory.ManifestProbe = .{ .bytes = "{\"type\":\"module\"}", .fail_first = true };
+    const source: Memory = .{ .version = 1, .manifest = &probe };
+    var rc = api.Bundler.initResolveCacheFromOptions(t.allocator, options(&source));
+    defer rc.deinit();
+    try t.expectError(error.OutOfMemory, rc.pkg_json_cache.getOrParse(t.io, root, &rc.inputs));
+    const cached = try rc.pkg_json_cache.getOrParse(t.io, root, &rc.inputs);
+    try t.expect(cached.pkg.isModule());
+    try t.expectEqual(2, probe.calls.load(.monotonic));
+    probe.bytes = "{\"sideEffects\":false}";
+    var foreign_probe: Memory.ManifestProbe = .{ .bytes = "{\"sideEffects\":false}" };
+    const other: Memory = .{ .version = 2, .manifest = &foreign_probe };
+    for (0..3) |i| {
+        var graph = Graph.init(t.allocator, &rc);
+        defer graph.deinit();
+        graph.incremental_mode = i == 0;
+        rc.dir_cache.keeps_absent = i == 1;
+        if (i == 2) graph.filesystem = fs.FileSystem.init(&other);
+        const info = graph.lookupPkgInfo(t.io, root);
+        try t.expect(info.found and !info.is_module and info.side_effects == .all and !info.side_effects.all);
+    }
+    try t.expectEqual(4, probe.calls.load(.monotonic));
+    try t.expectEqual(1, foreign_probe.calls.load(.monotonic));
+}
+
+test "package manifest: graph must track a read even if an untracked resolver already parsed it" {
+    var probe: Memory.ManifestProbe = .{ .bytes = "{\"sideEffects\":false}" };
+    const source: Memory = .{ .version = 1, .manifest = &probe };
+    var rc = api.Bundler.initResolveCacheFromOptions(t.allocator, options(&source));
+    defer rc.deinit();
+    _ = try rc.pkg_json_cache.getOrParse(t.io, root, null);
+    try t.expectEqual(0, (try rc.inputs.ordered()).len);
+    var graph = Graph.init(t.allocator, &rc);
+    defer graph.deinit();
+    const info = graph.lookupPkgInfo(t.io, root);
+    try t.expect(info.found and info.side_effects == .all and !info.side_effects.all);
+    try t.expectEqual(1, (try rc.inputs.ordered()).len);
+    try t.expectEqual(2, probe.calls.load(.monotonic));
+}
+
+test "package manifest: a partial copy of side effect patterns releases its storage" {
+    const Probe = struct {
+        fn copy(a: Allocator) !void {
+            const original: @import("../domain/dependency/package_json.zig").PackageJson.SideEffects =
+                .{ .patterns = &.{ "*.css", "./theme.scss", "src/**/*.js" } };
+            const duplicate = try original.clone(a);
+            defer duplicate.deinit(a);
+            try t.expectEqualStrings("./theme.scss", duplicate.patterns[1]);
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Probe.copy, .{});
 }
 
 test "concurrent resolution shares both positive and missing directory listings" {

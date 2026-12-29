@@ -71,6 +71,20 @@ pub const PackageJson = struct {
         all: bool,
         patterns: []const []const u8,
 
+        /// The graph releases its patterns independently of the resolver.
+        pub fn clone(self: SideEffects, allocator: std.mem.Allocator) std.mem.Allocator.Error!SideEffects {
+            if (self != .patterns) return self;
+            const copy = try allocator.alloc([]const u8, self.patterns.len);
+            errdefer allocator.free(copy);
+            var filled: usize = 0;
+            errdefer for (copy[0..filled]) |p| allocator.free(p);
+            for (self.patterns, copy) |p, *dest| {
+                dest.* = try allocator.dupe(u8, p);
+                filled += 1;
+            }
+            return .{ .patterns = copy };
+        }
+
         /// allocator로 dupe된 패턴 문자열 해제. .all/.unknown은 no-op.
         pub fn deinit(self: SideEffects, allocator: std.mem.Allocator) void {
             switch (self) {
@@ -111,8 +125,8 @@ pub const ParsedPackageJson = struct {
 /// 같은 `node_modules/<pkg>/package.json` 을 importer 디렉토리마다 다시 읽었다 — 대형
 /// RN 그래프에서 `resolve.resolver.pkg.json` ~0.7s aggregate.
 ///
-/// `DirEntryCache` 와 동일 패턴: shared lock 으로 조회, 미스면 lock 밖에서 parse,
-/// 다 만든 뒤 짧게 exclusive lock 으로 삽입 (그 사이 다른 스레드가 먼저 넣었으면 폐기).
+/// `DirEntryCache` 와 같이 처음 읽는 작업자만 파일을 파싱한다.
+/// 파일을 읽는 동안에는 캐시 맵의 잠금을 잡지 않는다.
 /// 반환 포인터는 캐시 소유 — 호출자가 `deinit` 하면 안 된다 (deinit 전까지 유효).
 /// `PackageJsonCache.getOrParse` 의 에러 — `parsePackageJson` 의 deterministic 에러
 /// (FileNotFound/IoError/JsonParseError)는 캐시되고, OutOfMemory 는 transient 라 전파.
@@ -122,6 +136,7 @@ pub const PackageJsonCache = struct {
     filesystem: fs.FileSystem,
     cache: std.StringHashMapUnmanaged(Entry) = .empty,
     rwlock: spin.SpinRwLock = .{},
+    loaders: [64]std.Io.Mutex = @splat(.init),
     allocator: std.mem.Allocator,
 
     const Entry = union(enum) {
@@ -160,15 +175,37 @@ pub const PackageJsonCache = struct {
         self.cache.deinit(self.allocator);
     }
 
-    pub fn getOrParse(self: *PackageJsonCache, io: std.Io, pkg_dir_path: []const u8, inputs: ?*InputSet) PkgJsonCacheError!*ParsedPackageJson {
-        // 1. fast path — shared lock 으로 조회.
-        {
-            self.rwlock.lockShared();
-            defer self.rwlock.unlockShared();
-            if (self.cache.get(pkg_dir_path)) |entry| return entry.result();
-        }
+    fn lookup(self: *PackageJsonCache, dir: []const u8) ?Entry {
+        self.rwlock.lockShared();
+        defer self.rwlock.unlockShared();
+        return self.cache.get(dir);
+    }
 
-        // 2. 캐시 미스 — lock 없이 parse. (errdefer 는 안 쓴다 — `result()` 가 음수 entry 일 때
+    /// Take this only after a miss and outside any cache map lock. A graph
+    /// reader can then reuse a resolver result that was still being built.
+    pub fn loaderFor(self: *PackageJsonCache, dir: []const u8) *std.Io.Mutex {
+        return &self.loaders[@intCast(std.hash_map.hashString(dir) % self.loaders.len)];
+    }
+
+    /// Use only a successful read already recorded for this build. A graph
+    /// probe must still observe missing or broken manifests for itself.
+    pub fn trackedPackage(self: *PackageJsonCache, dir: []const u8, inputs: *const InputSet) ?*const PackageJson {
+        const entry = self.lookup(dir) orelse return null;
+        if (entry != .ok) return null;
+        const path = std.fs.path.join(self.allocator, &.{ dir, "package.json" }) catch return null;
+        defer self.allocator.free(path);
+        if (!inputs.contains(path)) return null;
+        return &entry.ok.pkg;
+    }
+
+    pub fn getOrParse(self: *PackageJsonCache, io: std.Io, pkg_dir_path: []const u8, inputs: ?*InputSet) PkgJsonCacheError!*ParsedPackageJson {
+        if (self.lookup(pkg_dir_path)) |entry| return entry.result();
+        const loader = self.loaderFor(pkg_dir_path);
+        loader.lockUncancelable(io);
+        defer loader.unlock(io);
+        if (self.lookup(pkg_dir_path)) |entry| return entry.result();
+
+        // 캐시 맵을 잠그지 않고 parse. (errdefer 는 안 쓴다 — `result()` 가 음수 entry 일 때
         //  error 를 반환하므로 errdefer 가 "성공적으로 캐시한 key" 까지 free 해버려 double-free.)
         var built: ?*ParsedPackageJson = null;
         const new_entry: Entry = blk: {
@@ -188,18 +225,14 @@ pub const PackageJsonCache = struct {
             break :blk .{ .ok = p };
         };
 
-        // 3. exclusive lock 으로 삽입. 그 사이 다른 스레드가 먼저 넣었을 수 있다.
+        // All writers of this path go through the same loader.
         self.rwlock.lock();
         defer self.rwlock.unlock();
-        if (self.cache.get(pkg_dir_path)) |existing| {
-            self.freeBuilt(built);
-            return existing.result();
-        }
         const key = self.allocator.dupe(u8, pkg_dir_path) catch {
             self.freeBuilt(built);
             return error.OutOfMemory;
         };
-        self.cache.put(self.allocator, key, new_entry) catch {
+        self.cache.putNoClobber(self.allocator, key, new_entry) catch {
             self.allocator.free(key);
             self.freeBuilt(built);
             return error.OutOfMemory;
