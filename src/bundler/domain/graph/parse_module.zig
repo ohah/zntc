@@ -674,7 +674,7 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
         if (run_prepass) {
             var run_scope = profile.begin(.graph_discover_pm_prepass_run);
             defer run_scope.end();
-            @import("transform_prepass.zig").runWithScratch(self, module, arena_alloc, if (scratch) |s| &s.transform else null);
+            @import("transform_prepass.zig").run(self, module, arena_alloc, if (scratch) |s| &s.transform else null);
         } else {
             module.transform_cache = null;
         }
@@ -767,7 +767,7 @@ fn tryDiskLoadHit(
         const run_prepass = self.shouldRunTransformerPrePass(module, plugin_transform_applied);
         if (run_prepass) {
             module.self_namespace_source_receipt = null;
-            @import("transform_prepass.zig").runWithScratch(self, module, arena_alloc, if (scratch) |s| &s.transform else null);
+            @import("transform_prepass.zig").run(self, module, arena_alloc, if (scratch) |s| &s.transform else null);
         } else {
             module.transform_cache = null;
             suppressRuntimeHelperInternalUnresolved(module);

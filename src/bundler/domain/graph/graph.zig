@@ -103,7 +103,9 @@ pub const ModuleGraph = struct {
         return self.outbase orelse self.entry_dir;
     }
     pub const shouldRunTransformerPrePass = graph_transform_prepass.shouldRun;
-    pub const runTransformerPrePass = graph_transform_prepass.run;
+    pub fn runTransformerPrePass(self: *ModuleGraph, module: *Module, arena_alloc: std.mem.Allocator) void {
+        graph_transform_prepass.run(self, module, arena_alloc, null);
+    }
     pub const resyncModuleMetadataAfterConstMaterializationRetainingGraph = graph_transform_prepass.resyncAfterConstMaterializationRetainingGraph;
     pub const resyncModuleMetadataAfterConstMaterializationRetainingMinifiedGraph = graph_transform_prepass.resyncAfterConstMaterializationRetainingMinifiedGraph;
     pub const materializeFromCachedAst = graph_transform_prepass.materializeFromCachedAst;

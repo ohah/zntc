@@ -22061,11 +22061,7 @@ fn genericPreparedOutputHasNormalForm(
     return valid;
 }
 
-pub fn run(self: anytype, module: *Module, arena_alloc: std.mem.Allocator) void {
-    return runWithScratch(self, module, arena_alloc, null);
-}
-
-pub fn runWithScratch(self: anytype, module: *Module, arena_alloc: std.mem.Allocator, scratch: ?*@import("parse_scratch.zig")) void {
+pub fn run(self: anytype, module: *Module, arena_alloc: std.mem.Allocator, scratch: ?*@import("parse_scratch.zig")) void {
     if (module.ast == null) return;
     if (moduleHasRegisteredOutputRoles(module)) {
         self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Generic prepass reached a registered output module", "The early lexical prepass cannot publish into a module with output-owned runtime identities.");
