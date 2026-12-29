@@ -328,10 +328,10 @@ pub const TransformOptions = struct {
         return self.use_define_for_class_fields and !self.experimental_decorators;
     }
 
-    /// The defines of a file that contains `import.meta.hot`, null for others.
-    pub fn hotDefine(self: TransformOptions, source: []const u8) ?[]const DefineEntry {
-        if (self.define_with_hot.len == 0 or std.mem.indexOf(u8, source, "import.meta") == null) return null;
-        return if (std.mem.indexOf(u8, source, ".hot") != null) self.define_with_hot else null;
+    /// The defines of a file that may contain a read of import.meta.hot.
+    pub fn hotDefine(self: *const TransformOptions, source: []const u8) ?[]const DefineEntry {
+        if (self.define_with_hot.len == 0 or !hasHotProperty(source)) return null;
+        return if (std.mem.indexOf(u8, source, "import.meta") != null) self.define_with_hot else null;
     }
 
     pub fn requiresGraphPrePass(self: *const TransformOptions, ast: *const Ast) bool {
@@ -1467,4 +1467,36 @@ test "native private initializer legacy normalized field semantics require graph
         try std.testing.expect(metadata.effectiveUseDefineForClassFields());
         try std.testing.expect(!metadata.requiresGraphPrePass(&parser.ast));
     }
+}
+
+// Check the rarer half first. Each lane compares a complete four-byte
+// window, including those that straddle the next block. The two parts can
+// occur separately, as in import.meta?.hot.
+fn hasHotProperty(source: []const u8) bool {
+    const needle = ".hot";
+    var rest = source;
+    while (rest.len >= 16 + needle.len - 1) : (rest = rest[16..]) {
+        var matches: @Vector(16, bool) = @splat(true);
+        inline for (needle, 0..) |byte, i| {
+            const bytes: @Vector(16, u8) = rest[i..][0..16].*;
+            matches &= bytes == @as(@Vector(16, u8), @splat(byte));
+        }
+        if (@reduce(.Or, matches)) return true;
+    }
+    return std.mem.indexOf(u8, rest, needle) != null;
+}
+
+test "hotDefine preserves independent source markers across vector boundaries" {
+    const hot = [_]DefineEntry{.{ .key = "import.meta.hot", .value = "undefined" }};
+    const options: TransformOptions = .{ .define_with_hot = &hot };
+    for ([_][]const u8{ "", ".", ".ho", ".hot", "import.meta", "import.meta.hox", "import.meta.hot", "import.meta?.hot", ".hot; import.meta", ".h.ot; import.meta" }) |text| {
+        for (0..35) |start| {
+            var buf: [80]u8 = @splat(' ');
+            @memcpy(buf[start..][0..text.len], text);
+            const expected = std.mem.indexOf(u8, text, "import.meta") != null and std.mem.indexOf(u8, text, ".hot") != null;
+            try std.testing.expectEqual(expected, options.hotDefine(buf[0 .. start + text.len]) != null);
+            try std.testing.expectEqual(expected, options.hotDefine(&buf) != null);
+        }
+    }
+    try std.testing.expectEqual(null, (TransformOptions{}).hotDefine("import.meta.hot"));
 }
