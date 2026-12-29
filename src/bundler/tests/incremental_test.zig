@@ -5122,7 +5122,11 @@ test "cached barrel replay drops obsolete namespace edges and restores them for 
         defer result.deinit(a);
         try std.testing.expect(!result.hasErrors());
         if (step > 0) {
-            for (result.reparsed_paths orelse return error.NoReparseInfo) |path| {
+            // A full cache hit has a zero count and no path allocation.
+            const count = result.reparsed_modules orelse return error.NotIncremental;
+            const paths = result.reparsed_paths orelse &.{};
+            try std.testing.expectEqual(count, paths.len);
+            for (paths) |path| {
                 if (std.mem.endsWith(u8, path, "syntax.js")) return error.BarrelReparsed;
             }
         }
