@@ -704,12 +704,36 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
 ///     load 는 빈 채로 둔다 → 라이선스 누락. `isLegalComment`(scanner.zig)
 ///     의 마커를 보수적으로 검출한다(false positive=load OFF 안전, false negative 없음).
 fn loadUnsafeSource(source: []const u8) bool {
-    return std.mem.indexOf(u8, source, "\xE2\x80\xA8") != null or // U+2028 (LS)
-        std.mem.indexOf(u8, source, "\xE2\x80\xA9") != null or // U+2029 (PS)
-        std.mem.indexOf(u8, source, "@license") != null or
-        std.mem.indexOf(u8, source, "@preserve") != null or
-        std.mem.indexOf(u8, source, "/*!") != null or
-        std.mem.indexOf(u8, source, "//!") != null;
+    // Look for the rare bytes, including the *last* byte of /*! and //!.
+    // A path with many '/' characters should not need a check per separator.
+    var at: usize = 0;
+    if ((std.simd.suggestVectorLength(u8) orelse 0) >= 16) {
+        const Vec = @Vector(16, u8);
+        while (source.len - at >= 16) {
+            const chunk: Vec = source[at..][0..16].*;
+            if (@reduce(.Or, chunk == @as(Vec, @splat(0xe2))) or
+                @reduce(.Or, chunk == @as(Vec, @splat('@'))) or
+                @reduce(.Or, chunk == @as(Vec, @splat('!'))))
+            {
+                // Check against the whole source, even across block edges.
+                for (at..at + 16) |i| if (unsafeMarker(source, i)) return true;
+            }
+            at += 16;
+        }
+    }
+    while (at < source.len) : (at += 1) if (unsafeMarker(source, at)) return true;
+    return false;
+}
+
+inline fn unsafeMarker(source: []const u8, i: usize) bool {
+    return switch (source[i]) {
+        0xe2 => source.len - i >= 3 and source[i + 1] == 0x80 and
+            (source[i + 2] == 0xa8 or source[i + 2] == 0xa9),
+        '@' => std.mem.startsWith(u8, source[i..], "@license") or
+            std.mem.startsWith(u8, source[i..], "@preserve"),
+        '!' => i >= 2 and source[i - 2] == '/' and (source[i - 1] == '*' or source[i - 1] == '/'),
+        else => false,
+    };
 }
 
 /// Parser setup has already reserved the scanner's offsets and recorded
@@ -841,6 +865,33 @@ test "module result storage reuses reserved bytes and tolerates a failed reserva
     try std.testing.expectEqualStrings("retained source", previous);
     try std.testing.expectEqual(42, nodes[nodes.len - 1]);
     try std.testing.expectEqual(19, rows[0]);
+}
+
+test "disk cache markers agree with literal searches across every block edge" {
+    const markers = [_][]const u8{ "\xE2\x80\xA8", "\xE2\x80\xA9", "@license", "@preserve", "/*!", "//!" };
+    for (markers) |marker| {
+        for (0..33) |offset| {
+            var input: [64]u8 = @splat('x');
+            @memcpy(input[offset..][0..marker.len], marker);
+            for (0..marker.len + 1) |len| {
+                try std.testing.expectEqual(len == marker.len, loadUnsafeSource(input[0 .. offset + len]));
+            }
+            try std.testing.expect(loadUnsafeSource(&input));
+        }
+    }
+    // Include adjacent candidates, partial markers, and non-text bytes.
+    var prng = std.Random.DefaultPrng.init(42);
+    const random = prng.random();
+    const alphabet = "!!/*@\xe2\x80\xa8\xa9lp\x00";
+    var input: [97]u8 = undefined;
+    for (0..512) |_| {
+        const source = input[0..random.uintLessThan(usize, input.len + 1)];
+        for (source) |*c| c.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+        const expected = for (markers) |m| {
+            if (std.mem.indexOf(u8, source, m) != null) break true;
+        } else false;
+        try std.testing.expectEqual(expected, loadUnsafeSource(source));
+    }
 }
 
 test "disk cache offsets reuse the scanner and match BOM, CRLF and vector boundaries" {
