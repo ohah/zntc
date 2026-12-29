@@ -105,6 +105,40 @@ test "compact mappings distinguish index zero from an unnamed segment across lin
     try std.testing.expect(std.mem.indexOf(u8, json, "\"mappings\":\"AAAA,CAAAC;AAAA,CAAAD\"") != null);
 }
 
+test "large maps grow past both size estimates and release allocations on failure" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const repeat = @import("../repeat.zig").bytes;
+            const source = comptime repeat("\x00\n", 2048);
+            var sm = SourceMapBuilder.init(a);
+            defer sm.deinit();
+            _ = try sm.addSource("in.js");
+            try sm.addBorrowedSourceContent(&source);
+            const name = try sm.addName("x");
+            try sm.mappings.ensureTotalCapacityPrecise(a, 1024);
+            for (0..1024) |i| try sm.addMapping(.{
+                .generated_line = @intCast(i),
+                .generated_column = 512,
+                .original_line = @intCast(i),
+                .original_column = 0,
+                .name_index = name,
+            });
+            // Every row has a three-digit column. Every input byte needs escaping.
+            const expected = "{\"version\":3,\"file\":\"out.js\",\"sourceRoot\":\"\",\"sources\":[\"in.js\"]," ++
+                "\"names\":[\"x\"],\"mappings\":\"ggBAAAA" ++ repeat(";ggBACAA", 1023) ++
+                "\",\"sourcesContent\":[\"" ++ repeat("\\u0000\\n", 2048) ++ "\"]}";
+            const lazy = try sm.generateJSONOwned("out.js");
+            defer a.free(lazy);
+            try std.testing.expectEqualStrings(expected, lazy);
+            const eager = try sm.finishJSON("out.js", null);
+            defer a.free(eager);
+            try std.testing.expectEqualStrings(expected, eager);
+            try std.testing.expectEqual(0, sm.mappings.capacity);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
 test "SourceMapBuilder: simple mapping" {
     var builder = SourceMapBuilder.init(std.testing.allocator);
     defer builder.deinit();

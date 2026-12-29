@@ -431,6 +431,16 @@ pub const SourceMapBuilder = struct {
     fn writeJSON(self: *SourceMapBuilder, output_file: []const u8, comptime consume: bool) ![]const u8 {
         self.buf.clearRetainingCapacity();
 
+        // Reserve the prefix and mappings together. Six bytes per segment
+        // covers the usual four deltas, separator and an occasional name.
+        // Escapes and longer deltas can grow the buffer as usual.
+        if (self.mappings.items.len >= 1024) {
+            var bytes = (self.mappings.items.len *| 6) +| 128 +| output_file.len +| self.source_root.len;
+            for (self.sources.items) |src| bytes +|= src.len +| 3;
+            for (self.names.items) |name| bytes +|= name.len +| 3;
+            try self.buf.ensureTotalCapacityPrecise(self.allocator, bytes);
+        }
+
         // JSON 시작
         try self.buf.appendSlice(self.allocator, "{\"version\":3,");
 
@@ -473,6 +483,15 @@ pub const SourceMapBuilder = struct {
         // sourcesContent (옵션에 따라 포함)
         if (self.sources_content and self.source_contents.items.len > 0) {
             try self.buf.appendSlice(self.allocator, ",\"sourcesContent\":[");
+            // Eager maps have released the raw points by now. Grow once
+            // for the source text, leaving one byte in eight for escapes
+            // without scanning the text itself a second time.
+            var raw: usize = 0;
+            for (self.source_contents.items) |c| raw +|= c.text.len +| 3;
+            if (raw >= 4096) {
+                const bytes = self.buf.items.len +| raw +| (raw / 8);
+                try self.buf.ensureTotalCapacityPrecise(self.allocator, bytes);
+            }
             for (self.source_contents.items, 0..) |content, i| {
                 if (i > 0) try self.buf.append(self.allocator, ',');
                 // JSON 문자열로 이스케이프
@@ -579,10 +598,6 @@ pub const SourceMapBuilder = struct {
         var prev_name_idx: i32 = 0;
         var prev_gen_line: u32 = 0;
         var first = true;
-        // Most segments take about six bytes. Reserve a lower bound once
-        // instead of repeatedly moving the growing JSON of a large chunk.
-        if (self.mappings.items.len >= 1024)
-            try self.buf.ensureUnusedCapacity(self.allocator, self.mappings.items.len * 5);
 
         for (self.mappings.items) |m| {
             const lines: usize = m.generated_line -| prev_gen_line;
