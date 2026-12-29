@@ -13,6 +13,11 @@ const entry = root ++ "/main.js";
 const Memory = struct {
     version: u8,
     listings: ?*std.atomic.Value(usize) = null,
+    realpath_probe: ?*RealpathProbe = null,
+    const RealpathProbe = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        directory: ?[]const u8 = null,
+    };
     const names = [_][]const u8{ "main.js", "shared.js", "worker.js", "poly.js", "package.json", "dev.js" };
 
     fn contents(self: *const Memory, path: []const u8) fs.FsError![]const u8 {
@@ -32,6 +37,11 @@ const Memory = struct {
         _ = try self.statFile(io, path);
     }
     pub fn realpath(self: *const Memory, io: std.Io, a: Allocator, path: []const u8) fs.FsError![]const u8 {
+        if (self.realpath_probe) |probe| {
+            _ = probe.calls.fetchAdd(1, .monotonic);
+            if (!std.mem.eql(u8, path, root)) return error.NotFound;
+            return a.dupe(u8, probe.directory orelse return error.IoError);
+        }
         if (std.mem.eql(u8, path, ".")) return a.dupe(u8, root);
         try self.access(io, path);
         return a.dupe(u8, path);
@@ -220,4 +230,67 @@ test "concurrent resolution shares both positive and missing directory listings"
     try group.await(t.io);
     for (ok) |result| try t.expect(result);
     try t.expectEqual(3, listings.load(.monotonic));
+}
+
+test "concurrent resolution shares the first realpath of siblings including a failed lookup" {
+    const resolver = @import("../domain/dependency/resolver.zig");
+    var probe: Memory.RealpathProbe = .{};
+    const source: Memory = .{ .version = 1, .realpath_probe = &probe };
+    const filesystem = fs.FileSystem.init(&source);
+    var dirs = resolver.DirEntryCache.init(t.allocator, filesystem);
+    defer dirs.deinit();
+    try t.expect(dirs.hasFile(t.io, root, "main.js"));
+
+    const Worker = struct {
+        fn run(cache: *resolver.RealpathCache, entries: *resolver.DirEntryCache, path: []const u8, expected_dir: []const u8, ok: *bool) void {
+            const found = cache.resolve(t.io, path, entries) catch return;
+            defer t.allocator.free(found);
+            ok.* = std.mem.eql(u8, std.fs.path.dirname(found) orelse return, expected_dir) and
+                std.mem.eql(u8, std.fs.path.basename(found), std.fs.path.basename(path));
+        }
+    };
+    // The directory listing can outlive the canonical path cache. A new
+    // cache must still probe the backend after the first lookup failed.
+    for ([_]?[]const u8{ null, "/canonical" }) |directory| {
+        probe.directory = directory;
+        probe.calls.store(0, .monotonic);
+        var cache = resolver.RealpathCache.init(t.allocator, filesystem);
+        defer cache.deinit();
+        var ok: [32]bool = @splat(false);
+        var group: std.Io.Group = .init;
+        defer group.cancel(t.io);
+        for (&ok, 0..) |*result, i| {
+            const path = if (i % 2 == 0) entry else root ++ "/shared.js";
+            group.async(t.io, Worker.run, .{ &cache, &dirs, path, directory orelse root, result });
+        }
+        try group.await(t.io);
+        for (ok) |result| try t.expect(result);
+        try t.expectEqual(1, probe.calls.load(.monotonic));
+    }
+}
+
+test "a failed realpath cache insertion can be retried for the same directory" {
+    const resolver = @import("../domain/dependency/resolver.zig");
+    var probe: Memory.RealpathProbe = .{};
+    const source: Memory = .{ .version = 1, .realpath_probe = &probe };
+    const filesystem = fs.FileSystem.init(&source);
+    var dirs = resolver.DirEntryCache.init(t.allocator, filesystem);
+    defer dirs.deinit();
+
+    // Exercise both a shared spelling and a separate canonical path. A
+    // failed join after insertion must leave the cache's own bytes valid.
+    for ([_][]const u8{ root, "/canonical" }) |directory| {
+        probe.directory = directory;
+        for (0..3) |fail_index| {
+            var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = fail_index });
+            var cache = resolver.RealpathCache.init(failing.allocator(), filesystem);
+            defer cache.deinit();
+            try t.expectError(error.OutOfMemory, cache.resolve(t.io, entry, &dirs));
+            failing.fail_index = std.math.maxInt(usize);
+            const found = try cache.resolve(t.io, entry, &dirs);
+            defer failing.allocator().free(found);
+            try t.expectEqualStrings(directory, std.fs.path.dirname(found).?);
+            try t.expectEqualStrings("main.js", std.fs.path.basename(found));
+        }
+    }
 }

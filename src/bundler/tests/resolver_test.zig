@@ -1228,3 +1228,34 @@ test "DirEntryCache: 동시 조회 — 같은 디렉토리에 여러 스레드" 
     try std.testing.expect(!cache.hasFile(std.testing.io, dir_path, "missing.ts"));
     try std.testing.expect(cache.hasDir(std.testing.io, dir_path, "d2"));
 }
+
+test "cached resolution follows file symlinks for exact, extension and directory index matches" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createFile(tmp.dir, "target.ts");
+    try tmp.dir.createDir(io, "sub", .default_dir);
+    tmp.dir.symLink(io, "../target.ts", "sub/index.ts", .{}) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => return err,
+    };
+
+    const here = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(here);
+    const target = try tmp.dir.realPathFileAlloc(io, "target.ts", a);
+    defer a.free(target);
+    const filesystem = @import("test_helpers.zig").filesystem;
+    var dirs = DirEntryCache.init(a, filesystem);
+    defer dirs.deinit();
+    var paths = resolver_mod.RealpathCache.init(a, filesystem);
+    defer paths.deinit();
+    var resolver = Resolver.init(a, filesystem);
+    resolver.dir_cache = &dirs;
+    resolver.realpath_cache = &paths;
+    for ([_][]const u8{ "./sub/index.ts", "./sub/index", "./sub" }) |specifier| {
+        const result = try resolver.resolve(io, here, specifier);
+        defer a.free(result.path);
+        try std.testing.expectEqualStrings(target, result.path);
+    }
+}

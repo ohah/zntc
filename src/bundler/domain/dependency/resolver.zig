@@ -18,6 +18,7 @@
 //!   - references/bun/src/resolver/resolver.zig
 
 const std = @import("std");
+const StringKey = @import("../../../util/shard.zig").StringKey;
 const InputSet = @import("input_set.zig").InputSet;
 const spin = @import("../../../util/spin_lock.zig");
 const types = @import("../types.zig");
@@ -120,6 +121,11 @@ pub const DirEntryCache = struct {
         /// Hashes of the names that are neither.
         absent: std.AutoHashMapUnmanaged(u64, void) = .empty,
         absent_lock: spin.SpinLock = .{},
+        realpath_loader: std.Io.Mutex = .init,
+
+        fn isLink(set: *const EntrySet, name: []const u8) bool {
+            return set.dirs.contains(name) and set.files.contains(name);
+        }
 
         fn hash(kind: Kind, name: []const u8) u64 {
             return std.hash.Wyhash.hash(@backingInt(kind), name);
@@ -167,7 +173,7 @@ pub const DirEntryCache = struct {
     /// Whether this file is a symbolic link itself: only links count as both.
     pub fn isLink(self: *DirEntryCache, io: std.Io, dir_path: []const u8, name: []const u8) bool {
         const set = self.getOrLoad(io, dir_path) orelse return false;
-        return set.files.contains(name) and set.dirs.contains(name);
+        return set.isLink(name);
     }
 
     /// One stack-local directory lookup across the exact name and its
@@ -395,8 +401,21 @@ pub const RealpathCache = struct {
     allocator: std.mem.Allocator,
 
     const Shard = struct {
-        cache: std.StringHashMapUnmanaged([]const u8) = .empty,
+        // The key owns the directory name. Store a separate canonical name
+        // only when following symlinks actually changed the path.
+        cache: std.StringHashMapUnmanaged(?[]const u8) = .empty,
         mutex: spin.SpinLock = .{},
+
+        fn find(shard: *Shard, key: StringKey) ?[]const u8 {
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            return shard.findLocked(key);
+        }
+
+        fn findLocked(shard: *Shard, key: StringKey) ?[]const u8 {
+            const entry = shard.cache.getEntryAdapted(key, StringKey.Adapter{}) orelse return null;
+            return entry.value_ptr.* orelse entry.key_ptr.*;
+        }
     };
 
     pub fn init(allocator: std.mem.Allocator, filesystem: fs.FileSystem) RealpathCache {
@@ -416,56 +435,65 @@ pub const RealpathCache = struct {
             var it = s.cache.iterator();
             while (it.next()) |entry| {
                 self.allocator.free(entry.key_ptr.*);
-                self.allocator.free(entry.value_ptr.*);
+                if (entry.value_ptr.*) |canonical| self.allocator.free(canonical);
             }
             s.cache.deinit(self.allocator);
         }
     }
 
-    /// dir → shard. `PathInternPool.shardFor` 와 동일 패턴.
-    inline fn shardFor(self: *RealpathCache, dir: []const u8) *Shard {
-        return &self.shards[@import("../../../util/shard.zig").shardIndex(dir, num_shards)];
-    }
-
     /// path 의 realpath 를 owned slice 로 반환.
     /// dir-level 캐시 적중 시 syscall 0. 캐시 miss 면 dir 만 realpath 후 cache + join.
     pub fn resolve(self: *RealpathCache, io: std.Io, path: []const u8, entries: ?*DirEntryCache) error{OutOfMemory}![]const u8 {
+        return self.resolveIn(io, path, entries, null);
+    }
+
+    fn resolveIn(self: *RealpathCache, io: std.Io, path: []const u8, entries: ?*DirEntryCache, folder: ?*const DirEntryCache.Directory) error{OutOfMemory}![]const u8 {
         const dir = std.fs.path.dirname(path) orelse {
             // dirname 없음 (root path "/"). 그대로 dupe.
             return self.allocator.dupe(u8, path);
         };
         const basename = std.fs.path.basename(path);
-        if (entries) |known| if (known.isLink(io, dir, basename))
+        // An exact or extension match often has this listing already. Do
+        // not take the global directory cache lock twice for the same file.
+        const listing = if (entries) |known| check: {
+            if (folder) |f| if (f.listing orelse null) |set| {
+                if (std.mem.eql(u8, f.path, dir)) break :check set;
+            };
+            break :check known.getOrLoad(io, dir);
+        } else null;
+        if (listing) |set| if (set.isLink(basename))
             return self.filesystem.realpath(io, self.allocator, path) catch self.allocator.dupe(u8, path);
         // 조회 실패든 아니든 **같은 값**을 쓴다 — 한 빌드 안에서 같은 디렉토리가 호출마다 다른
         // 답을 주면 module identity 가 갈라져 같은 파일이 두 경로로 중복 번들된다.
-        const shard = self.shardFor(dir);
-        shard.mutex.lock();
-        const cached_dir: ?[]const u8 = if (shard.cache.get(dir)) |v| v else null;
-        shard.mutex.unlock();
+        const lookup = StringKey.init(dir);
+        const shard = &self.shards[lookup.index(num_shards)];
+        const resolved_dir = shard.find(lookup) orelse blk: {
+            // Workers resolving siblings can arrive together after readdir.
+            // Let one read the canonical path. No map lock spans the I/O.
+            if (listing) |set| set.realpath_loader.lockUncancelable(io);
+            defer if (listing) |set| set.realpath_loader.unlock(io);
+            if (listing != null) if (shard.find(lookup)) |found| break :blk found;
 
-        const resolved_dir = cached_dir orelse blk: {
             // realpath 실패는 논리 경로로 대신한다 — 이 값은 module identity 로 쓰이므로
             // 한 빌드 안에서 같은 디렉토리가 항상 같은 답을 줘야 한다.
             const new_dir = self.filesystem.realpath(io, self.allocator, dir) catch
                 self.allocator.dupe(u8, dir) catch return error.OutOfMemory;
 
+            errdefer self.allocator.free(new_dir);
             shard.mutex.lock();
             defer shard.mutex.unlock();
-            // race: 다른 thread 가 먼저 넣었을 수 있음.
-            if (shard.cache.get(dir)) |existing| {
+            // A caller without a listing can still win the race.
+            if (shard.findLocked(lookup)) |existing| {
                 self.allocator.free(new_dir);
                 break :blk existing;
             }
-            const key = self.allocator.dupe(u8, dir) catch {
-                self.allocator.free(new_dir);
-                return error.OutOfMemory;
-            };
-            shard.cache.put(self.allocator, key, new_dir) catch {
-                self.allocator.free(key);
-                self.allocator.free(new_dir);
-                return error.OutOfMemory;
-            };
+            if (std.mem.eql(u8, new_dir, dir)) {
+                try shard.cache.put(self.allocator, new_dir, null);
+            } else {
+                const key = try self.allocator.dupe(u8, dir);
+                errdefer self.allocator.free(key);
+                try shard.cache.put(self.allocator, key, new_dir);
+            }
             break :blk new_dir;
         };
         // resolved_dir + "/" + basename
@@ -840,7 +868,7 @@ pub const Resolver = struct {
         }
 
         if (maybe_file and self.confirmNotDirectory(abs_path, maybe_dir))
-            return try self.makeResult(abs_path);
+            return try self.makeResultIn(abs_path, &dir);
         if (try self.tryReactNativeScaleAssetFallback(abs_path)) |result| return result;
         if (try self.tryExtensionsIn(&dir, stem, abs_path)) |result| return result;
         if (try self.tryTsExtensionMapping(abs_path)) |result| return result;
@@ -1005,7 +1033,7 @@ pub const Resolver = struct {
 
             const variant_path = try std.fs.path.join(self.allocator, &.{ dir, variant_name });
             defer self.allocator.free(variant_path);
-            return self.makeResult(variant_path);
+            return self.makeResultIn(variant_path, &folder);
         }
 
         return null;
@@ -1276,7 +1304,7 @@ pub const Resolver = struct {
             defer if (len > buf.len) self.allocator.free(path);
             @memcpy(path[0..base.len], base);
             @memcpy(path[base.len..], ext);
-            return self.makeResult(path);
+            return self.makeResultIn(path, dir);
         }
         return null;
     }
@@ -1337,7 +1365,7 @@ pub const Resolver = struct {
             const index_path = std.fs.path.resolve(self.allocator, &.{ path, index_name }) catch
                 return error.OutOfMemory;
             defer self.allocator.free(index_path);
-            return self.makeResult(index_path);
+            return self.makeResultIn(index_path, &dir);
         }
         return null;
     }
@@ -1636,6 +1664,10 @@ pub const Resolver = struct {
     }
 
     fn makeResult(self: *Resolver, path: []const u8) ResolveError!?ResolveResult {
+        return self.makeResultIn(path, null);
+    }
+
+    fn makeResultIn(self: *Resolver, path: []const u8, folder: ?*const DirEntryCache.Directory) ResolveError!?ResolveResult {
         // preserve_symlinks=true → 기본은 link path 를 module identity 와 1차 resolve
         // 기준으로 그대로 사용한다. 단 RN/pnpm 에서는 같은 실제 패키지가
         // app/node_modules/<pkg> 와 .pnpm/<peer>/node_modules/<pkg> 두 symlink 로
@@ -1651,7 +1683,7 @@ pub const Resolver = struct {
             if (self.preserve_symlinks) {
                 if (self.resolve_symlink_siblings and std.mem.indexOf(u8, path, "node_modules") != null) {
                     const real_path = if (self.realpath_cache) |cache|
-                        cache.resolve(self.io, path, self.dir_cache) catch return error.OutOfMemory
+                        cache.resolveIn(self.io, path, self.dir_cache, folder) catch return error.OutOfMemory
                     else
                         self.filesystem.realpath(self.io, self.allocator, path) catch
                             self.allocator.dupe(u8, path) catch return error.OutOfMemory;
@@ -1664,7 +1696,7 @@ pub const Resolver = struct {
                 break :blk self.allocator.dupe(u8, path) catch return error.OutOfMemory;
             }
             if (self.realpath_cache) |cache| {
-                break :blk cache.resolve(self.io, path, self.dir_cache) catch
+                break :blk cache.resolveIn(self.io, path, self.dir_cache, folder) catch
                     self.allocator.dupe(u8, path) catch return error.OutOfMemory;
             }
             break :blk self.filesystem.realpath(self.io, self.allocator, path) catch
