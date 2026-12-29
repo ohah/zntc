@@ -387,7 +387,11 @@ pub fn readScriptSource(
     observed: *?fs.SourceVersion,
 ) ?[]const u8 {
     const limit = 100 * 1024 * 1024;
-    if (self.disk_load_enabled and !self.incremental_mode and !self.has_transform_plugins and !module.source_from_plugin) {
+    // The style builder creates a new temporary file on every build.
+    // Cache its AST as usual, but never index the disposable pathname.
+    if (module.prepared_path == null and self.disk_load_enabled and
+        !self.incremental_mode and !self.has_transform_plugins and !module.source_from_plugin)
+    {
         const index = if (self.disk_cache) |dc| dc.sources else null;
         if (index) |sources| {
             if (self.source_read_cache) |cache| {
