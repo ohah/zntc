@@ -467,6 +467,20 @@ fn onlyExportedBindings(ast: *const Ast, node: Node, ctx: MinifyCtx) bool {
     return true;
 }
 
+// foldBinary needs two literals of the same kind, a boolean comparison,
+// or a typeof comparison against a string. Every operand is checked by the
+// outer scan too, so a fold in a child still sends the whole tree to minify.
+fn binaryMayFold(ast: *const Ast, node: Node) bool {
+    const lhs = @backingInt(node.data.binary.left);
+    const rhs = @backingInt(node.data.binary.right);
+    if (lhs >= ast.nodes.items.len or rhs >= ast.nodes.items.len) return true;
+    const left = ast.nodes.items[lhs].tag;
+    const right = ast.nodes.items[rhs].tag;
+    if (left == .boolean_literal or right == .boolean_literal) return true;
+    if (left == .unary_expression and right == .string_literal) return true;
+    return left == right and (left == .numeric_literal or left == .string_literal or left == .null_literal);
+}
+
 /// A first iteration with no possible rewrite needs neither a rollback copy
 /// nor a journal. This only applies to the graph prepass, with fresh counters.
 pub fn canSkipPrepassMinify(ast: *const Ast, ctx: MinifyCtx) bool {
@@ -479,13 +493,19 @@ pub fn canSkipPrepassMinify(ast: *const Ast, ctx: MinifyCtx) bool {
         // The return_statement check above covers all bodies.
         .trailing_return => {},
         .statements => if (node.tag == .switch_case or node.data.list.len > 1) return false,
+        .binary_expression => if (binaryMayFold(ast, node)) return false,
         .call_expression => {
-            // A direct identifier call is neither an arrow IIFE nor a string method.
             if (!ast.hasExtra(node.data.extra, 3)) return false;
             const callee = ast.readExtra(node.data.extra, 0);
-            if (callee >= ast.nodes.items.len or ast.nodes.items[callee].tag != .identifier_reference) return false;
+            if (callee >= ast.nodes.items.len) return false;
+            const target = ast.nodes.items[callee];
+            if (target.tag == .identifier_reference) continue;
+            // A direct member call cannot be an arrow IIFE. foldCall only
+            // rewrites methods whose receiver is itself a string literal.
+            const receiver = staticMemberObject(ast, target) orelse return false;
+            if (receiver.tag == .string_literal) return false;
         },
-        .binary_expression, .logical_expression, .unary_expression, .conditional_expression, .if_statement, .while_statement, .sequence_expression, .expression_statement, .function_expression => return false,
+        .logical_expression, .unary_expression, .conditional_expression, .if_statement, .while_statement, .sequence_expression, .expression_statement, .function_expression => return false,
     };
     return SemanticJournal.hasDistinctAnchors(ctx.references, ast.nodes.items.len, ctx.symbol_ids.len);
 }
@@ -1599,6 +1619,12 @@ test "prepass minify skip agrees with a full iteration on inert trees" {
         "export const version = 1, description = {key:'text'};",
         "export function noop(){}",
         "export const id = x => x;",
+        "export function total(x, y) { return x + y * 3; }",
+        "export const label = item => item.name + ' operations';",
+        "export const active = row => row.status === 'active';",
+        "export function budget(amount, target) { return Math.round(amount / target * 100); }",
+        "import { z } from 'zod'; export const schema = z.object({ id: z.string().min(1) });",
+        "export const lower = text => text.toLowerCase();",
     }) |input| {
         try checkMinifySkip(input, true);
     }
@@ -1612,6 +1638,15 @@ test "prepass minify skip keeps possible folds, inlining and side effects on the
         "export const a = true ? 1 : 2;",
         "export const a = (() => 1)();",
         "export const a = 'Hi'.toLowerCase();",
+        "export const a = 'Hi'.startsWith('H');",
+        "export const a = 'Hello' + 'world';",
+        "export const a = null === null;",
+        "export const same = x => (x > 0) === true;",
+        "export const kind = x => typeof x === 'undefined';",
+        "export const add = x => x + (1 + 2);",
+        "export const total = x => Math.round(x * (2 + 3));",
+        "export const schema = z.object({ name: 'A'.toLowerCase() });",
+        "export const name = (() => value)().toLowerCase();",
         "export const a = (1, 2);",
         "export const a = function named() {};",
         "export function f() { return; }",
