@@ -82,8 +82,10 @@ pub fn addModuleMappings(args: ModuleMappingArgs) !void {
         try scratch.resize(args.sm.allocator, count);
         break :blk scratch.items;
     };
-    @memset(indices, std.math.maxInt(u32));
-    try args.sm.mappings.ensureUnusedCapacity(args.sm.allocator, args.maps.len);
+    @memset(indices, SourceMap.Mapping.no_name);
+    const starts_late = args.maps[0].generated_line != 0 or args.maps[0].generated_column != 0;
+    // Reserve the prefix too. It must not consume the body slots used below.
+    try args.sm.mappings.ensureUnusedCapacity(args.sm.allocator, args.maps.len +| args.pre_lines +| @intFromBool(starts_late));
 
     // 첫 mapping 으로 초기 source/orig 를 정해 pre_lines / 매핑 없는 line / post_lines 채움.
     const first = try resolver.resolve(args.maps[0]);
@@ -103,7 +105,6 @@ pub fn addModuleMappings(args: ModuleMappingArgs) !void {
     // The text before the first mapping, such as a wrapper, is the module's too. Without
     // a mapping of its own it would count to the module before it on the same line.
     const code_start = args.codeStart();
-    const starts_late = args.maps[0].generated_line != 0 or args.maps[0].generated_column != 0;
     if (starts_late) try args.sm.addMapping(.{
         .generated_line = code_start.line,
         .generated_column = code_start.column,
@@ -111,6 +112,11 @@ pub fn addModuleMappings(args: ModuleMappingArgs) !void {
         .original_line = first.line,
         .original_column = 0,
     });
+
+    // Minified bodies usually have no lines to fill. Resolve the module's
+    // source once and place its ordered points straight into the chunk.
+    if (args.total_code_lines == 0 and args.post_lines == 0 and resolver == .identity and args.maps.len >= 3)
+        return appendIdentityPoints(args, code_start, first.source_idx, indices);
 
     // body 영역 single-pass: maps 의 mapping 을 정렬 순서로 emit + 매핑 없는
     // 줄은 직전 줄의 orig 로 채움. generated_line 단조 증가 보장 → builder 의
@@ -163,6 +169,42 @@ pub fn addModuleMappingPoints(args: ModuleMappingArgs) !void {
     for (args.maps) |mapping| _ = try emitResolvedMapping(args, &resolver, &.{}, mapping);
 }
 
+/// Intern names in first-use order even when the builder coalesces adjacent points.
+inline fn mappedName(args: ModuleMappingArgs, indices: []u32, m: SourceMap.Mapping) !u32 {
+    const local = m.nameIndex() orelse return SourceMap.Mapping.no_name;
+    if (local >= args.module_names.len) return SourceMap.Mapping.no_name;
+    if (local < indices.len and indices[local] != SourceMap.Mapping.no_name) return indices[local];
+    const global = try args.sm.addName(args.module_names[local]);
+    if (local < indices.len) indices[local] = global;
+    return global;
+}
+
+/// Keep both ends of every strictly increasing run on the builder's normal
+/// path. Only interior points can neither merge with a neighbour nor change
+/// the sorted flag. The end point publishes the final cursor for the run.
+fn appendIdentityPoints(args: ModuleMappingArgs, start: TextPosition, source: u32, indices: []u32) !void {
+    const sm = args.sm;
+    var rising = false;
+    var pending: usize = 0;
+    for (args.maps, 0..) |m, i| {
+        var point = start.place(m);
+        point.source_index = source;
+        point.name_index = try mappedName(args, indices, m);
+        const next_rises = i + 1 < args.maps.len and SourceMap.Mapping.lessThan({}, m, args.maps[i + 1]);
+        if (rising and next_rises) {
+            // Leave the run uncommitted if interning a later name fails.
+            sm.mappings.unusedCapacitySlice()[pending] = point;
+            pending += 1;
+        } else {
+            sm.mappings.items.len += pending;
+            pending = 0;
+            try sm.addMapping(point);
+        }
+        rising = next_rises;
+    }
+    std.debug.assert(pending == 0);
+}
+
 /// codegen mapping 한 개를 resolve → addMapping 로 emit. body 와 tail loop 에서 공유.
 inline fn emitResolvedMapping(
     args: ModuleMappingArgs,
@@ -171,17 +213,7 @@ inline fn emitResolvedMapping(
     m: SourceMap.Mapping,
 ) !ResolvedMapping {
     const r = try resolver.resolve(m);
-    // module-local name_index → chunk-global 재매핑. mangler rename 발생 시
-    // codegen 이 module builder 의 names 에 등록한 원본 이름을 chunk builder 로
-    // 옮겨 Sentry / DevTools 가 minified 식별자의 원본 복원 가능.
-    const chunk_name_idx: ?u32 = blk: {
-        const local = m.nameIndex() orelse break :blk null;
-        if (local >= args.module_names.len) break :blk null;
-        if (local < indices.len and indices[local] != std.math.maxInt(u32)) break :blk indices[local];
-        const global = try args.sm.addName(args.module_names[local]);
-        if (local < indices.len) indices[local] = global;
-        break :blk global;
-    };
+    const name = try mappedName(args, indices, m);
     const placed = args.codeStart().place(m);
     try args.sm.addMapping(.{
         .generated_line = placed.generated_line,
@@ -189,7 +221,7 @@ inline fn emitResolvedMapping(
         .source_index = r.source_idx,
         .original_line = r.line,
         .original_column = r.column,
-        .name_index = chunk_name_idx orelse SourceMap.Mapping.no_name,
+        .name_index = name,
     });
     return r;
 }
@@ -326,6 +358,60 @@ pub fn makeModuleId(path: []const u8, root_dir: ?[]const u8) []const u8 {
 // ============================================================
 
 const testing = std.testing;
+
+test "addModuleMappings ordered runs match per-point insertion across ties, gaps and reversals" {
+    const Mapping = SourceMap.Mapping;
+    for ([_][]const u32{
+        &.{ 0, 1, 2 },
+        &.{ 1, 2, 3, 3, 3, 3, 4, 5, 8, 11 },
+        &.{ 0, 1, 2, 5, 4, 7, 8, 9, 3, 4, 5 },
+        &.{ 2, 3, 7, 8, 8, 9, 11, 12, 14, 15, 18, 22 },
+    }, 0..) |columns, run| {
+        var points: [12]Mapping = undefined;
+        for (columns, 0..) |column, i| points[i] = .{
+            .generated_line = if (run == 3 and i >= 6) 1 else 0,
+            .generated_column = column,
+            .source_index = 55,
+            .original_line = 7,
+            .original_column = if (i == 5) 999 else column,
+            .name_index = switch (i) {
+                2 => Mapping.no_name,
+                3 => 1,
+                4 => 2,
+                6 => 77,
+                else => 0,
+            },
+        };
+        var fast = SourceMap.SourceMapBuilder.init(testing.allocator);
+        defer fast.deinit();
+        var reference = SourceMap.SourceMapBuilder.init(testing.allocator);
+        defer reference.deinit();
+        for ([_]*SourceMap.SourceMapBuilder{ &fast, &reference }) |sm| {
+            _ = try sm.addSource("previous.js");
+            _ = try sm.addName("previous");
+            try sm.addMapping(.{ .generated_line = 4, .generated_column = 12, .original_line = 8, .original_column = 3 });
+            // Line zero always has a point or a prefix here. Counting that
+            // line forces the general loop without creating any gap points.
+            try addModuleMappings(.{
+                .sm = sm,
+                .module_id = "entry.js",
+                .source = "",
+                .maps = points[0..columns.len],
+                .module_names = &.{ "재사용", "first", "second" },
+                .start = .{ .line = 4, .column = 12 },
+                .sources_content = false,
+                .pre_lines = if (run == 3) 2 else 0,
+                .total_code_lines = if (sm == &reference) 1 else 0,
+                .post_lines = 0,
+            });
+        }
+        try testing.expectEqual(reference.is_sorted, fast.is_sorted);
+        try testing.expectEqual(reference.last_gen_line, fast.last_gen_line);
+        try testing.expectEqual(reference.last_gen_col, fast.last_gen_col);
+        try testing.expectEqualSlices(Mapping, reference.mappings.items, fast.mappings.items);
+        try testing.expectEqualStrings(try reference.generateJSON("out.js"), try fast.generateJSON("out.js"));
+    }
+}
 
 test "addModuleMappings remaps repeated names in first-use order across modules" {
     const Check = struct {
