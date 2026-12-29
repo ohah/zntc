@@ -18,6 +18,9 @@ pub const ModuleMappingArgs = struct {
     borrow_source: bool = false,
     /// Mappings of the module's code, from its start to its end.
     maps: []const SourceMap.Mapping,
+    /// Single-source points already sorted and coalesced by codegen on line
+    /// zero. A rewrite or wrapper must drop this guarantee.
+    codegen_line: bool = false,
     /// codegen builder 의 names 슬라이스. mapping.name_index 가 가리키는 식별자
     /// 원본 이름들 — chunk builder 로 옮길 때 module-local 인덱스를 chunk-global
     /// 인덱스로 재매핑.
@@ -115,8 +118,10 @@ pub fn addModuleMappings(args: ModuleMappingArgs) !void {
 
     // Minified bodies usually have no lines to fill. Resolve the module's
     // source once and place its ordered points straight into the chunk.
-    if (args.total_code_lines == 0 and args.post_lines == 0 and resolver == .identity and args.maps.len >= 3)
+    if (args.total_code_lines == 0 and args.post_lines == 0 and resolver == .identity and args.maps.len >= 3) {
+        if (args.codegen_line) return appendCodegenLine(args, code_start, first.source_idx, indices);
         return appendIdentityPoints(args, code_start, first.source_idx, indices);
+    }
 
     // body 영역 single-pass: maps 의 mapping 을 정렬 순서로 emit + 매핑 없는
     // 줄은 직전 줄의 orig 로 채움. generated_line 단조 증가 보장 → builder 의
@@ -177,6 +182,35 @@ inline fn mappedName(args: ModuleMappingArgs, indices: []u32, m: SourceMap.Mappi
     const global = try args.sm.addName(args.module_names[local]);
     if (local < indices.len) indices[local] = global;
     return global;
+}
+
+/// Only the first point can coalesce with the previous module or prefix.
+/// The same line and column offset applies to every point, so the order
+/// and distinct positions established by codegen still hold after placement.
+fn appendCodegenLine(args: ModuleMappingArgs, start: TextPosition, source: u32, indices: []u32) !void {
+    const sm = args.sm;
+    var first = start.place(args.maps[0]);
+    first.source_index = source;
+    first.name_index = try mappedName(args, indices, first);
+    try sm.addMapping(first);
+
+    const rest = args.maps[1..];
+    const dst = sm.mappings.unusedCapacitySlice()[0..rest.len];
+    for (rest, dst) |m, *out| {
+        std.debug.assert(m.generated_line == 0 and m.source_index == 0);
+        out.* = .{
+            .generated_line = start.line,
+            .generated_column = start.column + m.generated_column,
+            .source_index = source,
+            .original_line = m.original_line,
+            .original_column = m.original_column,
+            .name_index = try mappedName(args, indices, m),
+        };
+    }
+    // Name interning can fail. Publish the tail and its cursor together.
+    sm.mappings.items.len += rest.len;
+    sm.last_gen_line = start.line;
+    sm.last_gen_col = dst[rest.len - 1].generated_column;
 }
 
 /// Keep both ends of every strictly increasing run on the builder's normal
@@ -358,6 +392,59 @@ pub fn makeModuleId(path: []const u8, root_dir: ?[]const u8) []const u8 {
 // ============================================================
 
 const testing = std.testing;
+
+test "addModuleMappings codegen line keeps ties, first-use names and the next cursor" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var local = SourceMap.SourceMapBuilder.init(a);
+            defer local.deinit();
+            // Same generated column with different originals must survive.
+            // The following exact duplicate adds the name to its predecessor.
+            for ([_]u32{ 1, 2, 2, 3, 4, 5 }, 0..) |col, i| {
+                try local.addMapping(.{
+                    .generated_line = 0,
+                    .generated_column = if (col <= 2) 2 else col,
+                    .original_line = 1,
+                    .original_column = col,
+                    .name_index = switch (i) {
+                        2, 4 => 1,
+                        3 => 0,
+                        else => SourceMap.Mapping.no_name,
+                    },
+                });
+            }
+            try testing.expectEqual(5, local.mappings.items.len);
+            var fast = SourceMap.SourceMapBuilder.init(a);
+            defer fast.deinit();
+            var reference = SourceMap.SourceMapBuilder.init(a);
+            defer reference.deinit();
+            for ([_]*SourceMap.SourceMapBuilder{ &fast, &reference }) |sm| {
+                _ = try sm.addSource("prior.js");
+                try sm.addMapping(.{ .generated_line = 2, .generated_column = 1, .original_line = 0, .original_column = 0 });
+                try addModuleMappings(.{
+                    .sm = sm,
+                    .module_id = "entry.js",
+                    .source = "",
+                    .maps = local.mappings.items,
+                    .codegen_line = sm == &fast,
+                    .module_names = &.{ "second", "first" },
+                    .start = .{ .line = 2, .column = 10 },
+                    .sources_content = false,
+                    .pre_lines = 0,
+                    .total_code_lines = 0,
+                    .post_lines = 0,
+                });
+                try testing.expect(sm.is_sorted);
+                try testing.expectEqual(15, sm.last_gen_col);
+                try testing.expectEqualStrings("first", sm.names.items[0]);
+                try sm.addMapping(.{ .generated_line = 2, .generated_column = 14, .original_line = 0, .original_column = 0 });
+                try testing.expect(!sm.is_sorted);
+            }
+            try testing.expectEqualSlices(SourceMap.Mapping, reference.mappings.items, fast.mappings.items);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{});
+}
 
 test "addModuleMappings ordered runs match per-point insertion across ties, gaps and reversals" {
     const Mapping = SourceMap.Mapping;

@@ -3008,11 +3008,66 @@ pub fn emitModule(
     return emitModuleWithHolderReservations(allocator, &scratch, module, options, linker, is_entry, used_export_names, shaker, helpers_out, mappings_out, if (names_out) |out| .{ .items = out } else null, fn_map_json_out, entry_chain_out, null, shared_ns_decls_out, null);
 }
 
+/// Ordinary chunk bodies are consumed once. A serial join runs before the
+/// next scratch reset. Parallel workers instead transfer a single allocation
+/// containing the code, points and identifiers. Wrappers and compiled caches
+/// retain their individual allocations.
+pub const ChunkBody = struct {
+    storage: union(enum) {
+        individual,
+        borrowed,
+        owned: []align(@alignOf([]const u8)) u8,
+    } = .individual,
+    codegen_line: bool = false,
+
+    pub fn publish(
+        self: *ChunkBody,
+        allocator: std.mem.Allocator,
+        borrow: bool,
+        code: []const u8,
+        sm: *const SourceMap.SourceMapBuilder,
+        maps_out: *?[]const SourceMap.Mapping,
+        names_out: *[]const []const u8,
+    ) ![]const u8 {
+        const points = sm.mappings.items;
+        const names = sm.names.items;
+        // Codegen uses a single source, and addMapping has already coalesced
+        // equal coordinates. Carry this fact only for unchanged sorted lines.
+        const single_line = sm.is_sorted and sm.last_gen_line == 0;
+        if (borrow) {
+            self.* = .{ .storage = .borrowed, .codegen_line = single_line };
+            if (points.len != 0) maps_out.* = points;
+            names_out.* = names;
+            return code;
+        }
+
+        // Allocate in descending alignment order, so no padding is needed.
+        comptime std.debug.assert(@alignOf([]const u8) >= @alignOf(SourceMap.Mapping));
+        var size = std.math.add(usize, std.mem.sliceAsBytes(names).len, std.mem.sliceAsBytes(points).len) catch return error.OutOfMemory;
+        size = std.math.add(usize, size, code.len) catch return error.OutOfMemory;
+        for (names) |name| size = std.math.add(usize, size, name.len) catch return error.OutOfMemory;
+        const bytes = try allocator.alignedAlloc(u8, .of([]const u8), size);
+        errdefer allocator.free(bytes);
+        var buffer = std.heap.FixedBufferAllocator.init(bytes);
+        const a = buffer.allocator();
+        const dst = try a.alloc([]const u8, names.len);
+        const copied = try a.dupe(SourceMap.Mapping, points);
+        const text = try a.dupe(u8, code);
+        for (dst, names) |*out, name| out.* = try a.dupe(u8, name);
+        self.* = .{ .storage = .{ .owned = bytes }, .codegen_line = single_line };
+        if (copied.len != 0) maps_out.* = copied;
+        names_out.* = dst;
+        return text;
+    }
+};
+
 /// Chunk workers hand all the original names of a module to one consumer.
 /// The compiled cache and public emitModule callers still own individual names.
 pub const ModuleNameOutput = struct {
     items: *[]const []const u8,
     storage: ?*?[]const u8 = null,
+    chunk: ?*ChunkBody = null,
+    borrow: bool = false,
 
     pub fn copy(self: ModuleNameOutput, allocator: std.mem.Allocator, names: []const []const u8) !void {
         if (names.len == 0) return;
@@ -3995,24 +4050,17 @@ pub fn emitModuleWithHolderReservations(
         }
     }
 
-    // 소스맵 매핑 복사 (arena 해제 전에)
-    var mappings: []SourceMap.Mapping = &.{};
-    if (mappings_out) |mout| {
-        if (cg.sm_builder) |*sm| {
-            if (sm.mappings.items.len > 0) {
-                mappings = try allocator.dupe(SourceMap.Mapping, sm.mappings.items);
-                mout.* = mappings;
-            }
-        }
-    }
-    // sourcemap names 복사: mangler rename 발생한 식별자의 원본 이름. mappings 의
-    // name_index 가 가리키는 module-local 인덱스. bundle merge 시 chunk builder 로
-    // 옮길 때 chunk-global 인덱스로 재매핑.
-    if (names_out) |nout| {
-        if (cg.sm_builder) |*sm| {
-            try nout.copy(allocator, sm.names.items);
-        }
-    }
+    // Keep the plain chunk body in scratch through the export decisions.
+    // CJS and synchronous wrappers need their own mutable mappings now.
+    const chunk_body = if (module.wrap_kind == .none and options.synchronous_module_environment == null and
+        cg.sm_builder != null and mappings_out != null and names_out != null)
+        names_out.?.chunk
+    else
+        null;
+    var mappings: []SourceMap.Mapping = if (chunk_body == null)
+        try copyModuleMap(allocator, &cg, mappings_out, names_out)
+    else
+        &.{};
 
     // function map JSON 직렬화 (활성화 시, arena 해제 전에)
     if (fn_map_json_out) |fmout| {
@@ -4210,6 +4258,7 @@ pub fn emitModuleWithHolderReservations(
     } else raw_final_exports;
 
     if (preamble != null or final_exports != null or star_sources.len > 0) {
+        if (chunk_body != null) mappings = try copyModuleMap(allocator, &cg, mappings_out, names_out);
         // RSC: 디렉티브가 preamble보다 위에 와야 인식 (preserve-modules에서 자체 파일이 되는 경우).
         var dir_buf: std.ArrayList(u8) = .empty;
         defer dir_buf.deinit(allocator);
@@ -4234,8 +4283,26 @@ pub fn emitModuleWithHolderReservations(
         });
     }
 
-    // arena 해제 전에 복사 (caller 소유)
+    if (chunk_body) |body| return try body.publish(allocator, names_out.?.borrow, code, &cg.sm_builder.?, mappings_out.?, names_out.?.items);
     return try allocator.dupe(u8, code);
+}
+
+fn copyModuleMap(
+    allocator: std.mem.Allocator,
+    cg: *const Codegen,
+    mappings_out: ?*?[]const SourceMap.Mapping,
+    names_out: ?ModuleNameOutput,
+) ![]SourceMap.Mapping {
+    const sm = if (cg.sm_builder) |*builder| builder else return &.{};
+    var mappings: []SourceMap.Mapping = &.{};
+    if (mappings_out) |out| {
+        if (sm.mappings.items.len != 0) {
+            mappings = try allocator.dupe(SourceMap.Mapping, sm.mappings.items);
+            out.* = mappings;
+        }
+    }
+    if (names_out) |out| try out.copy(allocator, sm.names.items);
+    return mappings;
 }
 
 // --- #2159 output.exports CJS 변환 ---

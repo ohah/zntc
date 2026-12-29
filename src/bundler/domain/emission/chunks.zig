@@ -716,6 +716,7 @@ const CompilerLiterals = std.AutoHashMapUnmanaged(u32, []const u8);
 const ModuleLiterals = std.AutoHashMapUnmanaged(ModuleIndex, CompilerLiterals);
 
 const ChunkModuleEmitResult = struct {
+    body: parent.ChunkBody = .{},
     code: ?[]const u8 = null,
     mappings: ?[]const SourceMap.Mapping = null,
     extent: TextPosition = .{},
@@ -728,6 +729,11 @@ const ChunkModuleEmitResult = struct {
     err: ?anyerror = null,
 
     fn deinit(self: *ChunkModuleEmitResult, allocator: std.mem.Allocator) void {
+        switch (self.body.storage) {
+            .individual => {},
+            .borrowed => return,
+            .owned => |bytes| return allocator.free(bytes),
+        }
         if (self.code) |code| allocator.free(code);
         if (self.mappings) |mappings| allocator.free(mappings);
         if (self.name_storage) |bytes| {
@@ -738,6 +744,57 @@ const ChunkModuleEmitResult = struct {
         if (self.names.len > 0) allocator.free(self.names);
     }
 };
+
+test "chunk body handoff uses one parallel allocation and a serial borrow" {
+    var tracking = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = tracking.allocator();
+    var parallel: ChunkModuleEmitResult = .{};
+    defer parallel.deinit(a);
+    {
+        var sm = SourceMap.SourceMapBuilder.init(std.testing.allocator);
+        defer sm.deinit();
+        var text = "let x=42;".*;
+        const id = try sm.addName("한글");
+        _ = try sm.addName("");
+        _ = try sm.addName("other");
+        try sm.addMapping(.{ .generated_line = 0, .generated_column = 4, .original_line = 1, .original_column = 1, .name_index = id });
+        var serial: ChunkModuleEmitResult = .{};
+        defer serial.deinit(a);
+        serial.code = try serial.body.publish(a, true, &text, &sm, &serial.mappings, &serial.names);
+        try std.testing.expectEqual(0, tracking.allocations);
+        try std.testing.expect(serial.code.?.ptr == text[0..].ptr);
+        try std.testing.expect(serial.mappings.?.ptr == sm.mappings.items.ptr);
+        try std.testing.expect(serial.names.ptr == sm.names.items.ptr);
+        parallel.code = try parallel.body.publish(a, false, &text, &sm, &parallel.mappings, &parallel.names);
+        try std.testing.expectEqual(1, tracking.allocations);
+        try std.testing.expect(parallel.body.codegen_line);
+        @memset(&text, '!');
+        sm.mappings.items[0].generated_column = 3;
+    }
+    try std.testing.expectEqualStrings("let x=42;", parallel.code.?);
+    try std.testing.expectEqual(4, parallel.mappings.?[0].generated_column);
+    try std.testing.expectEqualStrings("한글", parallel.names[0]);
+    try std.testing.expectEqualStrings("", parallel.names[1]);
+    try std.testing.expectEqualStrings("other", parallel.names[2]);
+}
+
+test "chunk body handoff publishes nothing on allocation failure and rejects unsafe lines" {
+    var sm = SourceMap.SourceMapBuilder.init(std.testing.allocator);
+    defer sm.deinit();
+    try sm.addMapping(.{ .generated_line = 0, .generated_column = 4, .original_line = 0, .original_column = 2, .name_index = try sm.addName("name") });
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var failed: ChunkModuleEmitResult = .{};
+    defer failed.deinit(failing.allocator());
+    try std.testing.expectError(error.OutOfMemory, failed.body.publish(failing.allocator(), false, "test", &sm, &failed.mappings, &failed.names));
+    try std.testing.expect(failed.body.storage == .individual and failed.mappings == null and failed.names.len == 0);
+    for ([_]u32{ 1, 0 }) |line| {
+        try sm.addMapping(.{ .generated_line = line, .generated_column = 0, .original_line = line, .original_column = 1 });
+        var result: ChunkModuleEmitResult = .{};
+        defer result.deinit(std.testing.allocator);
+        result.code = try result.body.publish(std.testing.allocator, false, "test", &sm, &result.mappings, &result.names);
+        try std.testing.expect(!result.body.codegen_line);
+    }
+}
 
 test "chunk source map names survive worker reuse with two allocations" {
     var tracking = std.testing.FailingAllocator.init(std.testing.allocator, .{});
@@ -976,7 +1033,13 @@ fn emitChunkModuleRange(
             shaker,
             null,
             if (with_sourcemap) &results[i].mappings else null,
-            if (with_sourcemap) .{ .items = &results[i].names, .storage = &results[i].name_storage } else null,
+            if (with_sourcemap) .{
+                .items = &results[i].names,
+                .storage = &results[i].name_storage,
+                .chunk = &results[i].body,
+                // This result is joined before the next serial beginModule.
+                .borrow = serial != null and sorted_mods.len == 1,
+            } else null,
             null,
             null,
             null,
@@ -4388,6 +4451,7 @@ fn emitChunksWithoutFacades(
                         .source = m.ownSource(),
                         .borrow_source = !options.dev_mode and !options.sourcemap.lazy,
                         .maps = moved_mappings.items,
+                        .codegen_line = measured and !moved_mappings.copied and module_result.body.codegen_line,
                         .module_names = module_names,
                         .name_scratch = &mapping_names,
                         .start = module_start,
