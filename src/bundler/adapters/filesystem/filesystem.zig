@@ -201,17 +201,37 @@ pub const RealReadFileCache = struct {
         mutex: std.Io.Mutex = .init,
         io: std.Io = undefined,
 
-        fn get(self: *Shard, io: std.Io, allocator: std.mem.Allocator, path: []const u8, limit: usize) !?Lookup {
+        const Key = struct {
+            bytes: []const u8,
+            digest: u64,
+
+            // Shard selection and bucket selection use the same string hash.
+            // The map still owns and compares the complete directory name.
+            const Context = struct {
+                pub fn hash(_: @This(), key: Key) u64 {
+                    return key.digest;
+                }
+                pub fn eql(_: @This(), key: Key, path: []const u8) bool {
+                    return std.mem.eql(u8, key.bytes, path);
+                }
+            };
+        };
+
+        fn get(self: *Shard, io: std.Io, allocator: std.mem.Allocator, path: Key, limit: usize, opening: *OpenLimit) !?Lookup {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
-            if (self.dirs.get(path)) |dir| return .{ .dir = dir, .hit = true };
+            if (self.dirs.getAdapted(path, Key.Context{})) |dir| return .{ .dir = dir, .hit = true };
 
             if (self.dirs.count() >= limit) return null;
             // Reserve everything before opening. A failed open is retryable.
             try self.dirs.ensureUnusedCapacity(allocator, 1);
-            const key = try allocator.dupe(u8, path);
+            const key = try allocator.dupe(u8, path.bytes);
             errdefer allocator.free(key);
-            const dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+            // Never wait on a directory shard while holding an open permit.
+            // Only the reader that installs a new handle needs one here.
+            if (max_opening != null) opening.waitUncancelable(io);
+            defer if (max_opening != null) opening.post(io);
+            const dir = try std.Io.Dir.cwd().openDir(io, path.bytes, .{});
             self.io = io;
             self.dirs.putAssumeCapacityNoClobber(key, dir);
             return .{ .dir = dir, .hit = false };
@@ -235,8 +255,9 @@ pub const RealReadFileCache = struct {
 
     fn getOrOpenDir(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, path: []const u8) !?Lookup {
         // The map uses the low bits to index its buckets.
-        const index = (std.hash_map.hashString(path) >> 32) % self.shards.len;
-        return self.shards[@intCast(index)].get(io, allocator, path, self.max_dirs_per_shard);
+        const key: Shard.Key = .{ .bytes = path, .digest = std.hash_map.hashString(path) };
+        const index = (key.digest >> 32) % self.shards.len;
+        return self.shards[@intCast(index)].get(io, allocator, key, self.max_dirs_per_shard, &self.opening);
     }
 
     pub fn deinit(self: *RealReadFileCache, allocator: std.mem.Allocator) void {
@@ -293,14 +314,19 @@ pub const RealReadFileCache = struct {
     // a permit only for the lookup and release it before any miss can open.
     fn lookupVersion(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, path: []const u8) ?DarwinRevision.Attributes {
         if (builtin.os.tag != .macos) return null;
-        self.opening.waitUncancelable(io);
-        defer self.opening.post(io);
+        var parent = std.Io.Dir.cwd();
+        var name = path;
         const dir = std.fs.path.dirname(path) orelse ".";
         if (sharedParent(path, dir, std.fs.path.basename(path))) |base| {
             const cached = self.getOrOpenDir(io, allocator, base) catch null;
-            if (cached) |entry| return DarwinRevision.lookup(entry.dir, path[base.len + 1 ..]);
+            if (cached) |entry| {
+                parent = entry.dir;
+                name = path[base.len + 1 ..];
+            }
         }
-        return DarwinRevision.lookup(.cwd(), path);
+        self.opening.waitUncancelable(io);
+        defer self.opening.post(io);
+        return DarwinRevision.lookup(parent, name);
     }
 
     fn readOriginal(
@@ -406,6 +432,8 @@ pub const RealReadFileCache = struct {
 
     fn openRelative(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, dir: []const u8, name: []const u8) !?CachedFile {
         const lookup = try self.getOrOpenDir(io, allocator, dir) orelse return null;
+        if (max_opening != null) self.opening.waitUncancelable(io);
+        defer if (max_opening != null) self.opening.post(io);
         return .{ .file = try lookup.dir.openFile(io, name, .{}), .hit = lookup.hit };
     }
 
@@ -416,8 +444,6 @@ pub const RealReadFileCache = struct {
 
         const audit = trace.auditScope(.graph_io_audit);
         const hit, const f = blk: {
-            if (max_opening != null) self.opening.waitUncancelable(io);
-            defer if (max_opening != null) self.opening.post(io);
             const parent = if (builtin.os.tag == .macos) sharedParent(path, dir_path, file_name) else null;
             const cached = if (parent) |base|
                 self.openRelative(io, allocator, base, path[base.len + 1 ..]) catch |err| switch (err) {
@@ -430,6 +456,8 @@ pub const RealReadFileCache = struct {
                 try self.openRelative(io, allocator, dir_path, file_name);
             if (cached) |opened| break :blk .{ opened.hit, opened.file };
 
+            if (max_opening != null) self.opening.waitUncancelable(io);
+            defer if (max_opening != null) self.opening.post(io);
             // An otherwise usable directory and basename can exceed the
             // platform's path limit when joined. Borrow one transient handle.
             if (path.len >= std.Io.Dir.max_path_bytes) {
@@ -819,6 +847,30 @@ test "module source bytes preserve read limits and the stat snapshot" {
             try std.testing.expectError(error.IoError, cache.readFileWithStat(io, a, a, file, source.len - 1, &.{}));
         }
     }
+}
+
+test "source directory cache checks the path even on a matching hash and releases permits after errors" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var cache: RealReadFileCache = .{};
+    defer cache.deinit(a);
+    const opened = (try cache.getOrOpenDir(io, a, root)).?;
+    try std.testing.expect(!opened.hit);
+    const digest = std.hash_map.hashString(root);
+    const shard = &cache.shards[(digest >> 32) % cache.shards.len];
+    // A full shard may serve only actual hits. A collision must fall back.
+    const collision = try shard.get(io, a, .{ .bytes = "another-directory", .digest = digest }, 1, &cache.opening);
+    try std.testing.expect(collision == null);
+    try std.testing.expect((try cache.getOrOpenDir(io, a, root)).?.hit);
+    try std.testing.expectError(error.FileNotFound, cache.openRelative(io, a, root, "missing.js"));
+    const missing = try std.fs.path.join(a, &.{ root, "missing" });
+    defer a.free(missing);
+    try std.testing.expectError(error.FileNotFound, cache.getOrOpenDir(io, a, missing));
+    if (max_opening) |limit| try std.testing.expectEqual(limit, cache.opening.permits);
 }
 
 test "concurrent source readers share the first directory open and retry missing paths" {
