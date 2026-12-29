@@ -81,10 +81,9 @@ const OpenQueue = struct {
 
 // Read regular files directly into the module's final allocation. Growing a
 // writer first would reserve extra space in every module's long-lived arena.
-fn readSourceBytes(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator, max_bytes: usize, stat: ?std.Io.File.Stat) FsError![]u8 {
+fn readSourceBytes(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator, max_bytes: usize, size: ?u64) FsError![]u8 {
     var scope = profile.begin(.graph_discover_pm_setup_read_bytes);
     defer scope.end();
-    const size = if (stat) |st| if (st.kind == .file) st.size else null else null;
     var reader = std.Io.File.Reader.initSize(file, io, &.{}, size);
     const length = reader.getSize() catch {
         // Unknown sizes and non-seekable files still need a bounded stream.
@@ -328,7 +327,9 @@ pub const RealReadFileCache = struct {
         // A miss needs no path probe. Both snapshots must describe the
         // same open file and bracket the entire read, even across a rename.
         const before = if (observed != null) DarwinRevision.opened(file) else null;
-        const bytes = try readSourceBytes(file, io, content_allocator, max_bytes, null);
+        // The first descriptor snapshot already contains a regular file's
+        // length. Use it for the read as well as the validation below.
+        const bytes = try readSourceBytes(file, io, content_allocator, max_bytes, if (before) |v| v.size else null);
         if (before) |v| {
             if (bytes.len == v.size and DarwinRevision.matches(file, v.version())) {
                 observed.?.* = v.version();
@@ -370,7 +371,7 @@ pub const RealReadFileCache = struct {
             defer scope.end();
             break :blk file.stat(io) catch |err| return mapFsError(err);
         };
-        const bytes = try readSourceBytes(file, io, content_allocator, max_bytes, stat);
+        const bytes = try readSourceBytes(file, io, content_allocator, max_bytes, if (stat.kind == .file) stat.size else null);
         const kind = mapEntryKind(stat.kind);
 
         return .{
@@ -480,7 +481,7 @@ pub const RealFS = struct {
             defer scope.end();
             break :blk file.stat(io) catch |err| return mapFsError(err);
         };
-        const bytes = try readSourceBytes(file, io, allocator, max_bytes, stat);
+        const bytes = try readSourceBytes(file, io, allocator, max_bytes, if (stat.kind == .file) stat.size else null);
         const kind = mapEntryKind(stat.kind);
 
         return .{
@@ -743,7 +744,7 @@ test "module source bytes fit an exact allocation and reject oversize before all
     const file = try tmp.dir.openFile(io, "entry.js", .{});
     defer file.close(io);
     const stat = try file.stat(io);
-    for ([_]?std.Io.File.Stat{ null, stat }) |snapshot| {
+    for ([_]?u64{ null, stat.size }) |snapshot| {
         var bytes: [text.len]u8 = undefined;
         var storage = std.heap.FixedBufferAllocator.init(&bytes);
         const actual = try readSourceBytes(file, io, storage.allocator(), bytes.len, snapshot);
@@ -752,6 +753,23 @@ test "module source bytes fit an exact allocation and reject oversize before all
         try std.testing.expectError(error.IoError, readSourceBytes(file, io, std.testing.failing_allocator, bytes.len - 1, snapshot));
         try std.testing.expectError(error.OutOfMemory, readSourceBytes(file, io, std.testing.failing_allocator, bytes.len, snapshot));
     }
+}
+
+test "module source bytes honor the descriptor size and validate later growth" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "entry.js", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "abc", 0);
+    const before = DarwinRevision.opened(file) orelse return error.SkipZigTest;
+    try file.writePositionalAll(io, "def", before.size);
+    const bytes = try readSourceBytes(file, io, std.testing.allocator, 3, before.size);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings("abc", bytes);
+    try std.testing.expect(!DarwinRevision.matches(file, before.version()));
+    try std.testing.expectError(error.IoError, readSourceBytes(file, io, std.testing.failing_allocator, 3, null));
 }
 
 test "module source bytes shrink to the actual length after a concurrent truncate" {
@@ -765,7 +783,7 @@ test "module source bytes shrink to the actual length after a concurrent truncat
     const snapshot = try file.stat(io);
     for ([_]usize{ 7, 0 }) |length| {
         try file.setLength(io, length);
-        const actual = try readSourceBytes(file, io, a, 1024, snapshot);
+        const actual = try readSourceBytes(file, io, a, 1024, snapshot.size);
         defer a.free(actual);
         try std.testing.expectEqualStrings("export default 42;"[0..length], actual);
     }
