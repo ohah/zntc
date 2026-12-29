@@ -9,50 +9,88 @@
 
 const std = @import("std");
 
-/// Splits text into runs that need no escape, each followed by one escape. JSON forbids every
-/// raw control character, and a run can be copied at once.
-const Runs = struct {
-    rest: []const u8,
-    hex: [6]u8 = "\\u0000".*,
+inline fn needsEscape(c: u8) bool {
+    return c < 0x20 or c == '"' or c == '\\';
+}
 
-    const Run = struct { plain: []const u8, escape: []const u8 };
+/// JSON uses two bytes for the common escapes and six for other controls.
+inline fn escapeByte(c: u8, hex: *[6]u8) []const u8 {
+    return switch (c) {
+        '"' => "\\\"",
+        '\\' => "\\\\",
+        '\n' => "\\n",
+        '\r' => "\\r",
+        '\t' => "\\t",
+        else => blk: {
+            hex[4] = "01"[c >> 4];
+            hex[5] = "0123456789abcdef"[c & 0xf];
+            break :blk hex;
+        },
+    };
+}
 
-    fn next(self: *Runs) ?Run {
-        if (self.rest.len == 0) return null;
-        for (self.rest, 0..) |c, i| {
-            if (c >= 0x20 and c != '"' and c != '\\') continue;
-            const plain = self.rest[0..i];
-            self.rest = self.rest[i + 1 ..];
-            return .{ .plain = plain, .escape = switch (c) {
-                '"' => "\\\"",
-                '\\' => "\\\\",
-                '\n' => "\\n",
-                '\r' => "\\r",
-                '\t' => "\\t",
-                else => blk: {
-                    self.hex[4] = "01"[c >> 4];
-                    self.hex[5] = "0123456789abcdef"[c & 0xf];
-                    break :blk &self.hex;
-                },
-            } };
-        }
-        defer self.rest = "";
-        return .{ .plain = self.rest, .escape = "" };
-    }
-};
+// On little-endian targets each set bit corresponds to one byte in source
+// order. Other targets and those without a full vector use the scalar loop.
+const vector_scan = @import("builtin").cpu.arch.endian() == .little and (std.simd.suggestVectorLength(u8) orelse 0) >= 16;
+const Bytes = @Vector(16, u8);
+
+inline fn escapeMask(bytes: Bytes) u16 {
+    const special = (bytes < @as(Bytes, @splat(0x20))) |
+        (bytes == @as(Bytes, @splat('"'))) |
+        (bytes == @as(Bytes, @splat('\\')));
+    if (!@reduce(.Or, special)) return 0;
+    return @bitCast(special);
+}
 
 /// buf에 이스케이프된 문자열을 append한다 (따옴표 미포함).
 /// JSON/JS 문자열 리터럴 내부에 사용.
 pub fn appendEscaped(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, input: []const u8) !void {
-    var runs: Runs = .{ .rest = input };
-    while (runs.next()) |run| {
-        try buf.appendSlice(alloc, run.plain);
-        try buf.appendSlice(alloc, run.escape);
+    var i: usize = 0;
+    var start: usize = 0;
+    var hex = "\\u0000".*;
+    // Consume every escape in each full block once. Leave runs of plain
+    // text intact across block boundaries so they need only a single copy.
+    while (vector_scan and input.len - i >= 16) : (i += 16) {
+        var mask = escapeMask(input[i..][0..16].*);
+        while (mask != 0) : (mask &= mask - 1) {
+            const at = i + @ctz(mask);
+            const replacement = escapeByte(input[at], &hex);
+            try appendRun(buf, alloc, input[start..at], replacement);
+            start = at + 1;
+        }
     }
+    for (input[i..], i..) |c, at| {
+        if (!needsEscape(c)) continue;
+        try appendRun(buf, alloc, input[start..at], escapeByte(c, &hex));
+        start = at + 1;
+    }
+    if (start < input.len) try buf.appendSlice(alloc, input[start..]);
+}
+
+inline fn appendRun(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, plain: []const u8, replacement: []const u8) !void {
+    const needed = std.math.add(usize, plain.len, replacement.len) catch return error.OutOfMemory;
+    try buf.ensureUnusedCapacity(alloc, needed);
+    if (plain.len != 0) buf.appendSliceAssumeCapacity(plain);
+    if (replacement.len == 2)
+        buf.appendSliceAssumeCapacity(replacement[0..2])
+    else
+        buf.appendSliceAssumeCapacity(replacement[0..6]);
 }
 
 /// 따옴표까지 포함한 JSON 문자열.
 pub fn appendJsonString(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, input: []const u8) !void {
+    // Short names usually need no escapes. Reserve both quotes with the name.
+    if (input.len < 16) {
+        for (input) |c| {
+            if (needsEscape(c)) break;
+        } else {
+            try buf.ensureUnusedCapacity(alloc, input.len + 2);
+            buf.appendAssumeCapacity('"');
+            buf.appendSliceAssumeCapacity(input);
+            buf.appendAssumeCapacity('"');
+            return;
+        }
+    }
     try buf.append(alloc, '"');
     try appendEscaped(buf, alloc, input);
     try buf.append(alloc, '"');
@@ -60,11 +98,15 @@ pub fn appendJsonString(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, input
 
 /// As `appendEscaped`, for a writer.
 pub fn writeEscaped(w: *std.Io.Writer, input: []const u8) std.Io.Writer.Error!void {
-    var runs: Runs = .{ .rest = input };
-    while (runs.next()) |run| {
-        try w.writeAll(run.plain);
-        try w.writeAll(run.escape);
+    var start: usize = 0;
+    var hex = "\\u0000".*;
+    for (input, 0..) |c, i| {
+        if (!needsEscape(c)) continue;
+        try w.writeAll(input[start..i]);
+        try w.writeAll(escapeByte(c, &hex));
+        start = i + 1;
     }
+    if (start < input.len) try w.writeAll(input[start..]);
 }
 
 pub fn writeJsonString(w: *std.Io.Writer, input: []const u8) std.Io.Writer.Error!void {
@@ -98,8 +140,70 @@ test "JSON strings escape every control character and keep the rest" {
 /// caller가 free해야 한다.
 pub fn escapeToOwned(alloc: std.mem.Allocator, input: []const u8) ![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(alloc);
     try appendEscaped(&buf, alloc, input);
     return buf.toOwnedSlice(alloc);
+}
+
+test "buffered escape matches scalar writer for every byte, lane and short tail" {
+    const a = std.testing.allocator;
+    var buffered: std.ArrayList(u8) = .empty;
+    defer buffered.deinit(a);
+    var text: [80]u8 = undefined;
+    var storage: [512]u8 = undefined;
+    for (0..16) |offset| {
+        for (0..65) |len| {
+            const input = text[offset..][0..len];
+            // Vary alignment and tail length independently. Exercise dense
+            // runs of controls, ordinary text and bytes with the high bit set.
+            for (input, 0..) |*c, i| c.* = @truncate(i * 13 + offset * 16 + len);
+            if (len >= 33) {
+                input[15] = '"';
+                input[16] = '\\';
+                input[31] = '\n';
+                input[32] = 0x1f;
+            }
+            var expected = std.Io.Writer.fixed(&storage);
+            try writeEscaped(&expected, input);
+            buffered.clearRetainingCapacity();
+            try buffered.append(a, '!');
+            try appendEscaped(&buffered, a, input);
+            try std.testing.expectEqual('!', buffered.items[0]);
+            try std.testing.expectEqualStrings(expected.buffered(), buffered.items[1..]);
+
+            expected = std.Io.Writer.fixed(&storage);
+            try writeJsonString(&expected, input);
+            buffered.clearRetainingCapacity();
+            try appendJsonString(&buffered, a, input);
+            try std.testing.expectEqualStrings(expected.buffered(), buffered.items);
+        }
+    }
+}
+
+test "JSON escapes keep UTF-8 split across blocks and encode adjacent controls exactly" {
+    const a = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    const prefix = "123456789012345";
+    const input = prefix ++ "한🙂\x00\x08\x0c\x1f\"\\\n\r\t" ++ prefix;
+    const escaped = prefix ++ "한🙂\\u0000\\u0008\\u000c\\u001f\\\"\\\\\\n\\r\\t" ++ prefix;
+    try appendJsonString(&buf, a, input);
+    try std.testing.expectEqualStrings("\"" ++ escaped ++ "\"", buf.items);
+    const owned = try escapeToOwned(a, input);
+    defer a.free(owned);
+    try std.testing.expectEqualStrings(escaped, owned);
+}
+
+test "escapeToOwned frees intermediate storage if an allocation fails" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const text = comptime @import("repeat.zig").bytes("123456789012345\x00\n\"", 40);
+            const result = try escapeToOwned(a, &text);
+            defer a.free(result);
+            try std.testing.expectEqual(25 * 40, result.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 pub const DecodeError = error{
