@@ -42,7 +42,7 @@ const base64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345
 ///     → "gB"
 pub fn encodeVLQ(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: i32) !void {
     try buf.ensureUnusedCapacity(allocator, max_vlq_bytes);
-    writeVLQ(buf, value);
+    buf.items.len += writeVLQ(buf.unusedCapacitySlice()[0..max_vlq_bytes], value);
 }
 
 // A signed i32 needs at most 33 bits including its sign, seven groups of
@@ -68,15 +68,15 @@ const short_vlq = blk: {
     break :blk table;
 };
 
-inline fn writeVLQ(buf: *std.ArrayList(u8), value: i32) void {
+inline fn writeVLQ(out: *[max_vlq_bytes]u8, value: i32) usize {
     if (@abs(value) < 512) {
         const v: usize = @intCast(signedVLQ(value));
         // Callers reserve max_vlq_bytes per field. For one digit the second
-        // byte stays outside items, ready for the next field to overwrite.
-        buf.unusedCapacitySlice()[0..2].* = short_vlq[v];
-        buf.items.len += 1 + @as(usize, @intFromBool(v >= 32));
-        return;
+        // byte is overwritten by the next field or separator.
+        out[0..2].* = short_vlq[v];
+        return 1 + @as(usize, @intFromBool(v >= 32));
     }
+    var n: usize = 0;
     var v = signedVLQ(value);
     // 5비트씩 잘라서 base64 인코딩
     while (true) {
@@ -85,8 +85,9 @@ inline fn writeVLQ(buf: *std.ArrayList(u8), value: i32) void {
         if (v > 0) {
             digit |= 0x20; // continuation bit
         }
-        buf.appendAssumeCapacity(base64_chars[digit]);
-        if (v == 0) break;
+        out[n] = base64_chars[digit];
+        n += 1;
+        if (v == 0) return n;
     }
 }
 
@@ -597,44 +598,58 @@ pub const SourceMapBuilder = struct {
         var prev_src_col: i32 = 0;
         var prev_name_idx: i32 = 0;
         var prev_gen_line: u32 = 0;
-        var first = true;
-
-        for (self.mappings.items) |m| {
-            const lines: usize = m.generated_line -| prev_gen_line;
-            try self.buf.ensureUnusedCapacity(self.allocator, lines +| (1 + 5 * max_vlq_bytes));
+        const points = self.mappings.items;
+        const max_segment = 5 * max_vlq_bytes + 1; // includes a trailing comma
+        var i: usize = 0;
+        while (i < points.len) {
+            // A minified line may contain millions of points. Only reserve
+            // one segment, then use the space already available for as many
+            // whole segments as fit even if every field takes seven bytes.
+            const lines: usize = points[i].generated_line -| prev_gen_line;
+            const needed = std.math.add(usize, lines, max_segment) catch return error.OutOfMemory;
+            try self.buf.ensureUnusedCapacity(self.allocator, needed);
+            const out = self.buf.unusedCapacitySlice();
+            const count = @min(points.len - i, (out.len - lines) / max_segment);
+            var used = lines;
             if (lines != 0) {
-                self.buf.appendNTimesAssumeCapacity(';', lines);
-                prev_gen_line = m.generated_line;
+                @memset(out[0..lines], ';');
+                prev_gen_line = points[i].generated_line;
                 prev_gen_col = 0;
-            } else if (!first) self.buf.appendAssumeCapacity(',');
-            first = false;
-
-            const deltas = [4]i32{
-                @as(i32, @intCast(m.generated_column)) - prev_gen_col,
-                @as(i32, @intCast(m.source_index)) - prev_src_idx,
-                @as(i32, @intCast(m.original_line)) - prev_src_line,
-                @as(i32, @intCast(m.original_column)) - prev_src_col,
-            };
-            // Most adjacent mappings fit four single-digit VLQs. Test all
-            // four magnitudes together and advance the buffer length once.
-            if ((@abs(deltas[0]) | @abs(deltas[1]) | @abs(deltas[2]) | @abs(deltas[3])) < 16) {
-                const digits = self.buf.addManyAsArrayAssumeCapacity(4);
-                inline for (deltas, digits) |delta, *digit|
-                    digit.* = base64_chars[@intCast(signedVLQ(delta))];
-            } else {
-                inline for (deltas) |delta| writeVLQ(&self.buf, delta);
-            }
-            // 5. names 인덱스 (옵션) — mangler rename 발생 시만 발행. spec: prev_name_idx 는
-            // mapping 단위가 아니라 file 전체에 걸쳐 누적 (5-segment mapping 끼리만 chain).
-            if (m.nameIndex()) |ni| {
-                writeVLQ(&self.buf, @as(i32, @intCast(ni)) - prev_name_idx);
-                prev_name_idx = @intCast(ni);
             }
 
-            prev_gen_col = @intCast(m.generated_column);
-            prev_src_idx = @intCast(m.source_index);
-            prev_src_line = @intCast(m.original_line);
-            prev_src_col = @intCast(m.original_column);
+            for (points[i..][0..count]) |m| {
+                if (m.generated_line > prev_gen_line) break;
+                const deltas = [4]i32{
+                    @as(i32, @intCast(m.generated_column)) - prev_gen_col,
+                    @as(i32, @intCast(m.source_index)) - prev_src_idx,
+                    @as(i32, @intCast(m.original_line)) - prev_src_line,
+                    @as(i32, @intCast(m.original_column)) - prev_src_col,
+                };
+                // Most adjacent mappings fit four single-digit VLQs.
+                if ((@abs(deltas[0]) | @abs(deltas[1]) | @abs(deltas[2]) | @abs(deltas[3])) < 16) {
+                    inline for (deltas, 0..) |delta, k|
+                        out[used + k] = base64_chars[@intCast(signedVLQ(delta))];
+                    used += 4;
+                } else {
+                    inline for (deltas) |delta|
+                        used += writeVLQ(out[used..][0..max_vlq_bytes], delta);
+                }
+                // Unnamed points and line breaks retain the previous name.
+                if (m.nameIndex()) |ni| {
+                    used += writeVLQ(out[used..][0..max_vlq_bytes], @as(i32, @intCast(ni)) - prev_name_idx);
+                    prev_name_idx = @intCast(ni);
+                }
+                out[used] = ',';
+                used += 1;
+                prev_gen_col = @intCast(m.generated_column);
+                prev_src_idx = @intCast(m.source_index);
+                prev_src_line = @intCast(m.original_line);
+                prev_src_col = @intCast(m.original_column);
+                i += 1;
+            }
+            // Keep the comma only if the same line continues in a new batch.
+            if (i == points.len or points[i].generated_line > prev_gen_line) used -= 1;
+            self.buf.items.len += used;
         }
     }
 };
@@ -669,6 +684,52 @@ test "encodeMappings handles one- and two-digit boundaries in every field" {
     });
     try builder.encodeMappings();
     try std.testing.expectEqualStrings("AiBiBiBiB,effff,eeee,gBAAA,chBAA,eAhBA,eAAhB;;eeeegB,eAAA,CDDDf", builder.buf.items);
+}
+
+test "encodeMappings fits a full-width segment at a batch boundary and preserves line gaps" {
+    const a = std.testing.allocator;
+    const max = std.math.maxInt(i32);
+    const points = [_]Mapping{
+        .{ .generated_line = 2, .generated_column = max, .source_index = max, .original_line = max, .original_column = max, .name_index = max },
+        .{ .generated_line = 2, .generated_column = max, .original_line = 0, .original_column = 0, .name_index = 0 },
+        .{ .generated_line = 2, .generated_column = max, .original_line = 1, .original_column = 0 },
+        .{ .generated_line = 4, .generated_column = 1, .original_line = 1, .original_column = 9, .name_index = max },
+        .{ .generated_line = 4, .generated_column = 3, .source_index = 1, .original_line = 0, .original_column = 10 },
+        .{ .generated_line = 4, .generated_column = 4, .source_index = 1, .original_line = 0, .original_column = 12, .name_index = max },
+        .{ .generated_line = 7, .generated_column = 0, .original_line = 0, .original_column = 2, .name_index = 0 },
+    };
+    // The first two semicolons and a five-field segment including its
+    // separator fit in exactly 38 bytes. Try both sides of that boundary.
+    for ([_]usize{ 0, 37, 38, 39, 74, 110, 512 }) |room| {
+        var builder = SourceMapBuilder.init(a);
+        defer builder.deinit();
+        try builder.mappings.appendSlice(a, &points);
+        try builder.buf.ensureTotalCapacityPrecise(a, 1 + room);
+        builder.buf.appendAssumeCapacity('|');
+        try builder.encodeMappings();
+        try std.testing.expectEqualStrings("|;;+/////D+/////D+/////D+/////D+/////D,A//////D//////D//////D//////D,AACA;;CAAS+/////D,ECDC,CAAEA;;;ADAV//////D", builder.buf.items);
+    }
+}
+
+test "encodeMappings retains separators across long lines and buffer growth" {
+    const repeat = @import("../repeat.zig").bytes;
+    var builder = SourceMapBuilder.init(std.testing.allocator);
+    defer builder.deinit();
+    for (1..2049) |i| try builder.addMapping(.{
+        .generated_line = 0,
+        .generated_column = @intCast(i),
+        .original_line = 0,
+        .original_column = @intCast(i),
+        .name_index = if (i % 2 == 1) 0 else Mapping.no_name,
+    });
+    try builder.addMapping(.{ .generated_line = 1, .generated_column = 0, .original_line = 1, .original_column = 2048, .name_index = 1 });
+    const expected = repeat("CAACA,CAAC,", 1023) ++ "CAACA,CAAC;AACAC";
+    // Growing the buffer and then reusing it give different batch sizes.
+    for (0..2) |_| {
+        builder.buf.clearRetainingCapacity();
+        try builder.encodeMappings();
+        try std.testing.expectEqualStrings(expected, builder.buf.items);
+    }
 }
 
 test "sourceRoot — default empty string" {
