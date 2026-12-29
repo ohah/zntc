@@ -295,3 +295,48 @@ test('small module packs survive racing writers and recover only the damaged pac
     await fixture.cleanup();
   }
 });
+
+test('a warm source index follows edits with identical size and mtime and repairs damaged rows', async () => {
+  const fixture = await createFixture({
+    'entry.js': "import value from './value.js'; console.log(value);",
+    'value.js': "export default 'aaa';",
+  });
+  try {
+    const entry = join(fixture.dir, 'entry.js');
+    const file = join(fixture.dir, 'value.js');
+    const cacheDir = join(fixture.dir, 'cache');
+    async function compare(value: string) {
+      const [without, first, warm] = await buildThreeTimes(fixture.dir, {
+        entryPoints: [entry],
+      });
+      expect(without).toContain(value);
+      expect(first).toBe(without);
+      expect(warm).toBe(without);
+    }
+
+    await utimes(file, 10, 10);
+    await compare('aaa');
+    await writeFile(file, "export default 'bbb';");
+    await utimes(file, 10, 10);
+    await compare('bbb');
+    // Volumes without write generations use the regular disk read path.
+    const indexes = (await readdir(cacheDir, { recursive: true }))
+      .filter((name) => /sources-v1-[a-f0-9]{2}$/.test(name))
+      .map((name) => join(cacheDir, name));
+    for (const index of indexes) await writeFile(index, 'truncated');
+    await compare('bbb');
+    for (const index of indexes) expect((await stat(index)).size).toBeGreaterThan(9);
+
+    await writeFile(file, 'export default = ;');
+    const result = await build({
+      entryPoints: [entry],
+      diskCache: true,
+      cacheDir,
+      write: false,
+      logLevel: 'silent',
+    });
+    expect(result.errors.map((error) => error.code)).toContain('parse_error');
+  } finally {
+    await fixture.cleanup();
+  }
+});

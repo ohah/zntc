@@ -73,10 +73,20 @@ pub const FsError = error{
     IoError,
 };
 
+/// Opaque identity of an open, readable file and its contents. Only the
+/// filesystem that issued a version may validate it against a path.
+pub const SourceVersion = [88]u8;
+pub const SourceSnapshot = struct {
+    version: SourceVersion,
+    bytes: []const u8,
+};
+
 /// A cache is owned by a graph and its implementation comes from the same
 /// filesystem that resolves paths. Absence of a cache never selects the OS.
 pub const ReadFileCache = struct {
     context: *anyopaque,
+    /// Returns caller-owned bytes. Only a stable disk read sets observed.
+    readVersionedFn: ?*const fn (*anyopaque, std.Io, Allocator, Allocator, []const u8, usize, *const Trace, ?SourceSnapshot, *?SourceVersion) FsError!LoadedModule = null,
     destroyFn: *const fn (*anyopaque, Allocator) void,
     readFn: *const fn (*anyopaque, std.Io, Allocator, Allocator, []const u8, usize, *const Trace) FsError!LoadedModule,
     readStatFn: *const fn (*anyopaque, std.Io, Allocator, Allocator, []const u8, usize, *const Trace) FsError!LoadedModuleWithStat,
@@ -108,13 +118,16 @@ pub const ReadFileCache = struct {
             fn read(ctx: *anyopaque, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize, trace: *const Trace) FsError!LoadedModule {
                 return get(ctx).readFile(io, a, contents, path, limit, trace);
             }
+            fn readVersioned(ctx: *anyopaque, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize, trace: *const Trace, hint: ?SourceSnapshot, observed: *?SourceVersion) FsError!LoadedModule {
+                return get(ctx).readVersioned(io, a, contents, path, limit, trace, hint, observed);
+            }
             fn readStat(ctx: *anyopaque, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize, trace: *const Trace) FsError!LoadedModuleWithStat {
                 return get(ctx).readFileWithStat(io, a, contents, path, limit, trace);
             }
         };
         const cache = try allocator.create(Cache);
         cache.* = initial;
-        return .{ .context = cache, .destroyFn = Bridge.destroy, .readFn = Bridge.read, .readStatFn = Bridge.readStat };
+        return .{ .context = cache, .destroyFn = Bridge.destroy, .readVersionedFn = if (@hasDecl(Cache, "readVersioned")) Bridge.readVersioned else null, .readFn = Bridge.read, .readStatFn = Bridge.readStat };
     }
 };
 

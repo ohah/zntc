@@ -396,13 +396,14 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
     defer keepResult(module, step);
     const arena_alloc = step.allocator();
 
+    var source_version: ?@import("../../ports/filesystem.zig").SourceVersion = null;
     // 파일 시스템에서 읽기 (플러그인이 source를 이미 설정한 경우 건너뜀)
     {
         var read_scope = profile.begin(.graph_discover_pm_setup_read);
         defer read_scope.end();
         if (module.source.len == 0) {
             // All of this stays, so it does not have to move.
-            module.source = self.readModuleSourceWithMtime(io, module, module.parse_arena.?.allocator(), 100 * 1024 * 1024, .resolve) orelse return;
+            module.source = @import("loaders.zig").readScriptSource(self, io, module, module.parse_arena.?.allocator(), &source_version) orelse return;
         }
     }
 
@@ -442,6 +443,9 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
         // load hit: 캐시에서 AST+semantic 복원 → parse/semantic/legal_comments/store 를 스킵하고
         // 메타를 재구성한다. miss/손상/load 비활성이면 false → 아래 기존 parse 경로로 계속.
         if (cacheable and tryDiskLoadHit(self, io, module, arena_alloc, plugin_transform_applied, scratch)) {
+            if (source_version) |version| {
+                self.disk_cache.?.sources.?.remember(io, module.diskPath(), version, module.disk_cache_key, module.source);
+            }
             setup_scope.end();
             return;
         }
@@ -644,7 +648,11 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
         if (!emitted_error_diag) {
             if (module.ast) |*ast| {
                 if (module.semantic) |*sem| {
-                    dc.store(io, self.allocator, module.disk_cache_key, ast, sem) catch {};
+                    if (dc.store(io, self.allocator, module.disk_cache_key, ast, sem)) {
+                        if (source_version) |version| {
+                            dc.sources.?.remember(io, module.diskPath(), version, module.disk_cache_key, module.source);
+                        }
+                    } else |_| {}
                 }
             }
         }

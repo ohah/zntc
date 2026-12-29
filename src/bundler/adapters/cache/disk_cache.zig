@@ -121,10 +121,11 @@ pub const ModulePacks = struct {
     const row_header = Bucket.row_header;
     allocator: Allocator,
     root: []const u8,
+    prefix: enum { modules, sources } = .modules,
     buckets: [bucket_count]Bucket = @splat(.{}),
 
-    fn fileName(root: []const u8, n: usize, storage: *[std.fs.max_path_bytes]u8) ![]const u8 {
-        return std.fmt.bufPrint(storage, "{s}{c}modules-v1-{x:0>2}", .{ root, std.fs.path.sep, n });
+    fn fileName(self: *const Packs, n: usize, storage: *[std.fs.max_path_bytes]u8) ![]const u8 {
+        return std.fmt.bufPrint(storage, "{s}{c}{s}-v1-{x:0>2}", .{ self.root, std.fs.path.sep, @tagName(self.prefix), n });
     }
 
     fn acquire(self: *Packs, io: Io, key: u64) *Bucket {
@@ -134,7 +135,7 @@ pub const ModulePacks = struct {
         if (!bucket.opened) {
             bucket.opened = true;
             var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const path = fileName(self.root, number, &buf) catch return bucket;
+            const path = self.fileName(number, &buf) catch return bucket;
             const data = Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(Bucket.max_bucket)) catch return bucket;
             bucket.decode(self.allocator, data, number) catch self.allocator.free(data);
         }
@@ -182,7 +183,7 @@ pub const ModulePacks = struct {
                 ready = true;
             }
             var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const path = fileName(self.root, n, &buf) catch continue;
+            const path = self.fileName(n, &buf) catch continue;
             const bytes = bucket.encode(self.allocator) catch continue;
             defer self.allocator.free(bytes);
             publish(io, path, bytes) catch continue;
@@ -239,7 +240,7 @@ pub const ModulePacks = struct {
         const path = try tmp.dir.realPathFileAlloc(io, ".", a);
         defer a.free(path);
         var storage: [std.fs.max_path_bytes]u8 = undefined;
-        const file = try fileName(path, 0, &storage);
+        const file = try (Packs{ .allocator = a, .root = path }).fileName(0, &storage);
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
         for (0..3) |case| {

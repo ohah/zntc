@@ -6,7 +6,26 @@ const Semantic = @import("../domain/graph/module.zig").ModuleSemanticData;
 const Decoded = @import("../domain/cache/module_codec.zig").DeserializedModule;
 const Allocator = std.mem.Allocator;
 
+const fs = @import("filesystem.zig");
+
+/// Borrowed source views expire when the build closes its module packs.
+/// Remember only raw source bytes that were actually stored by the backend.
+pub const SourceIndex = struct {
+    context: *const anyopaque,
+    lookupFn: *const fn (*const anyopaque, std.Io, []const u8) ?fs.SourceSnapshot,
+    rememberFn: *const fn (*const anyopaque, std.Io, []const u8, fs.SourceVersion, u64, []const u8) void,
+
+    pub fn lookup(self: SourceIndex, io: std.Io, path: []const u8) ?fs.SourceSnapshot {
+        return self.lookupFn(self.context, io, path);
+    }
+
+    pub fn remember(self: SourceIndex, io: std.Io, path: []const u8, version: fs.SourceVersion, key: u64, source: []const u8) void {
+        self.rememberFn(self.context, io, path, version, key, source);
+    }
+};
+
 pub const ModuleCache = struct {
+    sources: ?SourceIndex = null,
     context: *const anyopaque,
     loadFn: *const fn (*const anyopaque, std.Io, Allocator, Allocator, u64) anyerror!?Decoded,
     storeFn: *const fn (*const anyopaque, std.Io, Allocator, u64, *const Ast, *const Semantic) anyerror!void,
@@ -23,7 +42,7 @@ pub const ModuleCache = struct {
                 return sink.store(io, alloc, key, ast, sem);
             }
         };
-        return .{ .context = @ptrCast(backend), .loadFn = Adapter.read, .storeFn = Adapter.write };
+        return .{ .sources = if (@hasDecl(Backend, "sourceIndex")) backend.sourceIndex() else null, .context = @ptrCast(backend), .loadFn = Adapter.read, .storeFn = Adapter.write };
     }
 
     pub fn load(self: ModuleCache, io: std.Io, alloc: Allocator, arena: Allocator, key: u64) !?Decoded {

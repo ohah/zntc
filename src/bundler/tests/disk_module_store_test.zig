@@ -129,3 +129,40 @@ test "disk_module_store: 손상 캐시는 miss 로 degrade (fail-safe)" {
     defer arena.deinit();
     try testing.expect((try store.load(testing.io, alloc, arena.allocator(), KEY)) == null);
 }
+
+test "source index only reuses matching, intact module rows and survives a reopen" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try openStore(&tmp);
+    defer store.deinit();
+    var fx: Fixture = undefined;
+    try analyze(a, &fx, SRC);
+    defer fx.deinit();
+    try testing.expect(store.sourceIndex() == null);
+    const version: @import("../ports/filesystem.zig").SourceVersion = @splat(17);
+    {
+        store.beginBuild();
+        defer store.endBuild(io);
+        const index = store.sourceIndex().?;
+        index.remember(io, "a", version, KEY, SRC);
+        try testing.expect(index.lookup(io, "a") == null);
+        try store.store(io, a, KEY, &fx.parser.ast, &fx.sem);
+        index.remember(io, "a", version, KEY, "transformed");
+        try testing.expect(index.lookup(io, "a") == null);
+        index.remember(io, "a", version, KEY, SRC);
+        try testing.expect(index.lookup(io, "b") == null);
+        try testing.expectEqualStrings(SRC, index.lookup(io, "a").?.bytes);
+    }
+    store.beginBuild();
+    defer store.endBuild(io);
+    const index = store.sourceIndex().?;
+    const hint = index.lookup(io, "a").?;
+    try testing.expectEqualSlices(u8, &version, &hint.version);
+    try testing.expectEqualStrings(SRC, hint.bytes);
+    try testing.expect(try store.packs.?.put(io, KEY, "truncated"));
+    try testing.expect(index.lookup(io, "a") == null);
+    try testing.expectEqualStrings(SRC, hint.bytes);
+}

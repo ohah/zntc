@@ -189,10 +189,14 @@ fn readPragma(r: *Reader, source: []const u8) Error!?[]const u8 {
     return source[off..][0..len];
 }
 
-/// flat bytes → 새 Ast. magic/version/checksum 검증 후 복원. 검증 실패는 error(재파싱 fallback).
-/// 반환된 `ast.source` 는 새로 dupe 된 메모리이며 `Ast.deinit` 가 해제하지 않으므로,
-/// 호출자가 `ast.deinit()` 전에 `allocator.free(ast.source)` 책임을 진다.
-pub fn deserialize(data: []const u8, alloc: std.mem.Allocator) Error!Ast {
+/// A borrowed view for the source index. Do not copy the AST just to
+/// recover the original input; the graph still computes the normal key.
+pub fn sourceView(data: []const u8) Error![]const u8 {
+    var reader = Reader{ .buf = try checkedPayload(data) };
+    return reader.bytes();
+}
+
+fn checkedPayload(data: []const u8) Error![]const u8 {
     if (data.len < HEADER_LEN) return error.Truncated;
     const magic = std.mem.bytesToValue(u32, data[0..4]);
     if (magic != MAGIC) return error.BadMagic;
@@ -201,8 +205,14 @@ pub fn deserialize(data: []const u8, alloc: std.mem.Allocator) Error!Ast {
     const checksum = std.mem.bytesToValue(u64, data[8..16]);
     const payload = data[HEADER_LEN..];
     if (wyhash.hashU64(payload) != checksum) return error.ChecksumMismatch;
+    return payload;
+}
 
-    var r = Reader{ .buf = payload };
+/// flat bytes → 새 Ast. magic/version/checksum 검증 후 복원. 검증 실패는 error(재파싱 fallback).
+/// 반환된 `ast.source` 는 새로 dupe 된 메모리이며 `Ast.deinit` 가 해제하지 않으므로,
+/// 호출자가 `ast.deinit()` 전에 `allocator.free(ast.source)` 책임을 진다.
+pub fn deserialize(data: []const u8, alloc: std.mem.Allocator) Error!Ast {
+    var r = Reader{ .buf = try checkedPayload(data) };
 
     const source = try alloc.dupe(u8, try r.bytes());
     errdefer alloc.free(source);

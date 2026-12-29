@@ -27,6 +27,8 @@
 //!   막는다. `OutOfMemory` 만 전파.
 
 const std = @import("std");
+const SourceIndex = @import("../../ports/module_cache.zig").SourceIndex;
+const fs = @import("../../ports/filesystem.zig");
 const Packs = @import("disk_cache.zig").ModulePacks;
 const DiskCache = @import("disk_cache.zig").DiskCache;
 const module_codec = @import("../../domain/cache/module_codec.zig");
@@ -43,6 +45,7 @@ pub const MAX_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 pub const DiskModuleStore = struct {
     disk: DiskCache,
     packs: ?*Packs = null,
+    versions: ?*Packs = null,
 
     pub fn init(allocator: std.mem.Allocator, root_dir: []const u8) std.mem.Allocator.Error!DiskModuleStore {
         return .{ .disk = try DiskCache.init(allocator, root_dir) };
@@ -59,6 +62,46 @@ pub const DiskModuleStore = struct {
         const packs = a.create(Packs) catch return;
         packs.* = .{ .allocator = a, .root = self.disk.root };
         self.packs = packs;
+        if (@import("builtin").os.tag == .macos) {
+            const versions = a.create(Packs) catch return;
+            versions.* = .{ .allocator = a, .root = self.disk.root, .prefix = .sources };
+            self.versions = versions;
+        }
+    }
+
+    // The index has one row per path, never a second copy of file contents.
+    // The source digest binds it to the module even if a pack is replaced.
+    const Row = extern struct {
+        version: fs.SourceVersion,
+        module_key: u64,
+        source_hash: u64,
+    };
+
+    pub fn sourceIndex(self: *const DiskModuleStore) ?SourceIndex {
+        if (self.versions == null) return null;
+        return .{ .context = self, .lookupFn = lookupSource, .rememberFn = rememberSource };
+    }
+
+    fn lookupSource(ctx: *const anyopaque, io: std.Io, path: []const u8) ?fs.SourceSnapshot {
+        const self: *const DiskModuleStore = @ptrCast(@alignCast(ctx));
+        const bytes = (self.versions orelse return null).get(io, std.hash.Wyhash.hash(0, path)) orelse return null;
+        if (bytes.len != @sizeOf(Row)) return null;
+        const row = std.mem.bytesToValue(Row, bytes[0..@sizeOf(Row)]);
+        const entry = (self.packs orelse return null).get(io, row.module_key) orelse return null;
+        const source = module_codec.sourceView(entry) catch return null;
+        if (std.hash.Wyhash.hash(0, source) != row.source_hash) return null;
+        return .{ .version = row.version, .bytes = source };
+    }
+
+    fn rememberSource(ctx: *const anyopaque, io: std.Io, path: []const u8, version: fs.SourceVersion, key: u64, source: []const u8) void {
+        const self: *const DiskModuleStore = @ptrCast(@alignCast(ctx));
+        const versions = self.versions orelse return;
+        // Large, unbundled entries keep their existing read path.
+        const entry = (self.packs orelse return).get(io, key) orelse return;
+        const stored = module_codec.sourceView(entry) catch return;
+        if (!std.mem.eql(u8, source, stored)) return;
+        const row: Row = .{ .version = version, .module_key = key, .source_hash = std.hash.Wyhash.hash(0, source) };
+        _ = versions.put(io, std.hash.Wyhash.hash(0, path), std.mem.asBytes(&row)) catch return;
     }
 
     pub fn endBuild(self: *DiskModuleStore, io: std.Io) void {
@@ -67,6 +110,12 @@ pub const DiskModuleStore = struct {
             packs.deinit();
             self.disk.allocator.destroy(packs);
             self.packs = null;
+        }
+        if (self.versions) |versions| {
+            versions.flush(io);
+            versions.deinit();
+            self.disk.allocator.destroy(versions);
+            self.versions = null;
         }
     }
 

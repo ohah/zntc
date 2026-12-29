@@ -114,6 +114,21 @@ pub fn serialize(
 
 const Reader = codec_io.Reader;
 
+/// The envelope must be intact even when only its first block is used.
+pub fn sourceView(data: []const u8) Error![]const u8 {
+    const blocks = try splitBlocks(data);
+    return ast_codec.sourceView(blocks.ast);
+}
+
+fn splitBlocks(data: []const u8) Error!struct { ast: []const u8, semantic: []const u8 } {
+    if (data.len < HEADER_LEN) return error.Truncated;
+    if (std.mem.bytesToValue(u32, data[0..4]) != MAGIC) return error.BadMagic;
+    if (std.mem.bytesToValue(u32, data[4..8]) != FORMAT_VERSION) return error.UnsupportedVersion;
+    var r = Reader{ .buf = data[HEADER_LEN..] };
+    const ast_block = try r.bytes();
+    return .{ .ast = ast_block, .semantic = try r.bytes() };
+}
+
 /// flat bytes → source+AST+semantic. magic/version 검증 후 두 하위 블록을 같은 `arena` 에
 /// 복원한다(소유권 단일화 — 위 doc 참조). 검증/손상 실패는 항상 error 이며, 부분 복원분은
 /// **caller 의 `arena.deinit()` 가 일괄 회수**한다(원본 parse_arena 모델과 동일).
@@ -125,13 +140,9 @@ const Reader = codec_io.Reader;
 /// 미비하므로 그 전에 graph cache-hit 경로에 연결하면 stale 캐시로 잘못된 결과가 나온다.
 /// 현재는 codec 단위 테스트 전용.
 pub fn deserialize(data: []const u8, arena: std.mem.Allocator) Error!DeserializedModule {
-    if (data.len < HEADER_LEN) return error.Truncated;
-    if (std.mem.bytesToValue(u32, data[0..4]) != MAGIC) return error.BadMagic;
-    if (std.mem.bytesToValue(u32, data[4..8]) != FORMAT_VERSION) return error.UnsupportedVersion;
-
-    var r = Reader{ .buf = data[HEADER_LEN..] };
-    const ast_block = try r.bytes();
-    const sem_block = try r.bytes();
+    const blocks = try splitBlocks(data);
+    const ast_block = blocks.ast;
+    const sem_block = blocks.semantic;
 
     // 같은 arena 주입 → ast(source 포함)+semantic 이 한 소유권. 하위 codec 의 errdefer/free 는
     // arena 에서 no-op 이고, ast 가 성공한 뒤 semantic 이 실패해도 caller 의 arena.deinit 이 회수.

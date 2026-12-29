@@ -100,6 +100,76 @@ fn readSourceBytes(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator, 
     return bytes;
 }
 
+// Darwin promises that the same file with the same non-zero write
+// generation has identical bytes. A writable mapping can make it zero.
+// Request the returned mask too, since individual volumes can omit fields.
+const DarwinRevision = struct {
+    const Request = extern struct {
+        count: u16 = 5,
+        reserved: u16 = 0,
+        // In the order returned by getattrlist (sys/attr.h).
+        common: u32 = 0x80000000 | // ATTR_CMN_RETURNED_ATTRS
+            0x2 | 0x4 | 0x8 | // DEVID, FSID, OBJTYPE
+            0x200 | 0x400 | 0x800 | // CRTIME, MODTIME, CHGTIME
+            0x80000 | 0x200000 | 0x2000000, // GEN_COUNT, USERACCESS, FILEID
+        volume: u32 = 0,
+        directory: u32 = 0,
+        file: u32 = 0x200, // ATTR_FILE_DATALENGTH
+        fork: u32 = 0,
+    };
+    const Attributes = extern struct {
+        length: u32,
+        common: u32,
+        volume: u32,
+        directory: u32,
+        file: u32,
+        fork: u32,
+        device: u32,
+        fsid: [2]u32,
+        kind: u32,
+        birth: [2]i64,
+        modified: [2]i64,
+        changed: [2]i64,
+        generation: u32,
+        access: u32,
+        inode: u64,
+        size: u64,
+
+        fn usable(v: *const Attributes) bool {
+            const request = Request{};
+            return v.length == @sizeOf(Attributes) and v.common == request.common and v.file == request.file and
+                v.volume == 0 and v.directory == 0 and v.fork == 0 and v.kind == 1 and
+                v.generation != 0 and v.inode != 0 and v.access & 4 != 0;
+        }
+
+        fn version(v: *const Attributes) port.SourceVersion {
+            const start = @offsetOf(Attributes, "device");
+            return std.mem.asBytes(v)[start..].*;
+        }
+    };
+    const extended = 0x20; // FSOPT_ATTR_CMN_EXTENDED
+    extern "c" fn getattrlist([*:0]const u8, *const Request, *Attributes, usize, c_uint) c_int;
+    extern "c" fn fgetattrlist(c_int, *const Request, *Attributes, usize, c_uint) c_int;
+
+    fn lookup(path: []const u8) ?Attributes {
+        if (builtin.os.tag != .macos) return null;
+        var storage: [std.fs.max_path_bytes]u8 = undefined;
+        if (path.len >= storage.len or std.mem.indexOfScalar(u8, path, 0) != null) return null;
+        @memcpy(storage[0..path.len], path);
+        storage[path.len] = 0;
+        var v: Attributes = undefined;
+        if (getattrlist(storage[0..path.len :0], &.{}, &v, @sizeOf(Attributes), extended) != 0 or !v.usable()) return null;
+        return v;
+    }
+
+    fn matches(file: std.Io.File, before: port.SourceVersion) bool {
+        if (builtin.os.tag != .macos) return false;
+        var after: Attributes = undefined;
+        return fgetattrlist(file.handle, &.{}, &after, @sizeOf(Attributes), extended) == 0 and after.usable() and
+            std.mem.eql(u8, &before, &after.version());
+    }
+};
+
 pub const RealReadFileCache = struct {
     // The first reader opens the directory. Other readers of the same
     // directory share its handle until the graph releases this cache.
@@ -169,6 +239,44 @@ pub const RealReadFileCache = struct {
         max_bytes: usize,
         trace: *const Trace,
     ) FsError!LoadedModule {
+        return self.readOriginal(io, cache_allocator, content_allocator, path, max_bytes, trace, null, null);
+    }
+
+    pub fn readVersioned(
+        self: *RealReadFileCache,
+        io: std.Io,
+        cache_allocator: std.mem.Allocator,
+        content_allocator: std.mem.Allocator,
+        path: []const u8,
+        max_bytes: usize,
+        trace: *const Trace,
+        hint: ?port.SourceSnapshot,
+        observed: *?port.SourceVersion,
+    ) FsError!LoadedModule {
+        observed.* = null;
+        const before = DarwinRevision.lookup(path);
+        if (before) |v| {
+            if (hint) |row| {
+                if (row.bytes.len == v.size and v.size <= max_bytes and std.mem.eql(u8, &row.version, &v.version())) {
+                    // Discovery closes the pack before emitting the module.
+                    return .{ .contents = try content_allocator.dupe(u8, row.bytes), .path = path };
+                }
+            }
+        }
+        return self.readOriginal(io, cache_allocator, content_allocator, path, max_bytes, trace, before, observed);
+    }
+
+    fn readOriginal(
+        self: *RealReadFileCache,
+        io: std.Io,
+        cache_allocator: std.mem.Allocator,
+        content_allocator: std.mem.Allocator,
+        path: []const u8,
+        max_bytes: usize,
+        trace: *const Trace,
+        before: ?DarwinRevision.Attributes,
+        observed: ?*?port.SourceVersion,
+    ) FsError!LoadedModule {
         const file = blk: {
             var scope = profile.begin(.graph_discover_pm_setup_read_open);
             defer scope.end();
@@ -181,6 +289,13 @@ pub const RealReadFileCache = struct {
         }
 
         const bytes = try readSourceBytes(file, io, content_allocator, max_bytes, null);
+        // Use the descriptor after reading. A rename, write or truncate
+        // between the path lookup and this read must not seed the index.
+        if (before) |v| {
+            if (bytes.len == v.size and DarwinRevision.matches(file, v.version())) {
+                observed.?.* = v.version();
+            }
+        }
 
         return .{
             .contents = bytes,
@@ -850,4 +965,78 @@ test "concurrent source opens keep the limit and return all permits" {
     try std.testing.expect(!readers.exceeded.load(.monotonic));
     try std.testing.expectEqual(3, readers.queue.permits);
     try std.testing.expect(readers.queue.head == null and readers.queue.tail == null);
+}
+
+test "source index requires a complete, readable regular-file write generation" {
+    const Attr = DarwinRevision.Attributes;
+    var record = std.mem.zeroes(Attr);
+    record.length = @sizeOf(Attr);
+    record.common = (DarwinRevision.Request{}).common;
+    record.file = (DarwinRevision.Request{}).file;
+    record.kind = 1;
+    record.inode = 42;
+    record.access = 4;
+    record.generation = 7;
+    try std.testing.expect(record.usable());
+    const original = record;
+    record.generation = 0;
+    try std.testing.expect(!record.usable());
+    record = original;
+    record.access = 2;
+    try std.testing.expect(!record.usable());
+    record = original;
+    record.common ^= 0x80000;
+    try std.testing.expect(!record.usable());
+    record = original;
+    record.kind = 2;
+    try std.testing.expect(!record.usable());
+    record = original;
+    record.length -= 4;
+    try std.testing.expect(!record.usable());
+    record = original;
+    record.generation += 1;
+    try std.testing.expect(!std.mem.eql(u8, &record.version(), &original.version()));
+}
+
+test "source index preserves the read limit, detects same-size edits with restored mtime, replacements and deletion" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cache: RealReadFileCache = .{};
+    defer cache.deinit(a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.js", .data = "one" });
+    const path = try tmp.dir.realPathFileAlloc(io, "a.js", a);
+    defer a.free(path);
+    var observed: ?port.SourceVersion = null;
+    const first = try cache.readVersioned(io, a, a, path, 3, &.{}, null, &observed);
+    defer a.free(first.contents);
+    try std.testing.expectEqualStrings("one", first.contents);
+    if (observed == null) return error.SkipZigTest; // No write generations on this volume.
+    const hint = port.SourceSnapshot{ .version = observed.?, .bytes = first.contents };
+    const warm = try cache.readVersioned(io, a, a, path, 3, &.{}, hint, &observed);
+    defer a.free(warm.contents);
+    try std.testing.expect(observed == null);
+    try std.testing.expectEqualStrings("one", warm.contents);
+    try std.testing.expect(warm.contents.ptr != hint.bytes.ptr);
+    try std.testing.expectError(error.IoError, cache.readVersioned(io, a, a, path, 2, &.{}, hint, &observed));
+    const mtime = (try tmp.dir.statFile(io, "a.js", .{})).mtime;
+    {
+        const file = try tmp.dir.openFile(io, "a.js", .{ .mode = .read_write });
+        defer file.close(io);
+        try file.writePositionalAll(io, "two", 0);
+        try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = mtime } });
+        try std.testing.expect(!DarwinRevision.matches(file, hint.version));
+    }
+    const changed = try cache.readVersioned(io, a, a, path, 3, &.{}, hint, &observed);
+    defer a.free(changed.contents);
+    try std.testing.expectEqualStrings("two", changed.contents);
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.js", .data = "new" });
+    try tmp.dir.rename("b.js", tmp.dir, "a.js", io);
+    const replaced = try cache.readVersioned(io, a, a, path, 3, &.{}, hint, &observed);
+    defer a.free(replaced.contents);
+    try std.testing.expectEqualStrings("new", replaced.contents);
+    try tmp.dir.deleteFile(io, "a.js");
+    try std.testing.expectError(error.NotFound, cache.readVersioned(io, a, a, path, 3, &.{}, hint, &observed));
 }

@@ -377,6 +377,37 @@ fn readModuleSource(
     return loaded.contents;
 }
 
+/// Raw JS inputs only. Preserve the existing same-handle mtime read for
+/// incremental builds, and never associate transformed code with a file.
+pub fn readScriptSource(
+    self: *ModuleGraph,
+    io: std.Io,
+    module: *Module,
+    alloc: std.mem.Allocator,
+    observed: *?fs.SourceVersion,
+) ?[]const u8 {
+    const limit = 100 * 1024 * 1024;
+    if (self.disk_load_enabled and !self.incremental_mode and !self.has_transform_plugins and !module.source_from_plugin) {
+        const index = if (self.disk_cache) |dc| dc.sources else null;
+        if (index) |sources| {
+            if (self.source_read_cache) |cache| {
+                if (cache.readVersionedFn) |read| {
+                    var scope = profile.begin(.graph_discover_pm_setup_read_file);
+                    defer scope.end();
+                    const path = module.diskPath();
+                    const result = read(cache.context, io, self.allocator, alloc, path, limit, &self.runtime.trace, sources.lookup(io, path), observed) catch {
+                        self.addDiag(.read_error, .@"error", module.path, Span.EMPTY, .resolve, "Cannot read file", null);
+                        module.state = .ready;
+                        return null;
+                    };
+                    return result.contents;
+                }
+            }
+        }
+    }
+    return readModuleSourceWithMtime(self, io, module, alloc, limit, .resolve);
+}
+
 pub fn readModuleSourceWithMtime(
     self: *ModuleGraph,
     io: std.Io,
