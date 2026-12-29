@@ -19773,7 +19773,7 @@ test "#6193 automatic JSX spread child prepass keeps exact source graph without 
     module.ast = fixture.ast;
     module.semantic = fixture.semantic;
     var context: TestGraph = .{ .allocator = std.testing.allocator };
-    run(&context, &module, allocator);
+    run(&context, &module, allocator, null);
     defer if (module.alias_table) |*table| table.deinit();
     defer if (module.export_index_by_name) |*index| index.deinit(std.testing.allocator);
 
@@ -19817,7 +19817,7 @@ test "#6193 automatic JSX spread child prepass keeps exact source graph without 
     hole_module.semantic = hole_fixture.semantic;
     var hole_context: TestGraph = .{ .allocator = std.testing.allocator };
     const hole_resyncs_before = profile.count(.graph_resync_semantic);
-    run(&hole_context, &hole_module, allocator);
+    run(&hole_context, &hole_module, allocator, null);
     defer if (hole_module.alias_table) |*table| table.deinit();
     defer if (hole_module.export_index_by_name) |*index| index.deinit(std.testing.allocator);
 
@@ -19883,7 +19883,7 @@ test "#6193 automatic JSX spread child prepass keeps exact source graph without 
         },
     };
     const classic_resyncs_before = profile.count(.graph_resync_semantic);
-    run(&classic_context, &classic_module, allocator);
+    run(&classic_context, &classic_module, allocator, null);
     defer if (classic_module.alias_table) |*table| table.deinit();
     defer if (classic_module.export_index_by_name) |*index| index.deinit(std.testing.allocator);
 
@@ -19995,7 +19995,7 @@ test "#6193 automatic JSX spread child prepass keeps exact source graph without 
     key_fallback_module.semantic = key_fallback_fixture.semantic;
     var key_fallback_context: TestGraph = .{ .allocator = std.testing.allocator };
     const key_fallback_resyncs_before = profile.count(.graph_resync_semantic);
-    run(&key_fallback_context, &key_fallback_module, allocator);
+    run(&key_fallback_context, &key_fallback_module, allocator, null);
     defer if (key_fallback_module.alias_table) |*table| table.deinit();
     defer if (key_fallback_module.export_index_by_name) |*index| index.deinit(std.testing.allocator);
 
@@ -20087,7 +20087,7 @@ test "#6193 automatic JSX spread child prepass keeps exact source graph without 
     deep_member_key_module.semantic = deep_member_key_fixture.semantic;
     var deep_member_key_context: TestGraph = .{ .allocator = std.testing.allocator };
     const deep_member_key_resyncs_before = profile.count(.graph_resync_semantic);
-    run(&deep_member_key_context, &deep_member_key_module, allocator);
+    run(&deep_member_key_context, &deep_member_key_module, allocator, null);
     defer if (deep_member_key_module.alias_table) |*table| table.deinit();
     defer if (deep_member_key_module.export_index_by_name) |*index| index.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), deep_member_key_context.diag_count);
@@ -20160,7 +20160,7 @@ test "#6193 automatic JSX spread child prepass keeps exact source graph without 
     var computed_prop_key_context: TestGraph = .{ .allocator = std.testing.allocator };
     computed_prop_key_context.transform_options_base.unsupported = .{};
     const computed_prop_key_resyncs_before = profile.count(.graph_resync_semantic);
-    run(&computed_prop_key_context, &computed_prop_key_module, allocator);
+    run(&computed_prop_key_context, &computed_prop_key_module, allocator, null);
     defer if (computed_prop_key_module.alias_table) |*table| table.deinit();
     defer if (computed_prop_key_module.export_index_by_name) |*index| index.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), computed_prop_key_context.diag_count);
@@ -20260,7 +20260,7 @@ test "#6193 automatic JSX spread child prepass keeps exact source graph without 
         },
     };
     const dev_resyncs_before = profile.count(.graph_resync_semantic);
-    run(&dev_context, &dev_module, allocator);
+    run(&dev_context, &dev_module, allocator, null);
     defer if (dev_module.alias_table) |*table| table.deinit();
     defer if (dev_module.export_index_by_name) |*index| index.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), dev_context.diag_count);
@@ -20362,7 +20362,7 @@ test "#6193 automatic JSX spread child prepass keeps exact source graph without 
             .transform_options_base = .{ .strip_types = true, .jsx_runtime = .automatic },
         };
         const member_graph_resyncs_before = profile.count(.graph_resync_semantic);
-        run(&member_graph_context, &member_graph_module, member_graph_allocator);
+        run(&member_graph_context, &member_graph_module, member_graph_allocator, null);
         defer if (member_graph_module.alias_table) |*table| table.deinit();
         defer if (member_graph_module.export_index_by_name) |*member_graph_index| member_graph_index.deinit(member_graph_allocator);
 
@@ -21123,7 +21123,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
     module.semantic = fixture.semantic;
 
     var context: TestGraph = .{ .allocator = graph_allocator };
-    run(&context, &module, allocator);
+    run(&context, &module, allocator, null);
 
     try std.testing.expectEqual(@as(usize, 0), context.diag_count);
     try std.testing.expect(module.ast.?.transformed_root != null);
@@ -21147,7 +21147,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
     const orphan_symbol_ids = orphan_module.semantic.?.symbol_ids;
     const orphan_owner_token = orphan_module.semantic.?.captureOwnerToken();
     var orphan_context: TestGraph = .{ .allocator = graph_allocator };
-    run(&orphan_context, &orphan_module, allocator);
+    run(&orphan_context, &orphan_module, allocator, null);
     try std.testing.expectEqual(@as(usize, 1), orphan_context.diag_count);
     try std.testing.expect(orphan_module.ast.?.transformed_root == null);
     try std.testing.expect(orphan_module.transform_cache == null);
@@ -21175,7 +21175,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
             .unsupported = @import("../../../transformer/compat.zig").fromESTarget(.es5),
         },
     };
-    run(&object_shadow_context, &object_shadow_module, allocator);
+    run(&object_shadow_context, &object_shadow_module, allocator, null);
     defer if (object_shadow_module.alias_table) |*table| table.deinit();
     defer if (object_shadow_module.export_index_by_name) |*index| index.deinit(graph_allocator);
     try std.testing.expectEqual(@as(usize, 0), object_shadow_context.diag_count);
@@ -21246,7 +21246,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
             .unsupported = @import("../../../transformer/compat.zig").fromESTarget(.es5),
         },
     };
-    run(&computed_object_context, &computed_object_module, allocator);
+    run(&computed_object_context, &computed_object_module, allocator, null);
     defer if (computed_object_module.alias_table) |*table| table.deinit();
     defer if (computed_object_module.export_index_by_name) |*index| index.deinit(graph_allocator);
     try std.testing.expectEqual(@as(usize, 0), computed_object_context.diag_count);
@@ -21270,7 +21270,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
             .unsupported = @import("../../../transformer/compat.zig").fromESTarget(.es5),
         },
     };
-    run(&shadowed_computed_context, &shadowed_computed_module, allocator);
+    run(&shadowed_computed_context, &shadowed_computed_module, allocator, null);
     defer if (shadowed_computed_module.alias_table) |*table| table.deinit();
     defer if (shadowed_computed_module.export_index_by_name) |*index| index.deinit(graph_allocator);
     try std.testing.expectEqual(@as(usize, 0), shadowed_computed_context.diag_count);
@@ -21296,7 +21296,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
     visitor_module.state = .ready;
     visitor_module.ast = visitor_fixture.ast;
     visitor_module.semantic = visitor_fixture.semantic;
-    run(&context, &visitor_module, allocator);
+    run(&context, &visitor_module, allocator, null);
     defer if (visitor_module.alias_table) |*table| table.deinit();
     defer if (visitor_module.export_index_by_name) |*index| index.deinit(graph_allocator);
     try std.testing.expect(visitor_mutation.did_mutate);
@@ -21339,7 +21339,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
     hostile_visitor_module.state = .ready;
     hostile_visitor_module.ast = hostile_visitor_fixture.ast;
     hostile_visitor_module.semantic = hostile_visitor_fixture.semantic;
-    run(&context, &hostile_visitor_module, allocator);
+    run(&context, &hostile_visitor_module, allocator, null);
     defer if (hostile_visitor_module.alias_table) |*table| table.deinit();
     defer if (hostile_visitor_module.export_index_by_name) |*index| index.deinit(graph_allocator);
     try std.testing.expect(hostile_mutation.did_mutate);
@@ -21384,7 +21384,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
         dynamic_with_module.state = .ready;
         dynamic_with_module.ast = dynamic_with_fixture.ast;
         dynamic_with_module.semantic = dynamic_with_fixture.semantic;
-        run(&context, &dynamic_with_module, allocator);
+        run(&context, &dynamic_with_module, allocator, null);
         defer if (dynamic_with_module.alias_table) |*table| table.deinit();
         defer if (dynamic_with_module.export_index_by_name) |*index| index.deinit(graph_allocator);
         try std.testing.expect(dynamic_with_mutation.did_mutate);
@@ -21443,7 +21443,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
     direct_eval_module.state = .ready;
     direct_eval_module.ast = direct_eval_fixture.ast;
     direct_eval_module.semantic = direct_eval_fixture.semantic;
-    run(&context, &direct_eval_module, allocator);
+    run(&context, &direct_eval_module, allocator, null);
     defer if (direct_eval_module.alias_table) |*table| table.deinit();
     defer if (direct_eval_module.export_index_by_name) |*index| index.deinit(graph_allocator);
     try std.testing.expect(direct_eval_injection.did_inject);
@@ -21557,7 +21557,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
     raw_eval_module.state = .ready;
     raw_eval_module.ast = raw_eval_fixture.ast;
     raw_eval_module.semantic = raw_eval_fixture.semantic;
-    run(&context, &raw_eval_module, allocator);
+    run(&context, &raw_eval_module, allocator, null);
     defer if (raw_eval_module.alias_table) |*table| table.deinit();
     defer if (raw_eval_module.export_index_by_name) |*index| index.deinit(graph_allocator);
     try std.testing.expect(raw_eval_mutation.did_mutate);
@@ -21592,7 +21592,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
     untracked_with_module.state = .ready;
     untracked_with_module.ast = untracked_with_fixture.ast;
     untracked_with_module.semantic = untracked_with_fixture.semantic;
-    run(&context, &untracked_with_module, allocator);
+    run(&context, &untracked_with_module, allocator, null);
     defer if (untracked_with_module.alias_table) |*table| table.deinit();
     defer if (untracked_with_module.export_index_by_name) |*index| index.deinit(graph_allocator);
     try std.testing.expect(untracked_with_mutation.did_mutate);
@@ -21612,7 +21612,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
     module_without_semantic.module_type = .js;
     module_without_semantic.state = .ready;
     module_without_semantic.ast = fixture.ast;
-    run(&context, &module_without_semantic, allocator);
+    run(&context, &module_without_semantic, allocator, null);
     // Installed generic output requires the initial parser's semantic graph.
     // A missing graph is rejected before candidate publication, never repaired.
     try std.testing.expectEqual(@as(usize, 14), context.diag_count);
@@ -21718,7 +21718,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
         untracked_eval_module.state = .ready;
         untracked_eval_module.ast = untracked_eval_fixture.ast;
         untracked_eval_module.semantic = untracked_eval_fixture.semantic;
-        run(&context, &untracked_eval_module, allocator);
+        run(&context, &untracked_eval_module, allocator, null);
         defer if (untracked_eval_module.alias_table) |*table| table.deinit();
         defer if (untracked_eval_module.export_index_by_name) |*index| index.deinit(graph_allocator);
         try std.testing.expect(untracked_eval_mutation.did_mutate);
@@ -21801,7 +21801,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
     plugin_tla_module.ast = plugin_tla_fixture.ast;
     plugin_tla_module.semantic = plugin_tla_fixture.semantic;
     try std.testing.expect(!plugin_tla_module.self_uses_top_level_await);
-    run(&context, &plugin_tla_module, allocator);
+    run(&context, &plugin_tla_module, allocator, null);
     defer if (plugin_tla_module.alias_table) |*table| table.deinit();
     defer if (plugin_tla_module.export_index_by_name) |*index| index.deinit(graph_allocator);
     try std.testing.expect(plugin_tla_mutation.did_mutate);
@@ -21838,7 +21838,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
     unsupported_tla_module.state = .ready;
     unsupported_tla_module.ast = unsupported_tla_fixture.ast;
     unsupported_tla_module.semantic = unsupported_tla_fixture.semantic;
-    run(&context, &unsupported_tla_module, allocator);
+    run(&context, &unsupported_tla_module, allocator, null);
     try std.testing.expect(unsupported_tla_mutation.did_mutate);
     try std.testing.expectEqual(@as(usize, 25), context.diag_count);
     try std.testing.expect(unsupported_tla_module.ast.?.transformed_root == null);
@@ -21855,7 +21855,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
     delegated_tla_module.state = .ready;
     delegated_tla_module.ast = delegated_tla_fixture.ast;
     delegated_tla_module.semantic = delegated_tla_fixture.semantic;
-    run(&context, &delegated_tla_module, allocator);
+    run(&context, &delegated_tla_module, allocator, null);
     defer if (delegated_tla_module.alias_table) |*table| table.deinit();
     defer if (delegated_tla_module.export_index_by_name) |*index| index.deinit(graph_allocator);
     try std.testing.expect(unsupported_tla_mutation.did_mutate);
@@ -21910,7 +21910,7 @@ test "generic prepass run publishes transformed output and preserves parser AST"
     remove_tla_module.uses_top_level_await = true;
     remove_tla_module.ast = remove_tla_fixture.ast;
     remove_tla_module.semantic = remove_tla_fixture.semantic;
-    run(&context, &remove_tla_module, allocator);
+    run(&context, &remove_tla_module, allocator, null);
     defer if (remove_tla_module.alias_table) |*table| table.deinit();
     defer if (remove_tla_module.export_index_by_name) |*index| index.deinit(graph_allocator);
     try std.testing.expect(remove_tla_mutation.did_mutate);
