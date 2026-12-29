@@ -3195,7 +3195,7 @@ test "graph: requested_exports follow sparse module slots through renumbering an
     try std.testing.expectEqualStrings("replacement", graph.requested_exports.getPtr(4).?.names()[0]);
 }
 
-test "graph: requested_exports keep source order across batches, missing rows and wildcard promotion" {
+test "graph: requested_exports keep source order across large imports, missing rows and wildcard promotion" {
     const requests = @import("../domain/graph/requested_exports.zig");
     const a = std.testing.allocator;
     var cache = resolve_cache_mod.ResolveCache.init(a, .{ .inputs = @import("test_helpers.zig").inputs });
@@ -3249,8 +3249,7 @@ test "graph: requested_exports and paths never retain an unfinished registration
     try std.testing.expectEqual(1, graph.path_to_module.count());
     failing.fail_index = failing.alloc_index;
     try std.testing.expectError(error.OutOfMemory, requests.requestNamed(&graph, id, "first"));
-    try std.testing.expect(graph.requested_exports_mutex.tryLock());
-    graph.requested_exports_mutex.unlock();
+    try std.testing.expectEqual(0, graph.requested_exports.rows.items.len);
     try std.testing.expect(graph.requested_exports.get(id.toU32()) == null);
     failing.fail_index = std.math.maxInt(usize);
     try std.testing.expect(try requests.requestNamed(&graph, id, "first"));

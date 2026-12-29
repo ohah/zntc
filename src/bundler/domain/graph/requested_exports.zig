@@ -7,29 +7,18 @@ const Ast = @import("../../../parser/ast.zig").Ast;
 const RequestedExports = @import("state.zig").RequestedExports;
 const profile = @import("../../../profile.zig");
 
-/// Only the graph owner grows the table. A worker can inspect a request
-/// while deciding whether to defer a barrel edge, so even an existing row
-/// must remain under the lock until its last access.
-fn lockRequest(self: anytype, idx: ModuleIndex) !*RequestedExports {
-    var s_mx = profile.begin(.graph_discover_incr_req_mutex);
-    self.requested_exports_mutex.lock();
-    s_mx.end();
-    errdefer unlockRequest(self);
+/// Called only by the graph owner while it applies resolved edges.
+/// Growing the table can move every row. Obtain any source pointer
+/// *after* reserving the destination, and do not grow it while borrowed.
+fn requestSlot(self: anytype, idx: ModuleIndex) !*RequestedExports {
     var s_om = profile.begin(.graph_discover_incr_req_outer_map);
     defer s_om.end();
     return self.requested_exports.slot(self.allocator, idx.toU32());
 }
 
-fn unlockRequest(self: anytype) void {
-    var s_un = profile.begin(.graph_discover_incr_req_mutex);
-    defer s_un.end();
-    self.requested_exports_mutex.unlock();
-}
-
 pub fn requestAll(self: anytype, idx: ModuleIndex) !bool {
     if (idx.isNone()) return false;
-    const req = try lockRequest(self, idx);
-    defer unlockRequest(self);
+    const req = try requestSlot(self, idx);
     return markAll(self.allocator, req);
 }
 
@@ -42,8 +31,7 @@ fn markAll(allocator: std.mem.Allocator, req: *RequestedExports) bool {
 
 pub fn requestNamed(self: anytype, idx: ModuleIndex, name: []const u8) !bool {
     if (idx.isNone()) return false;
-    const req = try lockRequest(self, idx);
-    defer unlockRequest(self);
+    const req = try requestSlot(self, idx);
     return markNamed(self.allocator, req, name);
 }
 
@@ -174,8 +162,6 @@ pub fn shouldLinkResolvedRecordForModule(self: anytype, mod_idx: usize, rec_i: u
     if (isWrapperBarrel(self, m) or m.runs_own_code) return true;
 
     const key: u32 = @intCast(mod_idx);
-    self.requested_exports_mutex.lock();
-    defer self.requested_exports_mutex.unlock();
     const req = self.requested_exports.getPtr(key) orelse return true;
     if (req.* == .all) return true;
     return reExportRecordMatchesRequest(m, rec_i, req);
@@ -201,85 +187,42 @@ pub fn requestedExportsForReExportRecord(
     rec_i: usize,
     dep_idx: ModuleIndex,
 ) !bool {
+    if (dep_idx.isNone()) return false;
+    const target = try requestSlot(self, dep_idx);
+    if (target.* == .all) return false;
     var s_entry = profile.begin(.graph_discover_incr_re_export_entry);
-    const importer_key: u32 = @backingInt(importer.index);
-    var changed = false;
-
-    // PR-Z1: 매 호출 ArrayList alloc-free (M6 측정 = re_export entry 의 72%, 13.3ms) 회피.
-    // re_export importer 의 requested names 는 거의 항상 소수 (수 개 ~ 십수 개) — barrel
-    // re-export 의 본질이 "묶음" 이라 caller 가 요청하는 이름 집합도 묶음 이름 일부에 한정.
-    // 32-slot stack 으로 흔한 경우 alloc 0, overflow 시 heap ArrayList 로 spillover (rare).
-    // stack frame: 32 × 16B = 512B — bundler hot path 용량으로 작음.
-    const REQUESTED_NAMES_STACK_CAP = 32;
-    var stack_buf: [REQUESTED_NAMES_STACK_CAP][]const u8 = undefined;
-    var stack_len: usize = 0;
-    var heap_buf: std.ArrayList([]const u8) = .empty;
-    defer heap_buf.deinit(self.allocator);
-    var overflowed = false;
-
-    self.requested_exports_mutex.lock();
     var s_get = profile.begin(.graph_discover_incr_re_export_entry_get);
-    const maybe_req = self.requested_exports.get(importer_key);
+    const maybe_source = self.requested_exports.getPtr(importer.index.toU32());
     s_get.end();
-    const request_all = if (maybe_req) |req| req == .all else true;
-    if (!request_all) {
-        // An eager importer (e.g. one with local exports) links even a
-        // namespace it never uses. Give its target an explicit empty
-        // request before discovery can scan it. A missing row would
-        // mean "all" until a second importer asks for just one name.
-        if (!dep_idx.isNone()) {
-            const target = self.requested_exports.slot(self.allocator, dep_idx.toU32()) catch {
-                self.requested_exports_mutex.unlock();
-                s_entry.end();
-                return error.OutOfMemory;
-            };
-            if (target.* == .none) target.* = .empty;
-        }
-        if (maybe_req) |req| {
-            var s_copy = profile.begin(.graph_discover_incr_re_export_entry_copy);
-            defer s_copy.end();
-            // PR-Z2: flat array iter — HashMap.keyIterator 의 bucket scan 회피.
-            // 작은 batch (≤ 32) 는 stack-only @memcpy, overflow 시 heap spillover.
-            const src = req.names();
-            if (src.len <= REQUESTED_NAMES_STACK_CAP) {
-                @memcpy(stack_buf[0..src.len], src);
-                stack_len = src.len;
-            } else {
-                heap_buf.appendSlice(self.allocator, src) catch {
-                    self.requested_exports_mutex.unlock();
-                    s_entry.end();
-                    return error.OutOfMemory;
-                };
-                overflowed = true;
-            }
-        }
-    }
-    self.requested_exports_mutex.unlock();
-    if (request_all) {
+    if (maybe_source == null or maybe_source.?.* == .all) {
         s_entry.end();
-        return requestAll(self, dep_idx);
+        return markAll(self.allocator, target);
     }
-    const requested_names: []const []const u8 = if (overflowed) heap_buf.items else stack_buf[0..stack_len];
-    // requested_names 가 비어 있으면 outer 진입 자체가 no-op — star 캐시 계산 회피.
-    if (requested_names.len == 0) {
+
+    // An eager importer (e.g. one with local exports) links even a
+    // namespace it never uses. A missing row would mean "all" until a
+    // second importer asks for just one name.
+    if (target.* == .none) target.* = .empty;
+    const source = maybe_source.?;
+    const name_count = source.names().len;
+    if (name_count == 0) {
         s_entry.end();
-        return changed;
+        return false;
     }
+    var changed = false;
 
     // PR-Y2: 기존 cross-product O(N×M) 를 O(N) 으로. ECMAScript spec 의 non-star unique
     // 보장으로 (name → idx) HashMap lookup 1회 (M4 결과: 47ms warm 의 66% 차지하는 inner
     // loop). re_export_star 의 rec_i 매치는 outer 진입 전 1회 캐싱 후 outer 마다 boolean.
     // A default wrapper links its named re-exports unconditionally. Ask
     // for those names even when the caller only requested the default.
-    // Otherwise an absent request means "all" until a second importer asks
-    // for one name, so the chosen edges depend on the scan schedule.
     if (importer.is_wrapper_barrel) {
         var forwarded = false;
         for (importer.export_bindings) |eb| {
             if (eb.kind != .re_export or (eb.import_record_index orelse continue) != rec_i) continue;
             if (!forwarded) s_entry.end();
             forwarded = true;
-            changed = (try requestNamed(self, dep_idx, eb.local_name)) or changed;
+            changed = (try markNamed(self.allocator, target, eb.local_name)) or changed;
         }
         if (forwarded) return changed;
     }
@@ -291,7 +234,10 @@ pub fn requestedExportsForReExportRecord(
 
     var s_outer = profile.begin(.graph_discover_incr_re_export_outer);
     defer s_outer.end();
-    for (requested_names) |requested_name| {
+    // A self re-export can append to its own request list. Retain the
+    // original count but read each name from the current allocation.
+    for (0..name_count) |i| {
+        const requested_name = source.names()[i];
         // Non-star match: 단일 idx lookup. populate 안 된 edge 는 fallback linear.
         if (importer.export_index_by_name) |map| {
             if (map.get(requested_name)) |eb_idx| {
@@ -300,10 +246,10 @@ pub fn requestedExportsForReExportRecord(
                     if (eb_rec == rec_i) {
                         switch (eb.kind) {
                             .re_export => {
-                                changed = (try requestNamed(self, dep_idx, eb.local_name)) or changed;
+                                changed = (try markNamed(self.allocator, target, eb.local_name)) or changed;
                             },
                             .re_export_namespace => {
-                                return (try requestAll(self, dep_idx)) or changed;
+                                return markAll(self.allocator, target) or changed;
                             },
                             .local => {},
                             // map 은 non-star 만 포함 → 도달 불가.
@@ -320,10 +266,10 @@ pub fn requestedExportsForReExportRecord(
                 if (!std.mem.eql(u8, eb.exported_name, requested_name)) continue;
                 switch (eb.kind) {
                     .re_export => {
-                        changed = (try requestNamed(self, dep_idx, eb.local_name)) or changed;
+                        changed = (try markNamed(self.allocator, target, eb.local_name)) or changed;
                     },
                     .re_export_namespace => {
-                        return (try requestAll(self, dep_idx)) or changed;
+                        return markAll(self.allocator, target) or changed;
                     },
                     .local, .re_export_star => {},
                 }
@@ -333,7 +279,7 @@ pub fn requestedExportsForReExportRecord(
         // Star match: `export * from "./X"` 는 어느 source 가 이 이름을 제공하는지 정적으로
         // 알 수 없다 — name 이 non-star 로 직접 export 가 없으면 dep 전체 요청 (#3136).
         if (has_star_for_rec and !nameHasDirectNonStarExport(importer, requested_name)) {
-            return (try requestAll(self, dep_idx)) or changed;
+            return markAll(self.allocator, target) or changed;
         }
     }
     return changed;
@@ -386,8 +332,7 @@ pub fn requestDependencyExports(
             var s = profile.begin(.graph_discover_incr_req_static_import);
             defer s.end();
             if (rec_i >= importer.import_records.len) return requestAll(self, dep_idx);
-            // Only large binding lists benefit from indexing. Build that
-            // index before locking the dependency's request.
+            // Only large binding lists benefit from indexing.
             const order: ?[]const u32 = if (importer.import_bindings.len <= 8 or importer.import_records.len == 1)
                 null
             else blk: {
@@ -399,27 +344,19 @@ pub fn requestDependencyExports(
             const len = if (order) |rows| rows.len else importer.import_bindings.len;
             var found = false;
             var changed = false;
-            var start: usize = 0;
-            // Acquire once for an ordinary import. Bound each batch so
-            // workers can still inspect requests during very large imports.
-            while (start < len) {
-                const end = @min(start +| 8, len);
-                const req = try lockRequest(self, dep_idx);
-                defer unlockRequest(self);
-                if (req.* == .all) return changed;
-                for (start..end) |pos| {
-                    const row = if (order) |rows| rows[pos] else pos;
-                    const ib = &importer.import_bindings[row];
-                    if (ib.import_record_index != rec_i) continue;
-                    found = true;
-                    switch (ib.kind) {
-                        .namespace => return markAll(self.allocator, req) or changed,
-                        .default, .named => changed = try markNamed(self.allocator, req, ib.imported_name) or changed,
-                    }
+            const req = try requestSlot(self, dep_idx);
+            if (req.* == .all) return false;
+            for (0..len) |pos| {
+                const row = if (order) |rows| rows[pos] else pos;
+                const ib = &importer.import_bindings[row];
+                if (ib.import_record_index != rec_i) continue;
+                found = true;
+                switch (ib.kind) {
+                    .namespace => return markAll(self.allocator, req) or changed,
+                    .default, .named => changed = try markNamed(self.allocator, req, ib.imported_name) or changed,
                 }
-                start = end;
             }
-            if (!found) return requestAll(self, dep_idx);
+            if (!found) return markAll(self.allocator, req);
             return changed;
         },
         .re_export => {
@@ -650,7 +587,6 @@ test "requested exports keep a single borrowed name through moves and failed pro
     const Stub = struct {
         allocator: std.mem.Allocator,
         requested_exports: @import("state.zig").ExportRequests = .{},
-        requested_exports_mutex: @import("../../../util/spin_lock.zig").SpinLock = .{},
     };
     var stub: Stub = .{ .allocator = testing.allocator };
     defer stub.requested_exports.deinit(testing.allocator);
@@ -726,4 +662,62 @@ test "request index checks wildcard exports with and without a populated name in
     m.export_bindings = exports[0..1];
     try populateExportIndexByName(&m, a);
     try std.testing.expect(!reExportRecordMatchesRequest(&m, 0, &missing));
+}
+
+test "forwarded requests preserve empty, named and namespace demand across row growth" {
+    const a = std.testing.allocator;
+    var graph = struct {
+        allocator: std.mem.Allocator,
+        requested_exports: @import("state.zig").ExportRequests = .{},
+    }{ .allocator = a };
+    defer graph.requested_exports.deinit(a);
+    var m = Module.init(.fromUsize(0), "index.js");
+    defer m.deinit(a);
+    var bindings = [_]ExportBinding{
+        .{ .kind = .re_export_namespace, .exported_name = "syntax", .local_name = "*", .local_span = Span.EMPTY, .import_record_index = 0 },
+        .{ .kind = .re_export, .exported_name = "read", .local_name = "parse", .local_span = Span.EMPTY, .import_record_index = 1 },
+    };
+    m.export_bindings = &bindings;
+    const dep = ModuleIndex.fromUsize(512);
+    try std.testing.expect(try requestNamed(&graph, m.index, "other"));
+    try std.testing.expect(!try requestedExportsForReExportRecord(&graph, &m, 0, dep));
+    try std.testing.expect(graph.requested_exports.get(dep.toU32()).? == .empty);
+    try std.testing.expect(try requestNamed(&graph, m.index, "read"));
+    try std.testing.expect(try requestedExportsForReExportRecord(&graph, &m, 1, dep));
+    try std.testing.expect(!try requestedExportsForReExportRecord(&graph, &m, 0, dep));
+    try std.testing.expectEqualStrings("parse", graph.requested_exports.get(dep.toU32()).?.one);
+    try std.testing.expect(try requestNamed(&graph, m.index, "syntax"));
+    try std.testing.expect(try requestedExportsForReExportRecord(&graph, &m, 0, dep));
+    try std.testing.expect(!try requestedExportsForReExportRecord(&graph, &m, 1, dep));
+    try std.testing.expect(graph.requested_exports.get(dep.toU32()).? == .all);
+}
+
+test "a self re-export can grow its own request list without snapshot allocations" {
+    const a = std.testing.allocator;
+    var graph = struct {
+        allocator: std.mem.Allocator,
+        requested_exports: @import("state.zig").ExportRequests = .{},
+    }{ .allocator = a };
+    defer graph.requested_exports.deinit(a);
+    var m = Module.init(.fromUsize(0), "self.js");
+    defer m.deinit(a);
+    var bindings: [40]ExportBinding = undefined;
+    var names: [bindings.len][2]u8 = undefined;
+    var aliases: [bindings.len][2]u8 = undefined;
+    for (&bindings, &names, &aliases, 0..) |*binding, *name, *alias, i| {
+        name.* = .{ 'v', @intCast(i + 48) };
+        alias.* = .{ 'w', @intCast(i + 48) };
+        binding.* = .{ .kind = .re_export, .exported_name = name, .local_name = alias, .local_span = Span.EMPTY, .import_record_index = 0 };
+        try std.testing.expect(try requestNamed(&graph, m.index, name));
+    }
+    m.export_bindings = &bindings;
+    try populateExportIndexByName(&m, a);
+    try std.testing.expect(try requestedExportsForReExportRecord(&graph, &m, 0, m.index));
+    const all = graph.requested_exports.getPtr(0).?.names();
+    try std.testing.expectEqual(80, all.len);
+    for (all[names.len..], &aliases) |actual, *expected| try std.testing.expectEqualStrings(expected, actual);
+
+    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    graph.allocator = fail.allocator();
+    try std.testing.expect(!try requestedExportsForReExportRecord(&graph, &m, 0, m.index));
 }

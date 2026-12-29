@@ -157,7 +157,12 @@ pub fn applyScanResult(self: *ModuleGraph, io: std.Io, result: ScanResult) !void
     // ArrayList-era drain/realloc path is no longer needed.
     for (records, 0..) |record, rec_i| {
         if (rec_i < resolves.len) {
-            if (resolves[rec_i].skipped and !resolves[rec_i].is_error) {
+            // Workers resolve paths independently of demand, including
+            // missing imports which must still be diagnosed. Decide whether
+            // to link here, with the latest requests and a single owner.
+            if (!resolves[rec_i].is_error and
+                (resolves[rec_i].skipped or !self.shouldLinkResolvedRecordForModule(mod_idx, rec_i, record)))
+            {
                 self.markRecordLazyResolved(mod_idx, rec_i);
                 if (resolves[rec_i].resolved) |resolved| self.discardResolvedModule(resolved);
                 continue;
@@ -227,7 +232,6 @@ fn scanWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*
                 results[rec_i].skipped = true;
                 continue;
             }
-            const should_link = self.shouldLinkResolvedRecordForModule(mod_idx, rec_i, record);
 
             if (plugin_runner) |runner| {
                 if (self.shouldRunResolveId(record.specifier)) {
@@ -237,7 +241,7 @@ fn scanWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*
                     const resolve_result = runner.runResolveId(record.specifier, module_path, self.allocator, &hook_ctx) catch |err| switch (err) {
                         error.PluginFailed, error.LoweringFailed => {
                             self.addPluginFailureDiag(hook_ctx.failure, module_path, record.span, .resolve);
-                            results[rec_i] = .{ .is_error = true, .skipped = !should_link };
+                            results[rec_i] = .{ .is_error = true };
                             continue;
                         },
                         error.OutOfMemory => {
@@ -251,7 +255,7 @@ fn scanWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*
                             self.addDiag(.resolve_error, .@"error", module_path, record.span, .resolve, @errorName(err), record.specifier);
                             continue;
                         };
-                        results[rec_i] = .{ .resolved = interned, .is_error = false, .skipped = !should_link };
+                        results[rec_i] = .{ .resolved = interned, .is_error = false };
                         continue;
                     }
                 }
@@ -267,7 +271,6 @@ fn scanWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*
                     results[rec_i] = .{
                         .is_error = true,
                         .mapped_target_missing = err == error.MappedTargetNotFound,
-                        .skipped = !should_link,
                     };
                     continue;
                 },
@@ -276,7 +279,7 @@ fn scanWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*
                     continue;
                 },
             };
-            results[rec_i] = .{ .resolved = resolved, .skipped = !should_link };
+            results[rec_i] = .{ .resolved = resolved };
         }
     }
 

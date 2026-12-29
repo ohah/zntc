@@ -151,8 +151,8 @@ pub const ModuleGraph = struct {
     /// heap chunk — Module 이 수백 바이트라 stack pre-alloc 비효율.
     modules: ModuleList = .{},
     path_to_module: std.StringHashMapUnmanaged(ModuleIndex) = .empty,
+    /// Exclusive to the graph owner until discovery completes.
     requested_exports: graph_state.ExportRequests = .{},
-    requested_exports_mutex: spin.SpinLock = .{},
     diagnostics: std.ArrayList(BundlerDiagnostic),
     owned_diagnostic_strings: std.ArrayList([]const u8) = .empty,
     resolve_cache: *ResolveCache,

@@ -38,8 +38,8 @@ pub const RequestedExports = union(enum) {
         self.* = .none;
     }
 
-    /// The one-element view borrows the receiver. Use it only while the
-    /// caller holds the table lock and before any mutation of the request.
+    /// The one-element view borrows the receiver. Use it only before
+    /// growing the table or mutating the request.
     pub fn names(self: *const RequestedExports) []const []const u8 {
         return switch (self.*) {
             .none, .empty, .all => &.{},
@@ -84,7 +84,7 @@ pub const ExportRequests = struct {
         @memset(self.rows.items[old..], .none);
     }
 
-    /// Borrow only while holding requested_exports_mutex during discovery.
+    /// Only the graph owner adds requests. Growth invalidates earlier borrows.
     pub fn slot(self: *ExportRequests, allocator: std.mem.Allocator, index: u32) !*RequestedExports {
         try self.ensureLength(allocator, @as(usize, index) + 1);
         return &self.rows.items[index];
