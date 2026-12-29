@@ -104,6 +104,8 @@ fn readSourceBytes(file: std.Io.File, io: std.Io, allocator: std.mem.Allocator, 
 // generation has identical bytes. A writable mapping can make it zero.
 // Request the returned mask too, since individual volumes can omit fields.
 const DarwinRevision = struct {
+    const user_access = 0x200000; // ATTR_CMN_USERACCESS
+    const access_mask = 0x20000; // ATTR_CMN_ACCESSMASK
     const Request = extern struct {
         count: u16 = 5,
         reserved: u16 = 0,
@@ -111,7 +113,7 @@ const DarwinRevision = struct {
         common: u32 = 0x80000000 | // ATTR_CMN_RETURNED_ATTRS
             0x2 | 0x4 | 0x8 | // DEVID, FSID, OBJTYPE
             0x200 | 0x400 | 0x800 | // CRTIME, MODTIME, CHGTIME
-            0x80000 | 0x200000 | 0x2000000, // GEN_COUNT, USERACCESS, FILEID
+            0x80000 | user_access | 0x2000000, // GEN_COUNT, USERACCESS, FILEID
         volume: u32 = 0,
         directory: u32 = 0,
         file: u32 = 0x200, // ATTR_FILE_DATALENGTH
@@ -135,38 +137,59 @@ const DarwinRevision = struct {
         inode: u64,
         size: u64,
 
-        fn usable(v: *const Attributes) bool {
-            const request = Request{};
+        fn complete(v: *const Attributes, request: Request) bool {
             return v.length == @sizeOf(Attributes) and v.common == request.common and v.file == request.file and
                 v.volume == 0 and v.directory == 0 and v.fork == 0 and v.kind == 1 and
-                v.generation != 0 and v.inode != 0 and v.access & 4 != 0;
+                v.inode != 0;
+        }
+
+        fn usable(v: *const Attributes) bool {
+            return v.complete(.{}) and v.generation != 0 and v.access & 4 != 0;
         }
 
         fn version(v: *const Attributes) port.SourceVersion {
             const start = @offsetOf(Attributes, "device");
-            return std.mem.asBytes(v)[start..].*;
+            // Permission is checked for this read, never inherited from a
+            // previous cache entry. Other access bits are not file identity.
+            var normalized = v.*;
+            normalized.access = 0;
+            return std.mem.asBytes(&normalized)[start..].*;
         }
     };
     const extended = 0x20; // FSOPT_ATTR_CMN_EXTENDED
-    extern "c" fn getattrlist([*:0]const u8, *const Request, *Attributes, usize, c_uint) c_int;
+    extern "c" fn getattrlistat(c_int, [*:0]const u8, *const Request, *Attributes, usize, c_ulong) c_int;
     extern "c" fn fgetattrlist(c_int, *const Request, *Attributes, usize, c_uint) c_int;
 
-    fn lookup(path: []const u8) ?Attributes {
+    fn lookup(dir: std.Io.Dir, path: []const u8) ?Attributes {
         if (builtin.os.tag != .macos) return null;
         var storage: [std.fs.max_path_bytes]u8 = undefined;
         if (path.len >= storage.len or std.mem.indexOfScalar(u8, path, 0) != null) return null;
         @memcpy(storage[0..path.len], path);
         storage[path.len] = 0;
         var v: Attributes = undefined;
-        if (getattrlist(storage[0..path.len :0], &.{}, &v, @sizeOf(Attributes), extended) != 0 or !v.usable()) return null;
+        if (getattrlistat(dir.handle, storage[0..path.len :0], &.{}, &v, @sizeOf(Attributes), extended) != 0 or !v.usable()) return null;
         return v;
     }
 
+    // openFile already established read permission. On the descriptor,
+    // asking the kernel to compute USERACCESS again would serialize workers.
+    // ACCESSMASK precedes GEN_COUNT in the returned attribute list, while
+    // USERACCESS follows it. Both are 32-bit fields. Normalize that pair only
+    // after verifying the returned mask, before inspecting the generation.
+    fn opened(file: std.Io.File) ?Attributes {
+        if (builtin.os.tag != .macos) return null;
+        const request = Request{ .common = ((Request{}).common & ~@as(u32, user_access)) | access_mask };
+        var v: Attributes = undefined;
+        if (fgetattrlist(file.handle, &request, &v, @sizeOf(Attributes), extended) != 0 or
+            !v.complete(request)) return null;
+        v.generation = v.access;
+        v.access = 0;
+        return if (v.generation != 0) v else null;
+    }
+
     fn matches(file: std.Io.File, before: port.SourceVersion) bool {
-        if (builtin.os.tag != .macos) return false;
-        var after: Attributes = undefined;
-        return fgetattrlist(file.handle, &.{}, &after, @sizeOf(Attributes), extended) == 0 and after.usable() and
-            std.mem.eql(u8, &before, &after.version());
+        const after = opened(file) orelse return false;
+        return std.mem.eql(u8, &before, &after.version());
     }
 };
 
@@ -239,7 +262,7 @@ pub const RealReadFileCache = struct {
         max_bytes: usize,
         trace: *const Trace,
     ) FsError!LoadedModule {
-        return self.readOriginal(io, cache_allocator, content_allocator, path, max_bytes, trace, null, null);
+        return self.readOriginal(io, cache_allocator, content_allocator, path, max_bytes, trace, null);
     }
 
     pub fn readVersioned(
@@ -254,16 +277,31 @@ pub const RealReadFileCache = struct {
         observed: *?port.SourceVersion,
     ) FsError!LoadedModule {
         observed.* = null;
-        const before = DarwinRevision.lookup(path);
-        if (before) |v| {
-            if (hint) |row| {
-                if (row.bytes.len == v.size and v.size <= max_bytes and std.mem.eql(u8, &row.version, &v.version())) {
-                    // Discovery closes the pack before emitting the module.
-                    return .{ .contents = try content_allocator.dupe(u8, row.bytes), .path = path };
+        if (hint) |row| {
+            if (row.bytes.len <= max_bytes) {
+                if (self.lookupVersion(io, cache_allocator, path)) |v| {
+                    if (row.bytes.len == v.size and std.mem.eql(u8, &row.version, &v.version())) {
+                        // Discovery closes the pack before emitting the module.
+                        return .{ .contents = try content_allocator.dupe(u8, row.bytes), .path = path };
+                    }
                 }
             }
         }
-        return self.readOriginal(io, cache_allocator, content_allocator, path, max_bytes, trace, before, observed);
+        return self.readOriginal(io, cache_allocator, content_allocator, path, max_bytes, trace, observed);
+    }
+
+    // USERACCESS competes with openat for the same kernel resources. Take
+    // a permit only for the lookup and release it before any miss can open.
+    fn lookupVersion(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, path: []const u8) ?DarwinRevision.Attributes {
+        if (builtin.os.tag != .macos) return null;
+        self.opening.waitUncancelable(io);
+        defer self.opening.post(io);
+        const dir = std.fs.path.dirname(path) orelse ".";
+        if (sharedParent(path, dir, std.fs.path.basename(path))) |base| {
+            const cached = self.getOrOpenDir(io, allocator, base) catch null;
+            if (cached) |entry| return DarwinRevision.lookup(entry.dir, path[base.len + 1 ..]);
+        }
+        return DarwinRevision.lookup(.cwd(), path);
     }
 
     fn readOriginal(
@@ -274,7 +312,6 @@ pub const RealReadFileCache = struct {
         path: []const u8,
         max_bytes: usize,
         trace: *const Trace,
-        before: ?DarwinRevision.Attributes,
         observed: ?*?port.SourceVersion,
     ) FsError!LoadedModule {
         const file = blk: {
@@ -288,9 +325,10 @@ pub const RealReadFileCache = struct {
             file.close(io);
         }
 
+        // A miss needs no path probe. Both snapshots must describe the
+        // same open file and bracket the entire read, even across a rename.
+        const before = if (observed != null) DarwinRevision.opened(file) else null;
         const bytes = try readSourceBytes(file, io, content_allocator, max_bytes, null);
-        // Use the descriptor after reading. A rename, write or truncate
-        // between the path lookup and this read must not seed the index.
         if (before) |v| {
             if (bytes.len == v.size and DarwinRevision.matches(file, v.version())) {
                 observed.?.* = v.version();
@@ -1015,6 +1053,18 @@ test "source index preserves the read limit, detects same-size edits with restor
     try std.testing.expectEqualStrings("one", first.contents);
     if (observed == null) return error.SkipZigTest; // No write generations on this volume.
     const hint = port.SourceSnapshot{ .version = observed.?, .bytes = first.contents };
+    const by_path = DarwinRevision.lookup(.cwd(), path) orelse return error.MissingPathAttributes;
+    try std.testing.expectEqual(hint.version, by_path.version());
+    try std.testing.expect(by_path.access & 4 != 0);
+    defer std.debug.assert(cache.opening.permits == max_opening.?);
+    // Also exercise the fallback when no directory handles may be held.
+    var uncached: RealReadFileCache = .{ .max_dirs_per_shard = 0 };
+    defer uncached.deinit(a);
+    const direct = try uncached.readVersioned(io, a, a, path, 3, &.{}, hint, &observed);
+    defer a.free(direct.contents);
+    try std.testing.expect(observed == null);
+    try std.testing.expectEqualStrings("one", direct.contents);
+    try std.testing.expectEqual(max_opening.?, uncached.opening.permits);
     const warm = try cache.readVersioned(io, a, a, path, 3, &.{}, hint, &observed);
     defer a.free(warm.contents);
     try std.testing.expect(observed == null);
