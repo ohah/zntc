@@ -329,7 +329,7 @@ pub const TransformOptions = struct {
     }
 
     /// The defines of a file that may contain a read of import.meta.hot.
-    pub fn hotDefine(self: *const TransformOptions, source: []const u8) ?[]const DefineEntry {
+    pub fn hotDefine(self: TransformOptions, source: []const u8) ?[]const DefineEntry {
         if (self.define_with_hot.len == 0 or !hasHotProperty(source)) return null;
         return if (std.mem.indexOf(u8, source, "import.meta") != null) self.define_with_hot else null;
     }
