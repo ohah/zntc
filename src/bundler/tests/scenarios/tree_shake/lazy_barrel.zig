@@ -461,3 +461,54 @@ test "LazyBarrel: stress 320 sideEffects false re-exports scan three requested s
     try std.testing.expect(std.mem.indexOf(u8, result.output, "STRESS_FN_319_MARKER") != null);
     try std.testing.expectEqual(@as(usize, 3), countModulePathsContaining(&result, "node_modules/pkg/fn"));
 }
+
+test "LazyBarrel: a later named import through an unused namespace only activates matching edges" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "named.js", "import { Lexer } from 'pkg'; console.log(Lexer);");
+    try writeFile(tmp.dir, "all.js", "import { Lexer, syntax } from 'pkg'; console.log(Lexer, syntax);");
+    try writeFile(tmp.dir, "node_modules/pkg/package.json",
+        \\{"name":"pkg","main":"index.js","sideEffects":false}
+    );
+    // A local export makes this module eager. Visit the syntax barrel
+    // before the module which actually requests two of its names.
+    try writeFile(tmp.dir, "node_modules/pkg/index.js",
+        \\export const own = 1;
+        \\export * as syntax from './syntax.js';
+        \\export { Lexer } from './Lexer.js';
+    );
+    try writeFile(tmp.dir, "node_modules/pkg/syntax.js",
+        \\export { failure } from './failure.js';
+        \\export { generate } from './generate.js';
+        \\export { parse } from './parse.js';
+    );
+    try writeFile(tmp.dir, "node_modules/pkg/Lexer.js",
+        \\import { parse, generate } from './syntax.js';
+        \\export const Lexer = parse() + generate();
+    );
+    try writeFile(tmp.dir, "node_modules/pkg/failure.js",
+        \\import { parse } from './parse.js';
+        \\export function failure() { throw new Error(parse()); }
+    );
+    try writeFile(tmp.dir, "node_modules/pkg/parse.js", "export function parse() { return 3; }");
+    try writeFile(tmp.dir, "node_modules/pkg/generate.js", "export function generate() { return 4; }");
+    for ([_]bool{ false, true }) |all| {
+        const entry = try absPath(&tmp, if (all) "all.js" else "named.js");
+        defer std.testing.allocator.free(entry);
+        var first: ?[]const u8 = null;
+        defer if (first) |output| std.testing.allocator.free(output);
+        for ([_]u32{ 1, 8 }) |threads| {
+            var b = Bundler.init(std.testing.allocator, .{ .entry_points = &.{entry}, .tree_shaking = true, .max_threads = threads });
+            defer b.deinit();
+            const result = try b.bundle(std.testing.io);
+            defer result.deinit(std.testing.allocator);
+            try std.testing.expect(!result.hasErrors());
+            try expectModulePathEnding(&result, "parse.js", true);
+            try expectModulePathEnding(&result, "generate.js", true);
+            try expectModulePathEnding(&result, "failure.js", all);
+            if (first) |output| {
+                try std.testing.expectEqualStrings(output, result.output);
+            } else first = try std.testing.allocator.dupe(u8, result.output);
+        }
+    }
+}

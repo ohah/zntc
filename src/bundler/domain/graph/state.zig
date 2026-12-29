@@ -25,7 +25,10 @@ pub const WorkerEntry = struct {
 /// importer's parse arena and allocate a list only for a second distinct name.
 /// No pointers into the table itself survive growth or graph renumbering.
 pub const RequestedExports = union(enum) {
+    /// No consumer has supplied any information, e.g. a synthetic root.
     none,
+    /// The module is linked, but no name from this re-export was requested.
+    empty,
     all,
     one: []const u8,
     many: std.ArrayListUnmanaged([]const u8),
@@ -39,7 +42,7 @@ pub const RequestedExports = union(enum) {
     /// caller holds the table lock and before any mutation of the request.
     pub fn names(self: *const RequestedExports) []const []const u8 {
         return switch (self.*) {
-            .none, .all => &.{},
+            .none, .empty, .all => &.{},
             .one => |*name| @as(*const [1][]const u8, name),
             .many => |list| list.items,
         };
@@ -55,7 +58,7 @@ pub const RequestedExports = union(enum) {
     /// The caller has checked for duplicates and handled wildcard requests.
     pub fn appendNew(self: *RequestedExports, allocator: std.mem.Allocator, name: []const u8) !void {
         switch (self.*) {
-            .none => self.* = .{ .one = name },
+            .none, .empty => self.* = .{ .one = name },
             .one => |first| {
                 var list: std.ArrayListUnmanaged([]const u8) = .empty;
                 // Keep the first name intact if promotion fails.

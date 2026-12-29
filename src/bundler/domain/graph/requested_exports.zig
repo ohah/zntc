@@ -223,6 +223,18 @@ pub fn requestedExportsForReExportRecord(
     s_get.end();
     const request_all = if (maybe_req) |req| req == .all else true;
     if (!request_all) {
+        // An eager importer (e.g. one with local exports) links even a
+        // namespace it never uses. Give its target an explicit empty
+        // request before discovery can scan it. A missing row would
+        // mean "all" until a second importer asks for just one name.
+        if (!dep_idx.isNone()) {
+            const target = self.requested_exports.slot(self.allocator, dep_idx.toU32()) catch {
+                self.requested_exports_mutex.unlock();
+                s_entry.end();
+                return error.OutOfMemory;
+            };
+            if (target.* == .none) target.* = .empty;
+        }
         if (maybe_req) |req| {
             var s_copy = profile.begin(.graph_discover_incr_re_export_entry_copy);
             defer s_copy.end();
