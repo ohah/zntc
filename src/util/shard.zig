@@ -2,12 +2,36 @@
 
 const std = @import("std");
 
-/// `count` is a power of two. A string map uses the lowest bits of the same hash for the slot and
-/// the highest seven to compare, so these come from the middle. With the lowest ones every key of a
-/// map would want one of the few slots that end in the number of the map.
+/// Borrowed for a single operation. Only the slice goes into the string
+/// map, which uses the same standard hash when it grows.
+pub const StringKey = struct {
+    bytes: []const u8,
+    hash_value: u64,
+
+    pub fn init(bytes: []const u8) StringKey {
+        return .{ .bytes = bytes, .hash_value = std.hash_map.hashString(bytes) };
+    }
+
+    /// The map uses the low bits for the slot and the top seven for the
+    /// fingerprint. Pick the shard from the middle to keep both independent.
+    pub fn index(self: StringKey, comptime count: usize) usize {
+        comptime std.debug.assert(std.math.isPowerOfTwo(count) and count <= 1 << 16);
+        return @intCast((self.hash_value >> 32) & (count - 1));
+    }
+
+    pub const Adapter = struct {
+        pub fn hash(_: Adapter, key: StringKey) u64 {
+            return key.hash_value;
+        }
+
+        pub fn eql(_: Adapter, key: StringKey, stored: []const u8) bool {
+            return std.hash_map.eqlString(key.bytes, stored);
+        }
+    };
+};
+
 pub fn shardIndex(key: []const u8, comptime count: usize) usize {
-    comptime std.debug.assert(std.math.isPowerOfTwo(count) and count <= 1 << 16);
-    return @intCast((std.hash_map.hashString(key) >> 32) & (count - 1));
+    return StringKey.init(key).index(count);
 }
 
 test "the keys of one shard differ in the bits that choose a slot of its map" {
@@ -22,4 +46,14 @@ test "the keys of one shard differ in the bits that choose a slot of its map" {
     }
     try std.testing.expectEqual(16, used.count());
     try std.testing.expectEqual(16, low_bits.count());
+}
+
+test "matching hashes still compare bytes after embedded zeros" {
+    var map: std.StringHashMapUnmanaged(u32) = .empty;
+    defer map.deinit(std.testing.allocator);
+    const key = StringKey.init("dir\x00./x\x00static_import");
+    try map.put(std.testing.allocator, key.bytes, 42);
+    try std.testing.expectEqual(42, map.getAdapted(key, StringKey.Adapter{}).?);
+    const collision = StringKey{ .bytes = "dir\x00./y\x00static_import", .hash_value = key.hash_value };
+    try std.testing.expect(map.getAdapted(collision, StringKey.Adapter{}) == null);
 }

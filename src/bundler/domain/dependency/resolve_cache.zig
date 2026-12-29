@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const spin = @import("../../../util/spin_lock.zig");
+const StringKey = @import("../../../util/shard.zig").StringKey;
 const resolver_mod = @import("resolver.zig");
 const Resolver = resolver_mod.Resolver;
 const ResolveResult = resolver_mod.ResolveResult;
@@ -120,20 +121,29 @@ pub const PathInternPool = struct {
     }
 
     /// path → shard 선택. `cacheShardFor` 와 동일.
-    inline fn shardFor(self: *PathInternPool, path: []const u8) *Shard {
-        return &self.shards[@import("../../../util/shard.zig").shardIndex(path, num_shards)];
+    inline fn shardFor(self: *PathInternPool, key: StringKey) *Shard {
+        return &self.shards[key.index(num_shards)];
     }
 
     /// path 가 pool 에 있으면 그 slice 반환, 없으면 dupe 후 추가.
     /// 반환된 slice 의 lifetime = pool 의 lifetime (= ResolveCache lifetime).
     pub fn intern(self: *PathInternPool, path: []const u8) std.mem.Allocator.Error![]const u8 {
-        const shard = self.shardFor(path);
+        const key = StringKey.init(path);
+        const shard = self.shardFor(key);
         shard.mutex.lock();
         defer shard.mutex.unlock();
-        if (shard.set.getKey(path)) |existing| return existing;
-        const owned = try shard.arena.allocator().dupe(u8, path);
-        try shard.set.put(self.parent_allocator, owned, {});
-        return owned;
+
+        // getOrPut grows a full table even on a hit. Keep hits allocation-free.
+        if (shard.set.available == 0) {
+            if (shard.set.getKeyAdapted(key, StringKey.Adapter{})) |existing| return existing;
+        }
+        const slot = try shard.set.getOrPutAdapted(self.parent_allocator, key, StringKey.Adapter{});
+        if (!slot.found_existing) {
+            // Remove the uninitialized entry before unlocking if the arena is full.
+            errdefer shard.set.removeByPtr(slot.key_ptr);
+            slot.key_ptr.* = try shard.arena.allocator().dupe(u8, path);
+        }
+        return slot.key_ptr.*;
     }
 
     /// 두 path 를 intern. 각각 별도 shard 일 수 있어 두 번 lock. (single-lock atomicity
@@ -211,8 +221,8 @@ pub const ResolveCache = struct {
         map: std.StringHashMapUnmanaged(CachedResult) = .empty,
     };
 
-    fn cacheShardFor(self: *ResolveCache, cache_key: []const u8) *CacheShard {
-        return &self.cache_shards[@import("../../../util/shard.zig").shardIndex(cache_key, num_resolve_cache_shards)];
+    fn cacheShardFor(self: *ResolveCache, cache_key: StringKey) *CacheShard {
+        return &self.cache_shards[cache_key.index(num_resolve_cache_shards)];
     }
 
     /// browser 필드 override — 4 축 분리 (path-key / module-key) × (disabled / remap).
@@ -546,7 +556,7 @@ pub const ResolveCache = struct {
         var key_buf: [8192]u8 = undefined;
         const kind_str = @tagName(kind);
         const key_len = source_dir.len + 1 + specifier.len + 1 + kind_str.len;
-        const cache_key = blk: {
+        const key_bytes = blk: {
             var key_scope = profile.begin(.resolve_cache_key);
             defer key_scope.end();
             break :blk if (key_len <= key_buf.len) stack_key: {
@@ -565,9 +575,10 @@ pub const ResolveCache = struct {
             } else self.makeCacheKey(source_dir, specifier, kind) catch
                 return error.OutOfMemory;
         };
-        defer if (key_len > key_buf.len) self.allocator.free(cache_key);
+        defer if (key_len > key_buf.len) self.allocator.free(key_bytes);
 
         // 이 키가 속한 캐시 샤드 — lookup/store/putCache 모두 이 샤드의 mutex 로 보호.
+        const cache_key = StringKey.init(key_bytes);
         const cache_shard = self.cacheShardFor(cache_key);
 
         // Only a failed worker URL is retried: its file may have been created
@@ -579,7 +590,7 @@ pub const ResolveCache = struct {
             defer lookup_scope.end();
             cache_shard.mutex.lock();
             defer cache_shard.mutex.unlock();
-            if (cache_shard.map.get(cache_key)) |cached| {
+            if (cache_shard.map.getAdapted(cache_key, StringKey.Adapter{})) |cached| {
                 switch (cached) {
                     // PR resolve interning: cache 의 path/resolve_dir 는 *interned* — caller 가
                     // borrow only. dupe 회피.
@@ -809,18 +820,16 @@ pub const ResolveCache = struct {
         return .{ .disabled = .{ .path = interned, .module_type = module_type, .owner = .borrowed } };
     }
 
-    /// 캐시에 엔트리 저장. 기존 키가 있으면 이전 키 free (value 의 path 는 pool 소유).
-    /// The key is copied before the lock, so that nothing but the map is touched under it.
-    fn putCache(self: *ResolveCache, cache_key: []const u8, value: CachedResult) !void {
-        const owned = try self.allocator.dupe(u8, cache_key);
+    /// Copy before locking. Another worker may have stored the same key since
+    /// lookup. In that case keep its owned bytes and update only the result.
+    fn putCache(self: *ResolveCache, cache_key: StringKey, value: CachedResult) !void {
+        const owned = try self.allocator.dupe(u8, cache_key.bytes);
+        errdefer self.allocator.free(owned);
         const shard = self.cacheShardFor(cache_key);
         shard.mutex.lock();
         defer shard.mutex.unlock();
-        const slot = shard.map.getOrPut(self.allocator, owned) catch |err| {
-            self.allocator.free(owned);
-            return err;
-        };
-        if (slot.found_existing) self.allocator.free(owned);
+        const slot = try shard.map.getOrPutAdapted(self.allocator, cache_key, StringKey.Adapter{});
+        if (slot.found_existing) self.allocator.free(owned) else slot.key_ptr.* = owned;
         slot.value_ptr.* = value;
     }
 
@@ -1481,5 +1490,61 @@ test "worker failure classification separates runtime URLs from local filesystem
         for ([_][]const u8{ "worker.js", "./worker.js", "../worker.js" }) |path|
             try std.testing.expect(workerFailureIsLocal(platform, path));
         try std.testing.expectEqual(platform == .node, workerFailureIsLocal(platform, "/absolute/worker.js"));
+    }
+}
+
+test "path interning rolls back a reserved slot on arena failure and never grows on a hit" {
+    const testing = std.testing;
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var pool = PathInternPool.init(failing.allocator());
+    defer pool.deinit();
+    const path = "/project/index.tsx";
+    const shard = pool.shardFor(StringKey.init(path));
+    try shard.set.ensureUnusedCapacity(pool.parent_allocator, 1);
+    failing.fail_index = failing.alloc_index;
+    try testing.expectError(error.OutOfMemory, pool.intern(path));
+    try testing.expectEqual(0, shard.set.count());
+
+    failing.fail_index = std.math.maxInt(usize);
+    const stored = try pool.intern(path);
+    var buffer: [64]u8 = undefined;
+    for (0..2048) |i| {
+        if (shard.set.available == 0) break;
+        const next = try std.fmt.bufPrint(&buffer, "/project/file-{d}.js", .{i});
+        if (pool.shardFor(StringKey.init(next)) == shard) _ = try pool.intern(next);
+    }
+    try testing.expectEqual(0, shard.set.available);
+    const before = failing.allocations;
+    const copy = try std.fmt.bufPrint(&buffer, "{s}", .{path});
+    try testing.expectEqual(stored.ptr, (try pool.intern(copy)).ptr);
+    try testing.expectEqual(before, failing.allocations);
+
+    // Growth rehashes stored slices with the standard map context.
+    try shard.set.ensureUnusedCapacity(pool.parent_allocator, 1);
+    @memset(&buffer, 0);
+    try testing.expectEqual(stored.ptr, shard.set.getKey(path).?.ptr);
+    try testing.expectEqual(stored.ptr, (try pool.intern(path)).ptr);
+}
+
+test "resolve cache keeps owned keys across replacements and growth for short and long imports" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var cache = ResolveCache.init(allocator, .{ .inputs = @import("../../tests/test_helpers.zig").inputs });
+    defer cache.deinit();
+    const long: [8192]u8 = @splat('a');
+    for ([_][]const u8{ "/project", &long }) |dir| {
+        const specifier = "./module";
+        const bytes = try cache.makeCacheKey(dir, specifier, .static_import);
+        defer allocator.free(bytes);
+        const key = StringKey.init(bytes);
+        const shard = cache.cacheShardFor(key);
+        try cache.putCache(key, .not_found);
+        const stored = shard.map.getKey(bytes).?;
+        try testing.expect(stored.ptr != bytes.ptr);
+        try testing.expectError(error.ModuleNotFound, cache.resolveThreadSafe(testing.io, dir, specifier, .static_import));
+        try cache.putCache(key, .mapped_not_found);
+        try shard.map.ensureUnusedCapacity(allocator, 64);
+        try testing.expectEqual(stored.ptr, shard.map.getKey(bytes).?.ptr);
+        try testing.expectError(error.MappedTargetNotFound, cache.resolve(testing.io, dir, specifier, .static_import));
     }
 }
