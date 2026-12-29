@@ -298,7 +298,7 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
     return parseModuleWithScratch(self, io, idx, null);
 }
 
-pub const Scratch = @import("parse_scratch.zig");
+pub const Scratch = @import("parse_scratch.zig").Worker;
 
 pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*Scratch) void {
     const mod_idx = @backingInt(idx);
@@ -391,8 +391,8 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
         module.state = .ready;
         return;
     };
-    step.* = if (scratch) |s| s.take(self.allocator) else .init(self.allocator);
-    defer if (scratch) |s| s.release(step) else step.deinit();
+    step.* = if (scratch) |s| s.parse.take(self.allocator) else .init(self.allocator);
+    defer if (scratch) |s| s.parse.release(step) else step.deinit();
     defer keepResult(module, step);
     const arena_alloc = step.allocator();
 
@@ -441,7 +441,7 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
 
         // load hit: 캐시에서 AST+semantic 복원 → parse/semantic/legal_comments/store 를 스킵하고
         // 메타를 재구성한다. miss/손상/load 비활성이면 false → 아래 기존 parse 경로로 계속.
-        if (cacheable and tryDiskLoadHit(self, io, module, arena_alloc, plugin_transform_applied)) {
+        if (cacheable and tryDiskLoadHit(self, io, module, arena_alloc, plugin_transform_applied, scratch)) {
             setup_scope.end();
             return;
         }
@@ -674,7 +674,7 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
         if (run_prepass) {
             var run_scope = profile.begin(.graph_discover_pm_prepass_run);
             defer run_scope.end();
-            self.runTransformerPrePass(module, arena_alloc);
+            @import("transform_prepass.zig").runWithScratch(self, module, arena_alloc, if (scratch) |s| &s.transform else null);
         } else {
             module.transform_cache = null;
         }
@@ -730,6 +730,7 @@ fn tryDiskLoadHit(
     module: *module_mod.Module,
     arena_alloc: std.mem.Allocator,
     plugin_transform_applied: bool,
+    scratch: ?*Scratch,
 ) bool {
     if (!self.disk_load_enabled) return false;
     const dc = self.disk_cache orelse return false;
@@ -766,7 +767,7 @@ fn tryDiskLoadHit(
         const run_prepass = self.shouldRunTransformerPrePass(module, plugin_transform_applied);
         if (run_prepass) {
             module.self_namespace_source_receipt = null;
-            self.runTransformerPrePass(module, arena_alloc);
+            @import("transform_prepass.zig").runWithScratch(self, module, arena_alloc, if (scratch) |s| &s.transform else null);
         } else {
             module.transform_cache = null;
             suppressRuntimeHelperInternalUnresolved(module);

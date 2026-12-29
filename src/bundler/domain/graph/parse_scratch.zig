@@ -8,6 +8,19 @@ const retained_limit = 256 * 1024;
 
 previous: Arena.State = .init,
 
+/// The transformer reads the live parse tree while checking a candidate.
+/// Its temporary proofs must never share blocks with the parse result:
+/// relocation can transfer the latter to the installed module.
+pub const Worker = struct {
+    parse: Scratch = .{},
+    transform: Scratch = .{},
+
+    pub fn deinit(self: Worker, allocator: std.mem.Allocator) void {
+        self.parse.deinit(allocator);
+        self.transform.deinit(allocator);
+    }
+};
+
 pub fn deinit(self: Scratch, allocator: std.mem.Allocator) void {
     self.previous.promote(allocator).deinit();
 }
@@ -56,4 +69,31 @@ test "parse scratch reuses storage but never borrows an adopted result or retain
     defer last.deinit();
     try std.testing.expectEqual(0, last.queryCapacity());
     try std.testing.expectEqualStrings("export const answer = 42;", source);
+}
+
+test "transform scratch is reused independently of an adopted parse result" {
+    const a = std.testing.allocator;
+    var worker: Worker = .{};
+    defer worker.deinit(a);
+    var parse = worker.parse.take(a);
+    const result = try parse.allocator().dupe(u8, "installed");
+    var work = worker.transform.take(a);
+    const temporary = try work.allocator().alloc(u8, 4096);
+    const address = @intFromPtr(temporary.ptr);
+    @memset(temporary, 1);
+    worker.transform.release(&work);
+
+    var module = Arena.init(a);
+    defer module.deinit();
+    @import("../../../util/relocation.zig").adopt(&module, &parse);
+    worker.parse.release(&parse);
+    var next = worker.parse.take(a);
+    defer next.deinit();
+    try std.testing.expectEqual(0, next.queryCapacity());
+    var proof = worker.transform.take(a);
+    defer proof.deinit();
+    const bytes = try proof.allocator().alloc(u8, 4096);
+    try std.testing.expectEqual(address, @intFromPtr(bytes.ptr));
+    @memset(bytes, 2);
+    try std.testing.expectEqualStrings("installed", result);
 }

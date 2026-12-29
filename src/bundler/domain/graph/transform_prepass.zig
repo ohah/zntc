@@ -22062,14 +22062,18 @@ fn genericPreparedOutputHasNormalForm(
 }
 
 pub fn run(self: anytype, module: *Module, arena_alloc: std.mem.Allocator) void {
+    return runWithScratch(self, module, arena_alloc, null);
+}
+
+pub fn runWithScratch(self: anytype, module: *Module, arena_alloc: std.mem.Allocator, scratch: ?*@import("parse_scratch.zig")) void {
     if (module.ast == null) return;
     if (moduleHasRegisteredOutputRoles(module)) {
         self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Generic prepass reached a registered output module", "The early lexical prepass cannot publish into a module with output-owned runtime identities.");
         return;
     }
     // What only answers a question. The arena of the module lives as long as the module.
-    var work = std.heap.ArenaAllocator.init(self.allocator);
-    defer work.deinit();
+    var work = if (scratch) |s| s.take(self.allocator) else std.heap.ArenaAllocator.init(self.allocator);
+    defer if (scratch) |s| s.release(&work) else work.deinit();
     // An edit of the installed module is a fault of the compiler. Builds with safety look for it.
     const verify = std.debug.runtime_safety or self.runtime.flags.debug_symbol_coverage;
     const input: PreparedGenericPrepass.Input = if (self.worklet_transform or hasAstTransformHooks(self.plugins) or self.transform_options_base.plugins.len != 0) .detached else .editor;
