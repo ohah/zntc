@@ -1320,7 +1320,7 @@ pub fn emitWithTreeShaking(
             if (hit_mask[i]) continue;
             const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
             const used_names: ?[]const []const u8 = if (used_names_list[i].all_used) null else used_names_list[i].names;
-            results[i].code = emitModuleWithHolderReservations(allocator, &scratch, m, per_module_options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, &holder_reservations) catch |err| blk: {
+            results[i].code = emitModuleWithHolderReservations(allocator, &scratch, m, per_module_options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, .{ .items = &results[i].names }, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, &holder_reservations) catch |err| blk: {
                 emit_errors[i] = err;
                 break :blk null;
             };
@@ -2978,7 +2978,7 @@ fn emitRangeThread(
         const m = sorted_items[i];
         const is_entry = if (entry_idx) |ei| m.index.toU32() == ei else false;
         const used_names: ?[]const []const u8 = if (used_names_list[i].all_used) null else used_names_list[i].names;
-        results[i].code = emitModuleWithHolderReservations(allocator, &scratch, m, options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, &results[i].names, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, holder_reservations) catch |err| blk: {
+        results[i].code = emitModuleWithHolderReservations(allocator, &scratch, m, options, linker, is_entry, used_names, shaker, &results[i].helpers, &results[i].mappings, .{ .items = &results[i].names }, &results[i].fn_map_json, &results[i].entry_chain, &results[i].exports_object, &results[i].shared_ns_decls, holder_reservations) catch |err| blk: {
             emit_errors[i] = err;
             break :blk null;
         };
@@ -3005,8 +3005,42 @@ pub fn emitModule(
 ) !?[]const u8 {
     var scratch = ModuleScratch.init(allocator);
     defer scratch.deinit();
-    return emitModuleWithHolderReservations(allocator, &scratch, module, options, linker, is_entry, used_export_names, shaker, helpers_out, mappings_out, names_out, fn_map_json_out, entry_chain_out, null, shared_ns_decls_out, null);
+    return emitModuleWithHolderReservations(allocator, &scratch, module, options, linker, is_entry, used_export_names, shaker, helpers_out, mappings_out, if (names_out) |out| .{ .items = out } else null, fn_map_json_out, entry_chain_out, null, shared_ns_decls_out, null);
 }
+
+/// Chunk workers hand all the original names of a module to one consumer.
+/// The compiled cache and public emitModule callers still own individual names.
+pub const ModuleNameOutput = struct {
+    items: *[]const []const u8,
+    storage: ?*?[]const u8 = null,
+
+    pub fn copy(self: ModuleNameOutput, allocator: std.mem.Allocator, names: []const []const u8) !void {
+        if (names.len == 0) return;
+        const dst = try allocator.alloc([]const u8, names.len);
+        errdefer allocator.free(dst);
+        if (self.storage) |storage| {
+            var size: usize = 0;
+            for (names) |name| size = std.math.add(usize, size, name.len) catch return error.OutOfMemory;
+            const bytes = try allocator.alloc(u8, size);
+            var pos: usize = 0;
+            for (names, dst) |name, *out| {
+                const part = bytes[pos..][0..name.len];
+                @memcpy(part, name);
+                out.* = part;
+                pos += name.len;
+            }
+            storage.* = bytes;
+        } else {
+            var filled: usize = 0;
+            errdefer for (dst[0..filled]) |name| allocator.free(name);
+            for (names, dst) |name, *out| {
+                out.* = try allocator.dupe(u8, name);
+                filled += 1;
+            }
+        }
+        self.items.* = dst;
+    }
+};
 
 pub fn emitModuleWithHolderReservations(
     allocator: std.mem.Allocator,
@@ -3019,7 +3053,7 @@ pub fn emitModuleWithHolderReservations(
     shaker: ?*const Reachability,
     helpers_out: ?*RuntimeHelpers,
     mappings_out: ?*?[]const SourceMap.Mapping,
-    names_out: ?*[]const []const u8,
+    names_out: ?ModuleNameOutput,
     fn_map_json_out: ?*?[]const u8,
     entry_chain_out: ?*?[]const u8,
     exports_object_out: ?*?unused_exports.ExportsObject,
@@ -3724,7 +3758,7 @@ pub fn emitModuleWithHolderReservations(
         // ESM-wrapped 모듈도 mangler rename 시 names 전파 — Sentry 가 RN cycle /
         // scope-hoisted ESM 모듈에서도 원본 식별자 복원 가능하도록.
         if (names_out) |nout| {
-            nout.* = esm_result.names;
+            nout.items.* = esm_result.names;
         } else if (esm_result.names.len > 0) {
             // out 슬롯 없으면 누수 — 안전하게 free.
             for (esm_result.names) |n| allocator.free(n);
@@ -3976,17 +4010,7 @@ pub fn emitModuleWithHolderReservations(
     // 옮길 때 chunk-global 인덱스로 재매핑.
     if (names_out) |nout| {
         if (cg.sm_builder) |*sm| {
-            if (sm.names.items.len > 0) {
-                const dst = try allocator.alloc([]const u8, sm.names.items.len);
-                errdefer allocator.free(dst);
-                var filled: usize = 0;
-                errdefer for (dst[0..filled]) |s| allocator.free(s);
-                for (sm.names.items, 0..) |n, i| {
-                    dst[i] = try allocator.dupe(u8, n);
-                    filled = i + 1;
-                }
-                nout.* = dst;
-            }
+            try nout.copy(allocator, sm.names.items);
         }
     }
 

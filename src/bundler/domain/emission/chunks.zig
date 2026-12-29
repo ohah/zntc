@@ -451,7 +451,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
     var body_names: []const []const u8 = &.{};
     var scratch = parent.ModuleScratch.init(a);
     defer scratch.deinit();
-    const body = try parent.emitModuleWithHolderReservations(a, &scratch, module, &module_options, l, true, null, chunk_graph.reachability, null, if (options.sourcemap.enable) &body_mappings else null, if (options.sourcemap.enable) &body_names else null, null, null, null, null, &holders) orelse return error.InvalidSynchronousModuleChunk;
+    const body = try parent.emitModuleWithHolderReservations(a, &scratch, module, &module_options, l, true, null, chunk_graph.reachability, null, if (options.sourcemap.enable) &body_mappings else null, if (options.sourcemap.enable) .{ .items = &body_names } else null, null, null, null, null, &holders) orelse return error.InvalidSynchronousModuleChunk;
     var emission: ?@import("../../../codegen/compiler_statement_insertions.zig").Emission = null;
     const frame = try wrapper.emitValueTracked(a, body, options.minify_whitespace, &emission);
     const own_key = try helperRelativeArtifactKey(a, chunk_graph, helper.module, chunk, options);
@@ -720,6 +720,9 @@ const ChunkModuleEmitResult = struct {
     mappings: ?[]const SourceMap.Mapping = null,
     extent: TextPosition = .{},
     names: []const []const u8 = &.{},
+    // Wrapped ESM already returns individually owned names. Only a copy
+    // from worker scratch supplies the contiguous character storage.
+    name_storage: ?[]const u8 = null,
     native_self_import: bool = false,
     weight: u16 = 0,
     err: ?anyerror = null,
@@ -727,10 +730,56 @@ const ChunkModuleEmitResult = struct {
     fn deinit(self: *ChunkModuleEmitResult, allocator: std.mem.Allocator) void {
         if (self.code) |code| allocator.free(code);
         if (self.mappings) |mappings| allocator.free(mappings);
-        for (self.names) |name| allocator.free(name);
+        if (self.name_storage) |bytes| {
+            allocator.free(bytes);
+        } else {
+            for (self.names) |name| allocator.free(name);
+        }
         if (self.names.len > 0) allocator.free(self.names);
     }
 };
+
+test "chunk source map names survive worker reuse with two allocations" {
+    var tracking = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = tracking.allocator();
+    var result: ChunkModuleEmitResult = .{};
+    defer result.deinit(a);
+    const output = parent.ModuleNameOutput{ .items = &result.names, .storage = &result.name_storage };
+    try output.copy(a, &.{});
+    try std.testing.expectEqual(0, tracking.allocations);
+    var source = "first한글last".*;
+    var names: [256][]const u8 = @splat(source[0..5]);
+    names[0] = source[5..11];
+    names[1] = "";
+    names[255] = source[11..];
+    try output.copy(a, &names);
+    @memset(&source, 'x');
+    try std.testing.expectEqual(2, tracking.allocations);
+    try std.testing.expectEqual(names.len, result.names.len);
+    try std.testing.expectEqualStrings("한글", result.names[0]);
+    try std.testing.expectEqualStrings("", result.names[1]);
+    for (result.names[2..255]) |name| try std.testing.expectEqualStrings("first", name);
+    try std.testing.expectEqualStrings("last", result.names[255]);
+}
+
+test "chunk source map names release partial copies and individually owned names" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator, packed_names: bool) !void {
+            var result: ChunkModuleEmitResult = .{};
+            defer result.deinit(a);
+            const output = parent.ModuleNameOutput{
+                .items = &result.names,
+                .storage = if (packed_names) &result.name_storage else null,
+            };
+            try output.copy(a, &.{ "before", "after" });
+            try std.testing.expectEqual(packed_names, result.name_storage != null);
+            try std.testing.expectEqualStrings("before", result.names[0]);
+            try std.testing.expectEqualStrings("after", result.names[1]);
+        }
+    };
+    for ([_]bool{ false, true }) |packed_names|
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{packed_names});
+}
 
 // The workers already know the sizes of all the bodies about to be joined.
 // Reserve once per batch, before the serial join can repeatedly copy a large
@@ -927,7 +976,7 @@ fn emitChunkModuleRange(
             shaker,
             null,
             if (with_sourcemap) &results[i].mappings else null,
-            if (with_sourcemap) &results[i].names else null,
+            if (with_sourcemap) .{ .items = &results[i].names, .storage = &results[i].name_storage } else null,
             null,
             null,
             null,
