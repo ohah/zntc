@@ -19247,8 +19247,15 @@ fn cloneGenericPrepassSemantic(
     ast: *const ast_mod.Ast,
 ) !ModuleSemanticData {
     var editor = try source.beginEdit(allocator, @constCast(ast));
-    var result = source.*;
+    var result = try copyPrepassSidecars(allocator, source);
     result.applyEdit(try editor.finishTrusted());
+    return result;
+}
+
+// These maps can change during lowering, before the semantic editor publishes
+// its result. They always belong to the candidate, including on failure.
+fn copyPrepassSidecars(allocator: std.mem.Allocator, source: *const ModuleSemanticData) !ModuleSemanticData {
+    var result = source.*;
     result.class_self_symbol_map = try source.class_self_symbol_map.clone(allocator);
     result.exported_names = try source.exported_names.clone(allocator);
     result.unresolved_references = try source.unresolved_references.clone(allocator);
@@ -19283,6 +19290,15 @@ const PreparedGenericPrepass = struct {
     /// With `copies` the source is copied, so that `isCurrent` finds an edit of the installed
     /// module. Without, the snapshots keep its headers and share what is behind them.
     fn init(module: *Module, allocator: std.mem.Allocator, copies: ?std.mem.Allocator) !PreparedGenericPrepass {
+        return prepare(module, allocator, copies, .detached);
+    }
+
+    // An independent staging area may be edited directly. For the built-in
+    // transform, only editorFor writes symbols, scopes, references and IDs.
+    // It first copies those inputs, and finishSemanticEdit replaces every
+    // borrowed table before any candidate can pass the publication gate.
+    const Input = enum { detached, editor };
+    fn prepare(module: *Module, allocator: std.mem.Allocator, copies: ?std.mem.Allocator, input: Input) !PreparedGenericPrepass {
         const ast = if (module.ast) |*value| value else return error.MissingAst;
         const semantic = if (module.semantic) |*value| value else return error.MissingSemantic;
         for (module.export_bindings) |binding| _ = try module.ordinaryQuotedExportLiteral(binding);
@@ -19310,7 +19326,16 @@ const PreparedGenericPrepass = struct {
         }
         var candidate = source_header;
         candidate.export_bindings = try allocator.dupe(ExportBinding, module.export_bindings);
-        candidate.semantic = try cloneGenericPrepassSemantic(allocator, semantic, ast);
+        // A detached edit also fills missing node slots and can reconstruct
+        // scope history from import-expression provenance. Keep that path for
+        // inputs requiring normalization.
+        candidate.semantic = if (input == .editor and
+            semantic.scopes.len == semantic.scope_maps.len and
+            semantic.symbol_ids.len == ast.nodes.items.len and
+            semantic.scope_history.source_scopes.len != 0)
+            try copyPrepassSidecars(allocator, semantic)
+        else
+            try cloneGenericPrepassSemantic(allocator, semantic, ast);
         if (@import("builtin").is_test)
             candidate.legacy_rename_oracle.renames.map = try module.legacy_rename_oracle.renames.map.clone(allocator);
         candidate.ts_type_export_names = try module.ts_type_export_names.clone(allocator);
@@ -19390,6 +19415,87 @@ const PreparedGenericPrepass = struct {
         self.candidate.export_index_by_name = null;
     }
 };
+
+test "prepass editor borrows input tables until editing and publishes independent rows" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = "export function format(total) { return transform(total); }";
+    const fixture = try genericPrepassTestFixture(a, input, true);
+    var installed = Module.init(.fromUsize(0), "format.js");
+    installed.source = input;
+    installed.module_type = .js;
+    installed.state = .ready;
+    installed.ast = fixture.ast;
+    installed.semantic = fixture.semantic;
+    var detached_alloc = testing.FailingAllocator.init(a, .{});
+    var detached = try PreparedGenericPrepass.init(&installed, detached_alloc.allocator(), null);
+    defer detached.discard(testing.allocator);
+    var staging_alloc = testing.FailingAllocator.init(a, .{});
+    var prepared = try PreparedGenericPrepass.prepare(&installed, staging_alloc.allocator(), a, .editor);
+    defer prepared.discard(testing.allocator);
+    try testing.expect(staging_alloc.allocated_bytes < detached_alloc.allocated_bytes);
+    const candidate = &prepared.candidate;
+    const original = &installed.semantic.?;
+    const edited = &candidate.semantic.?;
+    try testing.expect(original.symbols.items.len != 0 and original.references.len != 0);
+    try testing.expectEqual(original.symbols.items.ptr, edited.symbols.items.ptr);
+    try testing.expectEqual(original.scope_maps.ptr, edited.scope_maps.ptr);
+    try testing.expectEqual(original.references.ptr, edited.references.ptr);
+    try testing.expectEqual(original.symbol_ids.ptr, edited.symbol_ids.ptr);
+    try edited.unresolved_references.put(a, "extraName", {});
+    try testing.expect(!original.unresolved_references.contains("extraName"));
+    _ = edited.unresolved_references.remove("extraName");
+
+    var failing = testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+    try testing.expectError(error.OutOfMemory, edited.beginEdit(failing.allocator(), &candidate.ast.?));
+    try testing.expect(try prepared.isCurrent(a));
+
+    const Sidecars = @import("../../../semantic/class_self_sidecars.zig");
+    const source: Sidecars.Source = .{ .tree = &prepared.source_ast_snapshot, .semantic = &prepared.source_semantic_snapshot };
+    const receipt = Sidecars.Receipt.capture(&installed, candidate, source);
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(testing.allocator, .{
+        .inputs = @import("../../tests/test_helpers.zig").inputs,
+    });
+    defer cache.deinit();
+    var graph = @import("graph.zig").ModuleGraph.init(testing.allocator, &cache);
+    defer graph.deinit();
+    graph.minify_identifiers = true;
+    graph.transform_options_base.minify_syntax = true;
+    var completed = false;
+    var diagnosed = false;
+    var exact: ?@import("../../../transformer/symbol_coverage.zig").ExactReport = null;
+    runCandidate(&graph, candidate, source, &receipt, a, &arena, &completed, &diagnosed, &exact);
+    try testing.expect(completed and !diagnosed);
+    try testing.expect(original.symbols.items.ptr != edited.symbols.items.ptr);
+    try testing.expect(original.scopes.ptr != edited.scopes.ptr);
+    try testing.expect(original.scope_maps.ptr != edited.scope_maps.ptr);
+    try testing.expect(original.references.ptr != edited.references.ptr);
+    try testing.expect(original.symbol_ids.ptr != edited.symbol_ids.ptr);
+    try testing.expect(try prepared.isCurrent(a));
+}
+
+test "prepass editor normalizes incomplete source rows before lowering" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = "export const value = external;";
+    const fixture = try genericPrepassTestFixture(a, input, true);
+    var module = Module.init(.fromUsize(0), "value.js");
+    module.source = input;
+    module.module_type = .js;
+    module.ast = fixture.ast;
+    module.semantic = fixture.semantic;
+    const length = fixture.ast.nodes.items.len;
+    try std.testing.expect(fixture.semantic.symbol_ids[length - 1] == null);
+    module.semantic.?.symbol_ids = fixture.semantic.symbol_ids[0 .. length - 1];
+    var prepared = try PreparedGenericPrepass.prepare(&module, a, null, .editor);
+    defer prepared.discard(std.testing.allocator);
+    try std.testing.expectEqual(length - 1, module.semantic.?.symbol_ids.len);
+    try std.testing.expectEqualSlices(?u32, fixture.semantic.symbol_ids, prepared.candidate.semantic.?.symbol_ids);
+    try std.testing.expect(module.semantic.?.symbols.items.ptr != prepared.candidate.semantic.?.symbols.items.ptr);
+}
 
 test "generic prepass staging detaches mutable graph state and aborts without source publication" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -21966,7 +22072,8 @@ pub fn run(self: anytype, module: *Module, arena_alloc: std.mem.Allocator) void 
     defer work.deinit();
     // An edit of the installed module is a fault of the compiler. Builds with safety look for it.
     const verify = std.debug.runtime_safety or self.runtime.flags.debug_symbol_coverage;
-    var prepared = PreparedGenericPrepass.init(module, arena_alloc, if (verify) work.allocator() else null) catch |err| {
+    const input: PreparedGenericPrepass.Input = if (self.worklet_transform or hasAstTransformHooks(self.plugins) or self.transform_options_base.plugins.len != 0) .detached else .editor;
+    var prepared = PreparedGenericPrepass.prepare(module, arena_alloc, if (verify) work.allocator() else null, input) catch |err| {
         self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Generic prepass transaction preparation failed", @errorName(err));
         return;
     };
@@ -22867,6 +22974,9 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         transformer.scope_history = module.semantic.?.scope_history;
         transformer.class_self_symbol_map = module.semantic.?.class_self_symbol_map;
         transformer.helper_scope_map = module.semantic.?.helper_scope_map;
+    } else if (module.semantic != null) {
+        // Never publish the editor's input as a mutable result.
+        return;
     }
     // The transform writes names of globals: `WeakMap` for private fields, `Math` from the value of a
     // define. A variable of another module with such a name has to give way.
