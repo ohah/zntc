@@ -14,8 +14,15 @@ pub const TextPosition = struct {
     pub fn after(self: TextPosition, text: []const u8) TextPosition {
         const lines: u32 = @intCast(std.mem.count(u8, text, "\n"));
         const column = trailingColumn(text);
-        if (lines == 0) return .{ .line = self.line, .column = self.column + column };
-        return .{ .line = self.line + lines, .column = column };
+        return self.plus(.{ .line = lines, .column = column });
+    }
+
+    /// Append a text measured from line and column zero.
+    fn plus(self: TextPosition, extent: TextPosition) TextPosition {
+        return .{
+            .line = self.line + extent.line,
+            .column = if (extent.line == 0) self.column + extent.column else extent.column,
+        };
     }
 
     /// A mapping of a text that starts here.
@@ -57,8 +64,7 @@ pub const EndPosition = struct {
     /// Append a text measured independently from line and column zero.
     pub fn advance(self: *EndPosition, len: usize, extent: TextPosition) void {
         self.length += len;
-        self.position.line += extent.line;
-        self.position.column = if (extent.line == 0) self.position.column + extent.column else extent.column;
+        self.position = self.position.plus(extent);
     }
 };
 
@@ -88,9 +94,11 @@ pub const TextEdits = struct {
 
     /// `length` bytes at `offset` of `text` become `replacement`.
     pub fn replace(self: *TextEdits, allocator: std.mem.Allocator, text: []const u8, offset: usize, length: usize, replacement: []const u8) !void {
-        const kept = text[self.offset..offset];
-        const start = self.end.after(kept);
-        const new_start = self.new_end.after(kept);
+        // Kept text contributes the same line count and final UTF-16
+        // column to both positions. Measure it just once.
+        const kept = (TextPosition{}).after(text[self.offset..offset]);
+        const start = self.end.plus(kept);
+        const new_start = self.new_end.plus(kept);
         self.offset = offset + length;
         self.end = start.after(text[offset..self.offset]);
         self.new_end = new_start.after(replacement);
@@ -110,14 +118,22 @@ pub const TextEdits = struct {
 
     fn movePoint(self: TextEdits, mapping: Mapping, comptime boundary: bool) ?Mapping {
         const place: TextPosition = .{ .line = mapping.generated_line, .column = mapping.generated_column };
+        return self.moveAt(mapping, place, self.afterLastStart(place), boundary);
+    }
+
+    fn afterLastStart(self: TextEdits, place: TextPosition) usize {
         var low: usize = 0;
         var high = self.items.items.len;
         while (low < high) {
             const middle = low + (high - low) / 2;
             if (place.isBefore(self.items.items[middle].start)) high = middle else low = middle + 1;
         }
-        if (low == 0) return mapping;
-        const edit = self.items.items[low - 1];
+        return low;
+    }
+
+    inline fn moveAt(self: TextEdits, mapping: Mapping, place: TextPosition, next: usize, comptime boundary: bool) ?Mapping {
+        if (next == 0) return mapping;
+        const edit = self.items.items[next - 1];
         var moved = mapping;
         if (place.isBefore(edit.end)) {
             // The start of a replaced expression is still the start of the new one.
@@ -134,8 +150,21 @@ pub const TextEdits = struct {
     pub fn moveAll(self: TextEdits, mappings: *std.ArrayList(Mapping)) void {
         if (self.items.items.len == 0) return;
         var kept: usize = 0;
+        const edits = self.items.items;
+        var next: usize = 0;
+        // Adjacent mappings usually fall between the same two edit starts.
+        // Advance once for the next interval. Recompute the upper bound for
+        // jumps, out-of-order points and edits sharing a start position.
         for (mappings.items) |mapping| {
-            mappings.items[kept] = self.move(mapping) orelse continue;
+            const place = TextPosition{ .line = mapping.generated_line, .column = mapping.generated_column };
+            if (next < edits.len and !place.isBefore(edits[next].start)) {
+                next += 1;
+                if (next < edits.len and !place.isBefore(edits[next].start))
+                    next = self.afterLastStart(place);
+            } else if (next != 0 and place.isBefore(edits[next - 1].start)) {
+                next = self.afterLastStart(place);
+            }
+            mappings.items[kept] = self.moveAt(mapping, place, next, false) orelse continue;
             kept += 1;
         }
         mappings.shrinkRetainingCapacity(kept);
@@ -281,4 +310,53 @@ test "MovedMappings: a removed start takes its mappings along and leaves the ori
     try expectPlace(1, 0, moved.items[0]);
     try expectPlace(2, 4, moved.items[1]);
     try expectPlace(0, 13, originals[1]);
+}
+
+test "TextEdits: shared unchanged text advances both positions in UTF-16" {
+    const a = testing.allocator;
+    var edits: TextEdits = .{};
+    defer edits.deinit(a);
+    const text = "a🙂한x\n😀y";
+    try edits.replace(a, text, 0, 1, "zz\nABC");
+    try edits.replace(a, text, "a🙂한".len, 1, "!");
+    try edits.replace(a, text, "a🙂한x\n😀".len, 1, "end");
+    try expectPlace(1, 6, edits.move(at(0, 4)));
+    try expectPlace(2, 2, edits.move(at(1, 2)));
+    try expectPlace(2, 5, edits.move(at(1, 3)));
+}
+
+test "TextEdits: bulk relocation matches individual lookups for jumps, ties and deletions" {
+    const a = testing.allocator;
+    var edits: TextEdits = .{};
+    defer edits.deinit(a);
+    const text = "0123456789\nabcdefghij\nend";
+    try edits.replace(a, text, 2, 0, "X");
+    try edits.replace(a, text, 2, 0, "🙂");
+    try edits.replace(a, text, 3, 2, "");
+    try edits.replace(a, text, 5, 4, "abc\n한");
+    try edits.replace(a, text, 13, 8, "!");
+    try edits.replace(a, text, 22, 0, "last");
+    try expectPlace(0, 5, edits.move(at(0, 2)));
+    try testing.expect(edits.move(at(0, 3)) == null);
+    try expectPlace(0, 6, edits.moveBoundary(at(0, 4)));
+
+    var points: std.ArrayList(Mapping) = .empty;
+    defer points.deinit(a);
+    var expected: std.ArrayList(Mapping) = .empty;
+    defer expected.deinit(a);
+    // Include equal positions with different origin and name information.
+    for ([_]u32{ 0, 2, 1, 0, 1, 2 }, 0..) |line, pass| {
+        for (0..11) |i| {
+            const col: u32 = @intCast(if (pass == 1 or pass == 3) 10 - i else i);
+            var point = at(line, col);
+            point.original_line = @intCast(pass);
+            point.original_column = @intCast(i);
+            point.source_index = line;
+            point.name_index = @intCast(points.items.len);
+            try points.append(a, point);
+            if (edits.move(point)) |moved| try expected.append(a, moved);
+        }
+    }
+    edits.moveAll(&points);
+    try testing.expectEqualSlices(Mapping, expected.items, points.items);
 }
