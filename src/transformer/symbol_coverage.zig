@@ -1114,19 +1114,46 @@ fn exactDetachedOutputSymbolHasNoLexicalEdges(
 }
 
 fn collectBindingPatternNodes(
-    allocator: std.mem.Allocator,
-    ast: *const Ast,
+    walker: *ast_walk.BindingIdentifierWalker,
     root: NodeIndex,
     bindings: *NodeSet,
 ) std.mem.Allocator.Error!void {
-    if (root.isNone() or @backingInt(root) >= ast.nodes.items.len) return;
-    var walker = try ast_walk.bindingIdentifiers(allocator, ast, root, .{ .cover_grammar_assignment = true });
-    defer walker.deinit();
-    while (try walker.next()) |idx| {
-        const tag = ast.getNode(idx).tag;
-        if (tag == .binding_identifier or tag == .identifier_reference or tag == .assignment_target_identifier)
-            try bindings.put(allocator, @backingInt(idx), {});
+    if (root.isNone() or @backingInt(root) >= walker.ast.nodes.items.len) return;
+    if (walker.ast.getNode(root).tag == .binding_identifier)
+        return bindings.put(walker.allocator, @backingInt(root), {});
+    // The preceding pattern drained the stack. Keep its capacity for the next one.
+    std.debug.assert(walker.stack.items.len == 0);
+    try walker.stack.append(walker.allocator, root);
+    while (try walker.next()) |idx| try bindings.put(walker.allocator, @backingInt(idx), {});
+}
+
+test "declaration patterns share scratch across direct bindings and nested defaults" {
+    const a = std.testing.allocator;
+    var ast = Ast.init(a, "");
+    defer ast.deinit();
+    const name = try ast.addString("x");
+    const read = try makeTestIdentifierNode(&ast, .identifier_reference, name);
+    var reachable: NodeSet = .empty;
+    defer reachable.deinit(a);
+    var expected: [128]NodeIndex = undefined;
+    for (&expected, 0..) |*leaf, i| {
+        leaf.* = try makeTestIdentifierNode(&ast, if (i % 2 == 0) .binding_identifier else .assignment_target_identifier, name);
+        const pattern = if (i % 2 == 0) leaf.* else blk: {
+            const default = try ast.addNode(.{ .tag = .assignment_expression, .span = name, .data = .{ .binary = .{ .left = leaf.*, .right = read, .flags = 0 } } });
+            break :blk try ast.addListNode(.array_pattern, name, try ast.addNodeList(&.{ default, .none }));
+        };
+        const extra = try ast.addExtras(&.{ @backingInt(pattern), @backingInt(read), @backingInt(NodeIndex.none) });
+        const declarator = try ast.addExtraNode(.variable_declarator, name, extra);
+        try reachable.put(a, @backingInt(declarator), {});
     }
+    var measured = std.testing.FailingAllocator.init(a, .{});
+    var bindings = try collectDeclarationNodes(measured.allocator(), &ast, &reachable);
+    defer bindings.deinit(measured.allocator());
+    try std.testing.expectEqual(expected.len, bindings.count());
+    for (expected) |leaf| try std.testing.expect(bindings.contains(@backingInt(leaf)));
+    try std.testing.expect(!bindings.contains(@backingInt(read)));
+    // One bitset and one stack for all patterns of this width.
+    try std.testing.expect(measured.allocations <= 2);
 }
 
 pub fn collectDeclarationNodes(
@@ -1134,15 +1161,17 @@ pub fn collectDeclarationNodes(
     ast: *const Ast,
     reachable: anytype,
 ) std.mem.Allocator.Error!NodeSet {
-    return collectDeclarationNodesImpl(allocator, ast, reachable, false);
+    return collectDeclarationNodesImpl(allocator, ast, reachable, null);
 }
 
 fn collectDeclarationNodesImpl(
     allocator: std.mem.Allocator,
     ast: *const Ast,
     reachable: anytype,
-    include_binding_identifiers: bool,
+    strict_leaves: ?*std.DynamicBitSetUnmanaged,
 ) std.mem.Allocator.Error!NodeSet {
+    var walker = try ast_walk.bindingIdentifiers(allocator, ast, .none, .{ .cover_grammar_assignment = true });
+    defer walker.deinit();
     var bindings: NodeSet = .empty;
     errdefer bindings.deinit(allocator);
     try bindings.ensureNodes(allocator, ast.nodes.items.len);
@@ -1151,7 +1180,7 @@ fn collectDeclarationNodesImpl(
         const raw = entry.key_ptr.*;
         const node = ast.nodes.items[raw];
         switch (node.tag) {
-            .binding_identifier => if (include_binding_identifiers) try bindings.put(allocator, raw, {}),
+            .binding_identifier => if (strict_leaves) |leaves| leaves.set(raw),
             .function_declaration, .function_expression, .function => {
                 if (ast.hasExtra(node.data.extra, 0)) {
                     const name: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[node.data.extra]));
@@ -1159,14 +1188,14 @@ fn collectDeclarationNodesImpl(
                 }
                 if (ast.hasExtra(node.data.extra, 1)) {
                     const params: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[node.data.extra + 1]));
-                    try collectBindingPatternNodes(allocator, ast, params, &bindings);
+                    try collectBindingPatternNodes(&walker, params, &bindings);
                 }
             },
             .arrow_function_expression, .method_definition => {
                 const slot: u32 = if (node.tag == .arrow_function_expression) 0 else 1;
                 if (ast.hasExtra(node.data.extra, slot)) {
                     const params: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[node.data.extra + slot]));
-                    try collectBindingPatternNodes(allocator, ast, params, &bindings);
+                    try collectBindingPatternNodes(&walker, params, &bindings);
                 }
             },
             .class_declaration, .class_expression => {
@@ -1191,11 +1220,11 @@ fn collectDeclarationNodesImpl(
                 const name = node.data.binary.left;
                 if (@backingInt(name) < ast.nodes.items.len) try bindings.put(allocator, @backingInt(name), {});
             },
-            .catch_clause => try collectBindingPatternNodes(allocator, ast, node.data.binary.left, &bindings),
+            .catch_clause => try collectBindingPatternNodes(&walker, node.data.binary.left, &bindings),
             .variable_declarator => {
                 if (ast.hasExtra(node.data.extra, 1)) {
                     const pattern: NodeIndex = @fromBackingInt(@intCast(ast.extra_data.items[node.data.extra]));
-                    try collectBindingPatternNodes(allocator, ast, pattern, &bindings);
+                    try collectBindingPatternNodes(&walker, pattern, &bindings);
                 }
             },
             .import_declaration => {
@@ -1210,7 +1239,7 @@ fn collectDeclarationNodesImpl(
                     const spec = ast.getNode(spec_idx);
                     switch (spec.tag) {
                         .import_default_specifier, .import_namespace_specifier => try bindings.put(allocator, @backingInt(spec_idx), {}),
-                        .import_specifier => try collectBindingPatternNodes(allocator, ast, spec.data.binary.right, &bindings),
+                        .import_specifier => try collectBindingPatternNodes(&walker, spec.data.binary.right, &bindings),
                         else => {},
                     }
                 }
@@ -4361,6 +4390,10 @@ test "output binding-scope delegation requires exact proof from the same node an
     const explicit_globals: std.AutoHashMapUnmanaged(u32, void) = .empty;
     const origins: std.AutoHashMapUnmanaged(u32, u32) = .empty;
 
+    var reachable = try ast_walk.reachableSet(allocator, &ast, root);
+    defer reachable.deinit(allocator);
+    var declarations: OutputDeclarations = .{ .reachable = &reachable.present };
+    defer declarations.deinit(allocator);
     var strict = try checkStrictImpl(
         allocator,
         &ast,
@@ -4381,9 +4414,12 @@ test "output binding-scope delegation requires exact proof from the same node an
         null,
         null,
         null,
-        null,
+        .{ .identifiers = null, .declarations = &declarations },
     );
     defer strict.deinit(allocator);
+    const collected = declarations.forReachable(&reachable).?;
+    try std.testing.expectEqual(@as(usize, 1), collected.count());
+    try std.testing.expect(collected.contains(@backingInt(binding)));
     try std.testing.expect(strict.isConsistent());
     try std.testing.expectEqual(@as(usize, 1), strict.counts[@intCast(@backingInt(StrictStatus.scope_mismatch))]);
 
@@ -4417,7 +4453,7 @@ test "output binding-scope delegation requires exact proof from the same node an
         null,
         null,
         null,
-        &exact_scope_proofs,
+        .{ .binding_scope_proofs = &exact_scope_proofs, .declarations = &declarations },
     );
     try std.testing.expect(exact.isClean());
     try std.testing.expect(exact_scope_proofs.get(bindingScopeProofKey(@backingInt(binding), 0)) orelse false);
@@ -4907,6 +4943,35 @@ test "output normal-form report counts a binding delegation the exact walker rej
     try std.testing.expect(!rejected.hasCompleteOutputIdentityBeforeNames());
 }
 
+/// Private to one strict/exact pair over the same immutable AST. Both walks
+/// must independently confirm the reachable set. In particular, exact can
+/// stop at a malformed layout where strict still followed child edges.
+const OutputDeclarations = struct {
+    reachable: *const std.DynamicBitSetUnmanaged,
+    nodes: ?NodeSet = null,
+
+    fn deinit(self: *OutputDeclarations, allocator: std.mem.Allocator) void {
+        if (self.nodes) |*nodes| nodes.deinit(allocator);
+    }
+
+    fn forReachable(self: *const OutputDeclarations, reachable: *const NodeSet) ?*const NodeSet {
+        if (self.nodes) |*nodes| {
+            if (self.reachable.eql(reachable.present)) return nodes;
+        }
+        return null;
+    }
+};
+
+const StrictOutput = struct {
+    identifiers: ?[]const NodeIndex,
+    declarations: *OutputDeclarations,
+};
+
+const ExactOutput = struct {
+    binding_scope_proofs: *BindingScopeProofMap,
+    declarations: *const OutputDeclarations,
+};
+
 pub fn checkOutputNormalFormQuiet(
     allocator: std.mem.Allocator,
     ast: *const Ast,
@@ -4994,13 +5059,15 @@ pub fn checkOutputNormalFormQuiet(
             program.reachable.present.masks != reachable.unmanaged.masks) break :blk null;
         break :blk program.identifiers;
     } else null;
-    var strict = try checkStrictImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_owner_map, references, null, .{ .unresolved_reference_nodes = unresolved_nodes, .explicit_global_reference_nodes = explicit_global_nodes, .reference_origin_map = origins, .output_external_origins = if (valid) retirement_roots.node_scope_provenance else null }, true, options.known_output_names, if (valid) retirements else null, if (valid) runtime_proof else null, identifiers);
+    var declarations: OutputDeclarations = .{ .reachable = &reachable.unmanaged };
+    defer declarations.deinit(allocator);
+    var strict = try checkStrictImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_owner_map, references, null, .{ .unresolved_reference_nodes = unresolved_nodes, .explicit_global_reference_nodes = explicit_global_nodes, .reference_origin_map = origins, .output_external_origins = if (valid) retirement_roots.node_scope_provenance else null }, true, options.known_output_names, if (valid) retirements else null, if (valid) runtime_proof else null, .{ .identifiers = identifiers, .declarations = &declarations });
     errdefer strict.deinit(allocator);
     if (options.minified and strict.orphan_symbols != 0)
         try dropRemovedOrphans(allocator, &strict, symbols, symbol_ids, &reachable, references, retirement_roots.symbol_ids);
     var binding_scope_proofs = try prepareBindingScopeProofs(allocator, &strict);
     defer binding_scope_proofs.deinit(allocator);
-    const exact = try checkExactImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_maps, scope_owner_map, references, helper_reference_nodes, helper_scope_map, unresolved_nodes, explicit_global_nodes, origins, options.erased_const_enum_external_origins, options.namespace_member_owners, options.namespace_declaration_owners, exact_scope_boundary, options.require_declaration_anchors, false, if (valid) retirements else null, if (valid) retirement_roots.node_scope_provenance else null, if (valid) if (lowered_proof) |*proof| proof else null else null, options.known_output_names, &binding_scope_proofs);
+    const exact = try checkExactImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_maps, scope_owner_map, references, helper_reference_nodes, helper_scope_map, unresolved_nodes, explicit_global_nodes, origins, options.erased_const_enum_external_origins, options.namespace_member_owners, options.namespace_declaration_owners, exact_scope_boundary, options.require_declaration_anchors, false, if (valid) retirements else null, if (valid) retirement_roots.node_scope_provenance else null, if (valid) if (lowered_proof) |*proof| proof else null else null, options.known_output_names, .{ .binding_scope_proofs = &binding_scope_proofs, .declarations = &declarations });
     return .{
         .retirement_state_mismatch = @intFromBool(!valid),
         .scope_boundary_missing = @intFromBool(options.pre_transform_scope_count == null),
@@ -5037,7 +5104,7 @@ fn checkExactImpl(
     output_external_origins: ?*const @import("../semantic/node_scope_provenance.zig").Map,
     lowered_classes: ?*const @import("../semantic/lowered_worklet_class.zig").Proof,
     known_output_names: ?*const std.AutoHashMapUnmanaged(u32, []const u8),
-    binding_scope_proofs: ?*BindingScopeProofMap,
+    output: ?ExactOutput,
 ) std.mem.Allocator.Error!ExactReport {
     const AliasedStatementParents = struct {
         first_parent: u32,
@@ -5359,8 +5426,10 @@ fn checkExactImpl(
                 try added_eval_units.put(allocator, unit, {});
         }
     }
-    var declaration_nodes = try collectDeclarationNodes(allocator, ast, &reachable_nodes);
-    defer declaration_nodes.deinit(allocator);
+    const shared = if (output) |paired| paired.declarations.forReachable(&reachable_nodes) else null;
+    var own_declarations = if (shared == null) try collectDeclarationNodes(allocator, ast, &reachable_nodes) else NodeSet.empty;
+    defer own_declarations.deinit(allocator);
+    const declaration_nodes = shared orelse &own_declarations;
     var declaration_anchor_counts: ast_walk.NodeMap(u32) = .empty;
     defer declaration_anchor_counts.deinit(allocator);
     var declaration_anchor_symbols = try std.DynamicBitSet.initEmpty(allocator, symbols.len);
@@ -6316,7 +6385,7 @@ fn checkExactImpl(
         .parent_by_node = &parent_by_node,
         .scope_owner_map = scope_owner_map,
         .symbol_ids = symbol_ids,
-        .declaration_nodes = &declaration_nodes,
+        .declaration_nodes = declaration_nodes,
         .symbols = symbols,
         .scopes = scopes,
         .scope_maps = scope_maps,
@@ -6336,7 +6405,7 @@ fn checkExactImpl(
         .origins = origins,
         .erased_const_enum_external_origins = erased_const_enum_external_origins,
         .output_external_origins = output_external_origins,
-        .binding_scope_proofs = binding_scope_proofs,
+        .binding_scope_proofs = if (output) |paired| paired.binding_scope_proofs else null,
         .reachable_nodes = &reachable_nodes,
         .report = &report,
         .emit_details = emit_details,
@@ -8352,7 +8421,7 @@ fn checkStrictImpl(
     output_names: ?*const std.AutoHashMapUnmanaged(u32, []const u8),
     retired_symbols: ?*const @import("../semantic/source_owned_retirement.zig").Map,
     runtime_proof: ?@import("../semantic/output_runtime_coverage.zig").Proof,
-    known_identifiers: ?[]const NodeIndex,
+    output: ?StrictOutput,
 ) std.mem.Allocator.Error!StrictReport {
     var report: StrictReport = .{};
     errdefer report.deinit(allocator);
@@ -8369,10 +8438,14 @@ fn checkStrictImpl(
     defer reachable_binding_symbols.deinit(allocator);
     var output_bindings: NodeSet = .empty;
     defer output_bindings.deinit(allocator);
+    // A standalone binding leaf needs strict checking but is not proof of a
+    // declaration. Keep it out of the set shared with exact. The union below
+    // preserves the strict walk's node order even for shared leaves.
+    var strict_leaves: std.DynamicBitSetUnmanaged = .{};
+    defer strict_leaves.deinit(allocator);
     if (include_source_identifiers and report.cyclic_ast_edges == 0) {
-        // Collect standalone binding leaves along with declaration patterns so
-        // the untyped path can visit just the bindings in the same node order.
-        output_bindings = try collectDeclarationNodesImpl(allocator, ast, &node_scopes, !seen.has_types);
+        if (!seen.has_types) try strict_leaves.resize(allocator, ast.nodes.items.len, false);
+        output_bindings = try collectDeclarationNodesImpl(allocator, ast, &node_scopes, if (seen.has_types) null else &strict_leaves);
     }
     var frame_bindings = try FrameBindings.collect(allocator, ast, symbols);
     defer frame_bindings.deinit(allocator);
@@ -8406,14 +8479,17 @@ fn checkStrictImpl(
         if (seen.has_types) {
             try ast_walk.walkPreorderIterative(allocator, ast, root, &ctx, strictBindingVisit);
         } else if (include_source_identifiers) {
-            var nodes = output_bindings.keyIterator();
-            while (nodes.next()) |raw| {
-                if (node_scopes.contains(raw.*)) _ = strictBindingVisit(&ctx, @fromBackingInt(raw.*), ast.nodes.items[raw.*]);
+            strict_leaves.setUnion(output_bindings.present);
+            var nodes = strict_leaves.iterator(.{});
+            while (nodes.next()) |index| {
+                const raw: u32 = @intCast(index);
+                if (node_scopes.contains(raw)) _ = strictBindingVisit(&ctx, @fromBackingInt(raw), ast.nodes.items[raw]);
             }
         } else {
             var nodes = node_scopes.keyIterator();
             while (nodes.next()) |raw| _ = strictBindingVisit(&ctx, @fromBackingInt(raw.*), ast.nodes.items[raw.*]);
         }
+        const known_identifiers = if (output) |paired| paired.identifiers else null;
         const refs = known_identifiers orelse try reference_walk.collectIdentifierReferences(allocator, ast, root);
         defer if (known_identifiers == null) allocator.free(refs);
         if (std.debug.runtime_safety and known_identifiers != null) {
@@ -8456,6 +8532,12 @@ fn checkStrictImpl(
             .kind = symbol.kind,
             .scope_id = symbol.scope_id,
         });
+    }
+    if (output) |paired| {
+        if (include_source_identifiers and report.cyclic_ast_edges == 0 and paired.declarations.reachable.eql(node_scopes.present)) {
+            paired.declarations.nodes = output_bindings;
+            output_bindings = .empty;
+        }
     }
     return report;
 }
@@ -9441,8 +9523,17 @@ test "exact identity audit keeps standalone strict binding leaves and duplicate 
         .{ .node_index = read, .scope_id = @fromBackingInt(0), .symbol_id = @fromBackingInt(0), .flags = .{ .read = true } },
         .{ .node_index = read, .scope_id = @fromBackingInt(1), .symbol_id = @fromBackingInt(1), .flags = .{ .read = true } },
     };
-    var strict = try checkStrictImpl(a, &ast, root, 3, &.{ null, 0, null }, &symbols, &scopes, &owners, &references, null, null, true, null, null, null, null);
+    var reachable = try ast_walk.reachableSet(a, &ast, root);
+    defer reachable.deinit(a);
+    var declarations: OutputDeclarations = .{ .reachable = &reachable.present };
+    defer declarations.deinit(a);
+    var strict = try checkStrictImpl(a, &ast, root, 3, &.{ null, 0, null }, &symbols, &scopes, &owners, &references, null, null, true, null, null, null, .{ .identifiers = null, .declarations = &declarations });
     defer strict.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), declarations.forReachable(&reachable).?.count());
+    var pruned = try ast_walk.reachableSet(a, &ast, root);
+    defer pruned.deinit(a);
+    try std.testing.expect(pruned.remove(@backingInt(leaf)));
+    try std.testing.expect(declarations.forReachable(&pruned) == null);
     try std.testing.expectEqual(@as(usize, 2), strict.findings.items.len);
     try std.testing.expectEqual(StrictStatus.missing_binding, strict.findings.items[0].status);
     const finding = strict.findings.items[1];
