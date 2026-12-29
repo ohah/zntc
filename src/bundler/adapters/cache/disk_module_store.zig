@@ -69,6 +69,11 @@ pub const DiskModuleStore = struct {
         }
     }
 
+    pub fn beginIndexedBuild(self: *DiskModuleStore, io: std.Io) void {
+        self.beginBuild();
+        if (self.packs) |packs| packs.indexLooseFiles(io);
+    }
+
     // The index has one row per path, never a second copy of file contents.
     // The source digest binds it to the module even if a pack is replaced.
     const Row = extern struct {
@@ -140,6 +145,7 @@ pub const DiskModuleStore = struct {
         try module_codec.serialize(ast, sem, &buf, alloc);
         if (self.packs) |packs| if (try packs.put(io, key, buf.items)) return;
         try self.disk.put(io, key, buf.items);
+        if (self.packs) |packs| packs.recordLooseFile(key);
     }
 
     /// key 의 캐시를 `arena` 에 복원. **miss/손상은 모두 `null`**(재파싱) — `OutOfMemory` 만 전파.
@@ -152,7 +158,10 @@ pub const DiskModuleStore = struct {
         key: u64,
     ) !?module_codec.DeserializedModule {
         const packed_bytes = if (self.packs) |packs| packs.get(io, key) else null;
-        const bytes = packed_bytes orelse (try self.disk.get(io, alloc, key, MAX_ENTRY_BYTES)) orelse return null;
+        const bytes = packed_bytes orelse blk: {
+            if (self.packs) |packs| if (!packs.mayHaveLooseFile(key)) return null;
+            break :blk (try self.disk.get(io, alloc, key, MAX_ENTRY_BYTES)) orelse return null;
+        };
         defer if (packed_bytes == null) alloc.free(bytes);
         return module_codec.deserialize(bytes, arena) catch |err| switch (err) {
             error.OutOfMemory => err, // 자원 고갈은 캐시 문제 아님 → 전파

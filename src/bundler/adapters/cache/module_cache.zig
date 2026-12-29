@@ -29,7 +29,7 @@ pub const Binding = struct {
                 self.owned = DiskStore.initVersioned(allocator, io, dir, build_id.current()) catch null;
             }
             if (self.owned) |*store| {
-                store.beginBuild();
+                store.beginIndexedBuild(io);
                 return ModuleCache.init(store);
             }
         }

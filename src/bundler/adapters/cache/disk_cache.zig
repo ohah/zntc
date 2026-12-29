@@ -124,6 +124,41 @@ pub const ModulePacks = struct {
     prefix: enum { modules, sources } = .modules,
     buckets: [bucket_count]Bucket = @splat(.{}),
 
+    // A miss in a pack only needs an individual file lookup if its
+    // two-digit shard can exist. Start conservatively for unindexed stores.
+    loose_shards: [256]std.atomic.Value(bool) = @splat(.init(true)),
+
+    /// Called once before sharing the store with workers. An incomplete
+    /// listing must not hide any existing shard. Include symlinks and
+    /// upper-case names for filesystems with case-insensitive lookup.
+    pub fn indexLooseFiles(self: *Packs, io: Io) void {
+        var dir = Io.Dir.cwd().openDir(io, self.root, .{ .iterate = true }) catch |err| {
+            if (err == error.FileNotFound) self.loose_shards = @splat(.init(false));
+            return;
+        };
+        defer dir.close(io);
+        var found: [256]std.atomic.Value(bool) = @splat(.init(false));
+        var it = dir.iterate();
+        while (it.next(io) catch return) |entry| {
+            if (entry.name.len != 2) continue;
+            const hi = std.fmt.charToDigit(entry.name[0], 16) catch continue;
+            const lo = std.fmt.charToDigit(entry.name[1], 16) catch continue;
+            found[hi * 16 + lo] = .init(true);
+        }
+        self.loose_shards = found;
+    }
+
+    // A new file from a scan worker becomes visible to its peers as soon
+    // as publication finishes. Other processes' additions can wait until
+    // the next build, just like additions to packs already opened here.
+    pub fn recordLooseFile(self: *Packs, key: u64) void {
+        self.loose_shards[@intCast(key >> 56)].store(true, .release);
+    }
+
+    pub fn mayHaveLooseFile(self: *const Packs, key: u64) bool {
+        return self.loose_shards[@intCast(key >> 56)].load(.acquire);
+    }
+
     fn fileName(self: *const Packs, n: usize, storage: *[std.fs.max_path_bytes]u8) ![]const u8 {
         return std.fmt.bufPrint(storage, "{s}{c}{s}-v1-{x:0>2}", .{ self.root, std.fs.path.sep, @tagName(self.prefix), n });
     }

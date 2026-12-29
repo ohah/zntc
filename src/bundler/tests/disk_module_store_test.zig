@@ -189,3 +189,44 @@ test "source index only reuses matching, intact module rows and survives a reope
     try testing.expectEqualStrings(SRC, restored.ast.source);
     try testing.expect(restored.semantic.exported_names.contains("f"));
 }
+
+test "disk_module_store: skip absent shards but see large modules published during and between builds" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try openStore(&tmp);
+    defer store.deinit();
+    const key: u64 = 0xff10_0000_0000_0001;
+    const next: u64 = 0x0a10_0000_0000_0002;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const source = try a.alloc(u8, 65537);
+    defer a.free(source);
+    @memset(source, ' ');
+    @memcpy(source[0..SRC.len], SRC);
+    var fx: Fixture = undefined;
+    try analyze(a, &fx, source);
+    defer fx.deinit();
+
+    {
+        store.beginIndexedBuild(io);
+        defer store.endBuild(io);
+        // Even construction of the fallback path would fail with this allocator.
+        try testing.expect((try store.load(io, testing.failing_allocator, arena.allocator(), key)) == null);
+        try store.store(io, a, key, &fx.parser.ast, &fx.sem);
+        try testing.expect(store.packs.?.get(io, key) == null);
+        const hit = (try store.load(io, a, arena.allocator(), key)).?;
+        try testing.expectEqualStrings(source, hit.ast.source);
+        try testing.expect((try store.load(io, testing.failing_allocator, arena.allocator(), next)) == null);
+    }
+    // Another writer can create a previously missing directory between builds.
+    try store.store(io, a, next, &fx.parser.ast, &fx.sem);
+    store.beginIndexedBuild(io);
+    defer store.endBuild(io);
+    for ([_]u64{ key, next }) |k| {
+        const hit = (try store.load(io, a, arena.allocator(), k)).?;
+        try testing.expectEqualStrings(source, hit.ast.source);
+    }
+    try testing.expect((try store.load(io, testing.failing_allocator, arena.allocator(), 0)) == null);
+}
