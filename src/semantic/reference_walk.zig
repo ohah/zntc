@@ -59,7 +59,7 @@ pub const Program = struct {
     /// Preorder names only, without the JSX tags in uses. Kept only when a
     /// later identity check will visit the same final output tree.
     identifiers: ?[]const NodeIndex = null,
-    /// The statement of each node (`statement_coordinates.collect`), when somebody has asked for it.
+    /// Statement coordinates when the output walk could establish them unambiguously.
     positions: ?[]const ?@import("statement_coordinates.zig").Context = null,
 
     pub fn deinit(self: *Program, allocator: std.mem.Allocator) void {
@@ -85,6 +85,44 @@ pub fn collectOutputProgram(allocator: std.mem.Allocator, ast: *const Ast, root:
     return walkProgram(true, allocator, ast, root);
 }
 
+const coordinates = @import("statement_coordinates.zig");
+
+// The output walk is already following each structural edge. A statement
+// starts a new coordinate only at a program or block list. Keep the list
+// slot, including holes, and check every incoming edge even for shared nodes.
+// Enum preludes and ambiguous or malformed trees use the full collector.
+fn inheritPositions(
+    positions: []?coordinates.Context,
+    ast: *const Ast,
+    raw: u32,
+    children: []const NodeIndex,
+) bool {
+    const node = ast.nodes.items[raw];
+    const statements = node.tag == .program or node.tag == .block_statement;
+    if (statements) {
+        const list = node.data.list;
+        if (list.start > ast.extra_data.items.len or children.len != list.len) return false;
+    }
+    if (children.len == 0) return true;
+    const enclosing = positions[raw] orelse return false;
+    for (children, 0..) |child, i| {
+        if (child.isNone()) continue;
+        const index = @backingInt(child);
+        if (index >= positions.len) return false;
+        var context = enclosing;
+        if (statements) {
+            // pushChildren pushes the last statement first.
+            const slot: u32 = @intCast(children.len - i - 1);
+            if (node.tag == .program) context.stmt_idx = slot;
+            context.scope_stmt_idx = slot;
+        }
+        if (positions[index]) |known| {
+            if (!std.meta.eql(known, context)) return false;
+        } else positions[index] = context;
+    }
+    return true;
+}
+
 fn walkProgram(comptime keep_identifiers: bool, allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex) error{OutOfMemory}!Program {
     var identifiers: std.ArrayList(NodeIndex) = .empty;
     errdefer identifiers.deinit(allocator);
@@ -96,12 +134,18 @@ fn walkProgram(comptime keep_identifiers: bool, allocator: std.mem.Allocator, as
     try result.uses.ensureNodes(allocator, total);
     var nodes: std.ArrayList(u32) = .empty;
     errdefer nodes.deinit(allocator);
+    var positions: ?[]?coordinates.Context = null;
+    defer if (positions) |items| allocator.free(items);
+    var valid_positions = keep_identifiers and !root.isNone() and @backingInt(root) < total;
+    if (valid_positions) {
+        positions = try allocator.alloc(?coordinates.Context, total);
+        @memset(positions.?, null);
+        positions.?[@backingInt(root)] = .{};
+    }
     var searched = try std.DynamicBitSetUnmanaged.initEmpty(allocator, total);
     defer searched.deinit(allocator);
     var stack: std.ArrayList(NodeIndex) = .empty;
     defer stack.deinit(allocator);
-    var children: std.ArrayList(NodeIndex) = .empty;
-    defer children.deinit(allocator);
     try stack.append(allocator, root);
 
     while (stack.pop()) |entry| {
@@ -113,6 +157,7 @@ fn walkProgram(comptime keep_identifiers: bool, allocator: std.mem.Allocator, as
         if (!is_new and !searches) continue;
         const node = ast.nodes.items[raw];
         if (is_new) {
+            if (node.tag == .ts_enum_declaration) valid_positions = false;
             try nodes.append(allocator, raw);
             if (node.tag == .jsx_identifier) try result.uses.put(allocator, raw, {});
         }
@@ -129,6 +174,8 @@ fn walkProgram(comptime keep_identifiers: bool, allocator: std.mem.Allocator, as
         if (!has_uses or hasOnlyUses(node.tag)) {
             const first = stack.items.len;
             try ast_walk.pushChildren(allocator, ast, node, &stack);
+            if (valid_positions and is_new)
+                valid_positions = inheritPositions(positions.?, ast, raw, stack.items[first..]);
             if (edges != 0) markEdges(stack.items[first..], edges);
             continue;
         }
@@ -138,21 +185,24 @@ fn walkProgram(comptime keep_identifiers: bool, allocator: std.mem.Allocator, as
         // in source order. Here the stack pops the last entry first.
         if (keep_identifiers) std.mem.reverse(NodeIndex, stack.items[first..]);
         markEdges(stack.items[first..], only_use);
-        children.clearRetainingCapacity();
+        const structural = stack.items.len;
         var it = ast_walk.children(ast, node);
         while (it.next()) |child| {
             if (child.isNone()) continue;
+            // Extra use-only edges have no bearing on statement ownership.
+            if (valid_positions and is_new)
+                valid_positions = inheritPositions(positions.?, ast, raw, &.{child});
             const unused: u32 = if (acceptChild(ast, node, it.cursor - 1, child)) 0 else no_use;
-            try children.append(allocator, @fromBackingInt(@backingInt(child) | edges | unused));
+            try stack.append(allocator, @fromBackingInt(@backingInt(child) | edges | unused));
         }
-        var i = children.items.len;
-        while (i > 0) {
-            i -= 1;
-            try stack.append(allocator, children.items[i]);
-        }
+        std.mem.reverse(NodeIndex, stack.items[structural..]);
     }
     if (keep_identifiers) result.identifiers = try identifiers.toOwnedSlice(allocator);
     result.nodes = try nodes.toOwnedSlice(allocator);
+    if (valid_positions) {
+        result.positions = positions;
+        positions = null;
+    }
     return result;
 }
 
@@ -539,6 +589,11 @@ fn expectOneWalkFindsTheSame(ast: *const Ast, root: NodeIndex, refs: []const Nod
     const allocator = std.testing.allocator;
     var program = try collectOutputProgram(allocator, ast, root);
     defer program.deinit(allocator);
+    if (program.positions) |cached| {
+        const expected = try coordinates.collect(allocator, ast, root);
+        defer allocator.free(expected);
+        try std.testing.expectEqualDeep(expected, cached);
+    }
     try std.testing.expectEqualSlices(NodeIndex, refs, program.identifiers.?);
     const nodes = try ast_walk.collectReachableNodeIndicesFrom(allocator, ast, root);
     defer allocator.free(nodes);
@@ -760,4 +815,44 @@ test "the kinds that skip the slot rules have none" {
         try std.testing.expectEqual(@as(usize, 0), extra.items.len);
     }
     try std.testing.expect(seen > 40);
+}
+
+test "reference walk preserves block slots, holes and shared children within a statement" {
+    const a = std.testing.allocator;
+    var ast = Ast.init(a, "");
+    defer ast.deinit();
+    const id = try ast.addNode(.{ .tag = .identifier_reference, .span = .{ .start = 0, .end = 0 }, .data = .{ .extra = 0 } });
+    const pair = try ast.addBinaryNode(.binary_expression, ast.getNode(id).span, id, id, 0);
+    const block = try ast.addListNode(.block_statement, ast.getNode(id).span, try ast.addNodeList(&.{ .none, pair }));
+    const root = try ast.addListNode(.program, ast.getNode(id).span, try ast.addNodeList(&.{ .none, .none, block }));
+    var output = try collectOutputProgram(a, &ast, root);
+    defer output.deinit(a);
+    const context = output.positions.?[@backingInt(id)].?;
+    try std.testing.expectEqual(@as(u32, 2), context.stmt_idx);
+    try std.testing.expectEqual(@as(u32, 1), context.scope_stmt_idx);
+    const expected = try coordinates.collect(a, &ast, root);
+    defer a.free(expected);
+    try std.testing.expectEqualDeep(expected, output.positions.?);
+    var plain = try collectProgram(a, &ast, root);
+    defer plain.deinit(a);
+    try std.testing.expect(plain.positions == null);
+}
+
+test "reference walk leaves ambiguous and invalid statement lists to the validating collector" {
+    const a = std.testing.allocator;
+    var ast = Ast.init(a, "");
+    defer ast.deinit();
+    const id = try ast.addNode(.{ .tag = .identifier_reference, .span = .{ .start = 0, .end = 0 }, .data = .{ .extra = 0 } });
+    const root = try ast.addListNode(.program, ast.getNode(id).span, try ast.addNodeList(&.{ id, id }));
+    {
+        var output = try collectOutputProgram(a, &ast, root);
+        defer output.deinit(a);
+        try std.testing.expect(output.positions == null);
+        try std.testing.expectError(error.AmbiguousStatementContext, coordinates.collect(a, &ast, root));
+    }
+    ast.nodes.items[@backingInt(root)].data.list.len += 1;
+    var output = try collectOutputProgram(a, &ast, root);
+    defer output.deinit(a);
+    try std.testing.expect(output.positions == null);
+    try std.testing.expectError(error.InvalidStatementList, coordinates.collect(a, &ast, root));
 }

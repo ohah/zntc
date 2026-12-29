@@ -22326,7 +22326,7 @@ fn minifyGenericPrepassGraph(
         var candidate_class_self = try transformer.class_self_symbol_map.clone(work);
 
         var output = try reference_walk.collectOutputProgram(work, transformer.ast, root);
-        output.positions = statement_owner_projection.collect(work, transformer.ast, root) catch |err| switch (err) {
+        if (output.positions == null) output.positions = statement_owner_projection.collect(work, transformer.ast, root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction null,
         };
