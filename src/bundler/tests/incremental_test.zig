@@ -5083,3 +5083,59 @@ test "lazy watch preserves a parsed route on body edits and rediscovers changed 
         }
     }
 }
+
+test "cached barrel replay drops obsolete namespace edges and restores them for later requests" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "package.json",
+        \\{"type":"module","sideEffects":false}
+    );
+    try writeFile(tmp.dir, "all.js", "import { Widget, extra } from './index.js'; console.log(Widget(), extra.failure());");
+    try writeFile(tmp.dir, "named.js", "import { Widget } from './index.js'; console.log(Widget());");
+    try writeFile(tmp.dir, "index.js",
+        \\export const local = 1;
+        \\export * as extra from './syntax.js';
+        \\export { Widget } from './impl.js';
+    );
+    try writeFile(tmp.dir, "impl.js",
+        \\import { parse, generate } from './syntax.js';
+        \\export function Widget() { return parse() + generate(); }
+    );
+    try writeFile(tmp.dir, "syntax.js",
+        \\export { failure } from './failure.js';
+        \\export { generate } from './generate.js';
+        \\export { parse } from './parse.js';
+    );
+    try writeFile(tmp.dir, "failure.js", "import { parse } from './parse.js'; export function failure(){return parse()+100;}");
+    try writeFile(tmp.dir, "parse.js", "export function parse(){return 3;}");
+    try writeFile(tmp.dir, "generate.js", "export function generate(){return 4;}");
+
+    var store = module_store.PersistentModuleStore.init(a);
+    defer store.deinit();
+    for ([_]bool{ true, false, true, false }, 0..) |all, step| {
+        const entry = try absPath(&tmp, if (all) "all.js" else "named.js");
+        defer a.free(entry);
+        var cached = Bundler.init(a, .{ .entry_points = &.{entry}, .module_store = &store, .tree_shaking = true });
+        defer cached.deinit();
+        const result = try cached.bundle(std.testing.io);
+        defer result.deinit(a);
+        try std.testing.expect(!result.hasErrors());
+        if (step > 0) {
+            for (result.reparsed_paths orelse return error.NoReparseInfo) |path| {
+                if (std.mem.endsWith(u8, path, "syntax.js")) return error.BarrelReparsed;
+            }
+        }
+        var found = false;
+        for (result.module_paths orelse return error.NoModulePaths) |path| {
+            if (std.mem.endsWith(u8, path, "failure.js")) found = true;
+        }
+        try std.testing.expectEqual(all, found);
+        var fresh = Bundler.init(a, .{ .entry_points = &.{entry}, .tree_shaking = true });
+        defer fresh.deinit();
+        const reference = try fresh.bundle(std.testing.io);
+        defer reference.deinit(a);
+        try std.testing.expect(!reference.hasErrors());
+        try std.testing.expectEqualStrings(reference.output, result.output);
+    }
+}

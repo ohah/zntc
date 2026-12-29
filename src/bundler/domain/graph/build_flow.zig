@@ -1546,7 +1546,10 @@ pub fn buildIncremental(
                 // graph-scope Symbol 은 더 이상 rename 포인터를 보유하지 않는다. cross-build
                 // stale 가 구조적으로 불가능해 별도 reset 이 필요 없다.
                 mod.state = .ready;
-                mod.is_scanned = true;
+                // Until replay finishes, records can still contain indices
+                // from the old graph. A request from an earlier peer in the
+                // same batch must only update demand, never follow those edges.
+                mod.is_scanned = false;
             } else try missed.append(self.allocator, .{ .index = ModuleIndex.fromUsize(i), .mtime = mtime });
         }
 
@@ -1571,6 +1574,7 @@ pub fn buildIncremental(
                 var s_rp = profile.begin(.graph_discover_incr_replay);
                 defer s_rp.end();
                 try graph_resolve_imports.replayCachedResolvedDeps(self, io, i);
+                self.modules.at(i).is_scanned = true;
                 try graph_resolve_imports.resolveDeferredRequestedImportsIfReady(self, io, ModuleIndex.fromUsize(i));
             } else {
                 var s_mr = profile.begin(.graph_discover_incr_miss_resolve);

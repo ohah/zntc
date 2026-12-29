@@ -81,11 +81,42 @@ fn retireWorkerResolutionFailure(module: *@import("module.zig").Module, allocato
     }
 }
 
+/// The store remembers which paths were linked in the previous build.
+/// When an importer stops using a namespace, only the requested names
+/// of a side-effect-free barrel survive. Drop the other cached edges
+/// before they can add modules. A later request can resolve them again.
+fn pruneCachedBarrelEdges(self: *ModuleGraph, mod_idx: usize) void {
+    const m = self.modules.at(mod_idx);
+    if (!graph_requested_exports.isLazyBarrelCandidate(self, m)) return;
+
+    var kept: usize = 0;
+    for (m.resolved_deps.items, 0..) |dep, i| {
+        if (dep.record_index) |rec_idx| {
+            if (rec_idx < m.import_records.len) {
+                const rec = &m.import_records[rec_idx];
+                if (!graph_requested_exports.shouldLinkResolvedRecordForModule(self, mod_idx, rec_idx, rec.*)) {
+                    rec.resolved = .none;
+                    rec.is_external = false;
+                    rec.external_specifier = null;
+                    rec.is_lazy_resolved = true;
+                    dep.path.deinit(self.allocator);
+                    if (dep.resolve_dir) |dir| dir.deinit(self.allocator);
+                    continue;
+                }
+            }
+        }
+        if (kept != i) m.resolved_deps.items[kept] = dep;
+        kept += 1;
+    }
+    m.resolved_deps.items.len = kept;
+}
+
 pub fn replayCachedResolvedDeps(self: *ModuleGraph, io: std.Io, mod_idx: usize) !void {
     std.debug.assert(mod_idx < self.modules.count());
     const mod_index = ModuleIndex.fromUsize(mod_idx);
     const mod_ptr = self.modules.at(mod_idx);
 
+    pruneCachedBarrelEdges(self, mod_idx);
     for (mod_ptr.resolved_deps.items) |dep| {
         switch (dep.target) {
             .file, .virtual => {
