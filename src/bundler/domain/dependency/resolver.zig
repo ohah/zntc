@@ -847,10 +847,7 @@ pub const Resolver = struct {
     fn tryResolvePathLike(self: *Resolver, abs_path: []const u8) ResolveError!?ResolveResult {
         var dir = DirEntryCache.Directory.parentOf(abs_path);
         const stem = std.fs.path.basename(abs_path);
-        const maybe_dir = if (self.dir_cache) |cache|
-            stem.len > 0 and cache.hasIn(self.io, &dir, .dir, stem)
-        else
-            self.dirExists(abs_path);
+        const maybe_dir = self.dirExistsIn(&dir, stem, abs_path);
         const maybe_file = self.fileExistsIn(&dir, stem);
 
         // DirEntryCache 는 symlink target 을 readdir 만으로 알 수 없어 file+dir
@@ -1275,13 +1272,17 @@ pub const Resolver = struct {
     /// 영원히 매칭 안 하는" 죽은 매핑이 안 생긴다.
     pub const isRelativePath = module_specifier.isRelative;
 
-    /// 확장자를 하나씩 붙여서 존재하는 파일을 찾는다.
-    /// custom_extensions가 설정되어 있으면 그것을 사용, 아니면 default_extensions.
-    fn tryExtensions(self: *Resolver, base: []const u8) ResolveError!?ResolveResult {
-        var dir = DirEntryCache.Directory.parentOf(base);
-        return self.tryExtensionsIn(&dir, std.fs.path.basename(base), base);
+    /// Package targets try the exact name before probing extensions. Keep
+    /// that directory listing through the final symlink check as well.
+    fn tryFileOrExtensions(self: *Resolver, path: []const u8) ResolveError!?ResolveResult {
+        var dir = DirEntryCache.Directory.parentOf(path);
+        const stem = std.fs.path.basename(path);
+        if (self.fileExistsIn(&dir, stem)) return self.makeResultIn(path, &dir);
+        return self.tryExtensionsIn(&dir, stem, path);
     }
 
+    /// 확장자를 하나씩 붙여서 존재하는 파일을 찾는다.
+    /// custom_extensions가 설정되어 있으면 그것을 사용, 아니면 default_extensions.
     fn tryExtensionsIn(self: *Resolver, dir: *DirEntryCache.Directory, stem: []const u8, base: []const u8) ResolveError!?ResolveResult {
         var scope = profile.begin(.resolve_extensions);
         defer scope.end();
@@ -1438,14 +1439,16 @@ pub const Resolver = struct {
     fn tryEntryPath(self: *Resolver, base_dir: []const u8, value: []const u8) ResolveError!?ResolveResult {
         const path = std.fs.path.resolve(self.allocator, &.{ base_dir, value }) catch return error.OutOfMemory;
         defer self.allocator.free(path);
-        const is_file = self.fileExists(path);
-        const is_dir = self.dirExists(path) and (!is_file or blk: {
+        var dir = DirEntryCache.Directory.parentOf(path);
+        const stem = std.fs.path.basename(path);
+        const is_file = self.fileExistsIn(&dir, stem);
+        const is_dir = self.dirExistsIn(&dir, stem, path) and (!is_file or blk: {
             // The listing of a folder has a link as both, because it does not say where that leads.
             const stat = self.filesystem.statFile(self.io, path) catch break :blk false;
             break :blk stat.is_dir;
         });
-        if (is_file and !is_dir) return self.makeResult(path);
-        if (try self.tryExtensions(path)) |result| return result;
+        if (is_file and !is_dir) return self.makeResultIn(path, &dir);
+        if (try self.tryExtensionsIn(&dir, stem, path)) |result| return result;
         if (is_dir) {
             if (try self.tryIndexFiles(path)) |result| return result;
         }
@@ -1466,13 +1469,19 @@ pub const Resolver = struct {
 
         if (try self.resolveSelf(source_dir, pkg_name, subpath)) |result| return result;
 
-        // 상위 디렉토리로 올라가며 node_modules 탐색
+        // Reuse the path while walking up the tree. The resolver and the
+        // watch sets own any paths that survive the current probe.
+        var storage: [512]u8 = undefined;
+        var scratch = std.heap.BufferFirstAllocator.init(&storage, self.allocator);
+        const temp = scratch.allocator();
+        var candidate = try std.ArrayList(u8).initCapacity(temp, storage.len);
+        defer candidate.deinit(temp);
+
         var current_dir = source_dir;
         while (true) {
-            // node_modules/<pkg>/package.json 시도
-            const pkg_dir_path = std.fs.path.resolve(self.allocator, &.{ current_dir, "node_modules", pkg_name }) catch
-                return error.OutOfMemory;
-            defer self.allocator.free(pkg_dir_path);
+            candidate.clearRetainingCapacity();
+            try std.fs.path.resolveAppend(temp, &candidate, &.{ current_dir, "node_modules", pkg_name });
+            const pkg_dir_path = candidate.items;
 
             if (self.dirExists(pkg_dir_path)) {
                 if (try self.resolvePackage(pkg_dir_path, subpath)) |result| {
@@ -1585,11 +1594,7 @@ pub const Resolver = struct {
                     return error.OutOfMemory;
                 defer self.allocator.free(abs_path);
 
-                if (self.fileExists(abs_path)) {
-                    return self.makeResult(abs_path);
-                }
-                // exports가 가리키는 파일이 없으면 확장자 탐색
-                if (try self.tryExtensions(abs_path)) |result| return result;
+                if (try self.tryFileOrExtensions(abs_path)) |result| return result;
                 try self.noteMissing(abs_path, .exports);
             }
             // exports가 있는데 매칭 안 되면 다른 필드로 폴백하지 않음 (Node.js 스펙)
@@ -1605,8 +1610,7 @@ pub const Resolver = struct {
                 return error.OutOfMemory;
             defer self.allocator.free(sub_file);
 
-            if (self.fileExists(sub_file)) return self.makeResult(sub_file);
-            if (try self.tryExtensions(sub_file)) |result| return result;
+            if (try self.tryFileOrExtensions(sub_file)) |result| return result;
             if (try self.tryTsExtensionMapping(sub_file)) |result| return result;
             if (try self.tryDirectoryIndex(sub_file)) |result| return result;
             try self.noteMissing(sub_file, .path);
@@ -1642,11 +1646,7 @@ pub const Resolver = struct {
                             return error.OutOfMemory;
                         defer self.allocator.free(abs_path);
 
-                        if (self.fileExists(abs_path)) {
-                            return (try self.makeResult(abs_path)).?;
-                        }
-                        // 확장자 탐색
-                        if (try self.tryExtensions(abs_path)) |result| return result;
+                        if (try self.tryFileOrExtensions(abs_path)) |result| return result;
                         if (try self.tryTsExtensionMapping(abs_path)) |result| return result;
                         if (try self.tryDirectoryIndex(abs_path)) |result| return result;
                         try self.noteMissing(abs_path, .path);
@@ -1780,6 +1780,11 @@ pub const Resolver = struct {
         const path = std.fs.path.join(self.allocator, &.{ dir_path, file_name }) catch return false;
         defer self.allocator.free(path);
         return self.isPrepared(path) catch false;
+    }
+
+    fn dirExistsIn(self: *const Resolver, dir: *DirEntryCache.Directory, name: []const u8, path: []const u8) bool {
+        if (self.dir_cache) |cache| return name.len > 0 and cache.hasIn(self.io, dir, .dir, name);
+        return self.dirExists(path);
     }
 
     fn dirExists(self: *const Resolver, path: []const u8) bool {
@@ -1960,4 +1965,80 @@ test "extension candidates remember a missing folder and watch its parent" {
     try testing.expect(!cache.hasIn(testing.io, &dir, .file, "item.js"));
     try testing.expectEqual(1, parent.absent.count());
     try testing.expect(parent.absent.contains(DirEntryCache.EntrySet.hash(.dir, "new")));
+}
+
+test "node_modules probes retain every missing scoped path after reusing short and long buffers" {
+    const t = std.testing;
+    const a = t.allocator;
+    const filesystem = @import("../../tests/test_helpers.zig").filesystem;
+    const sep = std.fs.path.sep_str;
+    const component = @as([128]u8, @splat('d')) ++ sep;
+    const long = component ++ component ++ component ++ component ++ "src";
+    inline for (.{ "app" ++ sep ++ "src", long }) |source| {
+        var dirs = DirEntryCache.init(a, filesystem);
+        defer dirs.deinit();
+        var manifests = pkg_json.PackageJsonCache.init(a, filesystem);
+        defer manifests.deinit();
+        var missing = InputSet{ .allocator = a };
+        defer missing.deinit();
+
+        // Preload misses so the test measures only candidate construction,
+        // independent of host path limits and the working directory.
+        var parent: []const u8 = source;
+        while (true) {
+            try manifests.cache.put(a, try a.dupe(u8, parent), .file_not_found);
+            const scope = try std.fs.path.resolve(a, &.{ parent, "node_modules", "@scope" });
+            try dirs.cache.put(a, scope, null);
+            parent = std.fs.path.dirname(parent) orelse break;
+        }
+
+        var counting = t.FailingAllocator.init(a, .{});
+        var resolver = Resolver.init(counting.allocator(), filesystem);
+        resolver.io = t.io;
+        resolver.dir_cache = &dirs;
+        resolver.pkg_json_cache = &manifests;
+        resolver.missing = &missing;
+        try t.expectError(error.ModuleNotFound, resolver.resolveNodeModules(source, "@scope/pkg/feature"));
+        try t.expectEqual(@as(usize, @intFromBool(source.len > 512)), counting.allocations);
+        try t.expectEqual(dirs.cache.count(), (try missing.ordered()).len);
+        parent = source;
+        while (true) {
+            const expected = try std.fs.path.resolve(a, &.{ parent, "node_modules", "@scope/pkg" });
+            defer a.free(expected);
+            try t.expect(missing.contains(expected));
+            parent = std.fs.path.dirname(parent) orelse break;
+        }
+    }
+}
+
+test "node_modules probes preserve import extension priority and exact require targets" {
+    const t = std.testing;
+    const helpers = @import("../../tests/test_helpers.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "src/nested/app.js", "");
+    try helpers.writeFile(tmp.dir, "node_modules/@scope/pkg/package.json",
+        \\{"exports":{"import":"./esm","require":"./common.cjs"}}
+    );
+    for ([_][]const u8{ "esm.ts", "esm.js", "common.cjs", "common.cjs.ts" }) |name| {
+        const path = try std.fs.path.join(t.allocator, &.{ "node_modules/@scope/pkg", name });
+        defer t.allocator.free(path);
+        try helpers.writeFile(tmp.dir, path, "");
+    }
+    const dir = try helpers.absPath(&tmp, "src/nested");
+    defer t.allocator.free(dir);
+    var dirs = DirEntryCache.init(t.allocator, helpers.filesystem);
+    defer dirs.deinit();
+    var paths = RealpathCache.init(t.allocator, helpers.filesystem);
+    defer paths.deinit();
+    var resolver = Resolver.init(t.allocator, helpers.filesystem);
+    resolver.dir_cache = &dirs;
+    resolver.realpath_cache = &paths;
+    const esm = try resolver.resolve(t.io, dir, "@scope/pkg");
+    defer t.allocator.free(esm.path);
+    resolver.conditions = &.{ "require", "default" };
+    const cjs = try resolver.resolve(t.io, dir, "@scope/pkg");
+    defer t.allocator.free(cjs.path);
+    try t.expectEqualStrings("esm.ts", std.fs.path.basename(esm.path));
+    try t.expectEqualStrings("common.cjs", std.fs.path.basename(cjs.path));
 }
