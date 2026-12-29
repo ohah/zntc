@@ -28,10 +28,56 @@ pub fn realpath(io: std.Io, alloc: std.mem.Allocator, path: []const u8) FsError!
     return system.realpath(io, alloc, path);
 }
 
-/// macOS lets one thread of a process open a file at a time, in whatever folder: the others spin
-/// in the kernel. With 12 threads and 5,000 small files that took 910 ms of processor time, with
-/// at most 4 threads opening 365 ms. Other systems have no such lock.
-const max_opening: ?usize = if (builtin.os.tag.isDarwin()) 4 else null;
+// Parallel openat calls contend in the macOS kernel. Three simultaneous
+// opens with direct handoff kept readers busy without making all scan
+// workers race for the next permit. Leave other Darwin hosts unchanged.
+const max_opening: ?usize = if (builtin.os.tag == .macos) 3 else if (builtin.os.tag.isDarwin()) 4 else null;
+const OpenLimit = if (builtin.os.tag == .macos) OpenQueue else std.Io.Semaphore;
+
+// Once the limit is reached, give the next opening directly to the oldest
+// waiter. A new arrival cannot take a permit belonging to a waking thread.
+const OpenQueue = struct {
+    const Waiter = struct {
+        next: ?*Waiter = null,
+        ready: std.Io.Event = .unset,
+    };
+
+    permits: usize,
+    mutex: std.Io.Mutex = .init,
+    head: ?*Waiter = null,
+    tail: ?*Waiter = null,
+
+    fn waitUncancelable(self: *OpenQueue, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        if (self.permits > 0) {
+            self.permits -= 1;
+            self.mutex.unlock(io);
+            return;
+        }
+        // The wait cannot be canceled, so the queue may borrow this stack
+        // slot until post removes it. An early signal is remembered.
+        var waiter: Waiter = .{};
+        if (self.tail) |last| last.next = &waiter else self.head = &waiter;
+        self.tail = &waiter;
+        self.mutex.unlock(io);
+
+        waiter.ready.waitUncancelable(io);
+        // The event can become visible before set finishes waking us.
+        // Wait for post to stop using the event before its storage expires.
+        self.mutex.lockUncancelable(io);
+        self.mutex.unlock(io);
+    }
+
+    fn post(self: *OpenQueue, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.head) |waiter| {
+            self.head = waiter.next;
+            if (self.head == null) self.tail = null;
+            waiter.ready.set(io);
+        } else self.permits += 1;
+    }
+};
 
 // Read regular files directly into the module's final allocation. Growing a
 // writer first would reserve extra space in every module's long-lived arena.
@@ -84,7 +130,7 @@ pub const RealReadFileCache = struct {
     const shard_count = 32;
     shards: [shard_count]Shard = @splat(.{}),
     max_dirs_per_shard: usize = std.math.maxInt(usize),
-    opening: std.Io.Semaphore = .{ .permits = max_opening orelse 0 },
+    opening: OpenLimit = .{ .permits = max_opening orelse 0 },
 
     // Directory handles stay open for the life of the graph. Leave at
     // least half the process limit for the host, files and other workers.
@@ -616,6 +662,7 @@ test "concurrent source readers share the first directory open and retry missing
     var cache: RealReadFileCache = .{};
     defer cache.deinit(a);
     try std.testing.expectError(error.NotFound, cache.readFile(io, a, a, path, 64, &.{}));
+    if (max_opening) |limit| try std.testing.expectEqual(limit, cache.opening.permits);
     try tmp.dir.createDir(io, "late", .default_dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "late/input.js", .data = "export default 3;" });
 
@@ -757,4 +804,50 @@ test "a new build reads a replaced source parent at the same path" {
         try std.testing.expectEqual(source.len, result.stat.size);
         if (i == 0) try tmp.dir.rename("current", tmp.dir, "previous", io);
     }
+}
+
+test "source open permits pass to queued readers before a new arrival" {
+    const io = std.testing.io;
+    var first: OpenQueue.Waiter = .{};
+    var second: OpenQueue.Waiter = .{};
+    first.next = &second;
+    var queue: OpenQueue = .{ .permits = 0, .head = &first, .tail = &second };
+    queue.post(io);
+    try std.testing.expect(first.ready.isSet() and !second.ready.isSet());
+    try std.testing.expect(queue.head == &second and queue.tail == &second);
+    try std.testing.expectEqual(0, queue.permits);
+    queue.post(io);
+    try std.testing.expect(second.ready.isSet());
+    try std.testing.expect(queue.head == null and queue.tail == null);
+    try std.testing.expectEqual(0, queue.permits);
+    queue.post(io);
+    try std.testing.expectEqual(1, queue.permits);
+}
+
+test "concurrent source opens keep the limit and return all permits" {
+    if (is_wasm_build) return error.SkipZigTest;
+    const io = std.testing.io;
+    const Readers = struct {
+        queue: OpenQueue = .{ .permits = 3 },
+        active: std.atomic.Value(usize) = .init(0),
+        exceeded: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            for (0..64) |_| {
+                self.queue.waitUncancelable(std.testing.io);
+                defer self.queue.post(std.testing.io);
+                if (self.active.fetchAdd(1, .monotonic) >= 3) self.exceeded.store(true, .monotonic);
+                std.Thread.yield() catch {};
+                _ = self.active.fetchSub(1, .monotonic);
+            }
+        }
+    };
+    var readers: Readers = .{};
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    for (0..16) |_| group.async(io, Readers.run, .{&readers});
+    try group.await(io);
+    try std.testing.expect(!readers.exceeded.load(.monotonic));
+    try std.testing.expectEqual(3, readers.queue.permits);
+    try std.testing.expect(readers.queue.head == null and readers.queue.tail == null);
 }
