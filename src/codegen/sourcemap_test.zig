@@ -3,6 +3,29 @@ const sourcemap = @import("sourcemap.zig");
 const encodeVLQ = sourcemap.encodeVLQ;
 const SourceMapBuilder = sourcemap.SourceMapBuilder;
 
+test "VLQ: consecutive short deltas and both ends of the lookup table" {
+    const a = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    // Cross both boundaries and compare the accumulated output so a
+    // one-digit write cannot leak its spare byte into the next field.
+    var expected: [1027 * 3]u8 = undefined;
+    var len: usize = 0;
+    var value: i32 = -513;
+    while (value <= 513) : (value += 1) {
+        var bits = 2 * @abs(value) + @as(u32, @intFromBool(value < 0));
+        while (bits >= 32) : (bits >>= 5) {
+            expected[len] = std.base64.standard_alphabet_chars[(bits & 31) | 32];
+            len += 1;
+        }
+        expected[len] = std.base64.standard_alphabet_chars[bits];
+        len += 1;
+        try encodeVLQ(a, &buf, value);
+        try std.testing.expectEqual(len, buf.items.len);
+    }
+    try std.testing.expectEqualStrings(expected[0..len], buf.items);
+}
+
 test "VLQ: encode 0" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(std.testing.allocator);

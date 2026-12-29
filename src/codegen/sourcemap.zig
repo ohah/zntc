@@ -56,7 +56,27 @@ inline fn signedVLQ(value: i32) u64 {
     return (@as(u64, @abs(value)) << 1) | @as(u64, @intFromBool(value < 0));
 }
 
+// One or two digits cover deltas from -511 to 511. Index by the encoded
+// sign and magnitude so both digits can be copied in a single store.
+const short_vlq = blk: {
+    @setEvalBranchQuota(2048);
+    var table: [1024][2]u8 = undefined;
+    for (&table, 0..) |*pair, v| {
+        const first = if (v < 32) v else (v & 31) | 32;
+        pair.* = .{ base64_chars[first], base64_chars[v >> 5] };
+    }
+    break :blk table;
+};
+
 inline fn writeVLQ(buf: *std.ArrayList(u8), value: i32) void {
+    if (@abs(value) < 512) {
+        const v: usize = @intCast(signedVLQ(value));
+        // Callers reserve max_vlq_bytes per field. For one digit the second
+        // byte stays outside items, ready for the next field to overwrite.
+        buf.unusedCapacitySlice()[0..2].* = short_vlq[v];
+        buf.items.len += 1 + @as(usize, @intFromBool(v >= 32));
+        return;
+    }
     var v = signedVLQ(value);
     // 5비트씩 잘라서 base64 인코딩
     while (true) {
