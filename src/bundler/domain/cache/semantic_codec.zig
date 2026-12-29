@@ -1,10 +1,8 @@
 //! semantic 직렬화 codec — 디스크 캐시(#4438) PR2.
 //!
 //! `ModuleSemanticData` 의 **relocatable 부분만** 직렬화한다 (사용자 결정: 점진 PR).
-//! - `scopes` / `symbol_ids` / `references`: 전부 인덱스·스칼라라 통째 memcpy.
-//! - `symbols`(ArrayList): Symbol 도 대부분 인덱스/Span 이라 memcpy, 단 `synthetic_name`과
-//!   `output_name_hint` (`[]const u8`)만 별도 — memcpy 후 빈 문자열로 리셋하고 직렬화 텍스트에서
-//!   복원(arena dupe).
+//! - `scopes` / `symbol_ids` / `references`: 고정 폭 배열 단위로 경계를 확인한 뒤 각 필드를 복원한다.
+//! - `symbols`(ArrayList): `synthetic_name`과 `output_name_hint` 텍스트도 arena 에 복사한다.
 //! - HashMap 5개(scope_maps/exported_names/unresolved_references/numeric_const_texts/
 //!   helper_scope_map)는 **PR3**에서 복원한다. 키 문자열은 source/string_table(parse_arena)
 //!   슬라이스라 deserialize 가 주입 arena 에 dupe; 값은 심볼인덱스(usize→u32)/Span/void/텍스트.
@@ -1003,9 +1001,8 @@ fn putFrameHistory(buf: *std.ArrayList(u8), a: std.mem.Allocator, history: @impo
 fn readFrameHistory(r: *Reader, a: std.mem.Allocator, scope_count: usize, node_count: usize, symbol_count: usize) Error!@import("../../../semantic/scope_frame_history.zig").History {
     const H = @import("../../../semantic/scope_frame_history.zig");
     const count = try r.u32v();
-    if (count > scope_count or count > r.remaining() / 4) return error.Truncated;
-    const scopes = try a.alloc(Scope, count);
-    for (scopes) |*scope| scope.* = try readScope(r);
+    if (count > scope_count) return error.Truncated;
+    const scopes = try readScopes(r, a, count);
     const owner_count = try checkedMapCount(r, try r.u32v());
     const owners = try a.alloc(H.OwnerBinding, owner_count);
     for (owners) |*owner| {
@@ -1451,25 +1448,44 @@ fn readU16(r: *Reader) Error!u16 {
     return std.mem.bytesToValue(u16, (try r.take(2))[0..2]);
 }
 
+// Bound a complete block before allocating it. Its rows may be unaligned,
+// so borrow only bytes or raw u32s here. Never cast to in-memory types.
+// Fixed-size row slices let the compiler fold the per-field bounds checks.
+fn readRows(comptime T: type, r: *Reader, count: usize) Error![]align(1) const T {
+    const size = std.math.mul(usize, count, @sizeOf(T)) catch return error.Truncated;
+    return std.mem.bytesAsSlice(T, try r.take(size));
+}
+
+// The widths below follow putSymbol, putScope and putReference. They
+// exclude padding and the two length-prefixed strings inside each symbol.
+const symbol_prefix_bytes = 8 * @sizeOf(u32) + @sizeOf(u16) + 3;
+const symbol_suffix_bytes = 8 * @sizeOf(u32) + 2;
+const min_symbol_bytes = symbol_prefix_bytes + 2 * @sizeOf(u32) + symbol_suffix_bytes;
+const WireScope = [@sizeOf(u32) + 4 + @sizeOf(u16)]u8;
+const WireReference = [6 * @sizeOf(u32) + 1]u8;
+
 // Symbol/Scope/Reference 필드별 역직렬화(#4438 put* 의 짝). 0-init 후 의미 필드만 채운다 —
 // padding 은 0 으로 남아 결정적. enum 은 `enums.fromInt`(손상 캐시의 잘못된 tag 도 fail-safe error).
-fn readSymbol(r: *Reader, arena: std.mem.Allocator) Error!Symbol {
+fn readSymbol(input: *Reader, arena: std.mem.Allocator) Error!Symbol {
+    var r = Reader{ .buf = try input.take(symbol_prefix_bytes) };
     var s = std.mem.zeroes(Symbol);
     s.name = .{ .start = try r.u32v(), .end = try r.u32v() };
     s.scope_id = @fromBackingInt(@intCast(try r.u32v()));
     s.origin_scope = @fromBackingInt(@intCast(try r.u32v()));
     s.kind = std.enums.fromInt(symbol_mod.SymbolKind, try r.byte()) orelse return error.Truncated;
-    s.decl_flags = symbol_mod.DeclFlags.fromInt(try readU16(r));
+    s.decl_flags = symbol_mod.DeclFlags.fromInt(try readU16(&r));
     s.declaration_span = .{ .start = try r.u32v(), .end = try r.u32v() };
     s.reference_count = try r.u32v();
     s.write_count = try r.u32v();
     s.const_kind = std.enums.fromInt(symbol_mod.ConstValue.Kind, try r.byte()) orelse return error.Truncated;
     const syn = try r.byte();
     s.synthetic_kind = if (syn == 0xFF) null else (std.enums.fromInt(symbol_mod.SyntheticKind, syn) orelse return error.Truncated);
-    const name_text = try r.bytes();
+    if (r.remaining() != 0) return error.Truncated;
+    const name_text = try input.bytes();
     s.synthetic_name = if (name_text.len == 0) "" else try arena.dupe(u8, name_text);
-    const output_name_hint = try r.bytes();
+    const output_name_hint = try input.bytes();
     s.output_name_hint = if (output_name_hint.len == 0) "" else try arena.dupe(u8, output_name_hint);
+    r = .{ .buf = try input.take(symbol_suffix_bytes) };
     s.requires_uppercase_first_char = (try r.byte()) != 0;
     const owner_id = try r.u32v();
     s.synthetic_owner_id = if (owner_id == NULL_U32) null else @fromBackingInt(@intCast(owner_id));
@@ -1484,19 +1500,40 @@ fn readSymbol(r: *Reader, arena: std.mem.Allocator) Error!Symbol {
     };
     s.binding_instantiation = @bitCast(try r.byte());
     s.lexical_initialization = .{ .flag = @fromBackingInt(try r.u32v()), .state = std.enums.fromInt(symbol_mod.LexicalInitialization.State, try r.u32v()) orelse return error.Truncated };
+    if (r.remaining() != 0) return error.Truncated;
     return s;
 }
+
+fn readScopes(r: *Reader, arena: std.mem.Allocator, count: usize) Error![]Scope {
+    const rows = try readRows(WireScope, r, count);
+    const scopes = try arena.alloc(Scope, count);
+    for (scopes, rows) |*scope, *row| scope.* = try decodeScope(row);
+    return scopes;
+}
+
 fn readScope(r: *Reader) Error!Scope {
+    return decodeScope(&(try readRows(WireScope, r, 1))[0]);
+}
+
+fn decodeScope(bytes: *const WireScope) Error!Scope {
+    var r = Reader{ .buf = bytes };
     var s = std.mem.zeroes(Scope);
     s.parent = @fromBackingInt(@intCast(try r.u32v()));
     s.kind = std.enums.fromInt(scope_mod.ScopeKind, try r.byte()) orelse return error.Truncated;
     s.is_strict = (try r.byte()) != 0;
     s.subtree_has_direct_eval = (try r.byte()) != 0;
     s.subtree_has_with = (try r.byte()) != 0;
-    s.symbol_count = try readU16(r);
+    s.symbol_count = try readU16(&r);
+    if (r.remaining() != 0) return error.Truncated;
     return s;
 }
+
 fn readReference(r: *Reader) Error!Reference {
+    return decodeReference(&(try readRows(WireReference, r, 1))[0]);
+}
+
+fn decodeReference(bytes: *const WireReference) Error!Reference {
+    var r = Reader{ .buf = bytes };
     var ref = std.mem.zeroes(Reference);
     ref.node_index = @fromBackingInt(@intCast(try r.u32v()));
     ref.declaration_node_index = @fromBackingInt(@intCast(try r.u32v()));
@@ -1505,16 +1542,13 @@ fn readReference(r: *Reader) Error!Reference {
     ref.stmt_idx = try r.u32v();
     ref.scope_stmt_idx = try r.u32v();
     ref.flags = @bitCast(try r.byte());
+    if (r.remaining() != 0) return error.Truncated;
     return ref;
 }
 
 /// `arena` 에 모든 배열·문자열·HashMap 을 alloc 하여 ModuleSemanticData 전체를 복원(PR3 로
 /// HashMap 5개 포함). caller 가 `arena.deinit()` 로 일괄 해제(원본 parse_arena 모델과 동일).
 /// 검증 실패는 항상 error(fail-safe 재파싱).
-///
-/// ⚠️ codec 자체는 완전하나 graph 통합(buildIncremental 의 디스크 cache-hit 분기)은 **PR4**
-/// 에서 한다 — 무효화 키(버전·옵션·tsconfig·.env) 정합성이 PR5 전까지 미비하므로 그 전에
-/// 파이프라인에 연결하면 stale 캐시로 잘못된 결과가 나온다. 현재는 codec 단위 테스트 전용.
 pub fn deserialize(data: []const u8, arena: std.mem.Allocator) Error!ModuleSemanticData {
     if (data.len < HEADER_LEN) return error.Truncated;
     if (std.mem.bytesToValue(u32, data[0..4]) != MAGIC) return error.BadMagic;
@@ -1525,36 +1559,31 @@ pub fn deserialize(data: []const u8, arena: std.mem.Allocator) Error!ModuleSeman
 
     var r = Reader{ .buf = payload };
 
-    // 필드별 역직렬화(#4438 put* 의 짝). 각 배열은 `[count]` 후 레코드별 명시 read.
-    // 손상 캐시가 거대 count 를 줘도: (1) **배열**(arena.alloc) 경로는 OutOfMemory 로 안전
-    // degrade 하고 read 도중 take 의 경계검사가 Truncated 를 낸다(OOB read 불가). (2) **HashMap**
-    // 경로는 `ensureTotalCapacity(count)` 가 capacityForSize 의 `ceilPowerOfTwo catch unreachable`
-    // 로 panic 할 수 있어 비대칭이므로, readStr*/readNumTexts 가 `checkedMapCount` 로 payload 길이
-    // 대비 count 를 먼저 상한(엔트리당 ≥4B)해 panic 을 Truncated(=miss, 재파싱)로 바꾼다 → 둘 다 fail-safe.
+    // Symbols have two variable-length strings. Check the minimum here,
+    // then bound each fixed section and each string separately in readSymbol.
     const symbols_len = try r.u32v();
+    if (symbols_len > r.remaining() / min_symbol_bytes) return error.Truncated;
     const symbols_slice = try arena.alloc(Symbol, symbols_len);
     for (symbols_slice) |*s| s.* = try readSymbol(&r, arena);
     if (!@import("../../../semantic/annex_b_function.zig").validate(symbols_slice)) return error.Truncated;
     if (!@import("../../../semantic/parameter_body_var.zig").validate(symbols_slice)) return error.Truncated;
 
     const scopes_len = try r.u32v();
-    const scopes = try arena.alloc(Scope, scopes_len);
-    for (scopes) |*s| s.* = try readScope(&r);
+    const scopes = try readScopes(&r, arena, scopes_len);
     if (!@import("../../../semantic/lexical_initialization.zig").validate(symbols_slice, scopes)) return error.Truncated;
 
     const symbol_ids_len = try r.u32v();
+    const id_rows = try readRows(u32, &r, symbol_ids_len);
     const symbol_ids = try arena.alloc(?u32, symbol_ids_len);
-    for (symbol_ids) |*id| {
-        const v = try r.u32v();
-        id.* = if (v == NULL_U32) null else v;
-    }
+    for (symbol_ids, id_rows) |*id, v| id.* = if (v == NULL_U32) null else v;
 
     const references_len = try r.u32v();
+    const reference_rows = try readRows(WireReference, &r, references_len);
     const references = try arena.alloc(Reference, references_len);
-    for (references) |*ref| ref.* = try readReference(&r);
+    for (references, reference_rows) |*ref, *row| ref.* = try decodeReference(row);
 
     // HashMap 5개 (PR3). scope_maps 는 맵 배열 — 길이만큼 alloc 후 각 맵 복원.
-    const scope_maps_len = try r.u32v();
+    const scope_maps_len = try checkedMapCount(&r, try r.u32v());
     const scope_maps = try arena.alloc(std.StringHashMapUnmanaged(usize), scope_maps_len);
     for (scope_maps) |*m| m.* = try readStrMapUsize(&r, arena);
     const exported_names = try readStrMapSpan(&r, arena);

@@ -596,6 +596,93 @@ test "semantic_codec: 변조/버전/매직/truncated 거부 (fail-safe)" {
     try testing.expectError(error.Truncated, codec.deserialize(buf.items[0..8], arena.allocator()));
 }
 
+test "semantic_codec: reject incomplete and overflowing rows before allocating" {
+    // Each preceding block has a zero count. A valid checksum forces decode
+    // to reach the selected count, and the allocator rejects any allocation.
+    const header = 16;
+    var bytes: [header + 5 * 4 + 79]u8 = @splat(0);
+    @memcpy(bytes[0..4], std.mem.asBytes(&codec.MAGIC));
+    @memcpy(bytes[4..8], std.mem.asBytes(&codec.FORMAT_VERSION));
+
+    // Minimum bytes per symbol, scope, ID, reference and scope map.
+    for ([_]usize{ 79, 10, 4, 25, 4 }, 0..) |width, index| {
+        const offset = header + index * 4;
+        for ([_]u32{ 1, std.math.maxInt(u32) }) |count| {
+            @memset(bytes[header..], 0);
+            @memcpy(bytes[offset..][0..4], std.mem.asBytes(&count));
+            const input = bytes[0 .. offset + 4 + width - 1];
+            const digest = @import("../../util/wyhash.zig").hashU64(input[header..]);
+            @memcpy(input[8..16], std.mem.asBytes(&digest));
+            var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+            var arena = std.heap.ArenaAllocator.init(failing.allocator());
+            defer arena.deinit();
+            try testing.expectError(error.Truncated, codec.deserialize(input, arena.allocator()));
+        }
+    }
+}
+
+test "semantic_codec: unaligned rows own their data and reject an invalid scope kind" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const name = "helper";
+    const hint = "H";
+    var symbols = [_]Symbol{.{
+        .name = .EMPTY,
+        .scope_id = @fromBackingInt(0),
+        .kind = .variable_var,
+        .declaration_span = .EMPTY,
+        .synthetic_name = name,
+        .output_name_hint = hint,
+        .reference_count = 2,
+        .write_count = 1,
+    }};
+    var scopes = [_]Scope{
+        .{ .parent = .none, .kind = .module, .is_strict = true, .symbol_count = 1 },
+        .{ .parent = @fromBackingInt(0), .kind = .block, .is_strict = true, .subtree_has_with = true },
+    };
+    var ids = [_]?u32{ null, 0, 0, null };
+    var refs = [_]Reference{
+        .{ .node_index = @fromBackingInt(1), .scope_id = @fromBackingInt(0), .symbol_id = @fromBackingInt(0), .flags = .{ .read = true } },
+        .{ .node_index = @fromBackingInt(2), .scope_id = @fromBackingInt(1), .symbol_id = @fromBackingInt(0), .flags = .{ .write = true } },
+    };
+    const sem: ModuleSemanticData = .{
+        .symbols = .fromOwnedSlice(&symbols),
+        .scopes = &scopes,
+        .scope_maps = &.{},
+        .exported_names = .empty,
+        .symbol_ids = &ids,
+        .references = &refs,
+        .unresolved_references = .empty,
+    };
+    var bytes: std.ArrayList(u8) = .empty;
+    try codec.serialize(&sem, &bytes, a);
+    const storage = try a.alloc(u8, bytes.items.len + 3);
+    for (0..4) |start| {
+        const input = storage[start..][0..bytes.items.len];
+        @memcpy(input, bytes.items);
+        const restored = try codec.deserialize(input, a);
+        @memset(input, 0xaa);
+        try testing.expectEqualDeep(symbols[0], restored.symbols.items[0]);
+        try testing.expectEqualSlices(Scope, &scopes, restored.scopes);
+        try testing.expectEqualSlices(?u32, &ids, restored.symbol_ids);
+        try testing.expectEqualSlices(Reference, &refs, restored.references);
+    }
+
+    // A complete block must still report allocator failure.
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var empty = std.heap.ArenaAllocator.init(failing.allocator());
+    defer empty.deinit();
+    try testing.expectError(error.OutOfMemory, codec.deserialize(bytes.items, empty.allocator()));
+
+    // Header, two counts, one symbol, first scope and second scope's parent.
+    const symbol_bytes = 79 + name.len + hint.len;
+    bytes.items[16 + 8 + symbol_bytes + 10 + 4] = 0xff;
+    const digest = @import("../../util/wyhash.zig").hashU64(bytes.items[16..]);
+    @memcpy(bytes.items[8..16], std.mem.asBytes(&digest));
+    try testing.expectError(error.Truncated, codec.deserialize(bytes.items, a));
+}
+
 // #4438 결함2 회귀: checksum 은 유효하지만 HashMap count 가 거대한 손상 캐시는 panic 이 아니라
 // error 로 거부돼야 한다. 빈 sem 직렬화의 runtime presence 앞 4B(= 마지막 map count)를 maxInt(u32)
 // 로 바꾸고 checksum 을 재계산(=유효) → checkedMapCount 가 payload 길이 대비 상한해 Truncated.
