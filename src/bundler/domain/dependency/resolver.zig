@@ -97,8 +97,8 @@ fn matchTsPathEntry(entry: @import("../../../config.zig").TsConfig.PathEntry, sp
 /// 이후 같은 디렉토리의 파일 존재 확인은 syscall 없이 메모리 조회.
 ///
 /// 멀티스레드 resolve 에서 공유된다. 두 가지 contention 회피:
-///   1. **읽기는 `RwLock` 의 shared lock** — 캐시 hit 가 압도적으로 많고(워밍업 후
-///      readdir 거의 없음) 서로 막지 않게.
+///   1. 최근에 읽은 디렉터리는 게시된 목록을 바로 읽는다. 나머지는 공유 잠금 아래에서
+///      경로 맵을 조회한다.
 ///   2. 같은 경로의 첫 조회는 한 작업자만 디렉터리를 읽는다. 느린 I/O 동안
 ///      전역 잠금을 놓아 다른 경로의 캐시 조회와 등록이 계속 진행된다.
 ///
@@ -109,6 +109,9 @@ pub const DirEntryCache = struct {
     /// 디렉토리 절대 경로 → 엔트리 집합. null이면 디렉토리가 존재하지 않음 (negative 캐시).
     cache: std.StringHashMapUnmanaged(?*EntrySet) = .empty,
     rwlock: spin.SpinRwLock = .{},
+    // Sibling imports can read the same immutable listing without competing
+    // for the reader counter. Collisions fall back to the owning map.
+    recent: [128]std.atomic.Value(?*EntrySet) = @splat(.init(null)),
     loaders: [64]std.Io.Mutex = @splat(.init),
     allocator: std.mem.Allocator,
     /// For a session that uses the answers again. An import finds a name first that it looked for
@@ -116,6 +119,8 @@ pub const DirEntryCache = struct {
     keeps_absent: bool = false,
     const Kind = enum { file, dir };
     const EntrySet = struct {
+        // Borrows the map's owned bytes, never the caller's temporary probe.
+        key: StringKey,
         files: std.StringHashMapUnmanaged(void) = .empty,
         dirs: std.StringHashMapUnmanaged(void) = .empty,
         /// Hashes of the names that are neither.
@@ -271,7 +276,8 @@ pub const DirEntryCache = struct {
     pub fn reread(self: *DirEntryCache, io: std.Io, dir_path: []const u8, allocator: std.mem.Allocator, list: *std.ArrayList([]const u8)) !void {
         const slot = self.cache.getPtr(dir_path) orelse return;
         const old = slot.* orelse return;
-        const now = self.buildEntrySet(io, dir_path) orelse return;
+        const now = self.buildEntrySet(io, old.key) orelse return;
+        errdefer self.destroyEntrySet(now);
         for ([_]Kind{ .file, .dir }) |kind| {
             const names, const known = switch (kind) {
                 .file => .{ &now.files, &old.files },
@@ -286,6 +292,9 @@ pub const DirEntryCache = struct {
         }
         std.mem.swap(@TypeOf(old.absent), &now.absent, &old.absent);
         slot.* = now;
+        // No resolver is active during a watch refresh. Replace the only
+        // slot that could still point at the old listing before freeing it.
+        self.publish(now);
         self.destroyEntrySet(old);
     }
 
@@ -300,41 +309,55 @@ pub const DirEntryCache = struct {
         return self.hasDir(io, parent, name);
     }
 
+    fn publish(self: *DirEntryCache, set: *EntrySet) void {
+        self.recent[set.key.index(self.recent.len)].store(set, .release);
+    }
+
     // A cached null means the directory was missing. Only the outer null
     // requires a filesystem lookup.
-    fn lookup(self: *DirEntryCache, dir_path: []const u8) ??*EntrySet {
+    fn lookup(self: *DirEntryCache, key: StringKey) ??*EntrySet {
+        if (self.recent[key.index(self.recent.len)].load(.acquire)) |set| {
+            if (set.key.hash_value == key.hash_value and std.mem.eql(u8, set.key.bytes, key.bytes)) return set;
+        }
         self.rwlock.lockShared();
-        defer self.rwlock.unlockShared();
-        return self.cache.get(dir_path);
+        const found = self.cache.getAdapted(key, StringKey.Adapter{});
+        self.rwlock.unlockShared();
+        if (found orelse null) |set| self.publish(set);
+        return found;
     }
 
     fn getOrLoad(self: *DirEntryCache, io: std.Io, dir_path: []const u8) ?*EntrySet {
-        if (self.lookup(dir_path)) |cached| return cached;
+        const query = StringKey.init(dir_path);
+        if (self.lookup(query)) |cached| return cached;
 
         // Recheck after waiting for the worker loading this directory.
         // No map slot or spin lock survives the call to listDir.
-        const loader = &self.loaders[@intCast(std.hash_map.hashString(dir_path) % self.loaders.len)];
+        const loader = &self.loaders[@intCast(query.hash_value % self.loaders.len)];
         loader.lockUncancelable(io);
         defer loader.unlock(io);
-        if (self.lookup(dir_path)) |cached| return cached;
+        if (self.lookup(query)) |cached| return cached;
 
         const key = self.allocator.dupe(u8, dir_path) catch return null;
-        const built = self.buildEntrySet(io, dir_path);
+        const built = self.buildEntrySet(io, .{ .bytes = key, .hash_value = query.hash_value });
         self.rwlock.lock();
-        self.cache.putNoClobber(self.allocator, key, built) catch {
+        const slot = self.cache.getOrPutAdapted(self.allocator, query, StringKey.Adapter{}) catch {
             self.rwlock.unlock();
             self.allocator.free(key);
             if (built) |set| self.destroyEntrySet(set);
             return null;
         };
+        std.debug.assert(!slot.found_existing);
+        slot.key_ptr.* = key;
+        slot.value_ptr.* = built;
         self.rwlock.unlock();
+        if (built) |set| self.publish(set);
         return built;
     }
 
     /// readdir() 후 heap 에 `EntrySet` 을 만들어 반환. 디렉토리가 없거나 OOM 이면 null
     /// (호출자는 negative 로 캐시) — 기존 동작과 동일.
-    fn buildEntrySet(self: *DirEntryCache, io: std.Io, dir_path: []const u8) ?*EntrySet {
-        const entries = self.filesystem.listDir(io, self.allocator, dir_path) catch return null;
+    fn buildEntrySet(self: *DirEntryCache, io: std.Io, key: StringKey) ?*EntrySet {
+        const entries = self.filesystem.listDir(io, self.allocator, key.bytes) catch return null;
         // entries 의 name 은 hashmap 으로 소유권 이전되거나 free 됨 — slice 자체만 free.
         defer self.allocator.free(entries);
 
@@ -342,10 +365,7 @@ pub const DirEntryCache = struct {
             for (entries) |entry| self.allocator.free(entry.name);
             return null;
         };
-        set.* = .{
-            .files = .empty,
-            .dirs = .empty,
-        };
+        set.* = .{ .key = key };
 
         for (entries) |entry| {
             switch (entry.kind) {
@@ -465,7 +485,7 @@ pub const RealpathCache = struct {
             return self.filesystem.realpath(io, self.allocator, path) catch self.allocator.dupe(u8, path);
         // 조회 실패든 아니든 **같은 값**을 쓴다 — 한 빌드 안에서 같은 디렉토리가 호출마다 다른
         // 답을 주면 module identity 가 갈라져 같은 파일이 두 경로로 중복 번들된다.
-        const lookup = StringKey.init(dir);
+        const lookup = if (listing) |set| set.key else StringKey.init(dir);
         const shard = &self.shards[lookup.index(num_shards)];
         const resolved_dir = shard.find(lookup) orelse blk: {
             // Workers resolving siblings can arrive together after readdir.
@@ -1255,13 +1275,18 @@ pub const Resolver = struct {
 
     /// `source_dir` 기준으로 지정자를 이어붙여 파일을 찾는다. 못 찾으면 null.
     fn tryJoinedPath(self: *Resolver, source_dir: []const u8, specifier: []const u8) ResolveError!?ResolveResult {
-        const joined = blk: {
+        // Only the result and any watch records outlive the probe.
+        var storage: [512]u8 = undefined;
+        var scratch = std.heap.BufferFirstAllocator.init(&storage, self.allocator);
+        const temp = scratch.allocator();
+        var path = try std.ArrayList(u8).initCapacity(temp, storage.len);
+        defer path.deinit(temp);
+        {
             var path_scope = profile.begin(.resolve_path);
             defer path_scope.end();
-            break :blk std.fs.path.resolve(self.allocator, &.{ source_dir, specifier }) catch
-                return error.OutOfMemory;
-        };
-        defer self.allocator.free(joined);
+            try std.fs.path.resolveAppend(temp, &path, &.{ source_dir, specifier });
+        }
+        const joined = path.items;
 
         if (self.track_stylesheet_url and isRelativePath(specifier)) try self.trackUrl(joined);
         return self.tryResolvePathLike(joined);
@@ -1571,15 +1596,15 @@ pub const Resolver = struct {
         const pkg = &parsed.pkg;
 
         // 1. exports 필드 (D064)
-        // subpath: "." 또는 "/sub" → exports 매칭용 "." 또는 "./sub"
-        const allocated_subpath: ?[]const u8 = if (std.mem.eql(u8, subpath, "."))
-            null
-        else
-            std.mem.concat(self.allocator, u8, &.{ ".", subpath }) catch return error.OutOfMemory;
-        defer if (allocated_subpath) |buf| self.allocator.free(buf);
-        const exports_subpath = allocated_subpath orelse subpath;
-
         if (pkg.exports) |exports| {
+            // subpath: "." 또는 "/sub" → exports 매칭용 "." 또는 "./sub"
+            const allocated_subpath: ?[]const u8 = if (std.mem.eql(u8, subpath, "."))
+                null
+            else
+                std.mem.concat(self.allocator, u8, &.{ ".", subpath }) catch return error.OutOfMemory;
+            defer if (allocated_subpath) |buf| self.allocator.free(buf);
+            const exports_subpath = allocated_subpath orelse subpath;
+
             const exports_match = blk: {
                 var ex_scope = profile.begin(.resolve_resolver_exports);
                 defer ex_scope.end();
@@ -1912,6 +1937,59 @@ pub fn splitBareSpecifier(specifier: []const u8) BareSpecifierSplit {
     return .{ .pkg_name = specifier, .subpath = "." };
 }
 
+test "directory listing slots preserve borrowed probes, collisions and watch refreshes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const helpers = @import("../../tests/test_helpers.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "base/first.ts", "");
+    const base = try helpers.absPath(&tmp, "base");
+    defer a.free(base);
+    var cache = DirEntryCache.init(a, helpers.filesystem);
+    defer cache.deinit();
+    cache.keeps_absent = true;
+
+    const query = StringKey.init(base);
+    const index = query.index(cache.recent.len);
+    const probe = try a.dupe(u8, base);
+    defer a.free(probe);
+    try t.expect(cache.hasFile(t.io, probe, "first.ts"));
+    @memset(probe, '?');
+    try t.expectEqualStrings(base, cache.recent[index].load(.acquire).?.key.bytes);
+    try t.expect(cache.lookup(.{ .bytes = "unrelated", .hash_value = query.hash_value }) == null);
+
+    // Exercise real slot eviction and continuing to resolve both directories.
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const other = blk: {
+        for (0..10000) |i| {
+            const path = try std.fmt.bufPrint(&buf, "{s}{c}other{d}", .{ std.fs.path.dirname(base).?, std.fs.path.sep, i });
+            if (StringKey.init(path).index(cache.recent.len) == index) break :blk path;
+        }
+        return error.NoCollision;
+    };
+    const file = try std.fs.path.join(a, &.{ std.fs.path.basename(other), "second.ts" });
+    defer a.free(file);
+    try helpers.writeFile(tmp.dir, file, "");
+    try t.expect(cache.hasFile(t.io, other, "second.ts"));
+    try t.expect(!cache.hasFile(t.io, other, "first.ts"));
+    try t.expect(cache.hasFile(t.io, base, "first.ts"));
+    try t.expect(!cache.hasFile(t.io, base, "later.ts"));
+
+    try helpers.writeFile(tmp.dir, "base/later.ts", "");
+    try t.expect(!cache.hasFile(t.io, base, "later.ts"));
+    var list: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (list.items) |path| a.free(path);
+        list.deinit(a);
+    }
+    try cache.reread(t.io, base, a, &list);
+    try t.expectEqual(1, list.items.len);
+    try t.expectEqualStrings("later.ts", std.fs.path.basename(list.items[0]));
+    try t.expect(cache.hasFile(t.io, base, "later.ts"));
+    try t.expect(cache.hasFile(t.io, other, "second.ts"));
+}
+
 test "extension candidates keep missing names and allocate only the short result path" {
     const testing = std.testing;
     const allocator = testing.allocator;
@@ -1925,7 +2003,7 @@ test "extension candidates keep missing names and allocate only the short result
     const long = component ++ component ++ component ++ component ++ "project";
     inline for (.{ "project", long }) |dir| {
         const entries = try allocator.create(DirEntryCache.EntrySet);
-        entries.* = .{};
+        entries.* = .{ .key = .init(dir) };
         try cache.cache.put(allocator, try allocator.dupe(u8, dir), entries);
         try entries.dirs.put(allocator, try allocator.dupe(u8, "item"), {});
         try entries.files.put(allocator, try allocator.dupe(u8, "item.tsx"), {});
@@ -1945,6 +2023,11 @@ test "extension candidates keep missing names and allocate only the short result
         }
         try testing.expectEqual(3, entries.absent.count());
         if (dir.len == "project".len) try testing.expectEqual(1, counting.allocations);
+
+        const joined = (try resolver.tryJoinedPath(dir, "./folder/../item")).?;
+        defer resolver.allocator.free(joined.path);
+        try testing.expectEqualStrings(result.path, joined.path);
+        if (dir.len == "project".len) try testing.expectEqual(2, counting.allocations);
     }
 }
 
@@ -1955,7 +2038,7 @@ test "extension candidates remember a missing folder and watch its parent" {
     defer cache.deinit();
     cache.keeps_absent = true;
     const parent = try allocator.create(DirEntryCache.EntrySet);
-    parent.* = .{};
+    parent.* = .{ .key = .init("project") };
     try cache.cache.put(allocator, try allocator.dupe(u8, "project"), parent);
     var dir = DirEntryCache.Directory{ .path = "project" ++ std.fs.path.sep_str ++ "new" };
     try cache.cache.put(allocator, try allocator.dupe(u8, dir.path), null);
