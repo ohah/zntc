@@ -4943,8 +4943,8 @@ test "output normal-form report counts a binding delegation the exact walker rej
     try std.testing.expect(!rejected.hasCompleteOutputIdentityBeforeNames());
 }
 
-/// Private to one strict/exact pair over the same immutable AST. Both walks
-/// must independently confirm the reachable set. In particular, exact can
+/// Private to one strict/exact pair over the same immutable AST. Before sharing
+/// declarations, confirm that the reachable sets match. In particular, exact can
 /// stop at a malformed layout where strict still followed child edges.
 const OutputDeclarations = struct {
     reachable: *const std.DynamicBitSetUnmanaged,
@@ -4965,11 +4965,13 @@ const OutputDeclarations = struct {
 const StrictOutput = struct {
     identifiers: ?[]const NodeIndex,
     declarations: *OutputDeclarations,
+    structure: ?*const OutputStructure = null,
 };
 
 const ExactOutput = struct {
     binding_scope_proofs: *BindingScopeProofMap,
     declarations: *const OutputDeclarations,
+    structure: ?*const OutputStructure = null,
 };
 
 pub fn checkOutputNormalFormQuiet(
@@ -5059,15 +5061,18 @@ pub fn checkOutputNormalFormQuiet(
             program.reachable.present.masks != reachable.unmanaged.masks) break :blk null;
         break :blk program.identifiers;
     } else null;
+    var structure: OutputStructure = .{};
+    defer structure.deinit(allocator);
+    try collectOutputStructure(allocator, ast, root, scope_owner_map, &structure);
     var declarations: OutputDeclarations = .{ .reachable = &reachable.unmanaged };
     defer declarations.deinit(allocator);
-    var strict = try checkStrictImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_owner_map, references, null, .{ .unresolved_reference_nodes = unresolved_nodes, .explicit_global_reference_nodes = explicit_global_nodes, .reference_origin_map = origins, .output_external_origins = if (valid) retirement_roots.node_scope_provenance else null }, true, options.known_output_names, if (valid) retirements else null, if (valid) runtime_proof else null, .{ .identifiers = identifiers, .declarations = &declarations });
+    var strict = try checkStrictImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_owner_map, references, null, .{ .unresolved_reference_nodes = unresolved_nodes, .explicit_global_reference_nodes = explicit_global_nodes, .reference_origin_map = origins, .output_external_origins = if (valid) retirement_roots.node_scope_provenance else null }, true, options.known_output_names, if (valid) retirements else null, if (valid) runtime_proof else null, .{ .identifiers = identifiers, .declarations = &declarations, .structure = if (structure.share_traces) &structure else null });
     errdefer strict.deinit(allocator);
     if (options.minified and strict.orphan_symbols != 0)
         try dropRemovedOrphans(allocator, &strict, symbols, symbol_ids, &reachable, references, retirement_roots.symbol_ids);
     var binding_scope_proofs = try prepareBindingScopeProofs(allocator, &strict);
     defer binding_scope_proofs.deinit(allocator);
-    const exact = try checkExactImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_maps, scope_owner_map, references, helper_reference_nodes, helper_scope_map, unresolved_nodes, explicit_global_nodes, origins, options.erased_const_enum_external_origins, options.namespace_member_owners, options.namespace_declaration_owners, exact_scope_boundary, options.require_declaration_anchors, false, if (valid) retirements else null, if (valid) retirement_roots.node_scope_provenance else null, if (valid) if (lowered_proof) |*proof| proof else null else null, options.known_output_names, .{ .binding_scope_proofs = &binding_scope_proofs, .declarations = &declarations });
+    const exact = try checkExactImpl(allocator, ast, root, parser_node_count, symbol_ids, symbols, scopes, scope_maps, scope_owner_map, references, helper_reference_nodes, helper_scope_map, unresolved_nodes, explicit_global_nodes, origins, options.erased_const_enum_external_origins, options.namespace_member_owners, options.namespace_declaration_owners, exact_scope_boundary, options.require_declaration_anchors, false, if (valid) retirements else null, if (valid) retirement_roots.node_scope_provenance else null, if (valid) if (lowered_proof) |*proof| proof else null else null, options.known_output_names, .{ .binding_scope_proofs = &binding_scope_proofs, .declarations = &declarations, .structure = &structure });
     return .{
         .retirement_state_mismatch = @intFromBool(!valid),
         .scope_boundary_missing = @intFromBool(options.pre_transform_scope_count == null),
@@ -5076,6 +5081,285 @@ pub fn checkOutputNormalFormQuiet(
         .strict = strict,
         .exact = exact,
     };
+}
+
+/// The exact walk checks layouts and records every incoming edge. On an
+/// unambiguous tree its parent and lexical owner maps also answer the strict
+/// checker's queries. Strict and exact still classify identifiers independently.
+const OutputStructure = struct {
+    const AliasedStatementParents = struct {
+        first_parent: u32,
+        additional_parent: u32,
+        first_stmt_idx: u32,
+        additional_stmt_idx: u32,
+    };
+    const AliasedScopeStatementParents = struct {
+        first_parent: u32,
+        additional_parent: u32,
+        first_owner: u32,
+        additional_owner: u32,
+        first_stmt_idx: u32,
+        additional_stmt_idx: u32,
+    };
+    const ReferenceNodeUseEdges = struct {
+        first_parent: u32,
+        additional_parent: u32,
+        count: usize,
+    };
+
+    report: ExactReport = .{},
+    share_traces: bool = false,
+    has_types: bool = false,
+    reachable_nodes: NodeSet = .empty,
+    parent_by_node: Parents = .empty,
+    aliased_statement_parents: std.AutoHashMapUnmanaged(u32, AliasedStatementParents) = .empty,
+    aliased_scope_statement_parents: std.AutoHashMapUnmanaged(u32, AliasedScopeStatementParents) = .empty,
+    // Only shared leaves need more than the first parent.
+    reference_node_use_edges: std.AutoHashMapUnmanaged(u32, ReferenceNodeUseEdges) = .empty,
+    statement_of: ast_walk.NodeMap(u32) = .empty,
+    scope_above: ast_walk.NodeMap(ExpectedScopeOwner) = .empty,
+    scope_owners: NodeSet = .empty,
+    owner_nodes: std.ArrayList(u32) = .empty,
+    boundary_nodes: std.ArrayList(u32) = .empty,
+    typescript_nodes: std.ArrayList(u32) = .empty,
+    dynamic_nodes: std.ArrayList(u32) = .empty,
+
+    // The lexical map contains the incoming scope. Strict records the
+    // effective one, which changes only at nodes introducing a scope.
+    fn traceAt(self: *const OutputStructure, raw: u32, owners: *const std.AutoHashMapUnmanaged(u32, u32), scopes: []const Scope) ?ScopeTrace {
+        if (!self.reachable_nodes.contains(raw)) return null;
+        const scope = if (self.scope_owners.contains(raw)) owners.get(raw).? else (self.scope_above.get(raw) orelse return null).scope;
+        const path = ScopePath.entering(scope, scopes);
+        return .{ .scope_id = path.scope_id, .valid = path.valid };
+    }
+
+    fn deinit(self: *OutputStructure, allocator: std.mem.Allocator) void {
+        self.reachable_nodes.deinit(allocator);
+        self.parent_by_node.deinit(allocator);
+        self.aliased_statement_parents.deinit(allocator);
+        self.aliased_scope_statement_parents.deinit(allocator);
+        self.reference_node_use_edges.deinit(allocator);
+        self.statement_of.deinit(allocator);
+        self.scope_above.deinit(allocator);
+        self.scope_owners.deinit(allocator);
+        self.owner_nodes.deinit(allocator);
+        self.boundary_nodes.deinit(allocator);
+        self.typescript_nodes.deinit(allocator);
+        self.dynamic_nodes.deinit(allocator);
+    }
+};
+
+fn collectOutputStructure(
+    allocator: std.mem.Allocator,
+    ast: *const Ast,
+    root: NodeIndex,
+    scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
+    shape: *OutputStructure,
+) std.mem.Allocator.Error!void {
+    const report = &shape.report;
+    shape.scope_owners = try collectScopeOwnerNodes(allocator, ast, scope_owner_map);
+    var reachable_stack: std.ArrayList(NodeIndex) = .empty;
+    defer reachable_stack.deinit(allocator);
+    if (root.isNone() or @backingInt(root) >= ast.nodes.items.len) {
+        report.invalid_ast_root += 1;
+        report.first_invalid_ast_root = @backingInt(root);
+        return;
+    }
+    inline for (.{ &shape.reachable_nodes, &shape.parent_by_node, &shape.statement_of, &shape.scope_above }) |map| try map.ensureNodes(allocator, ast.nodes.items.len);
+    try reachable_stack.append(allocator, root);
+    if (scope_owner_map.get(@backingInt(root))) |scope| try shape.scope_above.put(allocator, @backingInt(root), .{ .node = @backingInt(root), .scope = scope });
+    const root_is_program = ast.getNode(root).tag == .program;
+    // Strict starts in the unique outermost scope, but a program's own
+    // scope replaces it on entry. No program child skips that owner.
+    shape.share_traces = root_is_program and shape.scope_above.contains(@backingInt(root));
+    var has_shared_parent = false;
+    while (reachable_stack.pop()) |node_idx| {
+        if (node_idx.isNone() or @backingInt(node_idx) >= ast.nodes.items.len) continue;
+        const raw = @backingInt(node_idx);
+        if ((try shape.reachable_nodes.getOrPut(allocator, raw)).found_existing) {
+            has_shared_parent = has_shared_parent or ast.nodes.items[raw].tag.dataKind() != .leaf;
+            continue;
+        }
+        if (shape.scope_owners.contains(raw)) try shape.owner_nodes.append(allocator, raw);
+        switch (ast.nodes.items[raw].tag) {
+            .program, .block_statement, .for_statement, .for_in_statement, .for_of_statement, .for_await_of_statement, .switch_statement, .catch_clause, .class_declaration, .class_expression, .static_block, .function_declaration, .function_expression, .function, .arrow_function_expression, .method_definition => try shape.boundary_nodes.append(allocator, raw),
+            .ts_module_declaration, .ts_enum_declaration => try shape.typescript_nodes.append(allocator, raw),
+            .with_statement, .call_expression => try shape.dynamic_nodes.append(allocator, raw),
+            else => {},
+        }
+        if (invalidExactAstLayout(ast, raw)) |finding| {
+            report.invalid_ast_layout += 1;
+            if (report.first_invalid_ast_layout == null) report.first_invalid_ast_layout = finding;
+            continue;
+        }
+        const parent = ast.nodes.items[raw];
+        if (isOutsideOfProgram(parent)) shape.has_types = true;
+        if (parent.tag.dataKind() == .leaf) continue;
+        // Strict has separate rules for a function expression's name and
+        // for static destructuring keys. Retain its original walk there.
+        if ((parent.tag == .function_expression and !ast.readExtraNode(parent.data.extra, ast_mod.FunctionExtra.name).isNone()) or
+            (hasStaticPatternKey(ast, parent) and !parent.data.binary.right.isNone())) shape.share_traces = false;
+        const owned_scope = if (shape.scope_owners.contains(raw)) scope_owner_map.get(raw) else null;
+        const above = shape.scope_above.get(raw);
+        const statement = shape.statement_of.get(raw);
+        // Record incoming edges left to right, then visit the last child
+        // first. No child is expanded until all its siblings have a parent.
+        const first = reachable_stack.items.len;
+        try ast_walk.appendChildren(allocator, ast, ast.getNode(node_idx), &reachable_stack);
+        for (reachable_stack.items[first..], 0..) |child, offset| {
+            const position: u32 = @intCast(offset);
+            if (child.isNone()) continue;
+            const child_raw = @backingInt(child);
+            if (child_raw >= ast.nodes.items.len) {
+                report.invalid_ast_edge += 1;
+                if (report.first_invalid_ast_edge == null) report.first_invalid_ast_edge = .{
+                    .parent_node_index = raw,
+                    .parent_tag = ast.nodes.items[raw].tag,
+                    .child_node_index = child_raw,
+                };
+                continue;
+            }
+            if (child_raw == @backingInt(root)) {
+                shape.share_traces = false;
+                report.ambiguous_ast_parent += 1;
+                if (report.first_ambiguous_ast_parent == null) report.first_ambiguous_ast_parent = .{
+                    .node_index = child_raw,
+                    .first_parent = null,
+                    .additional_parent = raw,
+                };
+            } else {
+                const parent_gop = try shape.parent_by_node.getOrPut(allocator, child_raw);
+                if (parent_gop.found_existing) {
+                    // Each binary specifier is expanded once. When both
+                    // children share a leaf, position 1 repeats the external
+                    // name of the same lexical use, even across shared parents.
+                    if (isExactReferenceNodeTag(ast.nodes.items[child_raw].tag) and
+                        !(position == 1 and isAliasedImportExportNamePair(ast.nodes.items[raw], child)))
+                    {
+                        const use_gop = try shape.reference_node_use_edges.getOrPut(allocator, child_raw);
+                        if (use_gop.found_existing) {
+                            use_gop.value_ptr.count += 1;
+                        } else {
+                            use_gop.value_ptr.* = .{
+                                .first_parent = parent_gop.value_ptr.*,
+                                .additional_parent = raw,
+                                .count = 2,
+                            };
+                        }
+                    }
+                    if (parent_gop.value_ptr.* != raw) {
+                        shape.share_traces = false;
+                        const first_scope_position = scopeStatementPosition(
+                            ast,
+                            root,
+                            &shape.parent_by_node,
+                            child_raw,
+                            parent_gop.value_ptr.*,
+                        );
+                        const additional_scope_position = scopeStatementPosition(
+                            ast,
+                            root,
+                            &shape.parent_by_node,
+                            child_raw,
+                            raw,
+                        );
+                        if (first_scope_position) |first_position| {
+                            if (additional_scope_position) |additional_position| {
+                                if ((first_position.owner_node_index != additional_position.owner_node_index or
+                                    first_position.statement_index != additional_position.statement_index) and
+                                    !shape.aliased_scope_statement_parents.contains(child_raw))
+                                {
+                                    try shape.aliased_scope_statement_parents.put(allocator, child_raw, .{
+                                        .first_parent = parent_gop.value_ptr.*,
+                                        .additional_parent = raw,
+                                        .first_owner = first_position.owner_node_index,
+                                        .additional_owner = additional_position.owner_node_index,
+                                        .first_stmt_idx = first_position.statement_index,
+                                        .additional_stmt_idx = additional_position.statement_index,
+                                    });
+                                }
+                            }
+                        }
+                        const first_stmt_idx = topLevelStatementIndex(
+                            ast,
+                            root,
+                            &shape.parent_by_node,
+                            child_raw,
+                            parent_gop.value_ptr.*,
+                        );
+                        const additional_stmt_idx = topLevelStatementIndex(
+                            ast,
+                            root,
+                            &shape.parent_by_node,
+                            child_raw,
+                            raw,
+                        );
+                        if (first_stmt_idx) |first_index| {
+                            if (additional_stmt_idx) |additional_index| {
+                                if (first_index != additional_index and
+                                    !shape.aliased_statement_parents.contains(child_raw))
+                                {
+                                    try shape.aliased_statement_parents.put(allocator, child_raw, .{
+                                        .first_parent = parent_gop.value_ptr.*,
+                                        .additional_parent = raw,
+                                        .first_stmt_idx = first_index,
+                                        .additional_stmt_idx = additional_index,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if (parent_gop.value_ptr.* != raw) {
+                        shape.share_traces = false;
+                        const first_scope = expectedReferenceScopeFromParent(
+                            ast,
+                            root,
+                            &shape.parent_by_node,
+                            scope_owner_map,
+                            child_raw,
+                            parent_gop.value_ptr.*,
+                        );
+                        const additional_scope = expectedReferenceScopeFromParent(
+                            ast,
+                            root,
+                            &shape.parent_by_node,
+                            scope_owner_map,
+                            child_raw,
+                            raw,
+                        );
+                        // AST nodes can legitimately be aliased by more
+                        // than one structural parent inside one lexical
+                        // scope. Only a conflicting or unprovable scope
+                        // path is ambiguous for identifier identity.
+                        if (first_scope == null or additional_scope == null or
+                            first_scope.?.scope != additional_scope.?.scope)
+                        {
+                            report.ambiguous_ast_parent += 1;
+                            if (report.first_ambiguous_ast_parent == null) report.first_ambiguous_ast_parent = .{
+                                .node_index = child_raw,
+                                .first_parent = parent_gop.value_ptr.*,
+                                .additional_parent = raw,
+                            };
+                        }
+                    }
+                } else {
+                    parent_gop.value_ptr.* = raw;
+                    const lexical = if (owned_scope) |scope|
+                        if (childSkipsScopeOwner(ast, raw, child_raw)) above else ExpectedScopeOwner{ .node = raw, .scope = scope }
+                    else
+                        above;
+                    if (lexical) |owner| try shape.scope_above.put(allocator, child_raw, owner);
+                    const place = if (raw == @backingInt(root) and root_is_program) position else statement;
+                    if (place) |index| try shape.statement_of.put(allocator, child_raw, index);
+                }
+            }
+        }
+    }
+    // Only a node that is not a leaf and has several parents can close a cycle.
+    if (has_shared_parent) report.cyclic_ast_edges = try countCyclicAstEdges(allocator, ast, root);
+
+    if (report.invalid_ast_edge != 0 or report.invalid_ast_layout != 0 or report.cyclic_ast_edges != 0)
+        shape.share_traces = false;
 }
 
 fn checkExactImpl(
@@ -5106,27 +5390,13 @@ fn checkExactImpl(
     known_output_names: ?*const std.AutoHashMapUnmanaged(u32, []const u8),
     output: ?ExactOutput,
 ) std.mem.Allocator.Error!ExactReport {
-    const AliasedStatementParents = struct {
-        first_parent: u32,
-        additional_parent: u32,
-        first_stmt_idx: u32,
-        additional_stmt_idx: u32,
+    var own: OutputStructure = .{};
+    defer own.deinit(allocator);
+    const structure = (if (output) |paired| paired.structure else null) orelse blk: {
+        try collectOutputStructure(allocator, ast, root, scope_owner_map, &own);
+        break :blk &own;
     };
-    const AliasedScopeStatementParents = struct {
-        first_parent: u32,
-        additional_parent: u32,
-        first_owner: u32,
-        additional_owner: u32,
-        first_stmt_idx: u32,
-        additional_stmt_idx: u32,
-    };
-    const ReferenceNodeUseEdges = struct {
-        first_parent: u32,
-        additional_parent: u32,
-        count: usize,
-    };
-
-    var report: ExactReport = .{};
+    var report = structure.report;
     var output_scope_maps_storage: ?[]std.StringHashMapUnmanaged(usize) = null;
     defer if (output_scope_maps_storage) |maps| {
         for (maps) |*scope_map| scope_map.deinit(allocator);
@@ -5137,221 +5407,18 @@ fn checkExactImpl(
         output_scope_maps_storage = try buildExactOutputScopeMaps(allocator, scope_maps, names, &collisions);
         report.scope_resolution_mismatch += collisions;
     };
-    var reachable_nodes: NodeSet = .empty;
-    defer reachable_nodes.deinit(allocator);
-    var parent_by_node: Parents = .empty;
-    defer parent_by_node.deinit(allocator);
-    var aliased_statement_parents: std.AutoHashMapUnmanaged(u32, AliasedStatementParents) = .empty;
-    defer aliased_statement_parents.deinit(allocator);
-    var aliased_scope_statement_parents: std.AutoHashMapUnmanaged(u32, AliasedScopeStatementParents) = .empty;
-    defer aliased_scope_statement_parents.deinit(allocator);
-    // Each reference leaf's first incoming edge is already recorded by
-    // parent_by_node. Only shared leaves need a second parent and a count.
-    var reference_node_use_edges: std.AutoHashMapUnmanaged(u32, ReferenceNodeUseEdges) = .empty;
-    defer reference_node_use_edges.deinit(allocator);
-    // Noted on the way down, so that no question has to climb up again.
-    var statement_of: ast_walk.NodeMap(u32) = .empty;
-    defer statement_of.deinit(allocator);
-    var scope_above: ast_walk.NodeMap(ExpectedScopeOwner) = .empty;
-    defer scope_above.deinit(allocator);
-    var scope_owners = try collectScopeOwnerNodes(allocator, ast, scope_owner_map);
-    defer scope_owners.deinit(allocator);
-    var reachable_stack: std.ArrayList(NodeIndex) = .empty;
-    defer reachable_stack.deinit(allocator);
-    // The few nodes that the questions below are about.
-    var owner_nodes: std.ArrayList(u32) = .empty;
-    defer owner_nodes.deinit(allocator);
-    var boundary_nodes: std.ArrayList(u32) = .empty;
-    defer boundary_nodes.deinit(allocator);
-    var typescript_nodes: std.ArrayList(u32) = .empty;
-    defer typescript_nodes.deinit(allocator);
-    var dynamic_nodes: std.ArrayList(u32) = .empty;
-    defer dynamic_nodes.deinit(allocator);
-    if (root.isNone() or @backingInt(root) >= ast.nodes.items.len) {
-        report.invalid_ast_root += 1;
-        report.first_invalid_ast_root = @backingInt(root);
-        return report;
-    }
-    inline for (.{ &reachable_nodes, &parent_by_node, &statement_of, &scope_above }) |map| try map.ensureNodes(allocator, ast.nodes.items.len);
-    try reachable_stack.append(allocator, root);
-    if (scope_owner_map.get(@backingInt(root))) |scope| try scope_above.put(allocator, @backingInt(root), .{ .node = @backingInt(root), .scope = scope });
-    const root_is_program = ast.getNode(root).tag == .program;
-    var has_shared_parent = false;
-    while (reachable_stack.pop()) |node_idx| {
-        if (node_idx.isNone() or @backingInt(node_idx) >= ast.nodes.items.len) continue;
-        const raw = @backingInt(node_idx);
-        if ((try reachable_nodes.getOrPut(allocator, raw)).found_existing) {
-            has_shared_parent = has_shared_parent or ast.nodes.items[raw].tag.dataKind() != .leaf;
-            continue;
-        }
-        if (scope_owners.contains(raw)) try owner_nodes.append(allocator, raw);
-        switch (ast.nodes.items[raw].tag) {
-            .program, .block_statement, .for_statement, .for_in_statement, .for_of_statement, .for_await_of_statement, .switch_statement, .catch_clause, .class_declaration, .class_expression, .static_block, .function_declaration, .function_expression, .function, .arrow_function_expression, .method_definition => try boundary_nodes.append(allocator, raw),
-            .ts_module_declaration, .ts_enum_declaration => try typescript_nodes.append(allocator, raw),
-            .with_statement, .call_expression => try dynamic_nodes.append(allocator, raw),
-            else => {},
-        }
-        if (invalidExactAstLayout(ast, raw)) |finding| {
-            report.invalid_ast_layout += 1;
-            if (report.first_invalid_ast_layout == null) report.first_invalid_ast_layout = finding;
-            continue;
-        }
-        if (ast.nodes.items[raw].tag.dataKind() == .leaf) continue;
-        const owned_scope = if (scope_owners.contains(raw)) scope_owner_map.get(raw) else null;
-        const above = scope_above.get(raw);
-        const statement = statement_of.get(raw);
-        // Record incoming edges left to right, then visit the last child
-        // first. No child is expanded until all its siblings have a parent.
-        const first = reachable_stack.items.len;
-        try ast_walk.appendChildren(allocator, ast, ast.getNode(node_idx), &reachable_stack);
-        for (reachable_stack.items[first..], 0..) |child, offset| {
-            const position: u32 = @intCast(offset);
-            if (child.isNone()) continue;
-            const child_raw = @backingInt(child);
-            if (child_raw >= ast.nodes.items.len) {
-                report.invalid_ast_edge += 1;
-                if (report.first_invalid_ast_edge == null) report.first_invalid_ast_edge = .{
-                    .parent_node_index = raw,
-                    .parent_tag = ast.nodes.items[raw].tag,
-                    .child_node_index = child_raw,
-                };
-                continue;
-            }
-            if (child_raw == @backingInt(root)) {
-                report.ambiguous_ast_parent += 1;
-                if (report.first_ambiguous_ast_parent == null) report.first_ambiguous_ast_parent = .{
-                    .node_index = child_raw,
-                    .first_parent = null,
-                    .additional_parent = raw,
-                };
-            } else {
-                const parent_gop = try parent_by_node.getOrPut(allocator, child_raw);
-                if (parent_gop.found_existing) {
-                    // Each binary specifier is expanded once. When both
-                    // children share a leaf, position 1 repeats the external
-                    // name of the same lexical use, even across shared parents.
-                    if (isExactReferenceNodeTag(ast.nodes.items[child_raw].tag) and
-                        !(position == 1 and isAliasedImportExportNamePair(ast.nodes.items[raw], child)))
-                    {
-                        const use_gop = try reference_node_use_edges.getOrPut(allocator, child_raw);
-                        if (use_gop.found_existing) {
-                            use_gop.value_ptr.count += 1;
-                        } else {
-                            use_gop.value_ptr.* = .{
-                                .first_parent = parent_gop.value_ptr.*,
-                                .additional_parent = raw,
-                                .count = 2,
-                            };
-                        }
-                    }
-                    if (parent_gop.value_ptr.* != raw) {
-                        const first_scope_position = scopeStatementPosition(
-                            ast,
-                            root,
-                            &parent_by_node,
-                            child_raw,
-                            parent_gop.value_ptr.*,
-                        );
-                        const additional_scope_position = scopeStatementPosition(
-                            ast,
-                            root,
-                            &parent_by_node,
-                            child_raw,
-                            raw,
-                        );
-                        if (first_scope_position) |first_position| {
-                            if (additional_scope_position) |additional_position| {
-                                if ((first_position.owner_node_index != additional_position.owner_node_index or
-                                    first_position.statement_index != additional_position.statement_index) and
-                                    !aliased_scope_statement_parents.contains(child_raw))
-                                {
-                                    try aliased_scope_statement_parents.put(allocator, child_raw, .{
-                                        .first_parent = parent_gop.value_ptr.*,
-                                        .additional_parent = raw,
-                                        .first_owner = first_position.owner_node_index,
-                                        .additional_owner = additional_position.owner_node_index,
-                                        .first_stmt_idx = first_position.statement_index,
-                                        .additional_stmt_idx = additional_position.statement_index,
-                                    });
-                                }
-                            }
-                        }
-                        const first_stmt_idx = topLevelStatementIndex(
-                            ast,
-                            root,
-                            &parent_by_node,
-                            child_raw,
-                            parent_gop.value_ptr.*,
-                        );
-                        const additional_stmt_idx = topLevelStatementIndex(
-                            ast,
-                            root,
-                            &parent_by_node,
-                            child_raw,
-                            raw,
-                        );
-                        if (first_stmt_idx) |first_index| {
-                            if (additional_stmt_idx) |additional_index| {
-                                if (first_index != additional_index and
-                                    !aliased_statement_parents.contains(child_raw))
-                                {
-                                    try aliased_statement_parents.put(allocator, child_raw, .{
-                                        .first_parent = parent_gop.value_ptr.*,
-                                        .additional_parent = raw,
-                                        .first_stmt_idx = first_index,
-                                        .additional_stmt_idx = additional_index,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    if (parent_gop.value_ptr.* != raw) {
-                        const first_scope = expectedReferenceScopeFromParent(
-                            ast,
-                            root,
-                            &parent_by_node,
-                            scope_owner_map,
-                            child_raw,
-                            parent_gop.value_ptr.*,
-                        );
-                        const additional_scope = expectedReferenceScopeFromParent(
-                            ast,
-                            root,
-                            &parent_by_node,
-                            scope_owner_map,
-                            child_raw,
-                            raw,
-                        );
-                        // AST nodes can legitimately be aliased by more
-                        // than one structural parent inside one lexical
-                        // scope. Only a conflicting or unprovable scope
-                        // path is ambiguous for identifier identity.
-                        if (first_scope == null or additional_scope == null or
-                            first_scope.?.scope != additional_scope.?.scope)
-                        {
-                            report.ambiguous_ast_parent += 1;
-                            if (report.first_ambiguous_ast_parent == null) report.first_ambiguous_ast_parent = .{
-                                .node_index = child_raw,
-                                .first_parent = parent_gop.value_ptr.*,
-                                .additional_parent = raw,
-                            };
-                        }
-                    }
-                } else {
-                    parent_gop.value_ptr.* = raw;
-                    const lexical = if (owned_scope) |scope|
-                        if (childSkipsScopeOwner(ast, raw, child_raw)) above else ExpectedScopeOwner{ .node = raw, .scope = scope }
-                    else
-                        above;
-                    if (lexical) |owner| try scope_above.put(allocator, child_raw, owner);
-                    const place = if (raw == @backingInt(root) and root_is_program) position else statement;
-                    if (place) |index| try statement_of.put(allocator, child_raw, index);
-                }
-            }
-        }
-    }
-    // Only a node that is not a leaf and has several parents can close a cycle.
-    if (has_shared_parent) report.cyclic_ast_edges = try countCyclicAstEdges(allocator, ast, root);
+    if (report.invalid_ast_root != 0) return report;
+    const reachable_nodes = structure.reachable_nodes;
+    const parent_by_node = structure.parent_by_node;
+    const aliased_statement_parents = structure.aliased_statement_parents;
+    const aliased_scope_statement_parents = structure.aliased_scope_statement_parents;
+    const reference_node_use_edges = structure.reference_node_use_edges;
+    const statement_of = structure.statement_of;
+    const scope_above = structure.scope_above;
+    const owner_nodes = structure.owner_nodes;
+    const boundary_nodes = structure.boundary_nodes;
+    const typescript_nodes = structure.typescript_nodes;
+    const dynamic_nodes = structure.dynamic_nodes;
     // A ScopeId represents one lexical boundary. Check the reverse mapping
     // for reachable, kind-compatible owners: stale owners left behind by
     // lowering are allowed, but two live owners cannot share that identity.
@@ -7631,6 +7698,7 @@ const StrictCtx = struct {
     symbols: []const Symbol,
     scopes: []const Scope,
     node_scopes: *const ScopeTraces,
+    structure: ?*const OutputStructure,
     parent_traces: *const ParentTraces,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
     frame_bindings: *const FrameBindings,
@@ -7644,6 +7712,11 @@ const StrictCtx = struct {
     list_accepted: bool = true,
     oom: bool = false,
 
+    fn traceAt(self: *const StrictCtx, raw: u32) ?ScopeTrace {
+        const shape = self.structure orelse return self.node_scopes.get(raw);
+        return shape.traceAt(raw, self.scope_owner_map, self.scopes);
+    }
+
     fn add(self: *StrictCtx, idx: NodeIndex, node: Node) void {
         const raw = @backingInt(idx);
         if ((!self.include_source_identifiers and raw < self.parser_node_count) or self.seen.contains(raw)) return;
@@ -7654,7 +7727,7 @@ const StrictCtx = struct {
         const name = self.ast.getText(node.data.string_ref);
         const sid = if (raw < self.symbol_ids.len) self.symbol_ids[raw] else null;
         const marked = if (self.synthetic) |set| set.contains(raw) else false;
-        const trace = self.node_scopes.get(raw);
+        const trace = self.traceAt(raw);
         const reference = self.references.get(raw);
         const is_binding = node.tag == .binding_identifier or if (self.output_binding_nodes) |bindings| bindings.contains(raw) else false;
         const status = self.classify(raw, name, sid, trace, reference, is_binding);
@@ -7751,8 +7824,11 @@ const StrictCtx = struct {
             if (!validScope(symbol.scope_id, self.scopes) or !validScope(symbol.origin_scope, self.scopes)) return .invalid_scope;
             const expected = trace orelse return .scope_unknown;
             if (expected.ambiguous) return .scope_ambiguous;
-            if (self.parent_traces.get(raw)) |parents| {
-                if (parents.ambiguous) return .scope_ambiguous;
+            // The shared structure only admits a single parent for each node.
+            if (self.structure == null) {
+                if (self.parent_traces.get(raw)) |parents| {
+                    if (parents.ambiguous) return .scope_ambiguous;
+                }
             }
             if (!expected.valid) return .invalid_scope;
             const lexical_scope = expected.scope_id orelse return .scope_unknown;
@@ -7780,7 +7856,10 @@ const StrictCtx = struct {
         if (@backingInt(evidence.scope_id) != expected_scope) return .scope_mismatch;
         if (!visibleFrom(symbol.scope_id, evidence.scope_id, self.scopes)) return .invisible_reference;
         if (symbol.synthetic_kind == .implicit_arguments) {
-            const native_owner = nativeArgumentsOwnerScope(self.ast, raw, self.scope_owner_map, self.parent_traces, self.frame_bindings) orelse return .scope_unknown;
+            const native_owner = (if (self.structure) |shape|
+                nativeArgumentsOwnerScope(self.ast, raw, self.scope_owner_map, &shape.parent_by_node, self.frame_bindings)
+            else
+                nativeArgumentsOwnerScope(self.ast, raw, self.scope_owner_map, self.parent_traces, self.frame_bindings)) orelse return .scope_unknown;
             if (native_owner != @backingInt(symbol.scope_id)) return .invisible_reference;
         }
         return .bound;
@@ -8301,14 +8380,14 @@ fn collectNativeArgumentsScopes(
     allocator: std.mem.Allocator,
     ast: *const Ast,
     scope_owner_map: *const std.AutoHashMapUnmanaged(u32, u32),
-    reachable: *const ScopeTraces,
+    reachable: *const std.DynamicBitSetUnmanaged,
     frames: *const FrameBindings,
 ) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(u32, void) {
     var result: std.AutoHashMapUnmanaged(u32, void) = .empty;
     errdefer result.deinit(allocator);
-    var nodes = reachable.keyIterator();
+    var nodes = reachable.iterator(.{});
     while (nodes.next()) |raw| {
-        const scope = nativeArgumentsFrameScope(ast, raw.*, scope_owner_map, frames) orelse continue;
+        const scope = nativeArgumentsFrameScope(ast, @intCast(raw), scope_owner_map, frames) orelse continue;
         try result.put(allocator, scope, {});
     }
     return result;
@@ -8427,11 +8506,19 @@ fn checkStrictImpl(
     errdefer report.deinit(allocator);
     var parent_traces: ParentTraces = .empty;
     defer parent_traces.deinit(allocator);
-    try parent_traces.ensureNodes(allocator, ast.nodes.items.len);
+    const structure = if (output) |paired| paired.structure else null;
     var seen: TraceFacts = .{};
-    var node_scopes = try collectTraces(allocator, ast, root, symbol_ids, symbols, scopes, scope_owner_map, &parent_traces, &seen);
+    var node_scopes: ScopeTraces = .empty;
     defer node_scopes.deinit(allocator);
-    if (seen.shares_parents) report.cyclic_ast_edges = try countCyclicAstEdges(allocator, ast, root);
+    if (structure) |shape| {
+        std.debug.assert(shape.share_traces and include_source_identifiers);
+        seen.has_types = shape.has_types;
+    } else {
+        try parent_traces.ensureNodes(allocator, ast.nodes.items.len);
+        node_scopes = try collectTraces(allocator, ast, root, symbol_ids, symbols, scopes, scope_owner_map, &parent_traces, &seen);
+        if (seen.shares_parents) report.cyclic_ast_edges = try countCyclicAstEdges(allocator, ast, root);
+    }
+    const reachable = if (structure) |shape| &shape.reachable_nodes.present else &node_scopes.present;
     var reference_evidence = try collectReferenceEvidence(allocator, ast.nodes.items.len, references);
     defer reference_evidence.deinit(allocator);
     var reachable_binding_symbols: std.AutoHashMapUnmanaged(u32, void) = .empty;
@@ -8445,7 +8532,11 @@ fn checkStrictImpl(
     defer strict_leaves.deinit(allocator);
     if (include_source_identifiers and report.cyclic_ast_edges == 0) {
         if (!seen.has_types) try strict_leaves.resize(allocator, ast.nodes.items.len, false);
-        output_bindings = try collectDeclarationNodesImpl(allocator, ast, &node_scopes, if (seen.has_types) null else &strict_leaves);
+        const leaves = if (seen.has_types) null else &strict_leaves;
+        output_bindings = if (structure) |shape|
+            try collectDeclarationNodesImpl(allocator, ast, &shape.reachable_nodes, leaves)
+        else
+            try collectDeclarationNodesImpl(allocator, ast, &node_scopes, leaves);
     }
     var frame_bindings = try FrameBindings.collect(allocator, ast, symbols);
     defer frame_bindings.deinit(allocator);
@@ -8464,6 +8555,7 @@ fn checkStrictImpl(
         .symbols = symbols,
         .scopes = scopes,
         .node_scopes = &node_scopes,
+        .structure = structure,
         .parent_traces = &parent_traces,
         .scope_owner_map = scope_owner_map,
         .references = &reference_evidence,
@@ -8483,7 +8575,7 @@ fn checkStrictImpl(
             var nodes = strict_leaves.iterator(.{});
             while (nodes.next()) |index| {
                 const raw: u32 = @intCast(index);
-                if (node_scopes.contains(raw)) _ = strictBindingVisit(&ctx, @fromBackingInt(raw), ast.nodes.items[raw]);
+                if (reachable.isSet(raw)) _ = strictBindingVisit(&ctx, @fromBackingInt(raw), ast.nodes.items[raw]);
             }
         } else {
             var nodes = node_scopes.keyIterator();
@@ -8512,7 +8604,7 @@ fn checkStrictImpl(
             symbol.name.start & Ast.STRING_TABLE_BIT != 0;
         if (!has_generated_name_provenance or raw_id > std.math.maxInt(u32)) continue;
         if (isNativeArgumentsBinding(ast, &symbol, scopes)) {
-            if (arguments_scopes == null) arguments_scopes = try collectNativeArgumentsScopes(allocator, ast, scope_owner_map, &node_scopes, &frame_bindings);
+            if (arguments_scopes == null) arguments_scopes = try collectNativeArgumentsScopes(allocator, ast, scope_owner_map, reachable, &frame_bindings);
             if (arguments_scopes.?.contains(@backingInt(symbol.scope_id))) continue;
         }
         // Virtual namespace/enum IIFE parameters have no emitted AST binding
@@ -8534,7 +8626,7 @@ fn checkStrictImpl(
         });
     }
     if (output) |paired| {
-        if (include_source_identifiers and report.cyclic_ast_edges == 0 and paired.declarations.reachable.eql(node_scopes.present)) {
+        if (include_source_identifiers and report.cyclic_ast_edges == 0 and paired.declarations.reachable.eql(reachable.*)) {
             paired.declarations.nodes = output_bindings;
             output_bindings = .empty;
         }
@@ -12296,4 +12388,109 @@ test "exact NFE name declaration role preserves parameter shadow and rejects for
         const report = try checkExactQuiet(a, &parser.ast, root, @intCast(parser.ast.nodes.items.len), analyzer.symbol_ids.items, analyzer.symbols.items, analyzer.scopes.items, analyzer.scope_maps.items, &analyzer.scope_owner_map, analyzer.references.items, &.{}, &analyzer.helper_scope_map, &analyzer.unresolved_reference_nodes, &explicit_globals, &origins, .{ .require_declaration_anchors = true });
         if (poison == 0) try std.testing.expect(report.isClean()) else try std.testing.expect(!report.isClean());
     }
+}
+
+test "output structure gives the strict checker the same scopes and parents" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{
+        "const n = 1; function f(a) { { let n = a; return n; } } f(n);",
+        "let key = 'x'; class A { [key](v) { return arguments[0] + v; } }",
+        "function f(x) { switch (x) { case 1: let x = 2; return x; } }",
+        "const read = (x: number) => () => x; type T = typeof read;",
+    }) |input| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var scanner = try Scanner.init(a, input);
+        var parser = @import("../parser/parser.zig").Parser.init(a, &scanner);
+        parser.configureFromExtension(".ts");
+        const root = try parser.parse();
+        try std.testing.expectEqual(0, parser.errors.items.len);
+        var analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer.init(a, &parser.ast);
+        try analyzer.analyze();
+        const owners = &analyzer.scope_owner_map;
+        const scopes = analyzer.scopes.items;
+        var shape: OutputStructure = .{};
+        defer shape.deinit(allocator);
+        try collectOutputStructure(allocator, &parser.ast, root, owners, &shape);
+        try std.testing.expect(shape.share_traces);
+        var facts: TraceFacts = .{};
+        var parents: ParentTraces = .empty;
+        defer parents.deinit(allocator);
+        var traces = try collectTraces(allocator, &parser.ast, root, analyzer.symbol_ids.items, analyzer.symbols.items, scopes, owners, &parents, &facts);
+        defer traces.deinit(allocator);
+        try std.testing.expect(shape.reachable_nodes.present.eql(traces.present));
+        try std.testing.expectEqual(facts.has_types, shape.has_types);
+        var nodes = traces.iterator();
+        while (nodes.next()) |node| {
+            const raw = node.key_ptr.*;
+            try std.testing.expectEqualDeep(node.value_ptr.*, shape.traceAt(raw, owners, scopes).?);
+            if (parents.get(raw)) |parent| {
+                try std.testing.expect(!parent.ambiguous);
+                try std.testing.expectEqual(parent.parent, shape.parent_by_node.get(raw).?);
+            } else try std.testing.expect(!shape.parent_by_node.contains(raw));
+        }
+    }
+}
+
+test "output structure defers special scopes and shared paths to the strict walk" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{
+        "const f = function inner() { return inner; };",
+        "const { x: local } = value;",
+    }) |input| {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var scanner = try Scanner.init(arena.allocator(), input);
+        var parser = @import("../parser/parser.zig").Parser.init(arena.allocator(), &scanner);
+        const root = try parser.parse();
+        try std.testing.expectEqual(0, parser.errors.items.len);
+        var owners: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer owners.deinit(allocator);
+        try owners.put(allocator, @backingInt(root), 0);
+        var shape: OutputStructure = .{};
+        defer shape.deinit(allocator);
+        try collectOutputStructure(allocator, &parser.ast, root, &owners, &shape);
+        try std.testing.expect(!shape.share_traces);
+    }
+    var ast = Ast.init(allocator, "");
+    defer ast.deinit();
+    const name = try ast.addString("x");
+    const id = try makeTestIdentifierNode(&ast, .identifier_reference, name);
+    const first = try ast.addListNode(.block_statement, name, try ast.addNodeList(&.{id}));
+    const second = try ast.addListNode(.block_statement, name, try ast.addNodeList(&.{id}));
+    const root = try ast.addListNode(.program, name, try ast.addNodeList(&.{ first, second }));
+    var owners: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer owners.deinit(allocator);
+    try owners.put(allocator, @backingInt(root), 0);
+    var shape: OutputStructure = .{};
+    defer shape.deinit(allocator);
+    try collectOutputStructure(allocator, &ast, root, &owners, &shape);
+    try std.testing.expect(!shape.share_traces);
+    try std.testing.expectEqual(2, shape.reference_node_use_edges.get(@backingInt(id)).?.count);
+    ast.nodes.items[@backingInt(root)].data.list.len += 1;
+    var invalid: OutputStructure = .{};
+    defer invalid.deinit(allocator);
+    try collectOutputStructure(allocator, &ast, root, &owners, &invalid);
+    try std.testing.expect(!invalid.share_traces);
+    try std.testing.expectEqual(1, invalid.report.invalid_ast_layout);
+}
+
+fn exerciseOutputStructure(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex, owners: *const std.AutoHashMapUnmanaged(u32, u32)) !void {
+    var shape: OutputStructure = .{};
+    defer shape.deinit(allocator);
+    try collectOutputStructure(allocator, ast, root, owners, &shape);
+    try std.testing.expect(shape.share_traces);
+}
+
+test "output structure releases partially collected maps on allocation failure" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try Scanner.init(a, "function f(a) { return a; } f(1);");
+    var parser = @import("../parser/parser.zig").Parser.init(a, &scanner);
+    const root = try parser.parse();
+    var owners: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    try owners.put(a, @backingInt(root), 0);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseOutputStructure, .{ &parser.ast, root, &owners });
 }
