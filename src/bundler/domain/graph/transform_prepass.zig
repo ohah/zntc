@@ -28180,6 +28180,15 @@ pub fn resyncAfterAstMutationForTest(
 /// `parse_module.loadUnsafeSource`가 cache load를 차단해 cold parse에 맡긴다.
 /// `self` 는 graph(`self.defines` / `self.allocator` 사용), `arena_alloc` 는 모듈 parse_arena.
 pub fn materializeFromCachedAst(self: anytype, module: *Module, arena_alloc: std.mem.Allocator) !void {
+    try prepareCachedAst(self, module, arena_alloc);
+    if (module.ast == null) return;
+    try indexSourceStatements(module, arena_alloc, module.memberAugmentGate(self.transform_options_base.minify_syntax));
+}
+
+/// Source metadata needed to decide and prepare the transform. The staged
+/// transform starts without statement buckets and publishes its own, so the
+/// cache-hit path waits to see which tree survives before indexing it.
+pub fn prepareCachedAst(self: anytype, module: *Module, arena_alloc: std.mem.Allocator) !void {
     const ast = &(module.ast orelse return);
     const semantic = if (module.semantic) |*sem| sem else return error.MissingCachedSemantic;
     // The cache owns a matching parse AST and semantic snapshot. Reconstruct
@@ -28199,6 +28208,15 @@ pub fn materializeFromCachedAst(self: anytype, module: *Module, arena_alloc: std
     }
     try resyncModuleGraphMetadata(self, module, arena_alloc, .{ .is_module = ast.is_es_module });
     try @import("parser_metadata.zig").capturePublicCjsFacadeKeys(module, arena_alloc);
+    module.prebuilt_stmt_info = null;
+    if (ast.has_flow_enum_declaration) {
+        module.import_records = injectFlowEnumRuntimeImport(arena_alloc, module.import_records) catch module.import_records;
+    }
+}
+
+pub fn indexSourceStatements(module: *Module, arena_alloc: std.mem.Allocator, gate_member_augment: bool) !void {
+    const ast = &module.ast.?;
+    const semantic = &module.semantic.?;
     module.prebuilt_stmt_info = if (ast.nodes.items.len > 0) try stmt_info_mod.buildFromSemantic(
         arena_alloc,
         ast,
@@ -28207,11 +28225,8 @@ pub fn materializeFromCachedAst(self: anytype, module: *Module, arena_alloc: std
         semantic.references,
         &semantic.unresolved_references,
         false,
-        module.memberAugmentGate(self.transform_options_base.minify_syntax),
+        gate_member_augment,
     ) else null;
-    if (ast.has_flow_enum_declaration) {
-        module.import_records = injectFlowEnumRuntimeImport(arena_alloc, module.import_records) catch module.import_records;
-    }
 }
 
 test "rename carry-over follows same-node SymbolID lineage and drops ambiguity" {

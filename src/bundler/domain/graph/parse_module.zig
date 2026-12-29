@@ -11,7 +11,7 @@ const Parser = @import("../../../parser/parser.zig").Parser;
 const SemanticAnalyzer = @import("../../../semantic/analyzer.zig").SemanticAnalyzer;
 const ts_auto_export = @import("../../../parser/ts_auto_export.zig");
 const profile = @import("../../../profile.zig");
-const stmt_info_mod = @import("../analysis/stmt_info.zig");
+const transform_prepass = @import("transform_prepass.zig");
 const purity = @import("../analysis/purity.zig");
 const Span = @import("../../../lexer/token.zig").Span;
 const graph_mod = @import("graph.zig");
@@ -196,17 +196,9 @@ fn initAnalyzer(self: *const ModuleGraph, parser: *Parser, arena_alloc: std.mem.
 /// publishes its own, including null when it removed every statement.
 fn buildSourceStatements(module: *module_mod.Module, arena_alloc: std.mem.Allocator, source_gate: ?bool) void {
     const gate_member_augment = source_gate orelse return;
-    const semantic = &module.semantic.?;
-    module.prebuilt_stmt_info = stmt_info_mod.buildFromSemantic(
-        arena_alloc,
-        &module.ast.?,
-        semantic.symbols.items,
-        semantic.scopes,
-        semantic.references,
-        &semantic.unresolved_references,
-        false,
-        gate_member_augment,
-    ) catch null;
+    transform_prepass.indexSourceStatements(module, arena_alloc, gate_member_augment) catch {
+        module.prebuilt_stmt_info = null;
+    };
 }
 
 /// The parsed arrays are all live when the module publishes its result. Let
@@ -443,7 +435,7 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
 
         // load hit: 캐시에서 AST+semantic 복원 → parse/semantic/legal_comments/store 를 스킵하고
         // 메타를 재구성한다. miss/손상/load 비활성이면 false → 아래 기존 parse 경로로 계속.
-        if (cacheable and tryDiskLoadHit(self, io, module, arena_alloc, plugin_transform_applied, scratch, source_hint)) {
+        if (cacheable and tryDiskLoadHit(self, io, module, arena_alloc, plugin_transform_applied, scratch, source_hint, &scanner)) {
             if (source_version) |version| {
                 self.disk_cache.?.sources.?.remember(io, module.diskPath(), version, module.disk_cache_key, module.source);
             }
@@ -683,7 +675,7 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
         if (run_prepass) {
             var run_scope = profile.begin(.graph_discover_pm_prepass_run);
             defer run_scope.end();
-            @import("transform_prepass.zig").run(self, module, arena_alloc, if (scratch) |s| &s.transform else null);
+            transform_prepass.run(self, module, arena_alloc, if (scratch) |s| &s.transform else null);
         } else {
             module.transform_cache = null;
         }
@@ -720,14 +712,43 @@ fn loadUnsafeSource(source: []const u8) bool {
         std.mem.indexOf(u8, source, "//!") != null;
 }
 
+/// Parser setup has already reserved the scanner's offsets and recorded
+/// its initial BOM-aware position. On a hit no tokens will be consumed.
+/// loadUnsafeSource excludes U+2028/2029, leaving only CR and LF.
+fn cachedLineOffsets(scanner: *Scanner) std.mem.Allocator.Error![]const u32 {
+    const source = scanner.source;
+    const offsets = &scanner.line_offsets;
+    std.debug.assert(offsets.items.len == 1);
+    var at: usize = offsets.items[0];
+    // Record the LF of CRLF, even when the pair crosses a vector boundary.
+    if (@import("builtin").cpu.arch.endian() == .little and (std.simd.suggestVectorLength(u8) orelse 0) >= 16) {
+        const Vec = @Vector(16, u8);
+        while (source.len - at >= 16) : (at += 16) {
+            const chunk: Vec = source[at..][0..16].*;
+            const cr: u16 = @bitCast(chunk == @as(Vec, @splat('\r')));
+            const lf: u16 = @bitCast(chunk == @as(Vec, @splat('\n')));
+            var breaks = lf | (cr & ~(lf >> 1));
+            if (cr & 0x8000 != 0 and at + 16 < source.len and source[at + 16] == '\n') breaks &= 0x7fff;
+            while (breaks != 0) : (breaks &= breaks - 1) {
+                try offsets.append(scanner.allocator, @intCast(at + @ctz(breaks) + 1));
+            }
+        }
+    }
+    while (at < source.len) : (at += 1) {
+        if (source[at] == '\n' or (source[at] == '\r' and (at + 1 == source.len or source[at + 1] != '\n')))
+            try offsets.append(scanner.allocator, @intCast(at + 1));
+    }
+    return offsets.items;
+}
+
 /// #4438 디스크 캐시 load hit — parse/semantic 을 스킵하고 캐시에서 복원+재구성한다. 키 캡처
 /// 직후·parse 전에 호출. hit 처리 시 true(caller 는 parse 스킵 후 return), miss/손상/비활성이면
 /// false(기존 parse 계속).
 ///
 /// cold 경로(parse→semantic→materialize→pre-pass)와 **동일 최종 module 상태**에 도달:
 ///  - `load`: AST(pre-transform) + semantic 복원
-///  - `line_offsets`: scanner 없이 source 에서 재계산(Scanner.computeLineOffsets)
-///  - `materializeFromCachedAst`: 복원 semantic graph를 유지하며 import_records/bindings/exports_kind 등 재구성
+///  - `line_offsets`: 초기화된 scanner 의 버퍼에 줄 위치만 채운다.
+///  - `prepareCachedAst`: 복원 semantic graph를 유지하며 import_records/bindings/exports_kind 등 재구성
 ///  - transformer pre-pass: cold(parse_module 286-301)와 동일 분기로 transform_cache + post-transform
 ///    AST 재생성(pre-pass 가 끝에 resync 재호출해 materialize 결과를 덮어쓰는 것도 cold 동일)
 ///
@@ -741,6 +762,7 @@ fn tryDiskLoadHit(
     plugin_transform_applied: bool,
     scratch: ?*Scratch,
     hint: ?SourceHint,
+    scanner: *Scanner,
 ) bool {
     if (!self.disk_load_enabled) return false;
     const dc = self.disk_cache orelse return false;
@@ -758,17 +780,18 @@ fn tryDiskLoadHit(
     // that semantic header. Later registration preserves this exact owner.
     restored.semantic.owner_token = module.semantic.?.captureOwnerToken();
     @import("../emission/runtime/self_namespace_ast.zig").captureInstalledDiskSource(module, &restored);
-    module.line_offsets = Scanner.computeLineOffsets(arena_alloc, module.source) catch {
+    module.line_offsets = cachedLineOffsets(scanner) catch {
         // OOM — 캐시 무관 자원고갈. 부분 복원이라 parse 로 degrade 불가 → 모듈만 비우고 진행.
         module.state = .ready;
         return true;
     };
 
-    self.materializeFromCachedAst(module, arena_alloc) catch {
+    transform_prepass.prepareCachedAst(self, module, arena_alloc) catch {
         self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Could not read a file from the disk cache", null);
         module.state = .ready;
         return true;
     };
+    const source_gate = module.memberAugmentGate(self.transform_options_base.minify_syntax);
     // The cached AST is the parse AST, as in a cold parse.
     markSourceTypeOnlyImports(self, module, &module.ast.?, arena_alloc);
     markTypeOnlyExports(module, &module.ast.?, arena_alloc);
@@ -777,11 +800,20 @@ fn tryDiskLoadHit(
         const run_prepass = self.shouldRunTransformerPrePass(module, plugin_transform_applied);
         if (run_prepass) {
             module.self_namespace_source_receipt = null;
-            @import("transform_prepass.zig").run(self, module, arena_alloc, if (scratch) |s| &s.transform else null);
+            transform_prepass.run(self, module, arena_alloc, if (scratch) |s| &s.transform else null);
         } else {
             module.transform_cache = null;
-            suppressRuntimeHelperInternalUnresolved(module);
         }
+        // A rejected transform leaves the source installed. A published
+        // transform owns its own index, including null for an empty program.
+        if (module.transform_cache == null) {
+            transform_prepass.indexSourceStatements(module, arena_alloc, source_gate) catch {
+                self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Could not read a file from the disk cache", null);
+                module.state = .ready;
+                return true;
+            };
+        }
+        if (!run_prepass) suppressRuntimeHelperInternalUnresolved(module);
     }
 
     module.state = .parsed;
@@ -811,45 +843,89 @@ test "module result storage reuses reserved bytes and tolerates a failed reserva
     try std.testing.expectEqual(19, rows[0]);
 }
 
-test "cold parse indexes the installed statements after skipped, published and rejected prepasses" {
+test "disk cache offsets reuse the scanner and match BOM, CRLF and vector boundaries" {
+    const a = std.testing.allocator;
+    try std.testing.expect(loadUnsafeSource("a\xE2\x80\xA8b"));
+    try std.testing.expect(loadUnsafeSource("a\xE2\x80\xA9b"));
+    const suffix = "\r\n\n\r!\r\n\n\r\r\n\n\n\r\n\r\n\n\r";
+    for ([_][]const u8{ "", "\xEF\xBB\xBF" }) |prefix| {
+        for (0..34) |padding| {
+            var buf: [96]u8 = @splat('x');
+            @memcpy(buf[0..prefix.len], prefix);
+            const end = prefix.len + padding;
+            @memcpy(buf[end..][0..suffix.len], suffix);
+            for ([_][]const u8{ buf[0..end], buf[0 .. end + suffix.len] }) |source| {
+                var scanner = try Scanner.init(a, source);
+                defer scanner.deinit();
+                const expected = try Scanner.computeLineOffsets(a, source);
+                defer a.free(expected);
+                const previous = scanner.line_offsets;
+                const got = try cachedLineOffsets(&scanner);
+                if (got.len <= previous.capacity) try std.testing.expect(got.ptr == previous.items.ptr);
+                try std.testing.expect(got.ptr == scanner.line_offsets.items.ptr);
+                try std.testing.expectEqualSlices(u32, expected, got);
+            }
+        }
+    }
+}
+
+test "cold parse and disk cache index the installed statements after skipped, published and rejected prepasses" {
     const ResolveCache = @import("../dependency/resolve_cache.zig").ResolveCache;
     const Case = enum { plain, minified, rejected };
     for ([_]Case{ .plain, .minified, .rejected }) |case| {
-        var cache = ResolveCache.init(std.testing.allocator, .{
-            .inputs = @import("../../tests/test_helpers.zig").inputs,
-            .platform = .node,
-        });
-        defer cache.deinit();
-        var graph = ModuleGraph.init(std.testing.allocator, &cache);
-        defer graph.deinit();
-        const index = try graph.addModule(std.testing.io, "/input.mjs");
-        const module = graph.moduleAtMut(index).?;
-        module.source = "function read(value) { return value + (2 * 3); }";
-        switch (case) {
-            .plain => {},
-            .minified => {
-                graph.minify_identifiers = true;
-                graph.transform_options_base.minify_syntax = true;
-            },
-            .rejected => {
-                // Moving this eval out of the static initializer is unsafe.
-                module.source = "class Box { static read = () => eval(code); }";
-                graph.transform_options_base.unsupported = @import("../../../transformer/compat.zig").fromESTarget(.es2015);
-            },
-        }
-        graph.parseModule(std.testing.io, index);
-        try std.testing.expectEqual(case == .minified, module.transform_cache != null);
-        var rejected = false;
-        for (graph.diagnostics.items) |diagnostic| {
-            if (diagnostic.code == .static_initializer_dynamic_scope) rejected = true;
-        }
-        try std.testing.expectEqual(case == .rejected, rejected);
-        const ast = &module.ast.?;
-        const list = ast.getNode(ast.programIndex().?).data.list;
-        const infos = module.prebuilt_stmt_info orelse return error.MissingStatementInfo;
-        try std.testing.expectEqual(@as(usize, list.len), infos.stmts.len);
-        for (infos.stmts, 0..) |stmt, i| {
-            try std.testing.expectEqual(@as(u32, @intCast(ast.extra_data.items[list.start + i])), stmt.node_idx);
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+        defer std.testing.allocator.free(path);
+        var store = try @import("../../adapters/cache/disk_module_store.zig").DiskModuleStore.init(std.testing.allocator, path);
+        defer store.deinit();
+        const Mode = enum { uncached, cold, warm };
+        for ([_]Mode{ .uncached, .cold, .warm }) |mode| {
+            var cache = ResolveCache.init(std.testing.allocator, .{
+                .inputs = @import("../../tests/test_helpers.zig").inputs,
+                .platform = .node,
+            });
+            defer cache.deinit();
+            var graph = ModuleGraph.init(std.testing.allocator, &cache);
+            defer graph.deinit();
+            if (mode != .uncached) {
+                graph.bindModuleCache(&store);
+                graph.disk_load_enabled = true;
+                graph.disk_compiler_build_id = 0xABCD;
+            }
+            const index = try graph.addModule(std.testing.io, "/input.mjs");
+            const module = graph.moduleAtMut(index).?;
+            module.source = "function read(value) {\r\n  return value + (2 * 3);\n}";
+            switch (case) {
+                .plain => {},
+                .minified => {
+                    graph.minify_identifiers = true;
+                    graph.transform_options_base.minify_syntax = true;
+                },
+                .rejected => {
+                    // Moving this eval out of the static initializer is unsafe.
+                    module.source = "class Box { static read = () => eval(code); }";
+                    graph.transform_options_base.unsupported = @import("../../../transformer/compat.zig").fromESTarget(.es2015);
+                },
+            }
+            graph.parseModule(std.testing.io, index);
+            try std.testing.expectEqual(@as(usize, @intFromBool(mode == .warm)), graph.disk_load_hits.load(.monotonic));
+            try std.testing.expectEqual(case == .minified, module.transform_cache != null);
+            const expected_offsets = try Scanner.computeLineOffsets(std.testing.allocator, module.source);
+            defer std.testing.allocator.free(expected_offsets);
+            try std.testing.expectEqualSlices(u32, expected_offsets, module.line_offsets);
+            var rejected = false;
+            for (graph.diagnostics.items) |diagnostic| {
+                if (diagnostic.code == .static_initializer_dynamic_scope) rejected = true;
+            }
+            try std.testing.expectEqual(case == .rejected, rejected);
+            const ast = &module.ast.?;
+            const list = ast.getNode(ast.programIndex().?).data.list;
+            const infos = module.prebuilt_stmt_info orelse return error.MissingStatementInfo;
+            try std.testing.expectEqual(@as(usize, list.len), infos.stmts.len);
+            for (infos.stmts, 0..) |stmt, i| {
+                try std.testing.expectEqual(@as(u32, @intCast(ast.extra_data.items[list.start + i])), stmt.node_idx);
+            }
         }
     }
 }
