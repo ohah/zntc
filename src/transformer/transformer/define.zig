@@ -63,7 +63,7 @@ fn startsLikeDefine(text: []const u8, defines: []const DefineEntry) bool {
     return false;
 }
 
-fn getDefineCandidateText(ast: *const Ast, node: Node) ?[]const u8 {
+inline fn getDefineCandidateText(ast: *const Ast, node: Node) ?[]const u8 {
     return switch (node.tag) {
         .identifier_reference,
         .static_member_expression,
@@ -76,8 +76,18 @@ fn getDefineCandidateText(ast: *const Ast, node: Node) ?[]const u8 {
 /// Return the first define value that matches a candidate node. Keep this in
 /// one place so retained-graph preflight and transformation use identical
 /// normalization and first-match behavior.
-pub fn matchedDefineValue(ast: *const Ast, node: Node, defines: []const DefineEntry) ?[]const u8 {
+pub inline fn matchedDefineValue(ast: *const Ast, node: Node, defines: []const DefineEntry) ?[]const u8 {
     const raw_text = getDefineCandidateText(ast, node) orelse return null;
+    // Removing global prefixes or '?' from optional links can only shorten
+    // the text. Neither operation changes the last byte of a nonempty key.
+    for (defines) |entry| {
+        if (entry.key.len == 0) break;
+        if (raw_text.len >= entry.key.len and raw_text[raw_text.len - 1] == entry.key[entry.key.len - 1]) break;
+    } else return null;
+    return matchCandidate(raw_text, defines);
+}
+
+fn matchCandidate(raw_text: []const u8, defines: []const DefineEntry) ?[]const u8 {
     if (!startsLikeDefine(raw_text, defines)) return null;
 
     var norm_buf: [DEFINE_KEY_NORM_BUF]u8 = undefined;
@@ -134,7 +144,11 @@ fn startsAtOwnName(self: *Transformer, index: NodeIndex) bool {
 /// The value of the define that `index` reads.
 pub fn defineValueAt(self: *Transformer, index: NodeIndex) Error!?[]const u8 {
     if (self.options.define.len == 0 or index.isNone()) return null;
-    const value = matchedDefineValue(self.ast, self.ast.getNode(index), self.options.define) orelse return null;
+    return readDefine(self, index, self.ast.getNode(index));
+}
+
+inline fn readDefine(self: *Transformer, index: NodeIndex, node: Node) Error!?[]const u8 {
+    const value = matchedDefineValue(self.ast, node, self.options.define) orelse return null;
     if (startsAtOwnName(self, index) or !try readsValue(self, index)) return null;
     return value;
 }
@@ -183,6 +197,14 @@ fn markName(self: *Transformer, names: *std.DynamicBitSet, target: NodeIndex) vo
 
 pub fn astUsesDefine(ast: *const Ast, defines: []const DefineEntry) bool {
     if (defines.len == 0) return false;
+    // Most files do not mention a define. Only build the exclusion set
+    // when a match could be the name of an import or export specifier.
+    const first = for (ast.nodes.items, 0..) |node, raw| {
+        if (node.tag == .import_specifier or node.tag == .export_specifier) {
+            const children = [_]NodeIndex{ node.data.binary.left, node.data.binary.right };
+            for (children) |child| if (!child.isNone() and @backingInt(child) >= ast.nodes.items.len) return true;
+        } else if (matchedDefineValue(ast, node, defines) != null) break raw;
+    } else return false;
     var scratch_arena = std.heap.ArenaAllocator.init(ast.allocator);
     defer scratch_arena.deinit();
     var module_specifier_names = std.DynamicBitSet.initEmpty(scratch_arena.allocator(), ast.nodes.items.len) catch return true;
@@ -196,7 +218,8 @@ pub fn astUsesDefine(ast: *const Ast, defines: []const DefineEntry) bool {
             module_specifier_names.set(raw);
         }
     }
-    for (ast.nodes.items, 0..) |node, raw| {
+    if (!module_specifier_names.isSet(first)) return true;
+    for (ast.nodes.items[first + 1 ..], first + 1..) |node, raw| {
         if (module_specifier_names.isSet(raw)) continue;
         if (matchedDefineValue(ast, node, defines) != null) return true;
     }
@@ -1087,8 +1110,12 @@ fn containsDynamicDefineLookup(self: *Transformer, value: []const u8) Error!bool
 ///     방어적 접근 패턴(`globalThis.process?.env?.NODE_ENV`)까지 커버.
 ///   - `globalThis.` / `window.` / `self.` 접두어는 번들 맥락에서 의미 없는
 ///     global root이므로 벗기고 define key와 비교.
-pub fn tryDefineReplace(self: *Transformer, index: NodeIndex, node: Node) ?Error!NodeIndex {
-    const value = (defineValueAt(self, index) catch |err| return err) orelse return null;
+pub inline fn tryDefineReplace(self: *Transformer, index: NodeIndex, node: Node) ?Error!NodeIndex {
+    const value = (readDefine(self, index, node) catch |err| return err) orelse return null;
+    return replaceDefine(self, node, value);
+}
+
+fn replaceDefine(self: *Transformer, node: Node, value: []const u8) Error!NodeIndex {
     if (std.mem.eql(u8, value, "true")) return es_helpers.makeBoolLiteral(self, true);
     if (std.mem.eql(u8, value, "false")) return es_helpers.makeBoolLiteral(self, false);
     if (std.mem.eql(u8, value, "null")) return es_helpers.makeNullLiteral(self);
@@ -1112,4 +1139,52 @@ pub fn tryDefineReplace(self: *Transformer, index: NodeIndex, node: Node) ?Error
     self.has_opaque_define_replacement = true;
     try preserveOpaqueDefineNames(self, value);
     return es_helpers.makeGlobalRefFromSpan(self, value_span);
+}
+
+test "define candidate prefilter preserves first match, optional links and synthetic text" {
+    var ast = Ast.init(std.testing.allocator, "");
+    defer ast.deinit();
+    const entries = [_]DefineEntry{
+        .{ .key = "LONGER_THAN_THE_WHOLE_INPUT", .value = "0" },
+        .{ .key = "FLAG", .value = "1" },
+        .{ .key = "self.FLAG", .value = "2" },
+        .{ .key = "π", .value = "3" },
+        .{ .key = "x.y", .value = "4" },
+    };
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "", null },
+        .{ "F", null },
+        .{ "FLAG_", null },
+        .{ "FLAg", null },
+        .{ "FLAG", "1" },
+        .{ "self.FLAG", "1" },
+        .{ "self?.FLAG", "1" },
+        .{ "window.π", "3" },
+        .{ "globalThis?.x?.y", "4" },
+    }) |case| {
+        const text = try ast.addString(case[0]);
+        const node: Node = .{ .tag = .chain_expression, .span = text, .data = .{ .extra = 0 } };
+        const actual = matchedDefineValue(&ast, node, &entries);
+        if (case[1]) |expected| try std.testing.expectEqualStrings(expected, actual.?) else try std.testing.expectEqual(null, actual);
+    }
+}
+
+test "define-use census allocates no specifier mask for a missing key" {
+    var ast = Ast.init(std.testing.allocator, "FLAG");
+    defer ast.deinit();
+    const span = @import("../../lexer/token.zig").Span{ .start = 0, .end = 4 };
+    const name = try ast.addNode(.{ .tag = .identifier_reference, .span = span, .data = .{ .string_ref = span } });
+    const specifier = try ast.addNode(.{ .tag = .import_specifier, .span = span, .data = .{ .binary = .{ .left = name, .right = .none, .flags = 0 } } });
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var view = ast;
+    view.allocator = failing.allocator();
+    const absent = [_]DefineEntry{.{ .key = "NODE_ENV", .value = "0" }};
+    try std.testing.expect(!astUsesDefine(&view, &absent));
+    try std.testing.expect(!failing.has_induced_failure);
+    const present = [_]DefineEntry{.{ .key = "FLAG", .value = "1" }};
+    try std.testing.expect(!astUsesDefine(&ast, &present));
+    try std.testing.expect(astUsesDefine(&view, &present)); // Conservative on allocation failure.
+    try std.testing.expect(failing.has_induced_failure);
+    ast.nodes.items[@backingInt(specifier)].data.binary.right = @fromBackingInt(99);
+    try std.testing.expect(astUsesDefine(&ast, &absent)); // Invalid references stay conservative.
 }
