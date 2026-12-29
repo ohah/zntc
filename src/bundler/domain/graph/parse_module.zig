@@ -16,6 +16,7 @@ const purity = @import("../analysis/purity.zig");
 const Span = @import("../../../lexer/token.zig").Span;
 const graph_mod = @import("graph.zig");
 const ModuleGraph = graph_mod.ModuleGraph;
+const SourceHint = @import("../../ports/module_cache.zig").SourceIndex.Hint;
 const graph_assets = @import("assets.zig");
 const moduleReadsSourceForAsset = graph_assets.loaderReadsSource;
 const graph_parse_helpers = @import("parse_helpers.zig");
@@ -396,6 +397,7 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
     defer keepResult(module, step);
     const arena_alloc = step.allocator();
 
+    var source_hint: ?SourceHint = null;
     var source_version: ?@import("../../ports/filesystem.zig").SourceVersion = null;
     // 파일 시스템에서 읽기 (플러그인이 source를 이미 설정한 경우 건너뜀)
     {
@@ -403,7 +405,7 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
         defer read_scope.end();
         if (module.source.len == 0) {
             // All of this stays, so it does not have to move.
-            module.source = @import("loaders.zig").readScriptSource(self, io, module, module.parse_arena.?.allocator(), &source_version) orelse return;
+            module.source = @import("loaders.zig").readScriptSource(self, io, module, module.parse_arena.?.allocator(), &source_version, &source_hint) orelse return;
         }
     }
 
@@ -432,9 +434,8 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
         // 항상 비0 — 0 이면 배선 실수(테스트도 실제값 사용).
         std.debug.assert(self.disk_compiler_build_id != 0);
         const cache_key_mod = @import("../cache/cache_key.zig");
-        const wyhash = @import("../../../util/wyhash.zig");
         module.disk_cache_key = cache_key_mod.compute(
-            wyhash.hashU64(module.source),
+            SourceHint.sourceHash(&source_hint, module.source),
             cache_key_mod.parseFlagsFromParser(&parser),
             self.disk_options_hash,
             self.disk_compiler_build_id,
@@ -442,7 +443,7 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
 
         // load hit: 캐시에서 AST+semantic 복원 → parse/semantic/legal_comments/store 를 스킵하고
         // 메타를 재구성한다. miss/손상/load 비활성이면 false → 아래 기존 parse 경로로 계속.
-        if (cacheable and tryDiskLoadHit(self, io, module, arena_alloc, plugin_transform_applied, scratch)) {
+        if (cacheable and tryDiskLoadHit(self, io, module, arena_alloc, plugin_transform_applied, scratch, source_hint)) {
             if (source_version) |version| {
                 self.disk_cache.?.sources.?.remember(io, module.diskPath(), version, module.disk_cache_key, module.source);
             }
@@ -739,10 +740,11 @@ fn tryDiskLoadHit(
     arena_alloc: std.mem.Allocator,
     plugin_transform_applied: bool,
     scratch: ?*Scratch,
+    hint: ?SourceHint,
 ) bool {
     if (!self.disk_load_enabled) return false;
     const dc = self.disk_cache orelse return false;
-    var restored = (dc.load(io, self.allocator, arena_alloc, module.disk_cache_key) catch return false) orelse return false;
+    var restored = (dc.loadIndexed(io, self.allocator, arena_alloc, module.disk_cache_key, module.source, hint) catch return false) orelse return false;
 
     module.runtime_helper_cache_source = null;
     module.self_namespace_source_receipt = null;

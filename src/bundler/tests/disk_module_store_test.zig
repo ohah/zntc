@@ -156,13 +156,36 @@ test "source index only reuses matching, intact module rows and survives a reope
         try testing.expect(index.lookup(io, "b") == null);
         try testing.expectEqualStrings(SRC, index.lookup(io, "a").?.bytes);
     }
-    store.beginBuild();
-    defer store.endBuild(io);
-    const index = store.sourceIndex().?;
-    const hint = index.lookup(io, "a").?;
-    try testing.expectEqualSlices(u8, &version, &hint.version);
-    try testing.expectEqualStrings(SRC, hint.bytes);
-    try testing.expect(try store.packs.?.put(io, KEY, "truncated"));
-    try testing.expect(index.lookup(io, "a") == null);
-    try testing.expectEqualStrings(SRC, hint.bytes);
+    const port = @import("../ports/module_cache.zig");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const source = try alloc.dupe(u8, SRC);
+    const restored = blk: {
+        store.beginBuild();
+        defer store.endBuild(io);
+        const dc = port.ModuleCache.init(&store);
+        const index = dc.sources.?;
+        var hint: ?port.SourceIndex.Hint = null;
+        const snapshot = index.lookupWithHint(io, "a", &hint).?;
+        try testing.expectEqualSlices(u8, &version, &snapshot.version);
+        try testing.expectEqualStrings(SRC, snapshot.bytes);
+        try testing.expectEqual(std.hash.Wyhash.hash(0, source), port.SourceIndex.Hint.sourceHash(&hint, source));
+
+        // A concurrent repair does not change the immutable row this reader
+        // already inspected. A second lookup would see the broken replacement.
+        try testing.expect(try store.packs.?.put(io, KEY, "truncated"));
+        try testing.expect(index.lookup(io, "a") == null);
+        try testing.expectEqualStrings(SRC, snapshot.bytes);
+        try testing.expect((try dc.load(io, a, alloc, KEY)) == null);
+        try testing.expect((try dc.loadIndexed(io, a, alloc, KEY + 1, source, hint)) == null);
+        try testing.expect((try dc.loadIndexed(io, a, alloc, KEY, "other", hint)) == null);
+        var changed = hint;
+        try testing.expectEqual(std.hash.Wyhash.hash(0, "other"), port.SourceIndex.Hint.sourceHash(&changed, "other"));
+        try testing.expect(changed == null);
+        break :blk (try dc.loadIndexed(io, a, alloc, KEY, source, hint)).?;
+    };
+    try testing.expect(restored.ast.source.ptr == source.ptr);
+    try testing.expectEqualStrings(SRC, restored.ast.source);
+    try testing.expect(restored.semantic.exported_names.contains("f"));
 }

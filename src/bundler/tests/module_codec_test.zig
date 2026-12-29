@@ -154,3 +154,43 @@ test "module_codec: 결합 매직/버전/truncated 거부 (fail-safe)" {
         try testing.expectError(codec.Error.ChecksumMismatch, codec.deserialize(dup, arena.allocator()));
     }
 }
+
+test "module_codec: append both blocks in the reserved output and roll back a short buffer" {
+    const Ast = @import("../../parser/ast.zig").Ast;
+    var ast = Ast.init(testing.allocator, "/* a */");
+    defer ast.deinit();
+    const sem: ModuleSemanticData = .{
+        .symbols = .empty,
+        .scopes = &.{},
+        .scope_maps = &.{},
+        .exported_names = .empty,
+        .symbol_ids = &.{},
+        .unresolved_references = .empty,
+    };
+    const prefix = "prefix";
+    var storage: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const a = fixed.allocator();
+    var out = try std.ArrayList(u8).initCapacity(a, storage.len);
+    defer out.deinit(a);
+    try out.appendSlice(a, prefix);
+    // No space remains for temporary AST or semantic payload buffers.
+    try codec.serialize(&ast, &sem, &out, a);
+    try testing.expectEqualStrings(prefix, out.items[0..prefix.len]);
+    const bytes = out.items[prefix.len..];
+    try testing.expectEqualStrings(ast.source, try codec.sourceView(bytes));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    _ = try codec.deserialize(bytes, arena.allocator());
+    bytes[bytes.len - 1] ^= 1;
+    const damaged = try codec.inspect(bytes);
+    try testing.expectError(error.ChecksumMismatch, codec.deserializeView(damaged, arena.allocator(), ast.source));
+    var small: [64]u8 = undefined;
+    var limited = std.heap.FixedBufferAllocator.init(&small);
+    const b = limited.allocator();
+    var short = try std.ArrayList(u8).initCapacity(b, small.len);
+    defer short.deinit(b);
+    try short.appendSlice(b, prefix);
+    try testing.expectError(error.OutOfMemory, codec.serialize(&ast, &sem, &short, b));
+    try testing.expectEqualStrings(prefix, short.items);
+}

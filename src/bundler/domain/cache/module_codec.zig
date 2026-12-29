@@ -102,6 +102,8 @@ pub fn serialize(
     alloc: std.mem.Allocator,
 ) !void {
     try @import("../linking/strict_function_context.zig").validateContext(ast, sem.*, alloc);
+    const start = out.items.len;
+    errdefer out.shrinkRetainingCapacity(start);
     try putU32(out, alloc, MAGIC);
     try putU32(out, alloc, FORMAT_VERSION);
 
@@ -114,10 +116,20 @@ pub fn serialize(
 
 const Reader = codec_io.Reader;
 
-/// The envelope must be intact even when only its first block is used.
-pub fn sourceView(data: []const u8) Error![]const u8 {
+/// The AST checksum is verified when the source index is read. Defer
+/// semantic validation until the graph confirms the complete cache key.
+pub const View = struct {
+    ast: ast_codec.View,
+    semantic: []const u8,
+};
+
+pub fn inspect(data: []const u8) Error!View {
     const blocks = try splitBlocks(data);
-    return ast_codec.sourceView(blocks.ast);
+    return .{ .ast = try ast_codec.inspect(blocks.ast), .semantic = blocks.semantic };
+}
+
+pub fn sourceView(data: []const u8) Error![]const u8 {
+    return (try inspect(data)).ast.source;
 }
 
 fn splitBlocks(data: []const u8) Error!struct { ast: []const u8, semantic: []const u8 } {
@@ -135,19 +147,17 @@ fn splitBlocks(data: []const u8) Error!struct { ast: []const u8, semantic: []con
 ///
 /// `arena` 는 반드시 ArenaAllocator 의 allocator 여야 한다 — ast_codec 이 dupe 한 `ast.source` 는
 /// `Ast.deinit` 가 해제하지 않으므로, 비-arena allocator 를 넘기면 source 가 누수된다.
-///
-/// ⚠️ codec 자체는 완전하나, 무효화 키(버전·옵션·tsconfig·.env) 정합성이 후속 PR 전까지
-/// 미비하므로 그 전에 graph cache-hit 경로에 연결하면 stale 캐시로 잘못된 결과가 나온다.
-/// 현재는 codec 단위 테스트 전용.
 pub fn deserialize(data: []const u8, arena: std.mem.Allocator) Error!DeserializedModule {
-    const blocks = try splitBlocks(data);
-    const ast_block = blocks.ast;
-    const sem_block = blocks.semantic;
+    return deserializeView(try inspect(data), arena, null);
+}
 
+/// For an indexed hit, arena_source is the module-owned copy of the file.
+/// The pack itself may close immediately after discovery.
+pub fn deserializeView(view: View, arena: std.mem.Allocator, arena_source: ?[]const u8) Error!DeserializedModule {
     // 같은 arena 주입 → ast(source 포함)+semantic 이 한 소유권. 하위 codec 의 errdefer/free 는
     // arena 에서 no-op 이고, ast 가 성공한 뒤 semantic 이 실패해도 caller 의 arena.deinit 이 회수.
-    const ast = try ast_codec.deserialize(ast_block, arena);
-    const semantic = try semantic_codec.deserialize(sem_block, arena);
+    const ast = try ast_codec.deserializeView(view.ast, arena, arena_source);
+    const semantic = try semantic_codec.deserialize(view.semantic, arena);
     @import("../linking/strict_function_context.zig").validateContext(&ast, semantic, arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Truncated,

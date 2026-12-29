@@ -82,15 +82,16 @@ pub const DiskModuleStore = struct {
         return .{ .context = self, .lookupFn = lookupSource, .rememberFn = rememberSource };
     }
 
-    fn lookupSource(ctx: *const anyopaque, io: std.Io, path: []const u8) ?fs.SourceSnapshot {
+    fn lookupSource(ctx: *const anyopaque, io: std.Io, path: []const u8, hint: *?SourceIndex.Hint) ?fs.SourceSnapshot {
         const self: *const DiskModuleStore = @ptrCast(@alignCast(ctx));
         const bytes = (self.versions orelse return null).get(io, std.hash.Wyhash.hash(0, path)) orelse return null;
         if (bytes.len != @sizeOf(Row)) return null;
         const row = std.mem.bytesToValue(Row, bytes[0..@sizeOf(Row)]);
         const entry = (self.packs orelse return null).get(io, row.module_key) orelse return null;
-        const source = module_codec.sourceView(entry) catch return null;
-        if (std.hash.Wyhash.hash(0, source) != row.source_hash) return null;
-        return .{ .version = row.version, .bytes = source };
+        const view = module_codec.inspect(entry) catch return null;
+        if (std.hash.Wyhash.hash(0, view.ast.source) != row.source_hash) return null;
+        hint.* = .{ .key = row.module_key, .source_hash = row.source_hash, .view = view };
+        return .{ .version = row.version, .bytes = view.ast.source };
     }
 
     fn rememberSource(ctx: *const anyopaque, io: std.Io, path: []const u8, version: fs.SourceVersion, key: u64, source: []const u8) void {

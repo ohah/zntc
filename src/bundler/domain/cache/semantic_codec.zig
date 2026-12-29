@@ -1105,8 +1105,16 @@ pub fn serialize(sem: *const ModuleSemanticData, out: *std.ArrayList(u8), alloc:
     if (!@import("../../../semantic/annex_b_function.zig").validate(sem.symbols.items)) return error.InvalidAnnexBRole;
     if (!@import("../../../semantic/parameter_body_var.zig").validate(sem.symbols.items)) return error.InvalidParameterBodyVarRole;
     if (!@import("../../../semantic/lexical_initialization.zig").validate(sem.symbols.items, sem.scopes)) return error.InvalidLexicalInitializationRole;
+    // Append directly to the caller's buffer. Keep offsets, not pointers,
+    // across growth and restore the original prefix on any failure.
+    const start = out.items.len;
+    errdefer out.shrinkRetainingCapacity(start);
+    try putU32(out, alloc, MAGIC);
+    try putU32(out, alloc, FORMAT_VERSION);
+    try putU64(out, alloc, 0);
     var payload: std.ArrayList(u8) = .empty;
-    defer payload.deinit(alloc);
+    std.mem.swap(std.ArrayList(u8), &payload, out);
+    defer out.* = payload;
 
     // Symbol/Scope/Reference 는 일반(non-extern) struct 라 `sliceAsBytes` 통째 memcpy 는
     // struct 꼬리 padding 과 미초기화 바이트를 stream 에 섞어 같은 입력도 byte 가 달라진다
@@ -1370,11 +1378,8 @@ pub fn serialize(sem: *const ModuleSemanticData, out: *std.ArrayList(u8), alloc:
         if (witness.generated_branch) |branch| try putGeneratedBranch(&payload, alloc, branch);
     }
 
-    const checksum = wyhash.hashU64(payload.items);
-    try putU32(out, alloc, MAGIC);
-    try putU32(out, alloc, FORMAT_VERSION);
-    try putU64(out, alloc, checksum);
-    try out.appendSlice(alloc, payload.items);
+    const checksum = wyhash.hashU64(payload.items[start + HEADER_LEN ..]);
+    @memcpy(payload.items[start + 8 ..][0..8], std.mem.asBytes(&checksum));
 }
 
 // ── deserialize ──────────────────────────────────────────────────────────────

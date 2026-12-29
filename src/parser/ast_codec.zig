@@ -131,9 +131,16 @@ fn putPragma(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, ast: *const Ast,
 
 /// AST 를 `out` 에 직렬화한다 (append). 헤더(magic/version/checksum) + payload.
 pub fn serialize(ast: *const Ast, out: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
-    // payload 를 먼저 별도 버퍼에 만들고 checksum 을 계산한 뒤 헤더와 함께 기록.
+    // Append directly to the caller's buffer. Keep offsets, not pointers,
+    // across growth and restore the original prefix on any failure.
+    const start = out.items.len;
+    errdefer out.shrinkRetainingCapacity(start);
+    try putU32(out, alloc, MAGIC);
+    try putU32(out, alloc, FORMAT_VERSION);
+    try putU64(out, alloc, 0);
     var payload: std.ArrayList(u8) = .empty;
-    defer payload.deinit(alloc);
+    std.mem.swap(std.ArrayList(u8), &payload, out);
+    defer out.* = payload;
 
     try putBytes(&payload, alloc, ast.source);
     try putNodes(&payload, alloc, ast.nodes.items);
@@ -167,11 +174,8 @@ pub fn serialize(ast: *const Ast, out: *std.ArrayList(u8), alloc: std.mem.Alloca
     try putU32(&payload, alloc, if (ast.transform_boundary) |b| b else NULL_OFFSET);
     try putU32(&payload, alloc, if (ast.transformed_root) |r| @backingInt(r) else NULL_OFFSET);
 
-    const checksum = wyhash.hashU64(payload.items);
-    try putU32(out, alloc, MAGIC);
-    try putU32(out, alloc, FORMAT_VERSION);
-    try putU64(out, alloc, checksum);
-    try out.appendSlice(alloc, payload.items);
+    const checksum = wyhash.hashU64(payload.items[start + HEADER_LEN ..]);
+    @memcpy(payload.items[start + 8 ..][0..8], std.mem.asBytes(&checksum));
 }
 
 // ── deserialize ──────────────────────────────────────────────────────────────
@@ -189,11 +193,21 @@ fn readPragma(r: *Reader, source: []const u8) Error!?[]const u8 {
     return source[off..][0..len];
 }
 
-/// A borrowed view for the source index. Do not copy the AST just to
-/// recover the original input; the graph still computes the normal key.
-pub fn sourceView(data: []const u8) Error![]const u8 {
+/// Borrowed only while the immutable encoded bytes are alive. Keep the
+/// validated payload boundary so decoding does not rehash the same AST.
+pub const View = struct {
+    source: []const u8,
+    body: []const u8,
+};
+
+pub fn inspect(data: []const u8) Error!View {
     var reader = Reader{ .buf = try checkedPayload(data) };
-    return reader.bytes();
+    const source = try reader.bytes();
+    return .{ .source = source, .body = reader.buf[reader.pos..] };
+}
+
+pub fn sourceView(data: []const u8) Error![]const u8 {
+    return (try inspect(data)).source;
 }
 
 fn checkedPayload(data: []const u8) Error![]const u8 {
@@ -212,10 +226,16 @@ fn checkedPayload(data: []const u8) Error![]const u8 {
 /// 반환된 `ast.source` 는 새로 dupe 된 메모리이며 `Ast.deinit` 가 해제하지 않으므로,
 /// 호출자가 `ast.deinit()` 전에 `allocator.free(ast.source)` 책임을 진다.
 pub fn deserialize(data: []const u8, alloc: std.mem.Allocator) Error!Ast {
-    var r = Reader{ .buf = try checkedPayload(data) };
+    return deserializeView(try inspect(data), alloc, null);
+}
 
-    const source = try alloc.dupe(u8, try r.bytes());
-    errdefer alloc.free(source);
+/// An indexed read may already own an exact copy in the module's arena.
+/// Never retain a slice of the pack after the build closes it.
+pub fn deserializeView(view: View, alloc: std.mem.Allocator, arena_source: ?[]const u8) Error!Ast {
+    var r = Reader{ .buf = view.body };
+    const source = arena_source orelse try alloc.dupe(u8, view.source);
+    errdefer if (arena_source == null) alloc.free(source);
+    if (arena_source != null and !std.mem.eql(u8, source, view.source)) return error.Truncated;
 
     var ast: Ast = .{
         .nodes = .empty,

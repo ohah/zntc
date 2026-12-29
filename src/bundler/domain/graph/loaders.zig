@@ -385,6 +385,7 @@ pub fn readScriptSource(
     module: *Module,
     alloc: std.mem.Allocator,
     observed: *?fs.SourceVersion,
+    hint: *?@import("../../ports/module_cache.zig").SourceIndex.Hint,
 ) ?[]const u8 {
     const limit = 100 * 1024 * 1024;
     // The style builder creates a new temporary file on every build.
@@ -399,7 +400,7 @@ pub fn readScriptSource(
                     var scope = profile.begin(.graph_discover_pm_setup_read_file);
                     defer scope.end();
                     const path = module.diskPath();
-                    const result = read(cache.context, io, self.allocator, alloc, path, limit, &self.runtime.trace, sources.lookup(io, path), observed) catch {
+                    const result = read(cache.context, io, self.allocator, alloc, path, limit, &self.runtime.trace, sources.lookupWithHint(io, path, hint), observed) catch {
                         self.addDiag(.read_error, .@"error", module.path, Span.EMPTY, .resolve, "Cannot read file", null);
                         module.state = .ready;
                         return null;
