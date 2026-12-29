@@ -3414,8 +3414,13 @@ pub const Linker = struct {
     /// helper templates. A semantic graph must recover every output-owned ID;
     /// only fully semantic-less low-level callers use fixed template names.
     pub fn esmInteropRuntimeInternalNames(self: *const Linker) !rt_names.EsmInteropRuntimeInternalNames {
+        var facts: ChunkRenameFacts = .{};
+        return self.esmInteropRuntimeInternalNamesForChunk(&facts);
+    }
+
+    pub fn esmInteropRuntimeInternalNamesForChunk(self: *const Linker, facts: *ChunkRenameFacts) !rt_names.EsmInteropRuntimeInternalNames {
         const mutable = @constCast(self);
-        try mutable.prepareEsmInteropRuntimeNames();
+        try mutable.prepareChunkInteropNames(facts);
         const owner_index = mutable.esm_interop_runtime_internal_owner orelse {
             var modules = self.graph.modulesIterator();
             while (modules.next()) |module| {
@@ -3603,11 +3608,53 @@ pub const Linker = struct {
     }
 
     pub fn prepareEsmInteropRuntimeNames(self: *Linker) !void {
+        var facts: ChunkRenameFacts = .{};
+        return self.prepareChunkInteropNames(&facts);
+    }
+
+    fn prepareChunkInteropNames(self: *Linker, facts: *ChunkRenameFacts) !void {
         if (self.graph.interop_ast_provider == null and self.graph.path_to_module.contains(@import("../../../runtime_helper_modules.zig").interopId(.wrapped))) return error.InvalidInteropIdentity;
         if (self.graph.interop_ast_provider != null) {
             _ = try @import("../emission/runtime/runtime_interop_ast.zig").resolveBindings(self.graph);
             return;
         }
+        errdefer facts.raw_interop_owner = null;
+        const owner_index = facts.raw_interop_owner orelse try self.findRawInteropOwner() orelse {
+            if (self.esm_interop_runtime_names == null)
+                self.esm_interop_runtime_names = rt_names.defaultEsmInteropRuntimeNames(self.minify_whitespace);
+            return;
+        };
+        var helper_owner = self.moduleAtMut(@backingInt(owner_index)) orelse return error.EsmInteropRuntimeOwnerMissing;
+        const helper_sem = if (helper_owner.semantic) |*value| value else return error.EsmInteropRuntimeOwnerMissing;
+        const arena = if (helper_owner.parse_arena) |value| value.allocator() else return error.EsmInteropRuntimeOwnerMissing;
+        const roles = try helper_sem.ensureRuntimeIdentities(arena);
+        const helper_ids = if (roles.interop_helpers) |ids| ids else blk: {
+            for (self.esm_interop_runtime_symbol_ids) |cached| {
+                if (cached != null) return error.EsmInteropRuntimeIdentityMissing;
+            }
+            const created = try createEsmInteropRuntimeHelperSymbols(arena, helper_sem);
+            roles.interop_helpers = created;
+            break :blk created;
+        };
+        if (!@import("../graph/module.zig").validEsmInteropHelperIds(helper_ids, helper_sem.symbols.items))
+            return error.EsmInteropRuntimeIdentityInvalid;
+        helper_owner.esm_interop_runtime_helper_symbols = helper_ids;
+        inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS) |helper| {
+            const inner = @field(helper_ids, @tagName(helper));
+            if (!validEsmInteropRuntimeHelperSymbol(inner, helper_sem.symbols.items, helper))
+                return error.EsmInteropRuntimeIdentityInvalid;
+            self.esm_interop_runtime_symbol_ids[@backingInt(helper)] = bundler_symbol.SymbolID.make(owner_index, @backingInt(inner));
+        }
+
+        self.esm_interop_runtime_internal_owner = owner_index;
+        try self.prepareEsmInteropRuntimeInternalSymbols(owner_index);
+        if (self.esm_interop_runtime_names == null) try self.selectEsmInteropRuntimeNames();
+        facts.raw_interop_owner = owner_index;
+    }
+
+    /// Find a unique raw runtime producer, or the first parse-backed module
+    /// that can own new identities. Only a graph without semantics has neither.
+    fn findRawInteropOwner(self: *const Linker) !?ModuleIndex {
         var has_semantic_module = false;
         var anchor_index: ?ModuleIndex = null;
         var helper_owner_index: ?ModuleIndex = null;
@@ -3633,46 +3680,8 @@ pub const Linker = struct {
             }
         }
 
-        if (has_semantic_module) {
-            const helper_symbol_owner = helper_owner_index orelse anchor_index orelse return error.EsmInteropRuntimeOwnerMissing;
-            var helper_owner = self.moduleAtMut(@backingInt(helper_symbol_owner)) orelse return error.EsmInteropRuntimeOwnerMissing;
-            const helper_sem = if (helper_owner.semantic) |*value| value else return error.EsmInteropRuntimeOwnerMissing;
-            const arena = if (helper_owner.parse_arena) |value| value.allocator() else return error.EsmInteropRuntimeOwnerMissing;
-            const roles = try helper_sem.ensureRuntimeIdentities(arena);
-            const helper_ids = if (roles.interop_helpers) |ids| ids else blk: {
-                for (self.esm_interop_runtime_symbol_ids) |cached| {
-                    if (cached != null) return error.EsmInteropRuntimeIdentityMissing;
-                }
-                const created = try createEsmInteropRuntimeHelperSymbols(arena, helper_sem);
-                roles.interop_helpers = created;
-                break :blk created;
-            };
-            if (!@import("../graph/module.zig").validEsmInteropHelperIds(helper_ids, helper_sem.symbols.items))
-                return error.EsmInteropRuntimeIdentityInvalid;
-            helper_owner.esm_interop_runtime_helper_symbols = helper_ids;
-            inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS) |helper| {
-                const inner = @field(helper_ids, @tagName(helper));
-                if (!validEsmInteropRuntimeHelperSymbol(inner, helper_sem.symbols.items, helper))
-                    return error.EsmInteropRuntimeIdentityInvalid;
-                self.esm_interop_runtime_symbol_ids[@backingInt(helper)] = bundler_symbol.SymbolID.make(helper_symbol_owner, @backingInt(inner));
-            }
-
-            const owner_index = helper_symbol_owner;
-            self.esm_interop_runtime_internal_owner = owner_index;
-            try self.prepareEsmInteropRuntimeInternalSymbols(owner_index);
-            if (self.esm_interop_runtime_names != null) {
-                try self.restoreEsmInteropRuntimeInternalNames();
-                return;
-            }
-
-            return self.selectEsmInteropRuntimeNames();
-        }
-
-        // No semantic module exists at all. Preserve the existing low-level
-        // runtime template names as the explicitly supported fallback.
-        if (self.esm_interop_runtime_names == null) {
-            self.esm_interop_runtime_names = rt_names.defaultEsmInteropRuntimeNames(self.minify_whitespace);
-        }
+        if (!has_semantic_module) return null;
+        return helper_owner_index orelse anchor_index orelse return error.EsmInteropRuntimeOwnerMissing;
     }
 
     fn selectEsmInteropRuntimeNames(self: *Linker) !void {
@@ -3772,9 +3781,13 @@ pub const Linker = struct {
     }
 
     pub fn prepareEsmInteropRuntimeNamesIfNeeded(self: *const Linker) !void {
-        const mutable = @constCast(self);
-        if (mutable.esm_interop_runtime_names != null or !mutable.graphMayNeedEsmInteropRuntime()) return;
-        try mutable.prepareEsmInteropRuntimeNames();
+        var facts: ChunkRenameFacts = .{};
+        try @constCast(self).prepareChunkInteropNamesIfNeeded(&facts);
+    }
+
+    pub fn prepareChunkInteropNamesIfNeeded(self: *Linker, facts: *ChunkRenameFacts) !void {
+        if (self.esm_interop_runtime_names != null or !self.graphMayNeedEsmInteropRuntime()) return;
+        try self.prepareChunkInteropNames(facts);
     }
 
     /// Emit setup runs before per-module workers start. Revalidate graph-owned
@@ -3830,7 +3843,7 @@ pub const Linker = struct {
         // Reserve this fixed protocol global before naming hoisted source IDs,
         // just as AST-backed helpers reserve their unresolved global reads.
         try self.reserved_globals.put(self.allocator, "Object", {});
-        try self.prepareEsmInteropRuntimeNames();
+        try self.prepareChunkInteropNames(facts);
         const names = try self.currentEsmInteropRuntimeNames();
         inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS) |helper| {
             const selected_name = names.get(helper);
@@ -8999,12 +9012,13 @@ pub const Linker = struct {
         return self.computeChunkRenames(module_indices, occupied_names, &facts);
     }
 
-    /// One instance per emission, shared by its chunks. Only the graph's
-    /// immutable scope maps and provider paths are shared. Each chunk still
-    /// selects and installs names using its own reservations.
+    /// One instance per emission. Provider ownership and source scopes stay
+    /// fixed across chunks. Each chunk still checks the producer's exact IDs
+    /// and restores its own rename table after clearCanonicalNames().
     pub const ChunkRenameFacts = struct {
         no_class_provider: bool = false,
         interop_shadow: ?bool = null,
+        raw_interop_owner: ?ModuleIndex = null,
 
         fn shadowsInteropHelper(facts: *ChunkRenameFacts, linker: *const Linker) bool {
             if (facts.interop_shadow == null) facts.interop_shadow = linker.interopHelperIsShadowedForGood();

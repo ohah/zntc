@@ -700,6 +700,21 @@ pub fn emitChunkRuntimeHelpers(
     collected_helpers: ?RuntimeHelpers,
     interop_emitted: *bool,
 ) !void {
+    _ = collected_helpers;
+    var facts: Linker.ChunkRenameFacts = .{};
+    return emitChunkRuntimeHelpersWithFacts(output, allocator, chunk, graph, linker, options, &facts, interop_emitted);
+}
+
+pub fn emitChunkRuntimeHelpersWithFacts(
+    output: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    chunk: *const Chunk,
+    graph: *const ModuleGraph,
+    linker: ?*const Linker,
+    options: *const EmitOptions,
+    facts: *Linker.ChunkRenameFacts,
+    interop_emitted: *bool,
+) !void {
     interop_emitted.* = false;
     var needs_cjs_runtime = false;
     var needs_esm_wrap_runtime = false;
@@ -806,7 +821,7 @@ pub fn emitChunkRuntimeHelpers(
             else
                 rt_names.defaultEsmInteropRuntimeNames(options.minify_whitespace);
             const internal_names = if (linker) |l|
-                try l.esmInteropRuntimeInternalNames()
+                try l.esmInteropRuntimeInternalNamesForChunk(facts)
             else
                 rt_names.EsmInteropRuntimeInternalNames{};
             try rt.appendToEsmRuntimeWithInternalNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, leavesOutName(graph, linker, options), helper_names, internal_names);
@@ -826,7 +841,7 @@ pub fn emitChunkRuntimeHelpers(
         else
             rt_names.defaultEsmInteropRuntimeNames(options.minify_whitespace);
         const internal_names = if (linker) |l|
-            try l.esmInteropRuntimeInternalNames()
+            try l.esmInteropRuntimeInternalNamesForChunk(facts)
         else
             rt_names.EsmInteropRuntimeInternalNames{};
         try rt.appendToEsmRuntimeWithInternalNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, leavesOutName(graph, linker, options), helper_names, internal_names);
@@ -857,20 +872,19 @@ pub fn emitChunkRuntimeHelpers(
         if (graph.interop_ast_provider != null) {
             try rt.appendEsmFactoryRuntimeWithNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, options.dev_mode, factory_name, internal_names);
         } else {
-            const interop_internal_names = if (linker) |l| try l.esmInteropRuntimeInternalNames() else rt_names.EsmInteropRuntimeInternalNames{};
+            const interop_internal_names = if (linker) |l| try l.esmInteropRuntimeInternalNamesForChunk(facts) else rt_names.EsmInteropRuntimeInternalNames{};
             try rt.appendEsmWrapRuntimeWithGraphInternalNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, options.dev_mode, factory_name, helper_names, internal_names, interop_internal_names);
         }
     }
     if (needs_to_common_js_runtime and !needs_esm_wrap_runtime and graph.interop_ast_provider == null) {
         const names = if (linker) |l| try l.esmInteropRuntimeNames() else rt_names.defaultEsmInteropRuntimeNames(options.minify_whitespace);
-        const internal = if (linker) |l| try l.esmInteropRuntimeInternalNames() else rt_names.EsmInteropRuntimeInternalNames{};
+        const internal = if (linker) |l| try l.esmInteropRuntimeInternalNamesForChunk(facts) else rt_names.EsmInteropRuntimeInternalNames{};
         try rt.appendEsmInteropWrappersWithGraphInternalNames(output, allocator, options.minify_whitespace, options.unsupported.arrow, options.configurable_exports, names, internal);
     }
     // The virtual decorator module is distributed with its importing chunk.
     // #1961: RuntimeHelpers 비트맵 기반 helper (es_decorator / async_helper / generator
     // 등) 는 transformer 가 graph parse 단계에서 named import 으로 emit -> graph 가 chunk
     // 분배. chunk-level prepend 는 중복 정의를 만들기 때문에 제거.
-    _ = collected_helpers;
     try emitOptionPathHelpers(output, allocator, needs_to_binary, options, linker);
 }
 

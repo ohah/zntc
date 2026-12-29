@@ -2714,6 +2714,83 @@ test "linker: ESM interop raw locals recover by exact IDs and reject malformed r
     try std.testing.expectError(error.EsmInteropRuntimeInternalSymbolsInvalid, r.linker.prepareEsmInteropRuntimeNamesForEmit());
 }
 
+test "linker: chunk interop reuses ownership, checks each row and rebuilds names" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "entry.mjs", "import * as ns from './dep.cjs'; const __toESM = 1; console.log(ns, __toESM);");
+    try writeFile(tmp.dir, "dep.cjs", "module.exports = { value: 1 };");
+    var r = try buildAndLink(t.allocator, &tmp, "entry.mjs");
+    defer r.cache.deinit();
+    defer r.destroyGraph();
+    defer r.linker.deinit();
+
+    r.graph.code_splitting = true;
+    const entry = findModuleIdx(r.graph, "entry.mjs").?;
+    const dep = findModuleIdx(r.graph, "dep.cjs").?;
+    var facts: Linker.ChunkRenameFacts = .{};
+    try r.linker.computeChunkRenames(&.{entry}, &.{}, &facts);
+    const index = facts.raw_interop_owner orelse return error.MissingInteropOwner;
+    const owner = r.graph.moduleAtMut(index).?;
+    const ids = owner.esm_interop_runtime_internal_symbols.?;
+    const helpers = owner.esm_interop_runtime_helper_symbols.?;
+    const field = bundler_symbol.SymbolID.make(index, @backingInt(ids.copy_props_to));
+    const names = try r.linker.esmInteropRuntimeInternalNamesForChunk(&facts);
+    const count = owner.semantic.?.symbols.items.len;
+
+    // A fresh chunk discards its predecessor's entire table. Recover the
+    // internal spellings and convenience IDs from the producer's typed rows.
+    r.linker.clearCanonicalNames();
+    try t.expect(r.linker.rename_table.get(field) == null);
+    owner.esm_interop_runtime_internal_symbols = null;
+    owner.esm_interop_runtime_helper_symbols = null;
+    try t.expectEqualDeep(names, try r.linker.esmInteropRuntimeInternalNamesForChunk(&facts));
+    try t.expectEqualStrings(names.copy_props_to, r.linker.rename_table.get(field).?);
+    try t.expectEqualDeep(ids, owner.esm_interop_runtime_internal_symbols.?);
+    try t.expectEqualDeep(helpers, owner.esm_interop_runtime_helper_symbols.?);
+    try t.expectEqual(count, owner.semantic.?.symbols.items.len);
+
+    // Exercise the raw preamble writer both with fresh lookup and after a
+    // rename pass. The spelling of the user's __toESM must stay distinct.
+    const runtime = @import("../domain/emission/runtime_helpers.zig");
+    var chunk = chunk_mod.Chunk.init(.none, .common, try chunk_mod.BitSet.init(t.allocator, 1));
+    defer chunk.deinit(t.allocator);
+    try chunk.addModule(t.allocator, dep);
+    try chunk.addModule(t.allocator, entry);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(t.allocator);
+    var actual: std.ArrayList(u8) = .empty;
+    defer actual.deinit(t.allocator);
+    var emitted = false;
+    try r.linker.prepareCjsRuntimeName();
+    try runtime.emitChunkRuntimeHelpers(&expected, t.allocator, &chunk, r.graph, &r.linker, &.{}, null, &emitted);
+    try t.expect(emitted);
+    try r.linker.computeChunkRenames(chunk.modules.items, &.{}, &facts);
+    try runtime.emitChunkRuntimeHelpersWithFacts(&actual, t.allocator, &chunk, r.graph, &r.linker, &.{}, &facts, &emitted);
+    try t.expect(emitted);
+    try t.expectEqualStrings(expected.items, actual.items);
+
+    const roles = owner.semantic.?.runtime_identities.?;
+    roles.interop_internal.?.copy_props_to = ids.copy_props_from;
+    try t.expectError(error.EsmInteropRuntimeInternalSymbolsInvalid, r.linker.esmInteropRuntimeInternalNamesForChunk(&facts));
+    try t.expect(facts.raw_interop_owner == null);
+    roles.interop_internal = ids;
+    _ = try r.linker.esmInteropRuntimeInternalNamesForChunk(&facts);
+    roles.interop_helpers = null;
+    try t.expectError(error.EsmInteropRuntimeIdentityMissing, r.linker.computeChunkRenames(&.{entry}, &.{}, &facts));
+    roles.interop_helpers = helpers;
+
+    // A later emission must discover a second producer anywhere in the graph.
+    const other = r.graph.moduleAtMut(if (index == entry) dep else entry).?;
+    const duplicate = try other.semantic.?.ensureRuntimeIdentities(other.parse_arena.?.allocator());
+    duplicate.interop_helpers = helpers;
+    var next: Linker.ChunkRenameFacts = .{};
+    try t.expectError(error.EsmInteropRuntimeHelperOwnerAmbiguous, r.linker.esmInteropRuntimeInternalNamesForChunk(&next));
+    try t.expect(next.raw_interop_owner == null);
+    duplicate.interop_helpers = null;
+    try t.expectEqualDeep(names, try r.linker.esmInteropRuntimeInternalNamesForChunk(&next));
+}
+
 test "linker: graph-wide missing ESM interop need is cached" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

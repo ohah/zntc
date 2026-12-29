@@ -47,7 +47,7 @@ const external_imports = @import("external_imports.zig");
 const load_order = @import("import_order.zig");
 const EmitOptions = parent.EmitOptions;
 const OutputFile = parent.OutputFile;
-const emitChunkRuntimeHelpers = parent.emitChunkRuntimeHelpers;
+const emitChunkRuntimeHelpers = @import("runtime_helpers.zig").emitChunkRuntimeHelpersWithFacts;
 const emitModule = parent.emitModule;
 const appendRunBeforeMainCalls = parent.appendRunBeforeMainCalls;
 const wrapper_edge = @import("../analysis/wrapper_edge.zig");
@@ -326,7 +326,7 @@ const PhysicalChunkImports = struct {
 
 const PhysicalImportsByChunk = std.AutoHashMapUnmanaged(usize, []const ChunkIndex);
 
-fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGraph, chunk_graph: *const ChunkGraph, chunk: *const Chunk, options: *const EmitOptions, l: *Linker, physical_imports: *PhysicalChunkImports, hashbang_owner: ?*const Module) !OutputFile {
+fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGraph, chunk_graph: *const ChunkGraph, chunk: *const Chunk, options: *const EmitOptions, l: *Linker, rename_facts: *Linker.ChunkRenameFacts, physical_imports: *PhysicalChunkImports, hashbang_owner: ?*const Module) !OutputFile {
     if (chunk.modules.items.len != 1) return error.InvalidSynchronousModuleChunk;
     const module = graph.getModule(chunk.modules.items[0]) orelse return error.InvalidSynchronousModuleChunk;
     const plan = @import("runtime/pm_cjs_module_plan.zig");
@@ -383,7 +383,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
             try occupied.append(a, local);
         }
     }
-    try l.computeRenamesForModules(chunk.modules.items, occupied.items);
+    try l.computeChunkRenames(chunk.modules.items, occupied.items, rename_facts);
     const helper_module = graph.getModule(helper.module) orelse return error.InvalidSynchronousModuleChunk;
     var helper_key: ?[]const u8 = null;
     for (helper_module.export_bindings) |binding| if (helper_module.exportBindingSemanticIndex(binding) == @as(?u32, @backingInt(helper.inner))) {
@@ -405,7 +405,7 @@ fn emitSynchronousPmChunk(allocator: std.mem.Allocator, graph: *const ModuleGrap
         module_options.browser_worker_base = try worker_base.emit(a, &output, &holders, options);
     }
     var interop_emitted = false;
-    try emitChunkRuntimeHelpers(&output, a, chunk, graph, l, options, null, &interop_emitted);
+    try emitChunkRuntimeHelpers(&output, a, chunk, graph, l, options, rename_facts, &interop_emitted);
     try output.appendSlice(a, helper_imports.items);
     try output.print(a, "var {s}=require({s})[{s}];\n", .{ runtime_name, quoted_helper_path, quoted_helper_key });
     try physical_imports.record(allocator, helper_chunk_index);
@@ -2560,7 +2560,7 @@ fn emitChunksWithoutFacades(
         @constCast(l).use_shared_ns_preamble = true;
         @constCast(l).ns_preamble_chunked = true;
         @constCast(l).namespace_members.clear(l.allocator);
-        try @constCast(l).prepareEsmInteropRuntimeNamesIfNeeded();
+        try l.prepareChunkInteropNamesIfNeeded(&rename_facts);
         try @constCast(l).prepareHmrRuntimeInternalNames();
         try @constCast(l).prepareCjsRuntimeName();
         try @constCast(l).prepareToBinaryRuntimeName();
@@ -2683,7 +2683,7 @@ fn emitChunksWithoutFacades(
             if (try @import("runtime/pm_cjs_module_plan.zig").contains(graph, source)) {
                 var physical_imports: PhysicalChunkImports = .{};
                 defer physical_imports.deinit(allocator);
-                var file = try emitSynchronousPmChunk(allocator, graph, chunk_graph, chunk, options, active, &physical_imports, hashbangOwner(graph, chunk, facades));
+                var file = try emitSynchronousPmChunk(allocator, graph, chunk_graph, chunk, options, active, &rename_facts, &physical_imports, hashbangOwner(graph, chunk, facades));
                 errdefer file.deinit(allocator);
                 try outputs.ensureUnusedCapacity(allocator, 1);
                 const imports = try physical_imports.order.toOwnedSlice(allocator);
@@ -2881,7 +2881,7 @@ fn emitChunksWithoutFacades(
 
         // 청크별 런타임 헬퍼 주입
         var chunk_interop_emitted = false;
-        try emitChunkRuntimeHelpers(&chunk_output, allocator, chunk, graph, linker, options, null, &chunk_interop_emitted);
+        try emitChunkRuntimeHelpers(&chunk_output, allocator, chunk, graph, linker, options, &rename_facts, &chunk_interop_emitted);
 
         // dev_split (RFC_LAZY_DEV_MODULE_HMR PR-2): 글로벌 __zntc_modules 등록 prelude.
         // emitChunkRuntimeHelpers 가 청크-로컬 __esm/__commonJS 를 정의한 *직후* 에 주입돼야
