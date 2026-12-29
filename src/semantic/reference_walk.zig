@@ -821,7 +821,7 @@ test "reference walk preserves block slots, holes and shared children within a s
     const a = std.testing.allocator;
     var ast = Ast.init(a, "");
     defer ast.deinit();
-    const id = try ast.addNode(.{ .tag = .identifier_reference, .span = .{ .start = 0, .end = 0 }, .data = .{ .extra = 0 } });
+    const id = try ast.addNode(.{ .tag = .identifier_reference, .span = .{ .start = 0, .end = 0 }, .data = .{ .none = 0 } });
     const pair = try ast.addBinaryNode(.binary_expression, ast.getNode(id).span, id, id, 0);
     const block = try ast.addListNode(.block_statement, ast.getNode(id).span, try ast.addNodeList(&.{ .none, pair }));
     const root = try ast.addListNode(.program, ast.getNode(id).span, try ast.addNodeList(&.{ .none, .none, block }));
@@ -842,7 +842,7 @@ test "reference walk leaves ambiguous and invalid statement lists to the validat
     const a = std.testing.allocator;
     var ast = Ast.init(a, "");
     defer ast.deinit();
-    const id = try ast.addNode(.{ .tag = .identifier_reference, .span = .{ .start = 0, .end = 0 }, .data = .{ .extra = 0 } });
+    const id = try ast.addNode(.{ .tag = .identifier_reference, .span = .{ .start = 0, .end = 0 }, .data = .{ .none = 0 } });
     const root = try ast.addListNode(.program, ast.getNode(id).span, try ast.addNodeList(&.{ id, id }));
     {
         var output = try collectOutputProgram(a, &ast, root);
