@@ -481,6 +481,18 @@ fn binaryMayFold(ast: *const Ast, node: Node) bool {
     return left == right and (left == .numeric_literal or left == .string_literal or left == .null_literal);
 }
 
+// All branch folds require a known truth value. Keep parentheses on the
+// full path to avoid descending into a subtree here. The outer scan still
+// checks every child that could turn a runtime condition into a literal.
+fn conditionMayFold(ast: *const Ast, ctx: MinifyCtx, idx: NodeIndex) bool {
+    if (idx.isNone() or @backingInt(idx) >= ast.nodes.items.len) return true;
+    return switch (ast.getNode(idx).tag) {
+        .identifier_reference => evalTruthiness(ast, ctx, idx) != null,
+        .call_expression, .static_member_expression, .computed_member_expression, .binary_expression, .logical_expression, .conditional_expression => false,
+        else => true,
+    };
+}
+
 /// A first iteration with no possible rewrite needs neither a rollback copy
 /// nor a journal. This only applies to the graph prepass, with fresh counters.
 pub fn canSkipPrepassMinify(ast: *const Ast, ctx: MinifyCtx) bool {
@@ -492,7 +504,16 @@ pub fn canSkipPrepassMinify(ast: *const Ast, ctx: MinifyCtx) bool {
         },
         // The return_statement check above covers all bodies.
         .trailing_return => {},
-        .statements => if (node.tag == .switch_case or node.data.list.len > 1) return false,
+        .statements => if (@import("minify/unreachable_statements.zig").hasUnreachableTail(ast, node)) return false,
+        .conditional_expression, .if_statement => if (conditionMayFold(ast, ctx, node.data.ternary.a)) return false,
+        .while_statement => if (conditionMayFold(ast, ctx, node.data.binary.left)) return false,
+        .logical_expression => {
+            const left = node.data.binary.left;
+            if (conditionMayFold(ast, ctx, left)) return false;
+            // foldNullishCheck can also combine two comparisons without
+            // knowing either one's value.
+            if (ast.getNode(left).tag == .binary_expression) return false;
+        },
         .binary_expression => if (binaryMayFold(ast, node)) return false,
         .call_expression => {
             if (!ast.hasExtra(node.data.extra, 3)) return false;
@@ -505,7 +526,7 @@ pub fn canSkipPrepassMinify(ast: *const Ast, ctx: MinifyCtx) bool {
             const receiver = staticMemberObject(ast, target) orelse return false;
             if (receiver.tag == .string_literal) return false;
         },
-        .logical_expression, .unary_expression, .conditional_expression, .if_statement, .while_statement, .sequence_expression, .expression_statement, .function_expression => return false,
+        .unary_expression, .sequence_expression, .expression_statement, .function_expression => return false,
     };
     return SemanticJournal.hasDistinctAnchors(ctx.references, ast.nodes.items.len, ctx.symbol_ids.len);
 }
@@ -1625,6 +1646,12 @@ test "prepass minify skip agrees with a full iteration on inert trees" {
         "export function budget(amount, target) { return Math.round(amount / target * 100); }",
         "import { z } from 'zod'; export const schema = z.object({ id: z.string().min(1) });",
         "export const lower = text => text.toLowerCase();",
+        "export const total = rows => average(rows) ?? 0;",
+        "export const name = data => data.name || data.defaultName;",
+        "export const allowed = x => x && x.enabled ? x.label : null;",
+        "export function range(x) { if (x > 0) return x; return 0; }",
+        "export function search(x) { while (x.active) { break; } return x; }",
+        "export function read(x) { switch(x) { case 1: return x; default: return 0; } }",
     }) |input| {
         try checkMinifySkip(input, true);
     }
@@ -1634,6 +1661,13 @@ test "prepass minify skip keeps possible folds, inlining and side effects on the
     for ([_][]const u8{
         "export const a = 1 + 2;",
         "export const a = false && never();",
+        "export const a = null ?? fallback;",
+        "export const a = x => x === null || x === void 0;",
+        "export const a = x => x !== null && x !== undefined;",
+        "export const a = (true) ? 1 : 2;",
+        "export const a = x => (1 === 1) ? x : null;",
+        "export function read(x) { if (x) return x; else throw x; return 0; }",
+        "export function read(x) { switch(x) { default: break; return x; } }",
         "export const a = !false;",
         "export const a = true ? 1 : 2;",
         "export const a = (() => 1)();",

@@ -21,14 +21,25 @@ pub fn drop(ast: *Ast, ctx: MinifyCtx, owner: u32, hoisted: *HoistedVars, change
     dropFallible(ast, ctx, owner, hoisted, changed) catch {};
 }
 
+/// Both the read-only prepass and the edit must agree on where a
+/// statement list first stops falling through. A final exit has no tail.
+fn firstUnreachable(ast: *const Ast, list: ast_mod.NodeList) ?usize {
+    if (list.len < 2) return null;
+    for (ast.extra_data.items[list.start..][0 .. list.len - 1], 1..) |raw, count| {
+        if (leaves(ast, @fromBackingInt(raw), 0)) return count;
+    }
+    return null;
+}
+
+pub fn hasUnreachableTail(ast: *const Ast, node: Node) bool {
+    const list = statementsOf(ast, node) orelse return true;
+    return firstUnreachable(ast, list) != null;
+}
+
 fn dropFallible(ast: *Ast, ctx: MinifyCtx, owner: u32, hoisted: *HoistedVars, changed: *bool) std.mem.Allocator.Error!void {
     const list = statementsOf(ast, ast.nodes.items[owner]) orelse return;
-    if (list.len < 2) return;
+    const reached = firstUnreachable(ast, list) orelse return;
     const scratch = hoisted.scratch;
-    const reached = for (ast.extra_data.items[list.start..][0..list.len], 1..) |raw, count| {
-        if (leaves(ast, @fromBackingInt(raw), 0)) break count;
-    } else return;
-    if (reached == list.len) return;
 
     const behind = try scratch.dupe(u32, ast.extra_data.items[list.start + reached ..][0 .. list.len - reached]);
     defer scratch.free(behind);
@@ -98,12 +109,10 @@ pub fn mayExist(ast: *const Ast) bool {
         .while_statement => if (isConstant(ast, node.data.binary.left, 0) and truth(ast, node.data.binary.left, 0) != true) return true,
         .block_statement, .function_body, .switch_case => {
             const list = statementsOf(ast, node) orelse continue;
-            if (list.len < 2) continue;
-            const statements = ast.extra_data.items[list.start..][0..list.len];
-            for (statements[0 .. list.len - 1], 1..) |raw, reached| if (leaves(ast, @fromBackingInt(raw), 0)) {
-                for (statements[reached..]) |behind| if (matters(ast, @fromBackingInt(behind))) return true;
-                break;
-            };
+            const reached = firstUnreachable(ast, list) orelse continue;
+            for (ast.extra_data.items[list.start..][reached..list.len]) |behind| {
+                if (matters(ast, @fromBackingInt(behind))) return true;
+            }
         },
         else => {},
     };
