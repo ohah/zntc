@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const Mapping = @import("sourcemap.zig").Mapping;
-const trailingColumn = @import("writer.zig").trailingColumn;
+const utf16Units = @import("writer.zig").utf16Units;
 
 /// A place in generated text, counted like a source map does: lines from zero and
 /// columns in UTF-16 units.
@@ -12,8 +12,25 @@ pub const TextPosition = struct {
 
     /// Where the next text starts once `text` is written here.
     pub fn after(self: TextPosition, text: []const u8) TextPosition {
-        const lines: u32 = @intCast(std.mem.count(u8, text, "\n"));
-        const column = trailingColumn(text);
+        const lines: u32 = @intCast(std.mem.countScalar(u8, text, '\n'));
+        // The count tells us when to skip the reverse search entirely,
+        // as in the common case of a single minified module.
+        var start: usize = if (lines == 0) 0 else std.mem.findScalarLast(u8, text, '\n').? + 1;
+        var column: u32 = 0;
+        // As in utf16Units, count each leading byte once, plus one for
+        // surrogate pairs. A code point can cross a block boundary because
+        // its continuation bytes always contribute zero.
+        if ((std.simd.suggestVectorLength(u8) orelse 0) >= 16) {
+            const Bytes = @Vector(16, u8);
+            while (text.len - start >= 16) : (start += 16) {
+                const block: Bytes = text[start..][0..16].*;
+                const continuation = (block & @as(Bytes, @splat(0xc0))) == @as(Bytes, @splat(0x80));
+                const pair = block >= @as(Bytes, @splat(0xf0));
+                const units = @as(Bytes, @splat(1)) - @as(Bytes, @intFromBool(continuation)) + @as(Bytes, @intFromBool(pair));
+                column += @reduce(.Add, units);
+            }
+        }
+        for (text[start..]) |c| column += utf16Units(c);
         return self.plus(.{ .line = lines, .column = column });
     }
 
@@ -359,4 +376,26 @@ test "TextEdits: bulk relocation matches individual lookups for jumps, ties and 
     }
     edits.moveAll(&points);
     try testing.expectEqualSlices(Mapping, expected.items, points.items);
+}
+
+test "TextPosition: block counts agree with byte positions at every alignment and short tail" {
+    var bytes: [96]u8 = undefined;
+    const origin = TextPosition{ .line = 2, .column = 5 };
+    for (0..16) |offset| {
+        // Exercise every byte, including unpaired continuation bytes, and
+        // force the final line to begin at different positions.
+        for (&bytes, 0..) |*byte, i| byte.* = @truncate(offset * 16 + i * 13);
+        bytes[36 + offset] = '\n';
+        bytes[37 + offset] = '\n';
+        var expected = origin;
+        try testing.expectEqual(expected, origin.after(""));
+        for (bytes[offset..], 0..) |c, i| {
+            if (c == '\n') {
+                expected.line += 1;
+                expected.column = 0;
+            } else expected.column += utf16Units(c);
+            try testing.expectEqual(expected, origin.after(bytes[offset..][0 .. i + 1]));
+        }
+    }
+    try testing.expectEqual(TextPosition{ .line = 3, .column = 19 }, origin.after("long\n123456789012345🙂한x"));
 }
