@@ -189,6 +189,26 @@ pub const RealReadFileCache = struct {
         };
     }
 
+    // Neighboring package directories often contain just one source file.
+    // Cache their shared parent and keep the child name in the openat path.
+    fn sharedParent(path: []const u8, dir_path: []const u8, file_name: []const u8) ?[]const u8 {
+        if (path.len == 0 or path.len >= std.Io.Dir.max_path_bytes or path[0] != '/' or
+            path.len != dir_path.len + 1 + file_name.len) return null;
+        const parent = std.fs.path.dirnamePosix(dir_path) orelse return null;
+        if (parent.len <= 1) return null;
+        // A repeated separator here would turn the suffix into an absolute path.
+        const child = dir_path[parent.len + 1 ..];
+        if (child[0] == '/' or std.mem.eql(u8, child, ".") or std.mem.eql(u8, child, "..")) return null;
+        return parent;
+    }
+
+    const CachedFile = struct { file: std.Io.File, hit: bool };
+
+    fn openRelative(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, dir: []const u8, name: []const u8) !?CachedFile {
+        const lookup = try self.getOrOpenDir(io, allocator, dir) orelse return null;
+        return .{ .file = try lookup.dir.openFile(io, name, .{}), .hit = lookup.hit };
+    }
+
     fn openFile(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, path: []const u8, trace: *const Trace) !std.Io.File {
         const dir_path = std.fs.path.dirname(path) orelse ".";
         const file_name = std.fs.path.basename(path);
@@ -198,9 +218,18 @@ pub const RealReadFileCache = struct {
         const hit, const f = blk: {
             if (max_opening != null) self.opening.waitUncancelable(io);
             defer if (max_opening != null) self.opening.post(io);
-            if (try self.getOrOpenDir(io, allocator, dir_path)) |lookup| {
-                break :blk .{ lookup.hit, try lookup.dir.openFile(io, file_name, .{}) };
-            }
+            const parent = if (builtin.os.tag == .macos) sharedParent(path, dir_path, file_name) else null;
+            const cached = if (parent) |base|
+                self.openRelative(io, allocator, base, path[base.len + 1 ..]) catch |err| switch (err) {
+                    // A searchable ancestor need not be readable. Resolving two
+                    // components together may also exceed path or symlink limits.
+                    error.AccessDenied, error.PermissionDenied, error.SymLinkLoop, error.NameTooLong => try self.openRelative(io, allocator, dir_path, file_name),
+                    else => return err,
+                }
+            else
+                try self.openRelative(io, allocator, dir_path, file_name);
+            if (cached) |opened| break :blk .{ opened.hit, opened.file };
+
             // An otherwise usable directory and basename can exceed the
             // platform's path limit when joined. Borrow one transient handle.
             if (path.len >= std.Io.Dir.max_path_bytes) {
@@ -634,4 +663,98 @@ test "a full directory cache reads uncached paths without retaining more handles
     try std.testing.expectEqual(7, second.stat.size);
     try std.testing.expectError(error.IoError, cache.readFile(io, a, a, file, 6, &.{}));
     for (&cache.shards) |*shard| try std.testing.expectEqual(0, shard.dirs.count());
+}
+
+test "macOS source cache keeps relative names under a shared directory" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDir(io, "left", .default_dir);
+    try tmp.dir.createDir(io, "right", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "left/index.js", .data = "left" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "right/index.js", .data = "right" });
+    try tmp.dir.symLink(io, "left", "alias", .{ .is_directory = true });
+
+    var cache: RealReadFileCache = .{};
+    defer cache.deinit(a);
+    for ([_][]const u8{ "left", "right", "alias" }, [_][]const u8{ "left", "right", "left" }) |dir, expected| {
+        const file = try std.fs.path.join(a, &.{ root, dir, "index.js" });
+        defer a.free(file);
+        const result = try cache.readFile(io, a, a, file, 16, &.{});
+        defer a.free(result.contents);
+        try std.testing.expectEqualStrings(expected, result.contents);
+    }
+    var handles: usize = 0;
+    for (&cache.shards) |*shard| handles += shard.dirs.count();
+    try std.testing.expectEqual(1, handles);
+
+    try tmp.dir.deleteFile(io, "alias");
+    try tmp.dir.symLink(io, "right", "alias", .{ .is_directory = true });
+    const alias = try std.fs.path.join(a, &.{ root, "alias", "index.js" });
+    defer a.free(alias);
+    const current = try cache.readFileWithStat(io, a, a, alias, 16, &.{});
+    defer a.free(current.loaded.contents);
+    try std.testing.expectEqualStrings("right", current.loaded.contents);
+    try std.testing.expectEqual(5, current.stat.size);
+}
+
+test "macOS source cache can traverse a parent without directory read access" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "pkg", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/mod.js", .data = "ok" });
+    const file = try tmp.dir.realPathFileAlloc(io, "pkg/mod.js", a);
+    defer a.free(file);
+    try tmp.dir.setPermissions(io, .fromMode(0o100));
+    defer tmp.dir.setPermissions(io, .fromMode(0o700)) catch {};
+    var cache: RealReadFileCache = .{};
+    defer cache.deinit(a);
+    const result = try cache.readFile(io, a, a, file, 2, &.{});
+    defer a.free(result.contents);
+    try std.testing.expectEqualStrings("ok", result.contents);
+}
+
+test "shared source directory rejects non-relative suffixes and keeps long paths split" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const split = RealReadFileCache.sharedParent;
+    try std.testing.expectEqualStrings("/src", split("/src/pkg/file", "/src/pkg", "file").?);
+    try std.testing.expect(split("/src//pkg/file", "/src//pkg", "file") == null);
+    try std.testing.expect(split("/src/pkg/file/", "/src/pkg", "file") == null);
+    try std.testing.expect(split("/src/../file", "/src/..", "file") == null);
+    try std.testing.expect(split("src/pkg/file", "src/pkg", "file") == null);
+    const padding: [std.Io.Dir.max_path_bytes - 10]u8 = @splat('x');
+    const dir = "/" ++ padding ++ "/pkg";
+    try std.testing.expect(split(dir ++ "/file", dir, "file") == null);
+}
+
+test "a new build reads a replaced source parent at the same path" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const file = try std.fs.path.join(a, &.{ root, "current", "pkg", "index.js" });
+    defer a.free(file);
+
+    for ([_][]const u8{ "before", "after" }, 0..) |source, i| {
+        try tmp.dir.createDir(io, "current", .default_dir);
+        try tmp.dir.createDir(io, "current/pkg", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = "current/pkg/index.js", .data = source });
+        var cache: RealReadFileCache = .{};
+        defer cache.deinit(a);
+        const result = try cache.readFileWithStat(io, a, a, file, 16, &.{});
+        defer a.free(result.loaded.contents);
+        try std.testing.expectEqualStrings(source, result.loaded.contents);
+        try std.testing.expectEqual(source.len, result.stat.size);
+        if (i == 0) try tmp.dir.rename("current", tmp.dir, "previous", io);
+    }
 }
