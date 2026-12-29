@@ -1329,28 +1329,31 @@ test "exact declaration coverage rejects missing and duplicate declaration ancho
     try std.testing.expectEqual(@as(usize, 1), missing.declaration_anchor_mismatch);
     try std.testing.expect(!missing.isClean());
 
-    const duplicate = try allocator.alloc(Reference, analyzer.references.items.len + 1);
-    @memcpy(duplicate[0..analyzer.references.items.len], analyzer.references.items);
-    duplicate[analyzer.references.items.len] = analyzer.references.items[omitted];
-    const duplicated = try coverage.checkExactWithDeclarationAnchors(
-        allocator,
-        &parser.ast,
-        root,
-        @intCast(parser.ast.nodes.items.len),
-        analyzer.symbol_ids.items,
-        analyzer.symbols.items,
-        analyzer.scopes.items,
-        analyzer.scope_maps.items,
-        &analyzer.scope_owner_map,
-        duplicate,
-        analyzer.helper_ref_nodes,
-        &analyzer.helper_scope_map,
-        &analyzer.unresolved_reference_nodes,
-        &.{},
-        &origins,
-    );
-    try std.testing.expectEqual(@as(usize, 1), duplicated.declaration_anchor_mismatch);
-    try std.testing.expect(!duplicated.isClean());
+    // Multiple rows for one anchor are one finding regardless of multiplicity.
+    for ([_]usize{ 1, 2, 4 }) |extra| {
+        const duplicate = try allocator.alloc(Reference, analyzer.references.items.len + extra);
+        @memcpy(duplicate[0..analyzer.references.items.len], analyzer.references.items);
+        @memset(duplicate[analyzer.references.items.len..], analyzer.references.items[omitted]);
+        const duplicated = try coverage.checkExactWithDeclarationAnchors(
+            allocator,
+            &parser.ast,
+            root,
+            @intCast(parser.ast.nodes.items.len),
+            analyzer.symbol_ids.items,
+            analyzer.symbols.items,
+            analyzer.scopes.items,
+            analyzer.scope_maps.items,
+            &analyzer.scope_owner_map,
+            duplicate,
+            analyzer.helper_ref_nodes,
+            &analyzer.helper_scope_map,
+            &analyzer.unresolved_reference_nodes,
+            &.{},
+            &origins,
+        );
+        try std.testing.expectEqual(@as(usize, 1), duplicated.declaration_anchor_mismatch);
+        try std.testing.expect(!duplicated.isClean());
+    }
 }
 
 test "exact identity audit rejects stale symbol read and write counts independently" {

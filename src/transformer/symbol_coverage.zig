@@ -2554,7 +2554,7 @@ const ExactCtx = struct {
     /// The subset whose direct eval did not come from the source.
     added_eval_units: ?*const std.AutoHashMapUnmanaged(u32, void) = null,
     with_body_roots: *const std.AutoHashMapUnmanaged(u32, void),
-    declaration_counts: []const usize,
+    declared_symbols: std.DynamicBitSetUnmanaged = .{},
     unresolved_nodes: *const std.AutoHashMapUnmanaged(u32, void),
     explicit_global_nodes: *const std.AutoHashMapUnmanaged(u32, void),
     origins: *const std.AutoHashMapUnmanaged(u32, u32),
@@ -3080,7 +3080,7 @@ const ExactCtx = struct {
                 recordScopeMapMismatch(ctx.report, "binding-scope-map-out-of-range", @backingInt(symbol.scope_id), raw_id, symbol_name);
             }
             if (symbol.synthetic_name.len > 0 and
-                (raw_id >= ctx.declaration_counts.len or ctx.declaration_counts[raw_id] == 0))
+                (raw_id >= ctx.declared_symbols.bit_length or !ctx.declared_symbols.isSet(raw_id)))
             {
                 ctx.report.missing_reference += 1;
                 recordLegacyDebt(ctx.report, "missing_reference", finding);
@@ -3320,7 +3320,6 @@ pub fn hasExactReachableReferenceResolution(
     const empty_nodes: std.AutoHashMapUnmanaged(u32, void) = .empty;
     const empty_origins: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     const empty_references: ast_walk.NodeMap(IndexedReference) = .empty;
-    const empty_counts: []const usize = &.{};
     var frame_bindings = try FrameBindings.collect(allocator, ast, symbols);
     defer frame_bindings.deinit(allocator);
     var report: ExactReport = .{};
@@ -3345,7 +3344,6 @@ pub fn hasExactReachableReferenceResolution(
         .helper_scope_map = helper_scope_map,
         .dynamic_eval_units = &empty_nodes,
         .with_body_roots = &empty_nodes,
-        .declaration_counts = empty_counts,
         .unresolved_nodes = &empty_nodes,
         .explicit_global_nodes = &empty_nodes,
         .origins = &empty_origins,
@@ -3521,7 +3519,6 @@ test "non-simple parameter scope discovery tolerates malformed formal parameter 
         .helper_scope_map = &empty_string_usize,
         .dynamic_eval_units = &empty_u32_void,
         .with_body_roots = &empty_u32_void,
-        .declaration_counts = &.{},
         .unresolved_nodes = &empty_u32_void,
         .explicit_global_nodes = &empty_u32_void,
         .origins = &empty_u32_u32,
@@ -5422,21 +5419,20 @@ fn checkExactImpl(
     // A ScopeId represents one lexical boundary. Check the reverse mapping
     // for reachable, kind-compatible owners: stale owners left behind by
     // lowering are allowed, but two live owners cannot share that identity.
-    var first_owner_by_scope: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    defer first_owner_by_scope.deinit(allocator);
+    const first_owner_by_scope = try allocator.alloc(NodeIndex, scopes.len);
+    defer allocator.free(first_owner_by_scope);
+    @memset(first_owner_by_scope, .none);
     for (owner_nodes.items) |raw| {
         const scope_id = scope_owner_map.get(raw) orelse continue;
         if (scope_id >= scopes.len) continue;
         const tag = ast.nodes.items[raw].tag;
         if (!scopeOwnerKindMatches(tag, scopes[scope_id].kind)) continue;
         if (isCanonicalScopeOwnerAlias(ast, &parent_by_node, scope_owner_map, scopes, raw, scope_id)) continue;
-        const first_owner = try first_owner_by_scope.getOrPut(allocator, scope_id);
-        if (first_owner.found_existing) {
-            if (first_owner.value_ptr.* != raw) {
-                recordDuplicateScopeOwner(&report, raw, tag, scope_id, first_owner.value_ptr.*);
-            }
-        } else {
-            first_owner.value_ptr.* = raw;
+        const first = first_owner_by_scope[scope_id];
+        if (first.isNone()) {
+            first_owner_by_scope[scope_id] = @fromBackingInt(raw);
+        } else if (@backingInt(first) != raw) {
+            recordDuplicateScopeOwner(&report, raw, tag, scope_id, @backingInt(first));
         }
     }
     // Rebuild namespace IIFE-scope ownership from the transformed reachable
@@ -5497,8 +5493,10 @@ fn checkExactImpl(
     var own_declarations = if (shared == null) try collectDeclarationNodes(allocator, ast, &reachable_nodes) else NodeSet.empty;
     defer own_declarations.deinit(allocator);
     const declaration_nodes = shared orelse &own_declarations;
-    var declaration_anchor_counts: ast_walk.NodeMap(u32) = .empty;
-    defer declaration_anchor_counts.deinit(allocator);
+    var anchors = try std.DynamicBitSetUnmanaged.initEmpty(allocator, if (require_declaration_anchors) ast.nodes.items.len else 0);
+    defer anchors.deinit(allocator);
+    var duplicate_anchors: std.DynamicBitSetUnmanaged = .{};
+    defer duplicate_anchors.deinit(allocator);
     var declaration_anchor_symbols = try std.DynamicBitSet.initEmpty(allocator, symbols.len);
     defer declaration_anchor_symbols.deinit();
     var references_by_node: ast_walk.NodeMap(IndexedReference) = .empty;
@@ -5559,16 +5557,16 @@ fn checkExactImpl(
             report.helper_symbol_mismatch += 1;
         }
     }
-    var declaration_counts = try allocator.alloc(usize, symbols.len);
-    defer allocator.free(declaration_counts);
-    var ast_declaration_counts = try allocator.alloc(usize, symbols.len);
-    defer allocator.free(ast_declaration_counts);
+    // Only declaration presence is queried. Reads and writes still require
+    // exact counts, and duplicate declaration anchors are keyed by node.
+    var declared_symbols = try std.DynamicBitSetUnmanaged.initEmpty(allocator, symbols.len);
+    defer declared_symbols.deinit(allocator);
+    var ast_declared_symbols = try std.DynamicBitSetUnmanaged.initEmpty(allocator, symbols.len);
+    defer ast_declared_symbols.deinit(allocator);
     var value_counts = try allocator.alloc(usize, symbols.len);
     defer allocator.free(value_counts);
     var write_counts = try allocator.alloc(usize, symbols.len);
     defer allocator.free(write_counts);
-    @memset(declaration_counts, 0);
-    @memset(ast_declaration_counts, 0);
     @memset(value_counts, 0);
     @memset(write_counts, 0);
 
@@ -5577,7 +5575,7 @@ fn checkExactImpl(
         const raw = entry.key_ptr.*;
         if (raw >= symbol_ids.len) continue;
         const sid = symbol_ids[raw] orelse continue;
-        if (sid < symbols.len) ast_declaration_counts[sid] += 1;
+        if (sid < symbols.len) ast_declared_symbols.set(sid);
     }
     // Shared Annex B block-function bindings: their block declarations all
     // anchor one var-scope symbol, so its declaration rows stay unanchored.
@@ -6255,9 +6253,9 @@ fn checkExactImpl(
             continue;
         }
         if (reference.flags.declare) {
-            declaration_counts[sid] += 1;
+            declared_symbols.set(sid);
             if (reference.declaration_node_index.isNone()) {
-                if (ast_declaration_counts[sid] > 0 and !annex_b_alias_symbols.contains(@intCast(sid))) {
+                if (ast_declared_symbols.isSet(sid) and !annex_b_alias_symbols.contains(@intCast(sid))) {
                     report.declaration_identity_mismatch += 1;
                 }
             } else {
@@ -6273,11 +6271,14 @@ fn checkExactImpl(
                     declaration_nodes.contains(declaration_raw))
                 {
                     declaration_anchor_symbols.set(sid);
-                    const anchor_count = try declaration_anchor_counts.getOrPut(allocator, declaration_raw);
-                    if (anchor_count.found_existing) {
-                        anchor_count.value_ptr.* += 1;
-                    } else {
-                        anchor_count.value_ptr.* = 1;
+                    if (require_declaration_anchors) {
+                        if (!anchors.isSet(declaration_raw)) {
+                            anchors.set(declaration_raw);
+                        } else {
+                            // Count an offending node once, even with three or more rows.
+                            if (duplicate_anchors.bit_length == 0) try duplicate_anchors.resize(allocator, ast.nodes.items.len, false);
+                            duplicate_anchors.set(declaration_raw);
+                        }
                     }
                 }
             }
@@ -6343,16 +6344,16 @@ fn checkExactImpl(
         }
     }
     if (require_declaration_anchors) {
-        var checked_declaration_symbols = try std.DynamicBitSet.initEmpty(allocator, symbols.len);
-        defer checked_declaration_symbols.deinit();
+        // The set still contains every valid declaration symbol. Consume
+        // its bit on the first declaration in the original diagnostic order.
         var declaration_iter = declaration_nodes.iterator();
         while (declaration_iter.next()) |entry| {
             const raw = entry.key_ptr.*;
             if (raw >= symbol_ids.len) continue;
             const maybe_id = symbol_ids[raw] orelse continue;
             if (maybe_id >= symbols.len) continue;
-            if (checked_declaration_symbols.isSet(maybe_id)) continue;
-            checked_declaration_symbols.set(maybe_id);
+            if (!ast_declared_symbols.isSet(maybe_id)) continue;
+            ast_declared_symbols.unset(maybe_id);
             report.declaration_anchors_checked += 1;
             if (!declaration_anchor_symbols.isSet(maybe_id) and !annex_b_alias_symbols.contains(maybe_id)) {
                 report.declaration_anchor_mismatch += 1;
@@ -6367,10 +6368,7 @@ fn checkExactImpl(
                 }
             }
         }
-        var anchors = declaration_anchor_counts.iterator();
-        while (anchors.next()) |entry| {
-            if (entry.value_ptr.* > 1) report.declaration_anchor_mismatch += 1;
-        }
+        report.declaration_anchor_mismatch += duplicate_anchors.count();
     }
     if (ast.nodes.items[@backingInt(root)].tag == .program) {
         var aliased_nodes = aliased_statement_parents.iterator();
@@ -6466,7 +6464,7 @@ fn checkExactImpl(
         .references_by_node = &references_by_node,
         .helper_reference_nodes = &helper_refs,
         .helper_scope_map = helper_scope_map,
-        .declaration_counts = declaration_counts,
+        .declared_symbols = declared_symbols,
         .unresolved_nodes = unresolved_nodes,
         .explicit_global_nodes = explicit_global_nodes,
         .origins = origins,
@@ -7705,7 +7703,7 @@ const StrictCtx = struct {
     references: *const ast_walk.NodeMap(ReferenceEvidence),
     synthetic: ?*const std.AutoHashMapUnmanaged(u32, void),
     external_evidence: ?StrictExternalEvidence,
-    reachable_binding_symbols: *std.AutoHashMapUnmanaged(u32, void),
+    reachable_binding_symbols: *std.DynamicBitSetUnmanaged,
     report: *StrictReport,
     seen: NodeSet = .empty,
     /// The gate before publication only asks about findings that need another proof.
@@ -8231,9 +8229,7 @@ fn strictBindingVisit(ctx: *StrictCtx, idx: NodeIndex, node: Node) ast_walk.Walk
         const raw = @backingInt(idx);
         if (raw < ctx.symbol_ids.len) {
             if (ctx.symbol_ids[raw]) |id| {
-                if (id < ctx.symbols.len) ctx.reachable_binding_symbols.put(ctx.allocator, id, {}) catch {
-                    ctx.oom = true;
-                };
+                if (id < ctx.symbols.len) ctx.reachable_binding_symbols.set(id);
             }
         }
         ctx.add(idx, node);
@@ -8521,7 +8517,7 @@ fn checkStrictImpl(
     const reachable = if (structure) |shape| &shape.reachable_nodes.present else &node_scopes.present;
     var reference_evidence = try collectReferenceEvidence(allocator, ast.nodes.items.len, references);
     defer reference_evidence.deinit(allocator);
-    var reachable_binding_symbols: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    var reachable_binding_symbols = try std.DynamicBitSetUnmanaged.initEmpty(allocator, symbols.len);
     defer reachable_binding_symbols.deinit(allocator);
     var output_bindings: NodeSet = .empty;
     defer output_bindings.deinit(allocator);
@@ -8615,7 +8611,7 @@ fn checkStrictImpl(
         // even when it has no emitted local binding.
         if (symbol.decl_flags.is_default_export and std.mem.eql(u8, exactSymbolName(ast, &symbol), "_default")) continue;
         const id: u32 = @intCast(raw_id);
-        if (reachable_binding_symbols.contains(id)) continue;
+        if (reachable_binding_symbols.isSet(id)) continue;
         if (runtime_proof) |proof| if (proof.hasOutputBinding(id)) continue;
         report.orphan_symbols += 1;
         try report.orphan_symbol_findings.append(allocator, .{
@@ -12177,7 +12173,6 @@ fn nestedEnumAuditFixture(a: std.mem.Allocator, source: []const u8) !*NestedEnum
         .helper_scope_map = &f.edited.helper_scope_map,
         .dynamic_eval_units = &f.empty_nodes,
         .with_body_roots = &f.empty_nodes,
-        .declaration_counts = &.{},
         .unresolved_nodes = &analyzer.unresolved_reference_nodes,
         .explicit_global_nodes = &transformer.explicit_global_reference_nodes,
         .origins = &transformer.reference_origin_map,
