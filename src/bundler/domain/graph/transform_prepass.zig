@@ -22238,21 +22238,40 @@ fn minifyGenericPrepassGraph(
                 self.runtime.diagnostics.emit(.raw, "zntc: symbol-identity-minify-refused {s}\n", .{module.path});
         };
         if (semantic.scopes.len != semantic.scope_maps.len) break :minify_transaction null;
-        var source_functions: std.ArrayList(KnownFunction) = .empty;
         const source = try reference_walk.reuseProgram(work, transformer.ast, root, transformer.output_program);
+        var journal = minify_mod.SemanticJournal.init(work, semantic.references, .{ .domain = transformer.ast, .root = root, .symbol_ids = transformer.symbol_ids.items, .owners = &semantic.scope_owner_map, .expressions = &semantic.node_scope_provenance, .class_self = &transformer.class_self_symbol_map, .symbols = semantic.symbols.items, .scopes = semantic.scopes, .source_scope_count = semantic.scope_history.source_scopes.len, .source_epoch = @intCast(semantic.scope_history.events.len), .scope_maps = semantic.scope_maps, .program = &source }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidReferenceIdentity,
+        };
+        // Syntax folding only writes the per-node IDs and its own journal.
+        // Leave all other semantic tables untouched until there is an edit.
+        const ids = try work.dupe(?u32, transformer.symbol_ids.items);
+        var ctx = minify_mod.MinifyCtx.fromSemantic(semantic, ids, self.transform_options_base.minify_syntax);
+        ctx.symbol_ids_mut = ids;
+        ctx.semantic_journal = &journal;
+        ctx.reachable = &source.reachable;
+        ctx.preserve_inferred_names = self.transform_options_base.keep_names or !self.minify_identifiers;
+        minify_mod.minify(transformer.ast, ctx, work, root);
+        // Nothing to shorten: the graph describes this tree already.
+        if (std.mem.eql(u8, std.mem.sliceAsBytes(transformer.ast.nodes.items), std.mem.sliceAsBytes(original_ast.nodes.items)) and
+            std.mem.eql(u32, transformer.ast.extra_data.items, original_ast.extra_data.items)) break :minify_transaction null;
+        folded = true;
+        // No function can retire until a fold edits the tree. Keep the
+        // original graph intact and defer collecting owners and scope history.
+        var source_functions: std.ArrayList(KnownFunction) = .empty;
         for (source.nodes) |raw| {
-            const node = transformer.ast.nodes.items[raw];
+            const node = original_ast.nodes.items[raw];
             const slot: u32 = switch (node.tag) {
                 .function_declaration, .function_expression => @import("../../../parser/ast.zig").FunctionExtra.params,
                 .arrow_function_expression => 0,
                 else => continue,
             };
             const scope = semantic.scope_owner_map.get(raw) orelse continue;
-            const body = transformer.ast.readExtraNode(node.data.extra, slot + 1);
+            const body = original_ast.readExtraNode(node.data.extra, slot + 1);
             try source_functions.append(work, .{
                 .owner = @fromBackingInt(raw),
                 .scope = @fromBackingInt(scope),
-                .params = transformer.ast.readExtraNode(node.data.extra, slot),
+                .params = original_ast.readExtraNode(node.data.extra, slot),
                 .body = body,
                 .body_scope = if (semantic.scope_owner_map.get(@backingInt(body))) |value| @fromBackingInt(value) else .none,
             });
@@ -22275,31 +22294,14 @@ fn minifyGenericPrepassGraph(
                 else => break :minify_transaction null,
             },
         };
-        // Check the source owners before the minifier edits the tree. The
-        // plan targets this candidate header and reads the frozen snapshot.
+        // Validate the original owners against the frozen tree. The plan
+        // targets the edited domain, but all source slots come from before.
         var source_view = before;
         source_view.ast = transformer.ast;
         const retirement = if (source_functions.items.len != 0) source_view.borrowFunctionRetirementCandidates(work, source_functions.items, &before) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :minify_transaction null,
         } else null;
-        var journal = minify_mod.SemanticJournal.init(work, semantic.references, .{ .domain = transformer.ast, .root = root, .symbol_ids = transformer.symbol_ids.items, .owners = &semantic.scope_owner_map, .expressions = &semantic.node_scope_provenance, .class_self = &transformer.class_self_symbol_map, .symbols = semantic.symbols.items, .scopes = semantic.scopes, .source_scope_count = semantic.scope_history.source_scopes.len, .source_epoch = @intCast(semantic.scope_history.events.len), .scope_maps = semantic.scope_maps, .program = &source }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidReferenceIdentity,
-        };
-        // Syntax folding only writes the per-node IDs and its own journal.
-        // Leave all other semantic tables untouched until there is an edit.
-        const ids = try work.dupe(?u32, transformer.symbol_ids.items);
-        var ctx = minify_mod.MinifyCtx.fromSemantic(semantic, ids, self.transform_options_base.minify_syntax);
-        ctx.symbol_ids_mut = ids;
-        ctx.semantic_journal = &journal;
-        ctx.reachable = &source.reachable;
-        ctx.preserve_inferred_names = self.transform_options_base.keep_names or !self.minify_identifiers;
-        minify_mod.minify(transformer.ast, ctx, work, root);
-        // Nothing to shorten: the graph describes this tree already.
-        if (std.mem.eql(u8, std.mem.sliceAsBytes(transformer.ast.nodes.items), std.mem.sliceAsBytes(original_ast.nodes.items)) and
-            std.mem.eql(u32, transformer.ast.extra_data.items, original_ast.extra_data.items)) break :minify_transaction null;
-        folded = true;
         // Provenance import can capture a source scope. Give it the tree as
         // it was before the edit, then apply the journal to the actual tree.
         var editor = SemanticEditor.init(work, &original_ast, semantic.symbols.items, semantic.scopes, semantic.scope_maps, semantic.scope_owner_map, semantic.references, &.{}, semantic.helper_scope_map) catch |err| switch (err) {
