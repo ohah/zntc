@@ -94,7 +94,9 @@ pub const DiskModuleStore = struct {
         const self: *const DiskModuleStore = @ptrCast(@alignCast(ctx));
         const bytes = (self.versions orelse return null).get(io, std.hash.Wyhash.hash(0, path)) orelse return null;
         if (bytes.len != @sizeOf(Row)) return null;
-        const row = std.mem.bytesToValue(Row, bytes[0..@sizeOf(Row)]);
+        // A pack includes unaligned records. Borrow the row, copying only
+        // the version that actually escapes this lookup.
+        const row = std.mem.bytesAsValue(Row, bytes[0..@sizeOf(Row)]);
         const entry = (self.packs orelse return null).get(io, row.module_key) orelse return null;
         const view = module_codec.inspect(entry) catch return null;
         if (std.hash.Wyhash.hash(0, view.ast.source) != row.source_hash) return null;

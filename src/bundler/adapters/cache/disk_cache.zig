@@ -179,10 +179,12 @@ pub const ModulePacks = struct {
     }
 
     pub fn get(self: *Packs, io: Io, key: u64) ?[]const u8 {
+        const cached = &self.buckets[@intCast(key % bucket_count)];
+        if (cached.read_only.load(.acquire)) return cached.disk_rows.get(key);
+
         const bucket = self.acquire(io, key);
         defer bucket.mutex.unlock(io);
-        const row = bucket.index.get(key) orelse return null;
-        return row.bytes;
+        return bucket.pending.get(key) orelse bucket.disk_rows.get(key);
     }
 
     /// Large modules and excess entries retain the individual file path.
@@ -190,25 +192,26 @@ pub const ModulePacks = struct {
         if (bytes.len == 0 or bytes.len > max_item) return false;
         const bucket = self.acquire(io, key);
         defer bucket.mutex.unlock(io);
-        if (bucket.index.getPtr(key)) |old| {
-            // A row rejected by the inner codec may be reparsed. Replace its
-            // borrowed slice without invalidating readers of the original pack.
-            if (old.staged or std.mem.eql(u8, old.bytes, bytes)) return true;
-            const next_size = bucket.size - old.bytes.len + bytes.len;
-            if (next_size > Bucket.max_bucket) return false;
-            old.* = .{ .bytes = try bucket.stage(self.staging_allocator orelse self.allocator, bytes), .staged = true };
-            bucket.size = next_size;
-            bucket.dirty = true;
-            return true;
-        }
-        if (bucket.index.count() == Bucket.max_rows or bucket.size + row_header + bytes.len > Bucket.max_bucket) return false;
-        // Reserve the slot first so a failed allocation never publishes an
-        // incomplete entry or strands a payload on a subsequent map failure.
-        try bucket.index.ensureUnusedCapacity(self.allocator, 1);
+        if (bucket.pending.contains(key)) return true;
+        const original = bucket.disk_rows.get(key);
+        const next_size = if (original) |old| blk: {
+            if (std.mem.eql(u8, old, bytes)) return true;
+            break :blk bucket.size - old.len + bytes.len;
+        } else blk: {
+            if (bucket.row_count == Bucket.max_rows) return false;
+            break :blk bucket.size + row_header + bytes.len;
+        };
+        if (next_size > Bucket.max_bucket) return false;
+
+        // A failed repair leaves the original lookup path intact. Never
+        // change a published table, even after turning off lock-free reads.
+        try bucket.pending.ensureUnusedCapacity(self.allocator, 1);
         const copy = try bucket.stage(self.staging_allocator orelse self.allocator, bytes);
-        bucket.index.putAssumeCapacityNoClobber(key, .{ .bytes = copy, .staged = true });
-        bucket.size += row_header + bytes.len;
+        bucket.pending.putAssumeCapacityNoClobber(key, copy);
+        if (original == null) bucket.row_count += 1;
+        bucket.size = next_size;
         bucket.dirty = true;
+        if (bucket.pending.count() == 1) bucket.read_only.store(false, .release);
         return true;
     }
 
@@ -258,6 +261,7 @@ pub const ModulePacks = struct {
         try std.testing.expectEqualStrings("more", p.get(io, 7 + 99 * bucket_count).?);
         try std.testing.expect(try p.put(io, 7, "first"));
         try std.testing.expect(!p.buckets[7].dirty);
+        try std.testing.expect(p.buckets[7].read_only.load(.acquire));
         const original = p.get(io, 7).?;
         try std.testing.expect(try p.put(io, 7, "reparsed value"));
         try std.testing.expectEqualStrings("first", original);
@@ -268,6 +272,72 @@ pub const ModulePacks = struct {
         @memset(large, 0);
         try std.testing.expect(!try p.put(io, 8, large));
         try std.testing.expect(p.get(io, 8) == null);
+    }
+
+    test "disk_cache: concurrent readers keep immutable pack rows through repair and growth" {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(path);
+        {
+            var seed: Packs = .{ .allocator = a, .root = path };
+            defer seed.deinit();
+            try std.testing.expect(try seed.put(io, 0, "first"));
+            try std.testing.expect(try seed.put(io, bucket_count, "untouched"));
+            seed.flush(io);
+        }
+
+        const Reader = struct {
+            started: Io.Event = .unset,
+            finished: Io.Event = .unset,
+            ok: bool = false,
+
+            fn run(self: *@This(), packs: *Packs) void {
+                const first = packs.get(std.testing.io, 0);
+                self.started.set(std.testing.io);
+                // A lookup racing the writer can observe either complete row.
+                for (0..256) |_| {
+                    const bytes = packs.get(std.testing.io, 0) orelse return;
+                    if (!std.mem.eql(u8, bytes, "first") and !std.mem.eql(u8, bytes, "replacement")) return;
+                    if (!std.mem.eql(u8, packs.get(std.testing.io, bucket_count) orelse return, "untouched")) return;
+                }
+                self.finished.waitUncancelable(std.testing.io);
+                // A previously issued slice survives, while a new lookup
+                // synchronized with the writer must see the replacement.
+                self.ok = std.mem.eql(u8, first orelse return, "first") and
+                    std.mem.eql(u8, packs.get(std.testing.io, 0) orelse return, "replacement") and
+                    std.mem.eql(u8, packs.get(std.testing.io, 127 * bucket_count) orelse return, "added");
+            }
+        };
+        var p: Packs = .{ .allocator = a, .root = path };
+        defer p.deinit();
+        var reader: Reader = .{};
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        defer reader.finished.set(io);
+        group.concurrent(io, Reader.run, .{ &reader, &p }) catch return error.SkipZigTest;
+        reader.started.waitUncancelable(io);
+        const bucket = &p.buckets[0];
+        try std.testing.expect(bucket.read_only.load(.acquire));
+        try std.testing.expect(try p.put(io, 0, "replacement"));
+        try std.testing.expect(!bucket.read_only.load(.acquire));
+        for (2..128) |i| try std.testing.expect(try p.put(io, i * bucket_count, "added"));
+        reader.finished.set(io);
+        try group.await(io);
+        try std.testing.expect(reader.ok);
+        try std.testing.expectEqualStrings("first", bucket.disk_rows.get(0).?);
+        try std.testing.expectEqual(@as(usize, 128), bucket.row_count);
+        p.flush(io);
+        try std.testing.expect(!bucket.read_only.load(.acquire));
+        try std.testing.expectEqualStrings("replacement", p.get(io, 0).?);
+        var reopened: Packs = .{ .allocator = a, .root = path };
+        defer reopened.deinit();
+        try std.testing.expectEqualStrings("replacement", reopened.get(io, 0).?);
+        try std.testing.expectEqualStrings("untouched", reopened.get(io, bucket_count).?);
+        try std.testing.expectEqualStrings("added", reopened.get(io, 127 * bucket_count).?);
+        try std.testing.expectEqual(@as(usize, 128), reopened.buckets[0].row_count);
     }
 
     test "disk_cache: failed staging preserves borrowed rows and leaves new keys retryable" {
@@ -296,6 +366,8 @@ pub const ModulePacks = struct {
         try std.testing.expect(p.get(io, 7 + bucket_count) == null);
         try std.testing.expectEqualStrings("original", p.get(io, 7).?);
         try std.testing.expect(!bucket.dirty);
+        try std.testing.expect(bucket.read_only.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 1), bucket.row_count);
         try std.testing.expectEqual(size, bucket.size);
 
         failing.fail_index = std.math.maxInt(usize);
@@ -347,6 +419,7 @@ pub const ModulePacks = struct {
             defer p.deinit();
             try std.testing.expect(p.get(io, 0) == null);
             try std.testing.expect(p.get(io, bucket_count) == null);
+            try std.testing.expect(!p.buckets[0].read_only.load(.acquire));
             try std.testing.expect(try p.put(io, 0, "recovered"));
             p.flush(io);
             var restored: Packs = .{ .allocator = a, .root = path };
