@@ -15,19 +15,28 @@ pub const row_header = @sizeOf(u64) + @sizeOf(u32);
 
 const Record = struct {
     bytes: []const u8,
-    owned: bool,
+    staged: bool,
 };
 
 mutex: Io.Mutex = .init,
 opened: bool = false,
 original: ?[]u8 = null,
+// Entries read from disk borrow original. New entries share a lifetime
+// but must stay at stable addresses even when the index grows.
+writes: ?std.heap.ArenaAllocator = null,
 index: std.AutoHashMapUnmanaged(u64, Record) = .empty,
 size: usize = checksum_len,
 dirty: bool = false,
 
+/// Called under this bucket's lock. Readers can keep the resulting slice
+/// through publication, until discovery has joined all workers.
+pub fn stage(self: *Bucket, backing: Allocator, bytes: []const u8) ![]const u8 {
+    if (self.writes == null) self.writes = .init(backing);
+    return self.writes.?.allocator().dupe(u8, bytes);
+}
+
 pub fn deinit(self: *Bucket, a: Allocator) void {
-    var rows = self.index.valueIterator();
-    while (rows.next()) |row| if (row.owned) a.free(row.bytes);
+    if (self.writes) |*arena| arena.deinit();
     self.index.deinit(a);
     if (self.original) |bytes| a.free(bytes);
 }
@@ -45,7 +54,7 @@ pub fn decode(self: *Bucket, a: Allocator, data: []u8, number: usize) !void {
         const value = try reader.bytes();
         if (key % bucket_count != number or value.len > max_item or value.len == 0 or
             self.index.count() == max_rows or self.index.contains(key)) return error.InvalidPack;
-        try self.index.put(a, key, .{ .bytes = value, .owned = false });
+        try self.index.put(a, key, .{ .bytes = value, .staged = false });
     }
     self.size = data.len;
     self.original = data;

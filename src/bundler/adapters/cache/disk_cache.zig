@@ -121,6 +121,7 @@ pub const ModulePacks = struct {
     const row_header = Bucket.row_header;
     allocator: Allocator,
     root: []const u8,
+    staging_allocator: ?Allocator = null,
     prefix: enum { modules, sources } = .modules,
     buckets: [bucket_count]Bucket = @splat(.{}),
 
@@ -192,18 +193,20 @@ pub const ModulePacks = struct {
         if (bucket.index.getPtr(key)) |old| {
             // A row rejected by the inner codec may be reparsed. Replace its
             // borrowed slice without invalidating readers of the original pack.
-            if (old.owned or std.mem.eql(u8, old.bytes, bytes)) return true;
+            if (old.staged or std.mem.eql(u8, old.bytes, bytes)) return true;
             const next_size = bucket.size - old.bytes.len + bytes.len;
             if (next_size > Bucket.max_bucket) return false;
-            old.* = .{ .bytes = try self.allocator.dupe(u8, bytes), .owned = true };
+            old.* = .{ .bytes = try bucket.stage(self.staging_allocator orelse self.allocator, bytes), .staged = true };
             bucket.size = next_size;
             bucket.dirty = true;
             return true;
         }
         if (bucket.index.count() == Bucket.max_rows or bucket.size + row_header + bytes.len > Bucket.max_bucket) return false;
-        const copy = try self.allocator.dupe(u8, bytes);
-        errdefer self.allocator.free(copy);
-        try bucket.index.put(self.allocator, key, .{ .bytes = copy, .owned = true });
+        // Reserve the slot first so a failed allocation never publishes an
+        // incomplete entry or strands a payload on a subsequent map failure.
+        try bucket.index.ensureUnusedCapacity(self.allocator, 1);
+        const copy = try bucket.stage(self.staging_allocator orelse self.allocator, bytes);
+        bucket.index.putAssumeCapacityNoClobber(key, .{ .bytes = copy, .staged = true });
         bucket.size += row_header + bytes.len;
         bucket.dirty = true;
         return true;
@@ -265,6 +268,57 @@ pub const ModulePacks = struct {
         @memset(large, 0);
         try std.testing.expect(!try p.put(io, 8, large));
         try std.testing.expect(p.get(io, 8) == null);
+    }
+
+    test "disk_cache: failed staging preserves borrowed rows and leaves new keys retryable" {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(path);
+        {
+            var seed: Packs = .{ .allocator = a, .root = path };
+            defer seed.deinit();
+            try std.testing.expect(try seed.put(io, 7, "original"));
+            seed.flush(io);
+        }
+
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        var p: Packs = .{ .allocator = a, .staging_allocator = failing.allocator(), .root = path };
+        defer p.deinit();
+        const original = p.get(io, 7).?;
+        const bucket = &p.buckets[7];
+        try std.testing.expect(bucket.writes == null);
+        const size = bucket.size;
+        try std.testing.expectError(error.OutOfMemory, p.put(io, 7, "replacement"));
+        try std.testing.expectError(error.OutOfMemory, p.put(io, 7 + bucket_count, "more"));
+        try std.testing.expect(p.get(io, 7 + bucket_count) == null);
+        try std.testing.expectEqualStrings("original", p.get(io, 7).?);
+        try std.testing.expect(!bucket.dirty);
+        try std.testing.expectEqual(size, bucket.size);
+
+        failing.fail_index = std.math.maxInt(usize);
+        try std.testing.expect(try p.put(io, 7, "replacement"));
+        const replacement = p.get(io, 7).?;
+        var bytes: [1024]u8 = @splat(17);
+        for (1..129) |i| {
+            bytes[0] = @intCast(i);
+            try std.testing.expect(try p.put(io, 7 + bucket_count * i, &bytes));
+        }
+        @memset(&bytes, 0);
+        p.flush(io);
+        try std.testing.expect(!bucket.dirty);
+        try std.testing.expectEqualStrings("original", original);
+        try std.testing.expectEqualStrings("replacement", replacement);
+        var reloaded: Packs = .{ .allocator = a, .root = path };
+        defer reloaded.deinit();
+        try std.testing.expectEqualStrings("replacement", reloaded.get(io, 7).?);
+        for (1..129) |i| {
+            const value = reloaded.get(io, 7 + bucket_count * i).?;
+            try std.testing.expectEqual(@as(u8, @intCast(i)), value[0]);
+            try std.testing.expectEqual(@as(u8, 17), value[1023]);
+        }
     }
 
     test "disk_cache: module packs reject damaged keys, invalid lengths and duplicate keys without leaking earlier rows" {
