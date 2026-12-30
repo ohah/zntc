@@ -38,104 +38,244 @@ pub fn isFlowPath(path: []const u8) bool {
     return std.mem.endsWith(u8, path, ".js.flow") or std.mem.endsWith(u8, path, ".jsx.flow");
 }
 
-/// import record identity(kind + span + specifier) 해시맵 컨텍스트 — `mergeImportRecords` 의
-/// 대형 fan-out O(N²) 선형 스캔을 O(1) 조회로 바꾸기 위함. zero-sized(필드 없음)라 Unmanaged
-/// 해시맵의 non-Context 메서드를 그대로 쓴다.
-const ImportRecordIdentityCtx = struct {
-    pub fn hash(_: ImportRecordIdentityCtx, rec: ImportRecord) u64 {
-        var h = std.hash.Wyhash.init(0);
-        h.update(std.mem.asBytes(&rec.kind));
-        h.update(std.mem.asBytes(&rec.span.start));
-        h.update(std.mem.asBytes(&rec.span.end));
-        h.update(rec.specifier);
-        return h.final();
+/// Only these fields identify an import across ASTs. Do not retain a pointer
+/// into the fresh scan as its records may move during in-place compaction.
+const ImportIdentity = struct {
+    kind: types.ImportKind,
+    start: u32,
+    end: u32,
+    specifier: []const u8,
+
+    fn of(rec: *const ImportRecord) ImportIdentity {
+        return .{ .kind = rec.kind, .start = rec.span.start, .end = rec.span.end, .specifier = rec.specifier };
     }
-    pub fn eql(_: ImportRecordIdentityCtx, a: ImportRecord, b: ImportRecord) bool {
-        return sameImportRecordIdentity(a, b);
-    }
+
+    const Context = struct {
+        pub fn hash(_: Context, key: ImportIdentity) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(std.mem.asBytes(&key.kind));
+            h.update(std.mem.asBytes(&key.start));
+            h.update(std.mem.asBytes(&key.end));
+            h.update(key.specifier);
+            return h.final();
+        }
+
+        pub fn eql(_: Context, a: ImportIdentity, b: ImportIdentity) bool {
+            return a.kind == b.kind and a.start == b.start and a.end == b.end and
+                std.mem.eql(u8, a.specifier, b.specifier);
+        }
+    };
 };
 
-pub fn mergeImportRecords(
+/// Consume a fresh, unshared scan in the module arena. The previous records
+/// belong to an earlier graph view and must never be edited. A synthetic
+/// import may need an extra slot, so use a separate buffer in that case.
+pub fn mergeScannedImportRecords(
     arena_alloc: std.mem.Allocator,
+    previous: []const ImportRecord,
+    scanned: []ImportRecord,
+) ![]ImportRecord {
+    // A scan in unchanged source order can transfer metadata in one pass
+    // without an index. Strictly increasing starts prove that no identity
+    // is repeated. Validate the whole scan before overwriting any record.
+    const ctx = ImportIdentity.Context{};
+    var unchanged = previous.len == scanned.len;
+    for (previous, 0..) |*rec, i| {
+        if (isSyntheticImportRecord(rec)) return mergeImportRecords(arena_alloc, previous, scanned);
+        if (unchanged) unchanged = (i == 0 or rec.span.start > previous[i - 1].span.start) and
+            ctx.eql(.of(rec), .of(&scanned[i]));
+    }
+    if (unchanged) {
+        for (previous, scanned) |*old, *fresh| {
+            const source_node = fresh.source_node;
+            fresh.* = old.*;
+            fresh.source_node = source_node;
+        }
+        return scanned;
+    }
+    return mergeInto(arena_alloc, previous, scanned, scanned);
+}
+
+pub fn mergeImportRecords(
+    allocator: std.mem.Allocator,
     previous: []const ImportRecord,
     transformed: []const ImportRecord,
 ) ![]ImportRecord {
-    var records: std.ArrayList(ImportRecord) = .empty;
-    errdefer records.deinit(arena_alloc);
+    var capacity = transformed.len;
+    for (previous) |*rec| {
+        if (isSyntheticImportRecord(rec)) capacity += 1;
+    }
+    const buffer = try allocator.alloc(ImportRecord, capacity);
+    errdefer allocator.free(buffer);
+    const merged = try mergeInto(allocator, previous, transformed, buffer);
+    return allocator.realloc(buffer, merged.len);
+}
 
-    // 대형 fan-out(mega-entry — HMR/resync 경로): previous/records 를 record 마다 identity 로
-    // 선형 스캔하면 O(transformed×previous)+O(transformed×records)=O(N²). 임계값 초과 시
-    // identity 해시맵으로 O(1) 조회. arena_alloc 은 module parse_arena(long-lived)라 개별
-    // deinit 안 함(arena 일괄 해제 — #1287); 임계값으로 대형 모듈만 인덱싱해 arena 누적 제한.
-    const Ctx = ImportRecordIdentityCtx;
+fn mergeInto(
+    allocator: std.mem.Allocator,
+    previous: []const ImportRecord,
+    transformed: []const ImportRecord,
+    buffer: []ImportRecord,
+) ![]ImportRecord {
+    var records: std.ArrayList(ImportRecord) = .initBuffer(buffer);
+
+    // A single index handles both matching and deduplication for high fan-out.
+    // A non-null value points at the first previous record; null means emitted.
     const use_index = previous.len + transformed.len > 64;
-    var prev_index: std.HashMapUnmanaged(ImportRecord, ImportRecord, Ctx, 80) = .empty;
-    var added: std.HashMapUnmanaged(ImportRecord, void, Ctx, 80) = .empty;
-    // 이 함수는 arena 를 소유하지 않으므로(caller 가 deinit) 여기 deinit 은 함수 반환 시
-    // 실행 = caller arena.deinit 보다 먼저라 #1287 순서 문제 없음. 실제 arena 면 free 는
-    // 안전한 no-op(일괄 해제), non-arena caller(테스트 등)는 누수 방지. 미사용 시 .empty no-op.
-    defer prev_index.deinit(arena_alloc);
-    defer added.deinit(arena_alloc);
+    var index: std.HashMapUnmanaged(ImportIdentity, ?*const ImportRecord, ImportIdentity.Context, 80) = .empty;
+    defer index.deinit(allocator);
     if (use_index) {
-        try prev_index.ensureTotalCapacity(arena_alloc, @intCast(previous.len));
-        // `added` 는 loop1(transformed) + loop2(synthetic previous 만)에서 추가되므로
-        // transformed.len + synthetic 수가 정확한 상한. previous 순회 김에 synthetic 카운트
-        // (별도 스캔 없음) → previous.len 전체 예약 대비 과다예약 제거.
-        var synthetic_prev: usize = 0;
-        for (previous) |rec| {
-            const gop = prev_index.getOrPutAssumeCapacity(rec);
-            if (!gop.found_existing) gop.value_ptr.* = rec; // 첫 매칭 우선(findImportRecord 와 동일)
-            if (isSyntheticImportRecord(rec)) synthetic_prev += 1;
+        try index.ensureTotalCapacity(allocator, @intCast(previous.len + transformed.len));
+        for (previous) |*rec| {
+            const entry = index.getOrPutAssumeCapacity(.of(rec));
+            if (!entry.found_existing) entry.value_ptr.* = rec;
         }
-        try added.ensureTotalCapacity(arena_alloc, @intCast(transformed.len + synthetic_prev));
     }
 
-    for (transformed) |rec| {
+    // The write cursor never passes the record just read, including when
+    // duplicates are skipped and buffer aliases transformed.
+    for (transformed) |*rec| {
+        var merged = rec.*;
         if (use_index) {
-            if (added.getOrPutAssumeCapacity(rec).found_existing) continue;
-        } else if (hasImportRecord(records.items, rec)) continue;
-        var merged = if (use_index)
-            (prev_index.get(rec) orelse rec)
-        else
-            (findImportRecord(previous, rec) orelse rec);
+            const entry = index.getOrPutAssumeCapacity(.of(rec));
+            if (entry.found_existing) merged = (entry.value_ptr.* orelse continue).*;
+            entry.value_ptr.* = null;
+        } else {
+            if (findImportRecord(records.items, rec) != null) continue;
+            if (findImportRecord(previous, rec)) |old| merged = old.*;
+        }
         // Resolution belongs to the known dependency; syntax owns its current
         // literal anchor. A cloned/re-written AST must not keep the old node.
         merged.source_node = rec.source_node;
-        try records.append(arena_alloc, merged);
+        records.appendAssumeCapacity(merged);
     }
-    for (previous) |rec| {
-        // transformer 가 type-only import 를 제거한 뒤에도 이전 parser record 를 되살리면
-        // strictExecutionOrder 가 타입 전용 모듈까지 평가한다. AST 에 없는 record 는 버리고,
-        // AST 노드가 없는 synthetic record(Flow enum runtime 등)만 보존한다.
+    // Both callers reserve exactly one extra slot per synthetic record.
+    if (buffer.len == transformed.len) return records.items;
+    for (previous) |*rec| {
+        // Discard imports removed by the transform (e.g. type-only imports).
+        // Only synthetic dependencies without a source span survive removal.
         if (!isSyntheticImportRecord(rec)) continue;
         if (use_index) {
-            if (added.getOrPutAssumeCapacity(rec).found_existing) continue;
-        } else if (hasImportRecord(records.items, rec)) continue;
-        try records.append(arena_alloc, rec);
+            const prior = index.getPtr(.of(rec)).?;
+            if (prior.* == null) continue;
+            prior.* = null;
+        } else if (findImportRecord(records.items, rec) != null) continue;
+        records.appendAssumeCapacity(rec.*);
     }
-    return records.toOwnedSlice(arena_alloc);
+    return records.items;
 }
 
-fn findImportRecord(records: []const ImportRecord, needle: ImportRecord) ?ImportRecord {
-    for (records) |rec| {
-        if (sameImportRecordIdentity(rec, needle)) return rec;
+fn findImportRecord(records: []const ImportRecord, needle: *const ImportRecord) ?*const ImportRecord {
+    const ctx = ImportIdentity.Context{};
+    for (records) |*rec| {
+        if (ctx.eql(.of(rec), .of(needle))) return rec;
     }
     return null;
 }
 
-fn hasImportRecord(records: []const ImportRecord, needle: ImportRecord) bool {
-    return findImportRecord(records, needle) != null;
-}
-
-fn sameImportRecordIdentity(rec: ImportRecord, needle: ImportRecord) bool {
-    return rec.kind == needle.kind and
-        rec.span.start == needle.span.start and
-        rec.span.end == needle.span.end and
-        std.mem.eql(u8, rec.specifier, needle.specifier);
-}
-
-fn isSyntheticImportRecord(rec: ImportRecord) bool {
+fn isSyntheticImportRecord(rec: *const ImportRecord) bool {
     return rec.span.start == 0 and rec.span.end == 0;
+}
+
+test "mergeScannedImportRecords unchanged fan-out needs no index and still refreshes syntax" {
+    var previous: [40]ImportRecord = undefined;
+    for (&previous, 0..) |*rec, i| {
+        rec.* = .{
+            .specifier = "./dep",
+            .kind = .static_import,
+            .span = .{ .start = @intCast(i + 1), .end = @intCast(i + 2) },
+            .resolved = @fromBackingInt(@as(u32, @intCast(100 + i))),
+        };
+    }
+    var fresh = previous;
+    for (&fresh, 0..) |*rec, i| {
+        rec.resolved = .none;
+        rec.source_node = @fromBackingInt(@as(u32, @intCast(10 + i)));
+    }
+    const merged = try mergeScannedImportRecords(std.testing.failing_allocator, &previous, &fresh);
+    try std.testing.expectEqual(previous.len, merged.len);
+    for (merged, 0..) |rec, i| {
+        try std.testing.expectEqual(previous[i].resolved, rec.resolved);
+        try std.testing.expectEqual(@as(u32, @intCast(i + 10)), @backingInt(rec.source_node));
+    }
+
+    // An identical sequence with a repeated anchor still needs deduplication.
+    previous[1] = previous[0];
+    fresh[1] = fresh[0];
+    const deduped = try mergeScannedImportRecords(std.testing.allocator, &previous, &fresh);
+    try std.testing.expectEqual(previous.len - 1, deduped.len);
+    try std.testing.expectEqual(previous[2].resolved, deduped[1].resolved);
+}
+
+test "mergeScannedImportRecords compacts the fresh scan without allocating or mutating previous bindings" {
+    const old: ImportRecord = .{
+        .specifier = "./dep",
+        .kind = .static_import,
+        .span = .{ .start = 3, .end = 8 },
+        .source_node = @fromBackingInt(@as(u32, 1)),
+        .resolved = @fromBackingInt(@as(u32, 7)),
+    };
+    var duplicate = old;
+    duplicate.resolved = @fromBackingInt(@as(u32, 8));
+    const previous = [_]ImportRecord{ old, duplicate };
+    var current = old;
+    current.source_node = @fromBackingInt(@as(u32, 9));
+    current.resolved = .none;
+    var fresh = [_]ImportRecord{ current, old, current, current };
+    fresh[2].kind = .require;
+    fresh[3].specifier = "./new";
+
+    const merged = try mergeScannedImportRecords(std.testing.failing_allocator, &previous, &fresh);
+    try std.testing.expect(merged.ptr == fresh[0..].ptr);
+    try std.testing.expectEqual(@as(usize, 3), merged.len);
+    try std.testing.expectEqual(old.resolved, merged[0].resolved);
+    try std.testing.expectEqual(current.source_node, merged[0].source_node);
+    try std.testing.expectEqual(old.source_node, previous[0].source_node);
+    try std.testing.expectEqual(types.ImportKind.require, merged[1].kind);
+    try std.testing.expect(merged[1].resolved.isNone());
+    try std.testing.expectEqualStrings("./new", merged[2].specifier);
+    try std.testing.expect(merged[2].resolved.isNone());
+}
+
+test "mergeScannedImportRecords indexed compaction retains first anchors and stable identities" {
+    var previous: [40]ImportRecord = undefined;
+    for (&previous, 0..) |*rec, i| {
+        rec.* = .{
+            .specifier = "./dep",
+            .kind = .static_import,
+            .span = .{ .start = @intCast(i + 1), .end = @intCast(i + 2) },
+            .resolved = @fromBackingInt(@as(u32, @intCast(100 + i))),
+        };
+    }
+    var fresh: [42]ImportRecord = undefined;
+    fresh[0] = .{ .specifier = "./new", .kind = .static_import, .span = .{ .start = 1, .end = 2 } };
+    fresh[1] = fresh[0];
+    for (fresh[2..41], 0..) |*rec, i| {
+        rec.* = previous[i];
+        rec.resolved = .none;
+        rec.source_node = @fromBackingInt(@as(u32, @intCast(10 + i)));
+    }
+    fresh[41] = fresh[0];
+    const merged = try mergeScannedImportRecords(std.testing.allocator, &previous, &fresh);
+    try std.testing.expect(merged.ptr == fresh[0..].ptr);
+    try std.testing.expectEqual(@as(usize, 40), merged.len);
+    try std.testing.expectEqualStrings("./new", merged[0].specifier);
+    try std.testing.expect(merged[0].resolved.isNone());
+    for (merged[1..], 0..) |rec, i| {
+        try std.testing.expectEqual(previous[i].resolved, rec.resolved);
+        try std.testing.expectEqual(@as(u32, @intCast(10 + i)), @backingInt(rec.source_node));
+        try std.testing.expect(previous[i].source_node.isNone());
+    }
+}
+
+test "mergeScannedImportRecords grows only for synthetic dependencies and deduplicates them" {
+    const synthetic: ImportRecord = .{ .specifier = "\x00synth", .kind = .require, .span = .EMPTY };
+    var fresh = [_]ImportRecord{.{ .specifier = "./dep", .kind = .static_import, .span = .{ .start = 1, .end = 2 } }};
+    const merged = try mergeScannedImportRecords(std.testing.allocator, &.{ synthetic, synthetic }, &fresh);
+    defer std.testing.allocator.free(merged);
+    try std.testing.expectEqual(@as(usize, 2), merged.len);
+    try std.testing.expectEqualStrings("./dep", merged[0].specifier);
+    try std.testing.expectEqualStrings("\x00synth", merged[1].specifier);
 }
 
 test "mergeImportRecords drops parser record removed by transform" {
