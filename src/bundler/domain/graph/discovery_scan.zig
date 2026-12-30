@@ -14,24 +14,38 @@ const graph_require_context = @import("require_context.zig");
 const expandRequireContextRecords = graph_require_context.expandRecords;
 
 /// resolve 결과를 저장하는 구조체. scanWorker가 기록, 메인 스레드가 적용.
-pub const ResolveOutput = struct {
-    resolved: ?plugin_mod.ResolvedModule = null,
-    is_error: bool = false,
-    /// 실패가 `--alias`/`--fallback` 대상 해석 실패였다 (#4606).
-    mapped_target_missing: bool = false,
-    skipped: bool = false,
+// Each edge has exactly one outcome. Use one tag instead of an optional
+// payload plus several flags, and construct the final value in one pass.
+pub const ResolveOutput = union(enum) {
+    resolved: plugin_mod.ResolvedModule,
+    skipped,
+    failed,
+    mapped_target_missing,
+    /// Null resolution, including allocation failures diagnosed by the worker.
+    unavailable,
 };
 
 /// 이벤트 큐 기반 스캔 결과. 워커가 채널로 전송, 메인이 수신.
 pub const ScanResult = struct {
     module_idx: ModuleIndex,
     resolve_outputs: []ResolveOutput,
+
+    pub fn deinit(self: ScanResult, allocator: std.mem.Allocator) void {
+        // Resolved paths are borrowed from the resolve cache.
+        allocator.free(self.resolve_outputs);
+    }
+
+    fn publish(results: []const ScanResult, allocator: std.mem.Allocator, io: std.Io, channel: *MpscChannel(ScanResult)) void {
+        if (!channel.sendBatch(io, results)) {
+            for (results) |result| result.deinit(allocator);
+        }
+    }
 };
 
 /// Event-queue scan worker: parse and resolve, then send the result to the channel.
 /// It does not mutate graph topology, so the main thread remains the sole writer.
 pub fn scanWorker(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, channel: *MpscChannel(ScanResult)) void {
-    channel.send(io, self.scanModule(io, idx));
+    ScanResult.publish(&.{self.scanModule(io, idx)}, self.allocator, io, channel);
 }
 
 /// 한 워커가 연속 인덱스 구간 [lo, hi) 를 순차 scan 해 모듈당 ScanResult 를 send 한다.
@@ -39,7 +53,7 @@ pub fn scanWorker(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, channel: *Mp
 /// 을 amortize 하기 위해 build_flow 가 모듈당 group.async 대신 청크 단위로 호출한다(#4007).
 /// **불변식**: [lo, hi) 는 호출자(메인 스레드)가 단일스레드로 .state!=.ready 임을 검증한
 /// 연속 구간이다 — 워커는 .state 를 읽지 않으므로 applyScanResult(메인) 와 race 없음.
-/// 모듈당 결과를 개별 send 하므로 recv/applyScanResult/inflight 회계는 per-module 그대로.
+/// 발행을 묶어도 모듈당 결과 1개이므로 recv/applyScanResult/inflight 회계는 그대로.
 pub fn scanRangeWorker(self: *ModuleGraph, io: std.Io, lo: usize, hi: usize, channel: *MpscChannel(ScanResult)) void {
     var scratch: parse.Scratch = .{};
     defer scratch.deinit(self.allocator);
@@ -47,7 +61,16 @@ pub fn scanRangeWorker(self: *ModuleGraph, io: std.Io, lo: usize, hi: usize, cha
 }
 
 fn scanRange(self: *ModuleGraph, io: std.Io, channel: *MpscChannel(ScanResult), scratch: *parse.Scratch, lo: usize, hi: usize) void {
-    for (lo..hi) |i| channel.send(io, scanWithScratch(self, io, .fromUsize(i), scratch));
+    // Keep the producer batch bounded even for very large explicit-job
+    // chunks. Always flush the tail before retiring or taking more work.
+    var results: [PendingScans.batch_size]ScanResult = undefined;
+    var start = lo;
+    while (start < hi) {
+        const batch = results[0..@min(hi - start, results.len)];
+        for (batch, start..) |*result, i| result.* = scanWithScratch(self, io, .fromUsize(i), scratch);
+        ScanResult.publish(batch, self.allocator, io, channel);
+        start += batch.len;
+    }
 }
 
 /// Workers can take more modules as soon as they finish parsing a group.
@@ -89,7 +112,11 @@ pub const PendingScans = struct {
             return null;
         }
         const lo = self.next;
-        self.next += @min(batch_size, self.end - lo);
+        // Leave a module for each peer on narrow frontiers. With eight
+        // modules and eight workers, taking four at a time starved six.
+        // An inline worker may still drain the whole range on its own.
+        const available = (self.end - lo) -| (self.active - 1);
+        self.next += @min(batch_size, @max(1, available));
         return .{ .lo = lo, .hi = self.next };
     }
 
@@ -99,6 +126,36 @@ pub const PendingScans = struct {
         while (self.take()) |range| scanRange(graph, io, channel, &scratch, range.lo, range.hi);
     }
 };
+
+test "pending scans split narrow waves and amortize wide waves" {
+    var pending: PendingScans = .{};
+    try std.testing.expectEqual(8, pending.submit(100, 108, 8).?);
+    for (100..108) |i| {
+        const part = pending.take().?;
+        try std.testing.expectEqual(i, part.lo);
+        try std.testing.expectEqual(i + 1, part.hi);
+    }
+    try std.testing.expectEqual(0, pending.submit(108, 140, 8).?);
+    const wide = pending.take().?;
+    try std.testing.expectEqual(108, wide.lo);
+    try std.testing.expectEqual(PendingScans.batch_size, wide.hi - wide.lo);
+    while (pending.take() != null) {}
+    for (0..7) |_| try std.testing.expect(pending.take() == null);
+    try std.testing.expectEqual(0, pending.active);
+}
+
+test "scan publication releases all resolve outputs after channel allocation failure" {
+    const allocator = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var channel = MpscChannel(ScanResult).init(failing.allocator());
+    defer channel.deinit();
+    var results: [2]ScanResult = undefined;
+    for (&results, 0..) |*result, i| {
+        result.* = .{ .module_idx = .fromUsize(i), .resolve_outputs = try allocator.alloc(ResolveOutput, i + 1) };
+    }
+    ScanResult.publish(&results, allocator, std.testing.io, &channel);
+    try std.testing.expectError(error.SendFailed, channel.recv(std.testing.io));
+}
 
 test "pending scans extend a busy range, skip holes and restart after retirement" {
     const expect = std.testing.expect;
@@ -120,7 +177,9 @@ test "pending scans extend a busy range, skip holes and restart after retirement
     try expect(pending.take() == null);
     try expect(pending.active == 0);
     try expect(pending.submit(30, 33, 2).? == 2);
-    try expect(pending.take().?.lo == 30);
+    const first = pending.take().?;
+    try expect(first.lo == 30 and first.hi == 32);
+    try expect(pending.take().?.lo == 32);
     try expect(pending.take() == null);
     try expect(pending.take() == null);
 }
@@ -141,7 +200,7 @@ pub fn scanModuleRangeSequential(self: *ModuleGraph, io: std.Io, start: usize, e
 pub fn applyScanResult(self: *ModuleGraph, io: std.Io, result: ScanResult) !void {
     var apply_scope = profile.begin(.graph_discover_apply);
     defer apply_scope.end();
-    defer if (result.resolve_outputs.len > 0) self.allocator.free(result.resolve_outputs);
+    defer result.deinit(self.allocator);
 
     const mod_idx = @backingInt(result.module_idx);
     const mod_ptr = self.modules.at(mod_idx);
@@ -155,21 +214,22 @@ pub fn applyScanResult(self: *ModuleGraph, io: std.Io, result: ScanResult) !void
     // SegmentedList (#1779 PR #3) appends do not invalidate existing pointers,
     // so *Module pointers held by inflight workers remain valid. The old
     // ArrayList-era drain/realloc path is no longer needed.
-    for (records, 0..) |record, rec_i| {
-        if (rec_i < resolves.len) {
-            // Workers resolve paths independently of demand, including
-            // missing imports which must still be diagnosed. Decide whether
-            // to link here, with the latest requests and a single owner.
-            if (!resolves[rec_i].is_error and
-                (resolves[rec_i].skipped or !self.shouldLinkResolvedRecordForModule(mod_idx, rec_i, record)))
-            {
-                self.markRecordLazyResolved(mod_idx, rec_i);
-                if (resolves[rec_i].resolved) |resolved| self.discardResolvedModule(resolved);
-                continue;
-            }
-            self.modules.at(mod_idx).import_records[rec_i].mapped_target_missing = resolves[rec_i].mapped_target_missing;
-            try self.applyResolveResult(io, mod_idx, rec_i, record, resolves[rec_i].resolved, resolves[rec_i].is_error);
+    const count = @min(records.len, resolves.len);
+    for (records[0..count], resolves[0..count], 0..) |record, *output, rec_i| {
+        // Workers resolve paths independently of demand, including
+        // missing imports which must still be diagnosed. Decide whether
+        // to link here, with the latest requests and a single owner.
+        const is_error = output.* == .failed or output.* == .mapped_target_missing;
+        if (!is_error and
+            (output.* == .skipped or !self.shouldLinkResolvedRecordForModule(mod_idx, rec_i, record)))
+        {
+            self.markRecordLazyResolved(mod_idx, rec_i);
+            if (output.* == .resolved) self.discardResolvedModule(output.resolved);
+            continue;
         }
+        mod_ptr.import_records[rec_i].mapped_target_missing = output.* == .mapped_target_missing;
+        const resolved = if (output.* == .resolved) output.resolved else null;
+        try self.applyResolveResult(io, mod_idx, rec_i, record, resolved, is_error);
     }
     if (self.hasDeferredRequestedImports(mod_idx)) {
         try self.resolveModuleImports(io, result.module_idx);
@@ -213,23 +273,18 @@ fn scanWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*
     expandRequireContextRecords(self, io, mod_idx);
 
     const records = mod_ptr.import_records;
-    var results = self.allocator.alloc(ResolveOutput, records.len) catch {
+    const results = self.allocator.alloc(ResolveOutput, records.len) catch {
         self.addDiag(.resolve_error, .@"error", module_path, Span.EMPTY, .resolve, "Out of memory allocating resolve results", null);
         return .{ .module_idx = idx, .resolve_outputs = &.{} };
     };
-    for (results) |*r| r.* = .{};
 
     {
         var resolve_scope = profile.begin(.graph_discover_scan_worker_resolve);
         defer resolve_scope.end();
 
-        for (records, 0..) |record, rec_i| {
-            if (record.kind == .require_context) {
-                results[rec_i].skipped = true;
-                continue;
-            }
-            if (record.resolved != .none or record.is_external) {
-                results[rec_i].skipped = true;
+        for (records, results) |record, *output| {
+            if (record.kind == .require_context or record.resolved != .none or record.is_external) {
+                output.* = .skipped;
                 continue;
             }
 
@@ -241,11 +296,12 @@ fn scanWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*
                     const resolve_result = runner.runResolveId(record.specifier, module_path, self.allocator, &hook_ctx) catch |err| switch (err) {
                         error.PluginFailed, error.LoweringFailed => {
                             self.addPluginFailureDiag(hook_ctx.failure, module_path, record.span, .resolve);
-                            results[rec_i] = .{ .is_error = true };
+                            output.* = .failed;
                             continue;
                         },
                         error.OutOfMemory => {
                             self.addDiag(.resolve_error, .@"error", module_path, record.span, .resolve, "Out of memory during resolve", record.specifier);
+                            output.* = .unavailable;
                             continue;
                         },
                     };
@@ -253,9 +309,10 @@ fn scanWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*
                         // PR resolve interning: plugin path → cache.path_pool 로 옮김 (caller borrow 일관).
                         const interned = self.resolve_cache.internPluginResult(io, plugin_result) catch |err| {
                             self.addDiag(.resolve_error, .@"error", module_path, record.span, .resolve, @errorName(err), record.specifier);
+                            output.* = .unavailable;
                             continue;
                         };
-                        results[rec_i] = .{ .resolved = interned, .is_error = false };
+                        output.* = .{ .resolved = interned };
                         continue;
                     }
                 }
@@ -268,18 +325,16 @@ fn scanWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*
                 record.kind,
             ) catch |err| switch (err) {
                 error.ModuleNotFound, error.MappedTargetNotFound => {
-                    results[rec_i] = .{
-                        .is_error = true,
-                        .mapped_target_missing = err == error.MappedTargetNotFound,
-                    };
+                    output.* = if (err == error.MappedTargetNotFound) .mapped_target_missing else .failed;
                     continue;
                 },
                 error.OutOfMemory => {
                     self.addDiag(.resolve_error, .@"error", module_path, record.span, .resolve, "Out of memory during resolve", record.specifier);
+                    output.* = .unavailable;
                     continue;
                 },
             };
-            results[rec_i] = .{ .resolved = resolved };
+            output.* = if (resolved) |target| .{ .resolved = target } else .unavailable;
         }
     }
 

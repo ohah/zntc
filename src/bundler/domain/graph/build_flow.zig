@@ -123,13 +123,12 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
         // 이 await 뒤에 실행)되도록 defer await. recv 가 OOM 시 error 를 던질 때 워커가 떠도는
         // 채 채널이 teardown 되는 UAF + 기존 `try applyScanResult` 에러 경로의 await 누락을 함께
         // 막는다(정상 경로의 명시 await 를 이 defer 로 대체).
-        // (알려진 한계: 에러-abort 시 미소비 ScanResult 의 resolve_outputs 는 해제 안 됨 —
-        // (a) 워커가 await 직전 send 한 채널 큐 잔류분(channel.deinit 가 item-단위로 못 풂),
-        // (b) recvBatch 로 drain 됐으나 applyScanResult 중간 에러로 적용 못 한 batch 잔류분
-        //     (batch.deinit 도 backing 만 풀고 item 은 안 풂). 둘 다 같은 클래스이며 총량은
-        //     batch 화 전후로 비슷하다(미소비분이 큐↔batch 로 갈릴 뿐). 이미 빌드를 접는 rare
-        //     OOM/에러 경로라 수용 — leak-clean 종료가 필요하면 별도 drain follow-up.)
-        defer group.await(io) catch {};
+        defer {
+            group.await(io) catch {};
+            // No more publishers. On abort, release results that arrived
+            // after the last drain, including workers finishing in await.
+            for (channel.queue.items) |result| result.deinit(self.allocator);
+        }
         var inflight: usize = 0;
 
         // #4007: 모듈당 group.async 는 0.16 std.Io.Group 의 per-task dispatch 비용(태스크당
@@ -161,7 +160,9 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
             inflight -= n;
             // 적용 순서는 비보장이나 determinism 은 renumber(#3564)라 무관(applyScanResult 는
             // result.module_idx 로 적용 → 순서 독립, 기존 swapRemove 경로도 비-FIFO 였음).
-            for (batch.items) |result| {
+            for (batch.items, 0..) |result, i| {
+                // applyScanResult owns the current item even on error.
+                errdefer for (batch.items[i + 1 ..]) |remaining| remaining.deinit(self.allocator);
                 try graph_discovery_scan.applyScanResult(self, io, result);
             }
             dispatchPendingChunked(self, io, &pending, &group, &channel, &spawned_up_to, &inflight, parallelism);
@@ -195,7 +196,7 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
 /// 비용 amortize). disabled(.ready) 모듈은 메인 스레드가 단일스레드로 건너뛰며 *연속 비-ready
 /// 구간* 만 워커에 넘긴다 → scanRange 가 .state 를 안 읽어 applyScanResult(메인) 와 race
 /// 없음(#1779 worker race-safety 불변식 유지). inflight 는 per-module 누적(워커가 모듈당 결과
-/// 개별 send) → recv/applyScanResult 회계 불변. determinism(#3564)은 dispatch 단위와 무관.
+/// 1개, 묶어서 발행) → recv/applyScanResult 회계 불변. determinism(#3564)은 dispatch 단위와 무관.
 fn dispatchPendingChunked(
     self: *ModuleGraph,
     io: std.Io,

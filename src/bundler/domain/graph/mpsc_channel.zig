@@ -52,13 +52,24 @@ pub fn MpscChannel(comptime T: type) type {
 
         /// 워커 스레드에서 호출. 결과를 큐에 추가하고 메인 스레드에 시그널.
         pub fn send(self: *Self, io: std.Io, item: T) void {
+            _ = self.sendBatch(io, (&item)[0..1]);
+        }
+
+        /// Publish the whole slice under one lock. On failure no item was
+        /// enqueued and the caller retains ownership of the entire slice.
+        pub fn sendBatch(self: *Self, io: std.Io, items: []const T) bool {
+            if (items.len == 0) return true;
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
-            // append OOM 시 item 은 drop 되지만 send_failed 로 표시(아래 field doc 참조, #4009).
-            self.queue.append(self.allocator, item) catch {
+            // Only one reader, and it can sleep only while the queue is
+            // empty. Wake it on that transition even on append OOM (#4009).
+            const wake = self.queue.items.len == 0;
+            defer if (wake) self.cond.signal(io);
+            self.queue.appendSlice(self.allocator, items) catch {
                 self.send_failed = true;
+                return false;
             };
-            self.cond.signal(io); // 성공/실패 모두 발행 — recv 를 깨워 소비 or send_failed 확인.
+            return true;
         }
 
         pub const RecvError = error{
@@ -137,6 +148,26 @@ pub fn MpscChannel(comptime T: type) type {
             return n;
         }
     };
+}
+
+test "MpscChannel.sendBatch: consecutive producers share a drain, failed publication is atomic" {
+    const io = std.testing.io;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = failing.allocator();
+    var ch = MpscChannel(u32).init(allocator);
+    defer ch.deinit();
+    var batch: std.ArrayListUnmanaged(u32) = .empty;
+    defer batch.deinit(allocator);
+    try ch.queue.ensureTotalCapacityPrecise(allocator, 4);
+    try std.testing.expect(ch.sendBatch(io, &.{}));
+    try std.testing.expect(ch.sendBatch(io, &.{ 1, 2 }));
+    try std.testing.expect(ch.sendBatch(io, &.{3}));
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expect(!ch.sendBatch(io, &.{ 4, 5 }));
+    try std.testing.expectEqual(3, try ch.recvBatch(io, &batch));
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, batch.items);
+    try std.testing.expectError(error.SendFailed, ch.recvBatch(io, &batch));
 }
 
 test "MpscChannel: 정상 send 후 전부 recv (소비 순서는 비보장 — recv 는 swapRemove)" {
