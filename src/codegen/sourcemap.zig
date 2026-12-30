@@ -243,6 +243,9 @@ pub const SourceMapOptions = struct {
 pub const SourceMapBuilder = struct {
     mappings: std.ArrayList(Mapping),
     sources: std.ArrayList([]const u8),
+    // Eager identity maps can use the graph paths directly. Once an owned
+    // source is added, keep the rest owned too, without a flag for each path.
+    borrowed_source_prefix: usize = 0,
     /// Eager bundles can refer to graph text until serialization. A lazy
     /// map or a traced plugin source needs to keep its own copy.
     source_contents: std.ArrayList(SourceContent),
@@ -291,7 +294,7 @@ pub const SourceMapBuilder = struct {
     }
 
     pub fn deinit(self: *SourceMapBuilder) void {
-        for (self.sources.items) |s| self.allocator.free(s);
+        for (self.sources.items[self.borrowed_source_prefix..]) |s| self.allocator.free(s);
         for (self.source_contents.items) |c| if (!c.borrowed) self.allocator.free(c.text);
         for (self.names.items) |n| self.allocator.free(n);
         self.mappings.deinit(self.allocator);
@@ -350,6 +353,16 @@ pub const SourceMapBuilder = struct {
         const copy = try self.allocator.dupe(u8, source_name);
         errdefer self.allocator.free(copy);
         try self.sources.append(self.allocator, copy);
+        return idx;
+    }
+
+    /// The caller must keep this path alive through serialization. A plugin
+    /// chain or generated helper can introduce owned names in the same map.
+    pub fn addBorrowedSource(self: *SourceMapBuilder, source_name: []const u8) !u32 {
+        if (self.borrowed_source_prefix != self.sources.items.len) return self.addSource(source_name);
+        const idx: u32 = @intCast(self.sources.items.len);
+        try self.sources.append(self.allocator, source_name);
+        self.borrowed_source_prefix += 1;
         return idx;
     }
 
@@ -923,4 +936,29 @@ test "eager JSON matches repeatable lazy maps and releases mappings even on allo
     for ([_]bool{ false, true }) |functions| {
         try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{functions});
     }
+}
+
+test "source map path ownership survives mixed sources, moving and allocation failures" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var local = SourceMapBuilder.init(a);
+            var moved = false;
+            defer if (!moved) local.deinit();
+            local.sources_content = false;
+            const graph_path: []const u8 = "src/thing.ts";
+            try std.testing.expectEqual(0, try local.addBorrowedSource(graph_path));
+            try std.testing.expect(graph_path.ptr == local.sources.items[0].ptr);
+            var temporary = "input.ts".*;
+            try std.testing.expectEqual(1, try local.addSource(&temporary));
+            @memset(&temporary, '!');
+            try std.testing.expectEqual(2, try local.addBorrowedSource(graph_path));
+            const heap = try local.moveToHeap(a);
+            moved = true;
+            defer heap.destroy(a);
+            const json = try heap.finishJSON("out.js", null);
+            defer a.free(json);
+            try std.testing.expect(std.mem.indexOf(u8, json, "[\"src/thing.ts\",\"input.ts\",\"src/thing.ts\"]") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }

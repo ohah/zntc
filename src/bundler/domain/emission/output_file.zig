@@ -22,6 +22,9 @@ pub const OutputFile = struct {
     /// code splitting 시 이 chunk 에 포함된 모듈들의 절대경로 (rolldown `chunk.moduleIds` 호환).
     /// 단일 번들 모드 및 asset output 은 빈 slice. caller 가 소유 — deinit 에서 해제.
     module_ids: []const []const u8 = &.{},
+    /// Split chunks own their module paths together. Other producers can
+    /// still supply individually owned paths, including single-file facades.
+    module_id_storage: ?[]const u8 = null,
     /// 이 chunk 가 import 하는 다른 chunk 들의 출력 path 목록.
     imports: []const []const u8 = &.{},
     /// 진입점과 `import()` 대상 chunk: 실행하는 데 필요한 모든 시트의 출력 path. 실행 순서대로.
@@ -51,6 +54,22 @@ pub const OutputFile = struct {
 
     pub const Kind = enum { chunk, asset };
 
+    /// Replace a table of borrowed paths with slices of one owned buffer.
+    /// The table stays untouched if allocating the storage fails.
+    pub fn packModuleIds(allocator: std.mem.Allocator, paths: [][]const u8) ![]u8 {
+        var total: usize = 0;
+        for (paths) |path| total = std.math.add(usize, total, path.len) catch return error.OutOfMemory;
+        const storage = try allocator.alloc(u8, total);
+        var offset: usize = 0;
+        for (paths) |*path| {
+            const destination = storage[offset..][0..path.len];
+            @memcpy(destination, path.*);
+            path.* = destination;
+            offset += destination.len;
+        }
+        return storage;
+    }
+
     pub fn deinit(self: OutputFile, allocator: std.mem.Allocator) void {
         if (self.compiler_output_program) |program| program.destroy();
         for (self.compiler_output_snippets) |program| program.destroy();
@@ -58,7 +77,11 @@ pub const OutputFile = struct {
         if (self.public_entry_facade) |facade| allocator.free(facade.source_path);
         allocator.free(self.path);
         allocator.free(self.contents);
-        for (self.module_ids) |id| allocator.free(id);
+        if (self.module_id_storage) |bytes| {
+            allocator.free(bytes);
+        } else {
+            for (self.module_ids) |id| allocator.free(id);
+        }
         if (self.module_ids.len > 0) allocator.free(self.module_ids);
         for (self.imports) |im| allocator.free(im);
         if (self.imports.len > 0) allocator.free(self.imports);

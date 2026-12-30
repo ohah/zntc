@@ -14,7 +14,7 @@ pub const ModuleMappingArgs = struct {
     sm: *SourceMap.SourceMapBuilder,
     module_id: []const u8,
     source: []const u8,
-    /// Only for source text kept alive by the graph until this map is written.
+    /// Only for module paths and text kept alive by the graph until this map is written.
     borrow_source: bool = false,
     /// Mappings of the module's code, from its start to its end.
     maps: []const SourceMap.Mapping,
@@ -275,7 +275,10 @@ const MappingResolver = union(enum) {
 
     fn init(args: ModuleMappingArgs) !MappingResolver {
         if (args.plugin_source_maps.len == 0) {
-            const idx = try args.sm.addSource(args.module_id);
+            const idx = if (args.borrow_source)
+                try args.sm.addBorrowedSource(args.module_id)
+            else
+                try args.sm.addSource(args.module_id);
             if (args.sources_content and args.source.len > 0) {
                 if (args.borrow_source)
                     try args.sm.addBorrowedSourceContent(args.source)
@@ -750,6 +753,7 @@ test "addModuleMappings borrows only stable graph sources and owns traced and de
     };
     try addModuleMappings(args);
     try testing.expect(backing.allocated_bytes < graph_text.len);
+    try testing.expect(args.module_id.ptr == sm.sources.items[0].ptr);
     try testing.expectEqual(graph_text.ptr, sm.source_contents.items[0].text.ptr);
 
     args.start.line = 1;
@@ -761,16 +765,23 @@ test "addModuleMappings borrows only stable graph sources and owns traced and de
 
     var temporary = "temporary".*;
     args.start.line = 2;
-    args.module_id = "later.js";
+    var temporary_path = "later.js".*;
+    args.module_id = &temporary_path;
     args.source = &temporary;
     args.plugin_source_maps = &.{};
     args.borrow_source = false;
     try addModuleMappings(args);
+    @memset(&temporary_path, 'x');
     @memset(&temporary, 'x');
 
     const json = try sm.generateJSON("out.js");
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
+    const paths = parsed.value.object.get("sources").?.array.items;
+    try testing.expectEqual(3, paths.len);
+    try testing.expectEqualStrings("graph.js", paths[0].string);
+    try testing.expectEqualStrings("original.ts", paths[1].string);
+    try testing.expectEqualStrings("later.js", paths[2].string);
     const contents = parsed.value.object.get("sourcesContent").?.array.items;
     try testing.expectEqual(3, contents.len);
     try testing.expectEqualStrings(graph_text, contents[0].string);

@@ -849,14 +849,22 @@ fn prepareBatchJoin(
 ) !void {
     var bytes: usize = 0;
     var mappings: usize = 0;
+    var sources: usize = 0;
     for (results) |result| {
         if (result.err) |err| return err;
         if (result.code) |code| bytes +|= code.len;
-        if (result.mappings) |points| mappings +|= points.len;
+        if (result.mappings) |points| {
+            mappings +|= points.len;
+            sources += @intFromBool(points.len != 0);
+        }
     }
     if (results.len < 2) return;
     try output.ensureUnusedCapacity(allocator, bytes);
-    if (builder) |sm| try sm.mappings.ensureUnusedCapacity(sm.allocator, mappings);
+    if (builder) |sm| {
+        try sm.mappings.ensureUnusedCapacity(sm.allocator, mappings);
+        try sm.sources.ensureUnusedCapacity(sm.allocator, sources);
+        if (sm.sources_content) try sm.source_contents.ensureUnusedCapacity(sm.allocator, sources);
+    }
 }
 
 test "chunk batch join reserves output and mappings before consuming any result" {
@@ -874,12 +882,48 @@ test "chunk batch join reserves output and mappings before consuming any result"
     results[255].err = null;
     try prepareBatchJoin(a, &output, &sm, &results);
     const allocations = tracking.allocations;
-    for (&results) |result| {
+    for (&results, 0..) |result, i| {
         try output.appendSlice(a, result.code.?);
         try sm.mappings.appendSlice(a, result.mappings.?);
+        try std.testing.expectEqual(i, try sm.addBorrowedSource("module.js"));
+        try sm.addBorrowedSourceContent("console.log('a');");
     }
     try std.testing.expectEqual(allocations, tracking.allocations);
     try std.testing.expectEqual(results.len, sm.mappings.items.len);
+}
+
+test "chunk module IDs own one string buffer in execution order" {
+    var tracking = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = tracking.allocator();
+    var graph_path = "/src/한글.ts".*;
+    const paths = try a.alloc([]const u8, 256);
+    const path: []const u8 = &graph_path;
+    @memset(paths, path);
+    paths[0] = "";
+    paths[1] = "\x00virtual";
+    paths[255] = "/src/last.js";
+    tracking.fail_index = tracking.allocations;
+    try std.testing.expectError(error.OutOfMemory, OutputFile.packModuleIds(a, paths));
+    try std.testing.expect(paths[2].ptr == graph_path[0..].ptr);
+    tracking.fail_index = std.math.maxInt(usize);
+    const storage = try OutputFile.packModuleIds(a, paths);
+    const file = OutputFile{ .path = "", .contents = "", .module_ids = paths, .module_id_storage = storage };
+    defer file.deinit(a);
+    try std.testing.expectEqual(2, tracking.allocations);
+    @memset(&graph_path, '!');
+    try std.testing.expectEqualStrings("", file.module_ids[0]);
+    try std.testing.expectEqualStrings("\x00virtual", file.module_ids[1]);
+    for (file.module_ids[2..255]) |id| try std.testing.expectEqualStrings("/src/한글.ts", id);
+    try std.testing.expectEqualStrings("/src/last.js", file.module_ids[255]);
+}
+
+test "chunk module IDs retain the individual ownership of other producers" {
+    const a = std.testing.allocator;
+    const paths = try a.alloc([]const u8, 1);
+    paths[0] = try a.dupe(u8, "original.mjs");
+    const file = OutputFile{ .path = "", .contents = "", .module_ids = paths };
+    defer file.deinit(a);
+    try std.testing.expectEqualStrings("original.mjs", file.module_ids[0]);
 }
 
 test "chunk batch join traces minified Unicode bodies after a rewritten dynamic import" {
@@ -5244,7 +5288,15 @@ fn emitChunksWithoutFacades(
         const legal_mode = options.legal_comments.resolveDefault(options.dev_mode);
         var legal = legal_comments.List.init(allocator);
         defer legal.deinit();
-        for (sorted_mods) |mod_idx| if (graph.getModule(mod_idx)) |m| try legal.addModule(m);
+        // Collect moduleIds in execution order during the same graph walk.
+        // The output must remain valid after the graph is destroyed.
+        var paths = try std.ArrayList([]const u8).initCapacity(allocator, sorted_mods.len);
+        defer paths.deinit(allocator);
+        for (sorted_mods) |mod_idx| {
+            const m = graph.getModule(mod_idx) orelse continue;
+            paths.appendAssumeCapacity(m.path);
+            if (legal_mode != .none and legal_mode != .@"inline") try legal.addModule(m);
+        }
         const legal_text = try legal.finish(allocator, &chunk_output, legal_mode);
         errdefer if (legal_text) |text| allocator.free(text);
         if (legal_text != null and legal_mode == .linked) try legal_comments.appendLink(allocator, &chunk_output, filename);
@@ -5255,24 +5307,10 @@ fn emitChunksWithoutFacades(
             try chunk_output.append(allocator, '\n');
         }
 
-        // rolldown `chunk.moduleIds` 호환 — 이 chunk 에 포함된 모듈 경로 목록.
-        // exec_index 순으로 정렬된 sorted_mods 에서 JS 모듈만 수집 (asset/CSS 제외).
-        const module_ids = blk: {
-            var ids = try std.ArrayList([]const u8).initCapacity(allocator, sorted_mods.len);
-            errdefer {
-                for (ids.items) |p| allocator.free(p);
-                ids.deinit(allocator);
-            }
-            for (sorted_mods) |mod_idx| {
-                const m = graph.getModule(mod_idx) orelse continue;
-                ids.appendAssumeCapacity(try allocator.dupe(u8, m.path));
-            }
-            break :blk try ids.toOwnedSlice(allocator);
-        };
-        errdefer {
-            for (module_ids) |id| allocator.free(id);
-            allocator.free(module_ids);
-        }
+        const module_ids = try paths.toOwnedSlice(allocator);
+        errdefer allocator.free(module_ids);
+        const module_id_storage = try OutputFile.packModuleIds(allocator, module_ids);
+        errdefer allocator.free(module_id_storage);
         // Source edges populate exports_to. Compiler-artifact imports also
         // consume raw PM helper exports without adding Source import edges.
         const export_names = blk: {
@@ -5362,6 +5400,7 @@ fn emitChunksWithoutFacades(
             .compiler_output_snippets = snippets,
             .contents = try chunk_output.toOwnedSlice(allocator),
             .module_ids = module_ids,
+            .module_id_storage = module_id_storage,
             .exports = export_names,
             .sourcemap_builder = chunk_sourcemap_builder,
             .module_dev_codes = dev_codes_slice,
