@@ -3,6 +3,7 @@
 const std = @import("std");
 const types = @import("../types.zig");
 const Module = @import("module.zig").Module;
+const Ast = @import("../../../parser/ast.zig").Ast;
 const Parser = @import("../../../parser/parser.zig").Parser;
 const Span = @import("../../../lexer/token.zig").Span;
 const ScopeId = @import("../../../semantic/scope.zig").ScopeId;
@@ -54,9 +55,18 @@ fn dropLocalRequires(allocator: std.mem.Allocator, parser: *Parser, symbol_ids: 
 
 /// The linker can rebuild a missing index. Keep escaped identifiers in
 /// the module arena because decoding their names can allocate strings.
-pub fn canIndexNamespaceWithoutArena(ast: *const @import("../../../parser/ast.zig").Ast) bool {
+pub fn canIndexNamespaceWithoutArena(ast: *const Ast) bool {
     return std.mem.indexOfScalar(u8, ast.source, '\\') == null and
         std.mem.indexOfScalar(u8, ast.string_table.items, '\\') == null;
+}
+
+/// Identifier minification always runs the JS prepass and rebuilds the
+/// index from its output. Only direct namespace imports feed source uses
+/// into that rebuild. Named and default imports have no source-side data.
+pub fn needsSourceNamespaceIndex(minify_identifiers: bool, module: *const Module, ast: *const Ast) bool {
+    if (!minify_identifiers or !module.module_type.isJavaScriptLike()) return true;
+    for (module.import_bindings) |binding| if (binding.kind == .namespace) return true;
+    return module.import_bindings.len != 0 and !canIndexNamespaceWithoutArena(ast);
 }
 
 pub fn materialize(
@@ -197,16 +207,8 @@ pub fn materialize(
         ) catch module.import_records;
     }
 
-    // Identifier minification always runs the JS prepass and rebuilds the
-    // index from its output. Only direct namespace imports feed source uses
-    // into that rebuild. Named and default imports have no source-side data.
-    const needs_source_index = blk: {
-        if (!self.minify_identifiers or !module.module_type.isJavaScriptLike()) break :blk true;
-        for (module.import_bindings) |binding| if (binding.kind == .namespace) break :blk true;
-        break :blk module.import_bindings.len != 0 and !canIndexNamespaceWithoutArena(&parser.ast);
-    };
     module.namespace_access_index = null;
-    if (needs_source_index) {
+    if (needsSourceNamespaceIndex(self.minify_identifiers, module, &parser.ast)) {
         var namespace_scope = profile.begin(.graph_discover_pm_post_namespace_access);
         defer namespace_scope.end();
         // PR #3738: index 를 module 에 store — linker 가 fetch (build 1회 절약).

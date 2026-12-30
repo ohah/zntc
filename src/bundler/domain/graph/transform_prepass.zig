@@ -27970,7 +27970,13 @@ fn resyncModuleGraphMetadata(
         );
         module.import_bindings = refreshed_import_bindings;
 
-        if (known.nodes != null and deferNamedNamespaceIndex(ast, module.import_bindings)) {
+        // Only the unmodified cache view has the parser's module decision.
+        // It needs exactly the same source properties as a cold parse.
+        const needs_index = if (known.is_module != null)
+            @import("parser_metadata.zig").needsSourceNamespaceIndex(self.minify_identifiers, module, ast)
+        else
+            known.nodes == null or !deferNamedNamespaceIndex(ast, module.import_bindings);
+        if (!needs_index) {
             module.namespace_access_index = null;
         } else {
             // PR #3738 (C6 perf): namespace 외 모든 import local 도 interest 에 추가 — linker 의
@@ -36098,6 +36104,46 @@ test "class sidecar fresh wrapper receipts reject crossed producer edges" {
     try std.testing.expectError(error.DuplicateSourceClass, duplicate.insert(a, &t.wrapper_class_self_bindings));
     try std.testing.expect(std.meta.eql(saved, t.wrapper_class_self_bindings.getPtr(selected_key).?.*));
     try std.testing.expect(try Check.run(a, module, source, &receipt, &t, root, &output, &original));
+}
+
+test "cached source namespace index follows the parser before identifier minification" {
+    const t = std.testing;
+    const Form = enum { named, default, direct, escaped, plain };
+    for ([_]Form{ .named, .default, .direct, .escaped, .plain }) |form| {
+        var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(t.allocator, .{
+            .inputs = @import("../../tests/test_helpers.zig").inputs,
+            .platform = .node,
+        });
+        defer cache.deinit();
+        var graph = @import("graph.zig").ModuleGraph.init(t.allocator, &cache);
+        defer graph.deinit();
+        const index = try graph.addModule(t.io, "/entry.mjs");
+        const importer = graph.moduleAtMut(index).?;
+        importer.source = switch (form) {
+            .named, .plain => "import {ns} from './barrel.mjs'; console.log(ns.value);",
+            .default => "import ns from './provider.mjs'; console.log(ns.value);",
+            .direct => "import * as ns from './provider.mjs'; console.log(ns.value);",
+            .escaped => "import {ns} from './barrel.mjs'; console.log(ns.\\u0076alue);",
+        };
+        graph.parseModule(t.io, index);
+        try t.expect(importer.transform_cache == null);
+        try t.expect(importer.namespace_access_index != null);
+
+        // Restore the untouched parse tree with no graph metadata. Check the
+        // source index here, before the transform replaces it with its own.
+        importer.import_records = &.{};
+        importer.import_bindings = &.{};
+        importer.namespace_access_index = null;
+        graph.minify_identifiers = form != .plain;
+        try prepareCachedAst(&graph, importer, importer.parse_arena.?.allocator());
+        try t.expectEqual(1, importer.import_bindings.len);
+        try t.expectEqual(form != .named and form != .default, importer.namespace_access_index != null);
+        if (form == .direct) {
+            const props = importer.import_bindings[0].namespace_used_properties orelse return error.MissingNamespaceUses;
+            try t.expectEqual(1, props.len);
+            try t.expectEqualStrings("value", props[0]);
+        }
+    }
 }
 
 test "graph prepass preserves direct namespace uses and resolves deferred named imports" {
