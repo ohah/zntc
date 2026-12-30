@@ -29,28 +29,25 @@ pub fn resolveLoader(self: *const ModuleGraph, ext: []const u8) types.ParsedLoad
 
 /// vue/svelte SFC 의 sub-import (예: `App.vue?vue&type=style&lang.css`) 처럼
 /// query/fragment 가 붙은 가상 specifier 에서 loader 결정용 확장자를 추출한다.
-/// `?` 위치를 한 번만 scan 해 두 검사를 모두 처리 — query 가 없는 일반 경로
-/// (대부분) 에서도 hot path 비용을 한 번으로 묶는다. (#3022)
-///
-/// 1. query 의 마지막 토큰이 `lang.X` 형식이면 그 `.X` 를 반환 — vite SFC 관례.
-/// 2. 아니면 query/fragment 제거한 base path 의 표준 extension 을 반환.
-fn loaderExtensionFor(abs_path: []const u8) []const u8 {
-    const q_opt = std.mem.indexOfScalar(u8, abs_path, '?');
-    const h_opt = std.mem.indexOfScalar(u8, abs_path, '#');
-
-    if (q_opt) |q| {
-        const query_end = if (h_opt) |h| @min(h, abs_path.len) else abs_path.len;
-        const query = abs_path[q + 1 .. query_end];
-        var it = std.mem.tokenizeScalar(u8, query, '&');
+/// Reuse the split made for filesystem lookup. A fragment is never part
+/// of the language override, even if it contains a question mark.
+fn loaderExtensionFor(base: []const u8, suffix: []const u8) []const u8 {
+    if (suffix.len != 0 and suffix[0] == '?') {
+        const end = std.mem.indexOfScalar(u8, suffix, '#') orelse suffix.len;
+        var it = std.mem.tokenizeScalar(u8, suffix[1..end], '&');
         while (it.next()) |token| {
-            if (std.mem.startsWith(u8, token, "lang.")) {
-                return token[4..]; // ".X" — leading dot 포함
-            }
+            if (std.mem.startsWith(u8, token, "lang.")) return token[4..];
         }
-        return std.fs.path.extension(abs_path[0..q]);
     }
-    if (h_opt) |h| return std.fs.path.extension(abs_path[0..h]);
-    return std.fs.path.extension(abs_path);
+    return std.fs.path.extension(base);
+}
+
+test "loader extension uses only the SFC query before a fragment" {
+    const expect = std.testing.expectEqualStrings;
+    try expect(".ts", loaderExtensionFor("app.ts", ""));
+    try expect(".css", loaderExtensionFor("app.vue", "?vue&type=style&lang.css#test"));
+    try expect(".vue", loaderExtensionFor("app.vue", "?vue#frag&lang.js"));
+    try expect(".tsx", loaderExtensionFor("app.tsx", "#frag?lang.css"));
 }
 
 pub fn discardResolvedModule(self: *ModuleGraph, resolved: plugin_mod.ResolvedModule) void {
@@ -70,8 +67,10 @@ pub fn markRecordLazyResolved(self: *ModuleGraph, mod_idx: usize, rec_i: usize) 
 /// The id of the module that `with { type: "…" }` asks for: the file itself if it is read
 /// that way anyway. Owned by the pool of paths.
 pub fn attributedPath(self: *ModuleGraph, path: []const u8, attribute: types.PathAttribute.Type) ![]const u8 {
-    const query = types.ViteQuery.fromPath(path);
-    const usual = (if (query) |q| q.loader() else null) orelse resolveLoader(self, loaderExtensionFor(path)).loader;
+    const base = types.stripPathQuery(path);
+    const suffix = path[base.len..];
+    const query = types.ViteQuery.fromPath(suffix);
+    const usual = (if (query) |q| q.loader() else null) orelse resolveLoader(self, loaderExtensionFor(base, suffix)).loader;
     if (attribute != .css and usual == types.PathAttribute.loader(attribute)) return path;
     const id = try types.PathAttribute.append(self.allocator, path, attribute);
     defer self.allocator.free(id);
@@ -124,10 +123,17 @@ pub fn addModuleWithResolveDir(self: *ModuleGraph, io: std.Io, abs_path: []const
     const resolve_dir_owned = if (resolve_dir) |dir| try self.allocator.dupe(u8, dir) else null;
     errdefer if (resolve_dir_owned) |dir| self.allocator.free(dir);
 
-    var module = Module.init(index, path_owned);
-    module.prepared_path = try preparedPath(self, io, types.stripPathQuery(path_owned));
+    const base = types.stripPathQuery(path_owned);
+    const prepared = try preparedPath(self, io, base);
+    // Complete all fallible work before initializing the slot. The graph
+    // owner publishes only after the final loader override is installed.
+    const slot = try self.modules.reserveAppend(self.allocator);
+    const module = slot.item;
+    module.* = Module.init(index, path_owned);
+    module.prepared_path = prepared;
     module.resolve_dir = resolve_dir_owned;
-    const ext_for_loader = loaderExtensionFor(abs_path);
+    const suffix = path_owned[base.len..];
+    const ext_for_loader = loaderExtensionFor(base, suffix);
     module.module_type = ModuleType.fromExtension(ext_for_loader);
     // 로더 결정: --loader 오버라이드 → 확장자 기본값
     const parsed_loader = resolveLoader(self, ext_for_loader);
@@ -140,7 +146,7 @@ pub fn addModuleWithResolveDir(self: *ModuleGraph, io: std.Io, abs_path: []const
     // inline-limit 에 먹혀 data URL 이 되면 요청과 어긋난다.
     // `?worker` 는 로더가 아니라 별도 가상 모듈이라 여기서 처리하지 않는다
     // (parse 단계의 parseWorkerWrapperModule).
-    if (types.ViteQuery.fromPath(abs_path)) |vq| {
+    if (types.ViteQuery.fromPath(suffix)) |vq| {
         if (vq.loader()) |l| {
             module.loader = l;
             module.loader_explicit = true;
@@ -155,7 +161,7 @@ pub fn addModuleWithResolveDir(self: *ModuleGraph, io: std.Io, abs_path: []const
     s_alloc.end();
 
     var s_put = profile.begin(.graph_discover_incr_add_module_put);
-    try self.modules.append(self.allocator, module);
+    slot.publish(&self.modules);
     entry.key_ptr.* = path_owned;
     entry.value_ptr.* = index;
     s_put.end();

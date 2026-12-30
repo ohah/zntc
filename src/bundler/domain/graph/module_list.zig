@@ -73,6 +73,27 @@ pub fn StableSegmentedList(comptime T: type) type {
         }
 
         pub fn append(self: *Self, allocator: Allocator, item: T) !void {
+            const pending = try self.reserveAppend(allocator);
+            pending.item.* = item;
+            pending.publish(self);
+        }
+
+        pub const PendingAppend = struct {
+            index: usize,
+            item: *T,
+
+            /// Only the owner may publish, once the entire value is ready.
+            pub fn publish(pending: PendingAppend, list: *Self) void {
+                std.debug.assert(list.len == pending.index);
+                @atomicStore(usize, &list.len, pending.index + 1, .release);
+            }
+        };
+
+        /// Initialize large values directly in a stable slot, without
+        /// exposing a partially initialized value to count()/at() readers.
+        /// Single writer, at most one outstanding reservation. Abandoning
+        /// it leaves count unchanged and the slot available for reuse.
+        pub fn reserveAppend(self: *Self, allocator: Allocator) !PendingAppend {
             const idx = self.len;
             const shelf_idx = shelfIndex(idx);
             if (shelf_idx >= MAX_SHELVES) return error.OutOfMemory;
@@ -86,8 +107,7 @@ pub fn StableSegmentedList(comptime T: type) type {
             }
 
             const inner = boxInShelf(idx, shelf_idx);
-            self.shelves[shelf_idx].?[inner] = item;
-            @atomicStore(usize, &self.len, idx + 1, .release);
+            return .{ .index = idx, .item = &self.shelves[shelf_idx].?[inner] };
         }
 
         /// Index 기반 access. caller 는 `idx < count()` 확인 책임.
@@ -155,6 +175,25 @@ pub fn StableSegmentedList(comptime T: type) type {
 // ============================================================
 // Tests
 // ============================================================
+
+test "StableSegmentedList: a reserved slot is invisible until published and reusable after abort" {
+    const allocator = std.testing.allocator;
+    var list = StableSegmentedList(u32){};
+    defer list.deinit(allocator);
+    try list.append(allocator, 10);
+    const first = list.at(0);
+    const abandoned = try list.reserveAppend(allocator);
+    abandoned.item.* = 20;
+    try std.testing.expectEqual(1, list.count());
+    const next = try list.reserveAppend(allocator);
+    try std.testing.expect(next.item == abandoned.item);
+    next.item.* = 30;
+    try std.testing.expectEqual(1, list.count());
+    next.publish(&list);
+    try std.testing.expectEqual(2, list.count());
+    try std.testing.expectEqual(10, first.*);
+    try std.testing.expectEqual(30, list.at(1).*);
+}
 
 test "StableSegmentedList: basic append + at" {
     const allocator = std.testing.allocator;
