@@ -27889,6 +27889,8 @@ pub fn resyncModuleGraphMetadataAfterAstMutation(
 const KnownOfTree = struct {
     /// What the parser decided, for a tree that nothing has changed since.
     is_module: ?bool = null,
+    /// Only the cached source pass can skip work for identifier minification.
+    minify_identifiers: bool = false,
     /// The result of `collectReachableNodeIndices`.
     nodes: ?[]const u32 = null,
 };
@@ -27973,7 +27975,7 @@ fn resyncModuleGraphMetadata(
         // Only the unmodified cache view has the parser's module decision.
         // It needs exactly the same source properties as a cold parse.
         const needs_index = if (known.is_module != null)
-            @import("parser_metadata.zig").needsSourceNamespaceIndex(self.minify_identifiers, module, ast)
+            @import("parser_metadata.zig").needsSourceNamespaceIndex(known.minify_identifiers, module, ast)
         else
             known.nodes == null or !deferNamedNamespaceIndex(ast, module.import_bindings);
         if (!needs_index) {
@@ -28212,7 +28214,10 @@ pub fn prepareCachedAst(self: anytype, module: *Module, arena_alloc: std.mem.All
     } else {
         purity.markUserPureCalls(ast, self.pure);
     }
-    try resyncModuleGraphMetadata(self, module, arena_alloc, .{ .is_module = ast.is_es_module });
+    try resyncModuleGraphMetadata(self, module, arena_alloc, .{
+        .is_module = ast.is_es_module,
+        .minify_identifiers = self.minify_identifiers,
+    });
     try @import("parser_metadata.zig").capturePublicCjsFacadeKeys(module, arena_alloc);
     module.prebuilt_stmt_info = null;
     if (ast.has_flow_enum_declaration) {
