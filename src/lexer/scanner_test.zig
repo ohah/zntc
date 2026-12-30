@@ -95,6 +95,34 @@ test "Scanner: identifiers and keywords" {
     try std.testing.expectEqualStrings("bar", scanner.tokenText());
 }
 
+test "Scanner: identifier tails flag only consumed escapes at keyword boundaries" {
+    const source =
+        \\cl\u0061ss class classy le\u0074 as\u{79}nc a0123456789abcdef\u0030 aβ\u0061 if\u002D
+    ;
+    var scanner = try Scanner.init(std.testing.allocator, source);
+    defer scanner.deinit();
+
+    const cases = [_]struct { text: []const u8, kind: Kind, escaped: bool }{
+        .{ .text = "cl\\u0061ss", .kind = .escaped_keyword, .escaped = true },
+        .{ .text = "class", .kind = .kw_class, .escaped = false },
+        .{ .text = "classy", .kind = .identifier, .escaped = false },
+        .{ .text = "le\\u0074", .kind = .escaped_strict_reserved, .escaped = true },
+        .{ .text = "as\\u{79}nc", .kind = .identifier, .escaped = true },
+        .{ .text = "a0123456789abcdef\\u0030", .kind = .identifier, .escaped = true },
+        .{ .text = "aβ\\u0061", .kind = .identifier, .escaped = true },
+        // A hyphen cannot continue an identifier, so its escape belongs to the next token.
+        .{ .text = "if", .kind = .kw_if, .escaped = false },
+    };
+    for (cases) |case| {
+        try scanner.next();
+        try std.testing.expectEqualStrings(case.text, scanner.tokenText());
+        try std.testing.expectEqual(case.kind, scanner.token.kind);
+        try std.testing.expectEqual(case.escaped, scanner.token.has_escape);
+    }
+    try scanner.next();
+    try std.testing.expectEqual(Kind.syntax_error, scanner.token.kind);
+}
+
 test "Scanner: whitespace and newlines set has_newline_before" {
     const source = "a\nb";
     var scanner = try Scanner.init(std.testing.allocator, source);

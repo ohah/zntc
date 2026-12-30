@@ -180,6 +180,28 @@ test "keywords map lookup" {
     try std.testing.expect(keywords.get("foo") == null);
 }
 
+test "keyword candidates match the complete vocabulary and reject colliding names" {
+    try std.testing.expectEqual(Kind.identifier, token_mod.identifierKind(""));
+    try std.testing.expectEqual(Kind.identifier, token_mod.identifierKind("x"));
+    try std.testing.expectEqual(Kind.identifier, token_mod.identifierKind("instanceofSuffix"));
+
+    // Every suffix substitution keeps both index bytes and the length.
+    // First- and second-byte substitutions also exercise cross-word collisions.
+    var buffer: [keywords.max_len]u8 = undefined;
+    for (keywords.keys(), keywords.values()) |word, kind| {
+        try std.testing.expectEqual(kind, token_mod.identifierKind(word));
+        const name = buffer[0..word.len];
+        @memcpy(name, word);
+        for (word, 0..) |original, i| {
+            for (0..256) |byte| {
+                name[i] = @intCast(byte);
+                try std.testing.expectEqual(keywords.get(name) orelse .identifier, token_mod.identifierKind(name));
+            }
+            name[i] = original;
+        }
+    }
+}
+
 test "Span.len and merge" {
     const a = Span{ .start = 5, .end = 10 };
     const b = Span{ .start = 10, .end = 20 };

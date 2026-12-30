@@ -596,7 +596,7 @@ pub const Scanner = struct {
                     }
                     // IdentifierStart가 확인되었으면 나머지 IdentifierPart를 스캔
                     if (self.current != before_start) {
-                        self.scanIdentifierTail();
+                        _ = self.scanIdentifierTail();
                     }
                     break :blk .private_identifier;
                 },
@@ -607,11 +607,9 @@ pub const Scanner = struct {
                     // 해 hot loop 의 instruction-cache footprint 를 줄였다. cold
                     // 분기는 ASCII-only JS/TS corpus 에서는 거의 호출되지 않음.
                     if (isAsciiIdentStart(c)) {
-                        self.scanIdentifierTail();
+                        self.token.has_escape = self.scanIdentifierTail();
                         const text = self.tokenText();
-                        // escape가 포함되어 있으면 디코딩 후 키워드 매칭
-                        if (std.mem.indexOfScalar(u8, text, '\\') != null) {
-                            self.token.has_escape = true;
+                        if (self.token.has_escape) {
                             const decoded = self.decodeIdentifierEscapes(text);
                             if (decoded) |name| {
                                 if (token.keywords.get(name)) |kw| {
@@ -625,7 +623,7 @@ pub const Scanner = struct {
                             }
                             break :blk .identifier;
                         }
-                        break :blk token.keywords.get(text) orelse .identifier;
+                        break :blk token.identifierKind(text);
                     } else {
                         // 함수 본문 첫 문장의 @branchHint(.cold) 가 outline 을
                         // 유도하므로 call-site 의 추가 hint 는 중복 — 생략.
@@ -820,7 +818,7 @@ pub const Scanner = struct {
     fn scanAt(self: *Scanner) Kind {
         if (self.peek() == '@' and isAsciiIdentStart(self.peekAt(1))) {
             _ = self.advance(); // 2번째 '@' 소비
-            self.scanIdentifierTail(); // 슬롯 이름 (span 은 첫 '@' 부터 → text=`@@name`)
+            _ = self.scanIdentifierTail(); // 슬롯 이름 (span 은 첫 '@' 부터 → text=`@@name`)
             return .identifier;
         }
         return .at;
@@ -2004,7 +2002,10 @@ pub const Scanner = struct {
     }
 
     /// 식별자의 나머지 부분을 스캔한다. 유니코드 문자와 \u 이스케이프를 처리.
-    fn scanIdentifierTail(self: *Scanner) void {
+    /// Report only escapes consumed as part of the name. An invalid escape
+    /// rolls back to its backslash and starts a separate token.
+    fn scanIdentifierTail(self: *Scanner) bool {
+        var escaped = false;
         // SIMD fast path: 16바이트씩 ASCII identifier continue 스캔
         // [a-zA-Z0-9_$] 범위를 벡터 비교로 판별
         while (self.current + 16 <= self.source.len) {
@@ -2059,6 +2060,7 @@ pub const Scanner = struct {
                         self.current = esc_pos;
                         break;
                     }
+                    escaped = true;
                 } else {
                     break;
                 }
@@ -2074,6 +2076,7 @@ pub const Scanner = struct {
                 }
             }
         }
+        return escaped;
     }
 
     /// 식별자 안의 \uXXXX 또는 \u{XXXX} 이스케이프를 스캔한다.
@@ -2317,7 +2320,7 @@ pub const Scanner = struct {
                     self.current = esc_start + 1;
                     return .syntax_error;
                 }
-                self.scanIdentifierTail();
+                _ = self.scanIdentifierTail();
                 // 이스케이프를 디코딩하여 키워드인지 판별.
                 const raw = self.tokenText();
                 const decoded = self.decodeIdentifierEscapes(raw);
@@ -2344,7 +2347,7 @@ pub const Scanner = struct {
             const decoded = unicode.decodeUtf8(remaining);
             if (unicode.isIdentifierStart(decoded.codepoint)) {
                 self.current = @intCast(start_pos + decoded.len);
-                self.scanIdentifierTail();
+                _ = self.scanIdentifierTail();
                 const text = self.tokenText();
                 return token.keywords.get(text) orelse .identifier;
             }

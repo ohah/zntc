@@ -567,6 +567,38 @@ pub const keywords = std.StaticStringMap(Kind).initComptime(.{
     .{ "null", .kw_null },
 });
 
+// Length and two leading bytes select one possible keyword. These weights
+// separate the current vocabulary into a single 256-byte table. Arbitrary
+// identifiers can still land in an occupied slot, so compare the full word.
+fn keywordSlot(text: []const u8) u8 {
+    return @truncate(text.len * 12 + text[0] + @as(usize, text[1]) * 24);
+}
+
+const keyword_candidates = blk: {
+    @setEvalBranchQuota(20_000);
+    var table: [256]Kind = @splat(.identifier);
+    for (keywords.keys(), keywords.values()) |key, kind| {
+        if (key.len < 2 or !std.mem.eql(u8, key, kind.symbol()))
+            @compileError("Invalid keyword spelling: " ++ key);
+        const slot = keywordSlot(key);
+        if (table[slot] != .identifier)
+            @compileError("Adjust keywordSlot weights to separate " ++ table[slot].symbol() ++ " and " ++ key);
+        table[slot] = kind;
+    }
+    for (@typeInfo(Kind).@"enum".field_names) |name| {
+        if (std.mem.startsWith(u8, name, "kw_") and keywords.get(name[3..]) == null)
+            @compileError("Missing keyword: " ++ name);
+    }
+    break :blk table;
+};
+
+pub fn identifierKind(text: []const u8) Kind {
+    if (text.len < keywords.min_len or text.len > keywords.max_len) return .identifier;
+    const candidate = keyword_candidates[keywordSlot(text)];
+    if (candidate == .identifier or !std.mem.eql(u8, text, candidate.symbol())) return .identifier;
+    return candidate;
+}
+
 /// 각 토큰 종류의 표시 이름 (에러 메시지, 디버깅용).
 /// Kind enum의 u8 값으로 인덱싱.
 /// 키워드는 `kw_` 접두사를 제거하여 반환 (예: `kw_break` → `"break"`).
