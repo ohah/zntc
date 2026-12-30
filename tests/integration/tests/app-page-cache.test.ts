@@ -124,3 +124,59 @@ test('cache hits report live optional dependency warnings', async () => {
     await cleanup();
   }
 });
+
+test('a cached page follows live worker dependencies, errors and removed scripts', async () => {
+  const { dir, cleanup } = await createFixture({
+    'index.html': page,
+    'main.js': "new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });",
+    'worker.js': "import { answer } from './answer'; self.postMessage(answer);",
+    'answer.js': "export const answer = 'original'",
+  });
+  try {
+    const cacheDir = join(dir, 'cache');
+    function build(cached: boolean) {
+      const outdir = join(dir, cached ? 'warm' : 'cold');
+      buildAppSync({
+        root: dir,
+        outdir,
+        clean: true,
+        publicDir: false,
+        sourcemap: true,
+        minify: true,
+        ...(cached ? { cacheDir } : {}),
+      });
+      return Object.fromEntries(
+        readdirSync(outdir, { recursive: true, withFileTypes: true })
+          .filter((entry) => entry.isFile())
+          .map(({ parentPath, name }) => {
+            const file = join(parentPath, name);
+            return [file.slice(outdir.length), readFileSync(file).toString('base64')];
+          }),
+      );
+    }
+    const first = build(false);
+    expect(build(true)).toEqual(first);
+    const slot = readdirSync(cacheDir, { recursive: true }).find((file) =>
+      file.endsWith('latest-v1'),
+    );
+    expect(slot).toBeDefined();
+    const inode = () => statSync(join(cacheDir, slot!), { bigint: true }).ino;
+    const before = inode();
+    expect(build(true)).toEqual(first);
+    expect(inode()).toBe(before);
+    writeFileSync(join(dir, 'answer.ts'), "export const answer = 'priority'");
+    const changed = build(false);
+    expect(changed).not.toEqual(first);
+    expect(build(true)).toEqual(changed);
+    expect(inode()).not.toBe(before);
+    expect(build(true)).toEqual(changed);
+    writeFileSync(join(dir, 'answer.ts'), 'const = ;');
+    expect(() => build(true)).toThrow();
+    unlinkSync(join(dir, 'answer.ts'));
+    expect(build(true)).toEqual(first);
+    unlinkSync(join(dir, 'worker.js'));
+    expect(() => build(true)).toThrow();
+  } finally {
+    await cleanup();
+  }
+});

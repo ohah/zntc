@@ -1739,6 +1739,31 @@ pub fn Build(comptime Host: type) type {
                 return self.runBundle(io, true);
             }
 
+            fn restorePage(
+                self: *Bundler,
+                io: std.Io,
+                id: [32]u8,
+                graph: *ModuleGraph,
+                auxiliary: *Inputs,
+                discovery: application.Discovery,
+                timings: BundleResult.BundleTimings,
+                last: ?std.Io.Timestamp,
+            ) !?BundleResult {
+                const files = page_cache.restore(&self.cache_binding, io, self.allocator, id) orelse return null;
+                errdefer files.deinit(self.allocator);
+                // Rebuild input protection even when a new alias or symlink
+                // names a file whose emitted bytes are identical.
+                var result = try snapshotInputs(self.allocator, graph, null, auxiliary);
+                result.cached_page = files;
+                result.outputs = files.chunks;
+                result.asset_outputs = files.assets;
+                result.reparsed_modules = discovery.count;
+                result.reparsed_paths = discovery.paths;
+                result.timings = timings;
+                if (last) |t| result.timings.emit_ns = @intCast(@max(0, t.untilNow(io, .awake).toNanoseconds()));
+                return result;
+            }
+
             fn runBundle(self: *Bundler, io: std.Io, page: bool) !BundleResult {
                 const filesystem = self.options.filesystem;
                 const cache_owner = self.getResolveCache();
@@ -2012,7 +2037,7 @@ pub fn Build(comptime Host: type) type {
                 var worker_output_files: std.ArrayList(OutputFile) = .empty;
                 defer worker_output_files.deinit(self.allocator);
                 var worker_files_owned = true;
-                errdefer if (worker_files_owned) {
+                defer if (worker_files_owned) {
                     for (worker_output_files.items) |file| {
                         self.allocator.free(file.path);
                         self.allocator.free(file.contents);
@@ -2032,27 +2057,15 @@ pub fn Build(comptime Host: type) type {
                 graph_scope.end();
 
                 const discovery_diagnostics = graph.diagnostics.items.len;
-                const page_key = if (page and !has_external_graph and selected_cache != null and
+                const base_key = if (page and !has_external_graph and selected_cache != null and
                     self.cache_binding.canStoreBundle() and filesystem.sameBackend(Host.filesystem))
                     page_cache.key(graph, &self.options)
                 else
                     null;
+                const has_workers = graph.worker_entries.items.len != 0;
+                var page_key = if (!has_workers) base_key else null;
                 if (page_key) |id| {
-                    if (page_cache.restore(&self.cache_binding, io, self.allocator, id)) |files| {
-                        errdefer files.deinit(self.allocator);
-                        // Keep live resolver inputs and output protection. In
-                        // particular a new alias or symlink may name a file
-                        // even when the resulting bytes are identical.
-                        var result = try snapshotInputs(self.allocator, graph, null, &auxiliary);
-                        result.cached_page = files;
-                        result.outputs = files.chunks;
-                        result.asset_outputs = files.assets;
-                        result.reparsed_modules = reparsed_count;
-                        result.reparsed_paths = reparsed_paths_out;
-                        result.timings.graph_ns = t_graph;
-                        if (timer_last) |last| result.timings.emit_ns = @intCast(@max(0, last.untilNow(io, .awake).toNanoseconds()));
-                        return result;
-                    }
+                    if (try self.restorePage(io, id, graph, &auxiliary, discovery, .{ .graph_ns = t_graph }, timer_last)) |cached| return cached;
                 }
 
                 // ZNTC_DEBUG=module_stats → 모듈 분류 히스토그램 (docs/DEBUG.md §1).
@@ -2288,6 +2301,18 @@ pub fn Build(comptime Host: type) type {
                 var worker_state: worker_build.WorkerState = .{ .inputs = &auxiliary, .files = &worker_output_files };
                 defer worker_state.deinit(self.allocator);
                 try worker_build.buildWorkers(self, io, graph, output_reachability, original_rbm, polyfill_entries.items, &worker_state, &worker_map_per_module);
+
+                if (has_workers and base_key != null and rename_snapshot_out == null and
+                    graph.diagnostics.items.len == discovery_diagnostics and
+                    (linker == null or linker.?.fatal_diagnostics.items.len == 0) and
+                    !lowered_tla_publication_blocked and !async_require_blocked and !native_disposal_publication_blocked)
+                {
+                    page_key = page_cache.withWorkers(base_key.?, graph, &worker_map_per_module, worker_output_files.items);
+                    if (page_key) |id| {
+                        const timings: BundleResult.BundleTimings = .{ .graph_ns = t_graph, .link_ns = t_link, .shake_ns = t_shake };
+                        if (try self.restorePage(io, id, graph, &auxiliary, discovery, timings, timer_last)) |cached| return cached;
+                    }
+                }
 
                 // 2.8. React Refresh 런타임 주입 (dev mode, 브라우저만)
                 var refresh_scope = profile.begin(.emit_refresh);

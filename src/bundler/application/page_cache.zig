@@ -70,7 +70,7 @@ pub fn key(graph: *Graph, opts: anytype) ?[32]u8 {
         opts.metafile or opts.analyze or opts.mangle_report or opts.mangle_report_path != null or
         opts.polyfills.len != 0 or opts.runtime_polyfills != null or opts.run_before_main.len != 0 or
         opts.collect_module_codes or opts.skip_bundle_output or opts.skip_initial_output or
-        graph.incremental_mode or graph.worker_entries.items.len != 0 or
+        graph.incremental_mode or
         graph.runtime.trace.categories != 0 or graph.runtime.flags.mem_profile or
         graph.runtime.flags.debug_synthetic_coverage or graph.runtime.flags.debug_symbol_coverage or
         @import("../domain/diagnostic_policy.zig").firstError(graph.diagnostics.items, .all) != null) return null;
@@ -98,9 +98,35 @@ pub fn key(graph: *Graph, opts: anytype) ?[32]u8 {
         }
         sig.number(m.import_records.len);
         for (m.import_records) |*record| {
-            if (record.kind == .worker or record.kind == .require_context) return null;
+            if (record.kind == .require_context) return null;
+            // An unresolved worker has no entry. Its liveness and possible
+            // diagnostic are decided only after shaking.
+            if (record.kind == .worker and graph.worker_entries.items.len == 0) return null;
             sig.add(.{ record.specifier, record.kind, record.resolved, record.is_external, record.external_specifier, record.resolve_failed, record.mapped_target_missing, record.ts_elided, record.asset_path }) catch return null;
         }
+    }
+    return sig.h.finalResult();
+}
+
+/// Worker reachability and format depend on the shaken parent. Rebuild
+/// these subgraphs so they contribute fresh watch inputs, then bind each
+/// live reference and every emitted worker file to the parent cache entry.
+pub fn withWorkers(parent: [32]u8, graph: *Graph, urls: *const @import("worker.zig").WorkerMap, files: []const @import("../domain/emission/output_file.zig").OutputFile) ?[32]u8 {
+    var sig: Signature = .{};
+    sig.bytes("zntc-page-workers-v1");
+    sig.bytes(&parent);
+    sig.number(graph.worker_entries.items.len);
+    for (graph.worker_entries.items) |entry| {
+        const m = graph.getModule(entry.source_module) orelse return null;
+        if (entry.record_index >= m.import_records.len) return null;
+        const spec = m.import_records[entry.record_index].specifier;
+        const url: ?[]const u8 = if (urls.getPtr(m.path)) |names| names.get(spec) else null;
+        sig.add(.{ entry.source_module, entry.record_index, entry.resolved_path, url }) catch return null;
+    }
+    sig.number(files.len);
+    for (files) |*file| {
+        sig.bytes(file.path);
+        sig.bytes(file.contents);
     }
     return sig.h.finalResult();
 }
