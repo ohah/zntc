@@ -4171,15 +4171,31 @@ fn reserveFlowEnumCodegenNames(
     }
 }
 
+/// ES2022 and newer targets can still require lowering. The syntax check
+/// below rejects using declarations and classes, and inspects each regexp.
+/// Codegen preserves the hashbang for every target. Any other unsupported
+/// feature, including a future flag or an explicit override, needs the editor.
+fn targetAllowsUnchangedJavaScript(options: *const TranspileOptions) bool {
+    const target = options.es_target orelse return !options.unsupported.hasAny();
+    if (@backingInt(target) < @backingInt(TransformOptions.compat.ESTarget.es2022)) return false;
+    var remaining = options.unsupported;
+    remaining.hashbang = false;
+    remaining.using = false;
+    remaining.decorator_auto_accessor = false;
+    remaining.regex_duplicate_named_groups = false;
+    remaining.regex_modifiers = false;
+    return !remaining.hasAny();
+}
+
 /// This is an output optimization only. Keep JS on the full source semantic
 /// plan, including its diagnostics and exact declaration anchors. Only accept
-/// syntax for which the default transformer has no edits to make. New syntax
-/// and all lowering options must go through the editor until proven inert.
+/// syntax for which this target has no edits to make. New syntax must go
+/// through the editor until proven inert.
 fn isUnchangedJavaScriptCandidate(options: TranspileOptions, parser: *const Parser, analyzer: *const SemanticAnalyzer, flags: runtime_port.Flags) bool {
     return !flags.transpile_fast_path_disabled and !flags.debug_symbol_coverage and
         !flags.debug_synthetic_coverage and options.stop_after == null and
-        !optionsRequireTransformSemantic(options) and !options.unsupported.hasAny() and
-        options.es_target == null and options.module_format == .esm and
+        !optionsRequireTransformSemantic(options) and targetAllowsUnchangedJavaScript(&options) and
+        options.module_format == .esm and
         parser.source_mode == .js_strict and !parser.is_flow and !parser.ast.has_jsx and !parser.ast.has_decorator and
         analyzer.errors.items.len == 0 and analyzer.scopes.items.len != 0 and !analyzer.scopes.items[0].blocksMangling();
 }
@@ -4187,6 +4203,7 @@ fn isUnchangedJavaScriptCandidate(options: TranspileOptions, parser: *const Pars
 fn unchangedJavaScriptSyntax(
     allocator: std.mem.Allocator,
     ast: *const Ast,
+    options: *const TransformOptions,
     root: ast_mod.NodeIndex,
     reachable: *ast_walk.NodeMap(void),
 ) error{OutOfMemory}!bool {
@@ -4202,7 +4219,8 @@ fn unchangedJavaScriptSyntax(
         .function_expression, .function_declaration => if (ast.functionBodyBlock(node) == null or
             ast.readExtra(node.data.extra, ast_mod.FunctionExtra.flags) != 0) return false,
         .formal_parameter => if (!ast.readExtraNode(node.data.extra, ast_mod.FormalParameterExtra.default).isNone()) return false,
-        .program, .elision, .boolean_literal, .null_literal, .numeric_literal, .string_literal, .regexp_literal, .this_expression => {},
+        .regexp_literal => if (options.regexpMayNeedLowering(ast, node)) return false,
+        .program, .elision, .boolean_literal, .null_literal, .numeric_literal, .string_literal, .this_expression => {},
         .identifier_reference, .binding_identifier, .assignment_target_identifier => {},
         .array_expression, .object_expression, .object_property, .computed_property_key => {},
         .unary_expression, .update_expression, .binary_expression, .logical_expression => {},
@@ -5057,7 +5075,7 @@ fn canEmitUnchangedJavaScript(
     transformer.ast.assertInvariants();
     var reachable: ast_walk.NodeMap(void) = .empty;
     defer reachable.deinit(allocator);
-    if (!try unchangedJavaScriptSyntax(allocator, transformer.ast, source_root, &reachable)) return false;
+    if (!try unchangedJavaScriptSyntax(allocator, transformer.ast, &transformer.options, source_root, &reachable)) return false;
 
     const previous = transformer.output_reachable;
     transformer.output_reachable = if (reachable.values.len == 0) null else &reachable;
@@ -17602,6 +17620,42 @@ test "unchanged JavaScript: discarded typed arrow nodes do not exclude ordinary 
     // A real default parameter after the same ternary is reachable, even
     // though it has the same tag as the discarded parameter before it.
     try expectUnchangedJavaScriptParity(source ++ " function use(x = read()) { return x; }", "defaults.js", .{ .sourcemap = true }, false, false);
+}
+
+test "unchanged JavaScript: explicit modern targets share the checked source path" {
+    const compat = TransformOptions.compat;
+    const source =
+        \\#!/usr/bin/env node
+        \\"use strict";
+        \\if (process.env.NODE_ENV !== "production") (function () {
+        \\  var value, pattern = /^(?:alpha|beta)[A-Z]/;
+        \\  function check(name) { return pattern.test(name) ? (value = read()) : null; }
+        \\  module.exports = check;
+        \\})();
+    ;
+    for ([_]compat.ESTarget{ .es2022, .es2023, .es2024, .es2025, .esnext }) |target| {
+        try expectUnchangedJavaScriptParity(source, "input.js", .{
+            .es_target = target,
+            .unsupported = compat.fromESTarget(target),
+            .sourcemap = true,
+        }, true, false);
+    }
+}
+
+test "unchanged JavaScript: ES2022 edits and explicit feature overrides keep the editor" {
+    const compat = TransformOptions.compat;
+    const modern: TranspileOptions = .{ .es_target = .es2022, .unsupported = compat.fromESTarget(.es2022), .sourcemap = true };
+    for ([_][]const u8{
+        "var pattern = /(?s:.)x/;",
+        "var pattern = /(?<y>a)|(?<y>b)/;",
+        "function read() { using handle = open(); return handle.value; }",
+        "class Box { accessor value = 3; }",
+    }) |source| try expectUnchangedJavaScriptParity(source, "input.js", modern, false, false);
+
+    var custom = modern;
+    custom.unsupported.exponentiation = true;
+    try expectUnchangedJavaScriptParity("var square = input ** 2;", "input.js", custom, false, false);
+    try expectUnchangedJavaScriptParity("var square = input ** 2;", "input.js", .{ .es_target = .es5 }, false, false);
 }
 
 test "unchanged JavaScript: lowering options, dynamic scope and diagnostics keep the editor" {
