@@ -14,6 +14,8 @@
 const std = @import("std");
 const Inputs = @import("inputs.zig").Inputs;
 const page_cache = @import("page_cache.zig");
+const page_inputs = @import("page_inputs.zig");
+const PageLog = @import("page_observations.zig").Log;
 const worker_build = @import("worker.zig");
 const package_path = @import("../../util/package_path.zig");
 const application = @import("phases.zig");
@@ -1730,13 +1732,30 @@ pub fn Build(comptime Host: type) type {
 
             /// 번들 파이프라인 실행: resolve → graph → emit.
             pub fn bundle(self: *Bundler, io: std.Io) !BundleResult {
-                return self.runBundle(io, false);
+                return self.runBundle(io, false, null);
             }
 
             /// The page publisher consumes file bytes and import metadata.
             /// It does not expose the emitter's in-memory compiler programs.
             pub fn bundlePage(self: *Bundler, io: std.Io) !BundleResult {
-                return self.runBundle(io, true);
+                if (self.resolve_cache_ref != null or self.external_graph != null or
+                    self.options.disk_cache_dir == null or self.options.plugins.len != 0 or
+                    self.options.module_cache != null or self.options.disk_module_cache != null or
+                    self.options.module_store != null or self.options.dev_mode or
+                    !self.options.filesystem.sameBackend(Host.filesystem))
+                    return self.runBundle(io, true, null);
+
+                // Use a fresh resolver so that no answer can come from an
+                // earlier build without passing through the recording backend.
+                var log: PageLog = .{ .allocator = self.allocator, .inner = self.options.filesystem, .base = self.options.prepared_styles.base };
+                defer log.deinit();
+                self.options.filesystem = log.filesystem();
+                defer self.options.filesystem = log.inner;
+                var resolver = initResolveCacheFromOptions(self.allocator, self.options);
+                defer resolver.deinit();
+                self.resolve_cache_ref = &resolver;
+                defer self.resolve_cache_ref = null;
+                return self.runBundle(io, true, &log);
             }
 
             fn restorePage(
@@ -1764,7 +1783,7 @@ pub fn Build(comptime Host: type) type {
                 return result;
             }
 
-            fn runBundle(self: *Bundler, io: std.Io, page: bool) !BundleResult {
+            fn runBundle(self: *Bundler, io: std.Io, page: bool, observations: ?*PageLog) !BundleResult {
                 const filesystem = self.options.filesystem;
                 const cache_owner = self.getResolveCache();
                 if (!cache_owner.usesFilesystem(filesystem)) return error.FilesystemOwnerMismatch;
@@ -1982,10 +2001,21 @@ pub fn Build(comptime Host: type) type {
                 defer if (!has_external_graph) graph.deinit();
                 defer if (graph.deadToplevelAudit()) |audit| audit.dump();
 
+                const page_store = page and !has_external_graph and selected_cache != null and
+                    self.cache_binding.canStoreBundle() and (observations != null or filesystem.sameBackend(Host.filesystem));
+                const request = if (page_store and observations != null) page_cache.requestKey(graph, &self.options, io) else null;
                 const discovery = blk: {
                     // Deserialization copies into module arenas. Once discovery
                     // joins the workers the packs need not survive linking.
                     defer self.cache_binding.finish(io);
+                    if (request) |key| {
+                        if (page_inputs.restore(&self.cache_binding, io, observations.?, key, graph.runtime.parallelism(self.options.max_threads))) |hit| {
+                            graph_scope.end();
+                            var cached = hit;
+                            if (timer_last) |last| cached.timings.graph_ns = @intCast(@max(0, last.untilNow(io, .awake).toNanoseconds()));
+                            return cached;
+                        }
+                    }
                     break :blk try application.discover(self.allocator, io, graph, &self.options, has_external_graph);
                 };
                 const reparsed_count = discovery.count;
@@ -2057,15 +2087,14 @@ pub fn Build(comptime Host: type) type {
                 graph_scope.end();
 
                 const discovery_diagnostics = graph.diagnostics.items.len;
-                const base_key = if (page and !has_external_graph and selected_cache != null and
-                    self.cache_binding.canStoreBundle() and filesystem.sameBackend(Host.filesystem))
-                    page_cache.key(graph, &self.options)
-                else
-                    null;
+                const base_key = if (page_store) page_cache.key(graph, &self.options) else null;
                 const has_workers = graph.worker_entries.items.len != 0;
                 var page_key = if (!has_workers) base_key else null;
                 if (page_key) |id| {
-                    if (try self.restorePage(io, id, graph, &auxiliary, discovery, .{ .graph_ns = t_graph }, timer_last)) |cached| return cached;
+                    if (try self.restorePage(io, id, graph, &auxiliary, discovery, .{ .graph_ns = t_graph }, timer_last)) |cached| {
+                        if (request) |key| page_inputs.remember(&self.cache_binding, io, observations.?, key, id, &cached);
+                        return cached;
+                    }
                 }
 
                 // ZNTC_DEBUG=module_stats → 모듈 분류 히스토그램 (docs/DEBUG.md §1).
@@ -3216,7 +3245,11 @@ pub fn Build(comptime Host: type) type {
                     .rename_snapshot = rename_snapshot_out,
                     .rename_snapshot_invalidated = rename_snapshot_invalidated,
                 };
-                if (page_key) |id| page_cache.remember(&self.cache_binding, io, id, discovery_diagnostics, &result);
+                if (page_key) |id| {
+                    if (page_cache.remember(&self.cache_binding, io, id, discovery_diagnostics, &result) and !has_workers) {
+                        if (request) |key| page_inputs.remember(&self.cache_binding, io, observations.?, key, id, &result);
+                    }
+                }
                 return result;
             }
         };

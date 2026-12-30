@@ -1,6 +1,5 @@
-//! Cache the publication of a page, not discovery. A file which used to be
-//! absent can become the first resolver candidate without changing any of
-//! the previous inputs. The current graph must select the same edges first.
+//! A page is bound to the ordered graph. An optional input record can
+//! validate the observations that produced it before building another graph.
 const std = @import("std");
 const Graph = @import("../domain/graph/graph.zig").ModuleGraph;
 pub const View = @import("../domain/cache/page_outputs.zig").View;
@@ -84,7 +83,7 @@ const Signature = struct {
     }
 };
 
-pub fn key(graph: *Graph, opts: anytype) ?[32]u8 {
+fn eligible(graph: *Graph, opts: anytype) bool {
     if (!opts.code_splitting or opts.format != .esm or opts.platform != .browser or
         opts.dev_mode or opts.preserve_modules or opts.lazy_compilation or opts.sourcemap.lazy or
         opts.sourcemap.debug_ids or opts.mf != null or opts.output.len != 0 or
@@ -96,8 +95,28 @@ pub fn key(graph: *Graph, opts: anytype) ?[32]u8 {
         graph.incremental_mode or
         graph.runtime.trace.categories != 0 or graph.runtime.flags.mem_profile or
         graph.runtime.flags.debug_synthetic_coverage or graph.runtime.flags.debug_symbol_coverage or
-        @import("../domain/diagnostic_policy.zig").firstError(graph.diagnostics.items, .all) != null) return null;
+        @import("../domain/diagnostic_policy.zig").firstError(graph.diagnostics.items, .all) != null) return false;
+    return true;
+}
 
+pub fn requestKey(graph: *Graph, opts: anytype, io: std.Io) ?[32]u8 {
+    if (!eligible(graph, opts)) return null;
+    var sig: Signature = .{};
+    sig.bytes("zntc-page-inputs-v1");
+    sig.number(graph.disk_compiler_build_id);
+    sig.options(opts) catch return null;
+    sig.add(graph.runtime.flags) catch return null;
+    var styles = opts.prepared_styles;
+    if (styles.base.len != 0) styles.base = "*";
+    sig.add(styles) catch return null;
+    const cwd = graph.filesystem.realpath(io, graph.allocator, ".") catch return null;
+    defer graph.allocator.free(cwd);
+    sig.bytes(cwd);
+    return sig.finish();
+}
+
+pub fn key(graph: *Graph, opts: anytype) ?[32]u8 {
+    if (!eligible(graph, opts)) return null;
     var sig: Signature = .{};
     sig.bytes("zntc-page-v1");
     sig.number(graph.disk_compiler_build_id);
@@ -162,15 +181,16 @@ pub fn restore(binding: anytype, io: std.Io, a: std.mem.Allocator, id: [32]u8) ?
     };
 }
 
-pub fn remember(binding: anytype, io: std.Io, id: [32]u8, discovered: usize, result: anytype) void {
+pub fn remember(binding: anytype, io: std.Io, id: [32]u8, discovered: usize, result: anytype) bool {
     // Discovery diagnostics are rebuilt and snapshotted even on a hit. Later
     // stages append diagnostics, which the cached files alone cannot reproduce.
     if (result.getDiagnostics().len != discovered or result.hasErrors() or
         result.output.len != 0 or result.sourcemap != null or
         result.sourcemap_builder != null or result.outputs_by_format != null or
-        result.rename_snapshot != null or result.module_dev_codes != null or result.module_delta) return;
-    const files: Files = .{ .chunks = result.outputs orelse return, .assets = result.asset_outputs };
+        result.rename_snapshot != null or result.module_dev_codes != null or result.module_delta) return false;
+    const files: Files = .{ .chunks = result.outputs orelse return false, .assets = result.asset_outputs };
     binding.storeBundle(io, id, files);
+    return true;
 }
 
 // Exercise the private signature encoder, including the boundary between two fields.

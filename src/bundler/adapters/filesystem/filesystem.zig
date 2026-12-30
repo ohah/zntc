@@ -376,6 +376,11 @@ pub const RealReadFileCache = struct {
         return self.readOriginal(io, cache_allocator, content_allocator, path, max_bytes, trace, observed);
     }
 
+    pub fn matchesVersion(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, path: []const u8, version: port.SourceVersion) bool {
+        const v = self.lookupVersion(io, allocator, path) orelse return false;
+        return std.mem.eql(u8, &version, &v.version());
+    }
+
     // Directory enumeration can see names without search permission. Also,
     // the cached directory may have been moved. Resolve the original path
     // independently and require the same complete version before accepting

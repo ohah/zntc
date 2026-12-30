@@ -85,6 +85,8 @@ pub const SourceSnapshot = struct {
 /// filesystem that resolves paths. Absence of a cache never selects the OS.
 pub const ReadFileCache = struct {
     context: *anyopaque,
+    /// Check the original path and read permission without loading a source pack.
+    matchesVersionFn: ?*const fn (*anyopaque, std.Io, Allocator, []const u8, SourceVersion) bool = null,
     /// Returns caller-owned bytes. Only a stable disk read sets observed.
     readVersionedFn: ?*const fn (*anyopaque, std.Io, Allocator, Allocator, []const u8, usize, *const Trace, ?SourceSnapshot, *?SourceVersion) FsError!LoadedModule = null,
     destroyFn: *const fn (*anyopaque, Allocator) void,
@@ -121,13 +123,23 @@ pub const ReadFileCache = struct {
             fn readVersioned(ctx: *anyopaque, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize, trace: *const Trace, hint: ?SourceSnapshot, observed: *?SourceVersion) FsError!LoadedModule {
                 return get(ctx).readVersioned(io, a, contents, path, limit, trace, hint, observed);
             }
+            fn matchesVersion(ctx: *anyopaque, io: std.Io, a: Allocator, path: []const u8, version: SourceVersion) bool {
+                return get(ctx).matchesVersion(io, a, path, version);
+            }
             fn readStat(ctx: *anyopaque, io: std.Io, a: Allocator, contents: Allocator, path: []const u8, limit: usize, trace: *const Trace) FsError!LoadedModuleWithStat {
                 return get(ctx).readFileWithStat(io, a, contents, path, limit, trace);
             }
         };
         const cache = try allocator.create(Cache);
         cache.* = initial;
-        return .{ .context = cache, .destroyFn = Bridge.destroy, .readVersionedFn = if (@hasDecl(Cache, "readVersioned")) Bridge.readVersioned else null, .readFn = Bridge.read, .readStatFn = Bridge.readStat };
+        return .{
+            .context = cache,
+            .destroyFn = Bridge.destroy,
+            .matchesVersionFn = if (@hasDecl(Cache, "matchesVersion")) Bridge.matchesVersion else null,
+            .readVersionedFn = if (@hasDecl(Cache, "readVersioned")) Bridge.readVersioned else null,
+            .readFn = Bridge.read,
+            .readStatFn = Bridge.readStat,
+        };
     }
 };
 

@@ -1,8 +1,16 @@
 // As with disk-cache-same-output, a committed native build is needed for disk caching.
 import { expect, test } from 'bun:test';
 import { buildAppSync, init, type AppBuildOptions } from '@zntc/core';
-import { readFileSync, readdirSync, statSync, writeFileSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  readFileSync,
+  readdirSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createFixture } from './helpers';
 
 init();
@@ -87,6 +95,89 @@ test('app page cache rechecks source, resolution, options, assets, and publicati
     compare({ sourcemap: false });
     writeFileSync(join(dir, 'lazy.js'), 'const = ;');
     expect(() => output(true)).toThrow();
+  } finally {
+    await cleanup();
+  }
+});
+
+function buildCachedPage(dir: string, destination = 'dist') {
+  const outdir = join(dir, destination);
+  const cacheDir = join(dir, 'cache');
+  buildAppSync({ root: dir, cacheDir, outdir, entryNames: '[name]', publicDir: false });
+  return readFileSync(join(outdir, 'main.js'), 'utf8');
+}
+
+test('page input cache repairs its own slot and keeps imported files protected on a hit', async () => {
+  const original = "console.log('old-value')";
+  const { dir, cleanup } = await createFixture({
+    'index.html': page,
+    'main.js': "import './src/main'",
+    'src/main.js': original,
+  });
+  try {
+    const source = join(dir, 'src/main.js');
+    const cacheDir = join(dir, 'cache');
+    const seconds = 1_700_000_000;
+    utimesSync(source, seconds, seconds);
+    const build = () => buildCachedPage(dir);
+    const first = build();
+    expect(first).toContain('old-value');
+    // The new output directory can change the first directory snapshot.
+    expect(build()).toBe(first);
+    expect(build()).toBe(first);
+    const slot = readdirSync(cacheDir, { recursive: true }).find((x) => x.endsWith('inputs-v1'));
+    expect(slot).toBeDefined();
+    const inputs = join(cacheDir, slot!);
+    const output = join(dirname(inputs), 'latest-v1');
+    const inode = (path: string) => statSync(path, { bigint: true }).ino;
+    const before = [inode(inputs), inode(output)];
+    expect(build()).toBe(first);
+    expect([inode(inputs), inode(output)]).toEqual(before);
+
+    // Changing only the output directory would publish on top of a dependency.
+    expect(() => buildCachedPage(dir, 'src')).toThrow('WouldOverwriteInput');
+    expect(readFileSync(source, 'utf8')).toBe(original);
+    expect([inode(inputs), inode(output)]).toEqual(before);
+
+    const damaged = readFileSync(inputs);
+    damaged[damaged.length - 1] ^= 1;
+    writeFileSync(inputs, damaged);
+    expect(build()).toBe(first);
+    expect(readFileSync(inputs)).not.toEqual(damaged);
+    const repaired = inode(inputs);
+    expect(repaired).not.toBe(before[0]);
+    expect(build()).toBe(first);
+    expect([inode(inputs), inode(output)]).toEqual([repaired, before[1]]);
+
+    const old = statSync(source, { bigint: true });
+    writeFileSync(source, "console.log('new-value')");
+    utimesSync(source, seconds, seconds);
+    const current = statSync(source, { bigint: true });
+    expect([current.size, current.mtimeNs]).toEqual([old.size, old.mtimeNs]);
+    expect(build()).toContain('new-value');
+    writeFileSync(join(dir, 'src/main.ts'), "console.log('priority-value')");
+    expect(build()).toContain('priority-value');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('page input cache follows a retargeted directory link with unchanged entry names', async () => {
+  const { dir, cleanup } = await createFixture({
+    'index.html': page,
+    'main.js': "import './current/value.js'",
+    'left/value.js': "console.log('left-value')",
+    'right/value.js': "console.log('right-value')",
+  });
+  try {
+    const link = join(dir, 'current');
+    const pointTo = (target: string) =>
+      symlinkSync(join(dir, target), link, process.platform === 'win32' ? 'junction' : 'dir');
+    pointTo('left');
+    for (let i = 0; i < 3; i++) expect(buildCachedPage(dir)).toContain('left-value');
+    unlinkSync(link);
+    pointTo('right');
+    expect(buildCachedPage(dir)).toContain('right-value');
   } finally {
     await cleanup();
   }
