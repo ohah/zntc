@@ -2027,6 +2027,7 @@ pub fn Build(comptime Host: type) type {
                 }
                 graph_scope.end();
 
+                const discovery_diagnostics = graph.diagnostics.items.len;
                 const page_key = if (page and !has_external_graph and selected_cache != null and
                     self.cache_binding.canStoreBundle() and filesystem.sameBackend(Host.filesystem))
                     page_cache.key(graph, &self.options)
@@ -3185,7 +3186,7 @@ pub fn Build(comptime Host: type) type {
                     .rename_snapshot = rename_snapshot_out,
                     .rename_snapshot_invalidated = rename_snapshot_invalidated,
                 };
-                if (page_key) |id| page_cache.remember(&self.cache_binding, io, self.allocator, id, &result);
+                if (page_key) |id| page_cache.remember(&self.cache_binding, io, self.allocator, id, discovery_diagnostics, &result);
                 return result;
             }
         };

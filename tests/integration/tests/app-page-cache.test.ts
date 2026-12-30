@@ -91,3 +91,36 @@ test('app page cache rechecks source, resolution, options, assets, and publicati
     await cleanup();
   }
 });
+
+test('cache hits report live optional dependency warnings', async () => {
+  const { dir, cleanup } = await createFixture({
+    'index.html': page,
+    'main.js': "try { console.log(require('./optional')) } catch {}",
+  });
+  try {
+    const cacheDir = join(dir, 'cache');
+    const build = () =>
+      buildAppSync({
+        root: dir,
+        outdir: join(dir, 'dist'),
+        clean: true,
+        cacheDir,
+        publicDir: false,
+      });
+    const cold = build();
+    expect(cold.warnings.some((d) => d.text.includes('Optional dependency'))).toBe(true);
+    const slot = readdirSync(cacheDir, { recursive: true }).find((file) =>
+      file.endsWith('latest-v1'),
+    );
+    expect(slot).toBeDefined();
+    const inode = () => statSync(join(cacheDir, slot!), { bigint: true }).ino;
+    const first = inode();
+    expect(build().warnings).toEqual(cold.warnings);
+    expect(inode()).toBe(first);
+    writeFileSync(join(dir, 'optional.js'), 'module.exports = 42');
+    expect(build().warnings).toEqual([]);
+    expect(inode()).not.toBe(first);
+  } finally {
+    await cleanup();
+  }
+});

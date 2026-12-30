@@ -72,7 +72,7 @@ pub fn key(graph: *Graph, opts: anytype) ?[32]u8 {
         graph.incremental_mode or graph.worker_entries.items.len != 0 or
         graph.runtime.trace.categories != 0 or graph.runtime.flags.mem_profile or
         graph.runtime.flags.debug_synthetic_coverage or graph.runtime.flags.debug_symbol_coverage or
-        graph.diagnostics.items.len != 0) return null;
+        @import("../domain/diagnostic_policy.zig").firstError(graph.diagnostics.items, .all) != null) return null;
 
     var sig: Signature = .{};
     sig.bytes("zntc-page-v1");
@@ -110,8 +110,11 @@ pub fn restore(binding: anytype, io: std.Io, a: std.mem.Allocator, id: [32]u8) ?
     return Files.decode(data, a) catch null;
 }
 
-pub fn remember(binding: anytype, io: std.Io, a: std.mem.Allocator, id: [32]u8, result: anytype) void {
-    if (result.diagnostics != null or result.output.len != 0 or result.sourcemap != null or
+pub fn remember(binding: anytype, io: std.Io, a: std.mem.Allocator, id: [32]u8, discovered: usize, result: anytype) void {
+    // Discovery diagnostics are rebuilt and snapshotted even on a hit. Later
+    // stages append diagnostics, which the cached files alone cannot reproduce.
+    if (result.getDiagnostics().len != discovered or result.hasErrors() or
+        result.output.len != 0 or result.sourcemap != null or
         result.sourcemap_builder != null or result.outputs_by_format != null or
         result.rename_snapshot != null or result.module_dev_codes != null or result.module_delta) return;
     const files: Files = .{ .chunks = result.outputs orelse return, .assets = result.asset_outputs };
