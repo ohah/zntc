@@ -85,16 +85,21 @@ pub const DiskCache = struct {
         };
     }
 
-    // One slot per compiler version. Read the key before allocating a
-    // potentially large payload and bind the checksum to both parts.
+    // The input manifest and output files are replaced independently.
+    // A reader checks each key before allocating the corresponding payload.
     const bundle_dir = "bundle";
-    const bundle_file = "latest-v1";
-    const max_bundle = 128 * 1024 * 1024;
+    const bundle: Slot = .{ .file = "latest-v1", .limit = 128 * 1024 * 1024 };
+    const page_inputs: Slot = .{ .file = "inputs-v1", .limit = 64 * 1024 * 1024 };
     const Header = extern struct { key: [32]u8, checksum: [32]u8 };
 
-    fn validBundleLength(len: u64) bool {
-        return len != 0 and len <= max_bundle;
-    }
+    const Slot = struct {
+        file: []const u8,
+        limit: u64,
+
+        fn validLength(self: Slot, len: u64) bool {
+            return len != 0 and len <= self.limit;
+        }
+    };
 
     fn bundleChecksum(key: [32]u8, bytes: []const u8) [32]u8 {
         var digest: [32]u8 = undefined;
@@ -117,9 +122,17 @@ pub const DiskCache = struct {
     }
 
     pub fn storeBundle(self: *const DiskCache, io: Io, key: [32]u8, payload: anytype) !void {
+        return self.storeSlot(io, bundle, key, payload);
+    }
+
+    pub fn storePageInputs(self: *const DiskCache, io: Io, key: [32]u8, payload: anytype) !void {
+        return self.storeSlot(io, page_inputs, key, payload);
+    }
+
+    fn storeSlot(self: *const DiskCache, io: Io, slot: Slot, key: [32]u8, payload: anytype) !void {
         const dir = try self.openBundleDir(io, true);
         defer dir.close(io);
-        var tmp = try dir.createFileAtomic(io, bundle_file, .{ .replace = true });
+        var tmp = try dir.createFileAtomic(io, slot.file, .{ .replace = true });
         defer tmp.deinit(io);
         // Write the header last. A partial encode never replaces the old
         // slot, and no allocation is proportional to the size of the page.
@@ -132,25 +145,33 @@ pub const DiskCache = struct {
         try payload.writeTo(&sink.writer);
         try sink.writer.flush();
         try file.interface.flush();
-        if (!validBundleLength(file.pos - @sizeOf(Header))) return;
+        if (!slot.validLength(file.pos - @sizeOf(Header))) return;
         const header: Header = .{ .key = key, .checksum = sink.hasher.finalResult() };
         try tmp.file.writePositionalAll(io, std.mem.asBytes(&header), 0);
         try tmp.replace(io);
     }
 
     pub fn loadBundle(self: *const DiskCache, io: Io, allocator: Allocator, key: [32]u8) !?[]u8 {
+        return self.loadSlot(io, bundle, allocator, key);
+    }
+
+    pub fn loadPageInputs(self: *const DiskCache, io: Io, allocator: Allocator, key: [32]u8) !?[]u8 {
+        return self.loadSlot(io, page_inputs, allocator, key);
+    }
+
+    fn loadSlot(self: *const DiskCache, io: Io, slot: Slot, allocator: Allocator, key: [32]u8) !?[]u8 {
         const dir = try self.openBundleDir(io, false);
         defer dir.close(io);
         // Avoid opening a pipe or following a link in a damaged slot.
-        if ((try dir.statFile(io, bundle_file, .{ .follow_symlinks = false })).kind != .file) return null;
-        const file = try dir.openFile(io, bundle_file, .{ .allow_directory = false, .follow_symlinks = false });
+        if ((try dir.statFile(io, slot.file, .{ .follow_symlinks = false })).kind != .file) return null;
+        const file = try dir.openFile(io, slot.file, .{ .allow_directory = false, .follow_symlinks = false });
         defer file.close(io);
         // The slot can be replaced at any point. Use only this open file
         // for its size, header and payload, including during concurrent writes.
         const stat = try file.stat(io);
         if (stat.kind != .file or stat.size < @sizeOf(Header)) return null;
         const len = stat.size - @sizeOf(Header);
-        if (!validBundleLength(len)) return null;
+        if (!slot.validLength(len)) return null;
         var header: Header = undefined;
         if (try file.readPositionalAll(io, std.mem.asBytes(&header), 0) != @sizeOf(Header)) return null;
         if (!std.mem.eql(u8, &header.key, &key)) return null;
@@ -165,7 +186,7 @@ pub const DiskCache = struct {
         return bytes;
     }
 
-    test "disk_cache: bundle slot rejects corrupt keys, checksums and payloads, including truncation" {
+    test "disk_cache: bundle slots reject corrupt keys, checksums and payloads, including truncation" {
         const t = std.testing;
         const io = t.io;
         var tmp = t.tmpDir(.{});
@@ -174,10 +195,17 @@ pub const DiskCache = struct {
         defer t.allocator.free(root);
         var cache = try DiskCache.init(t.allocator, root);
         defer cache.deinit();
-        try t.expect(!validBundleLength(0));
-        try t.expect(validBundleLength(max_bundle));
-        try t.expect(!validBundleLength(max_bundle + 1));
-        try t.expect(!validBundleLength(std.math.maxInt(u64)));
+        try t.expectEqual(128 * 1024 * 1024, bundle.limit);
+        try t.expectEqual(64 * 1024 * 1024, page_inputs.limit);
+        for ([_]Slot{ bundle, page_inputs }) |slot| try cache.checkCorruptSlot(io, slot);
+    }
+
+    fn checkCorruptSlot(cache: *const DiskCache, io: Io, slot: Slot) !void {
+        const t = std.testing;
+        try t.expect(!slot.validLength(0));
+        try t.expect(slot.validLength(slot.limit));
+        try t.expect(!slot.validLength(slot.limit + 1));
+        try t.expect(!slot.validLength(std.math.maxInt(u64)));
 
         const key: [32]u8 = @splat(9);
         const Payload = struct {
@@ -191,14 +219,14 @@ pub const DiskCache = struct {
                 try w.writeAll("content");
             }
         };
-        try cache.storeBundle(io, key, Payload{ .fail = false });
-        try t.expectError(error.Interrupted, cache.storeBundle(io, key, Payload{ .fail = true }));
-        const preserved = (try cache.loadBundle(io, t.allocator, key)).?;
+        try cache.storeSlot(io, slot, key, Payload{ .fail = false });
+        try t.expectError(error.Interrupted, cache.storeSlot(io, slot, key, Payload{ .fail = true }));
+        const preserved = (try cache.loadSlot(io, slot, t.allocator, key)).?;
         defer t.allocator.free(preserved);
         try t.expectEqualStrings("content", preserved);
         const dir = try cache.openBundleDir(io, false);
         defer dir.close(io);
-        const file = try dir.openFile(io, bundle_file, .{ .mode = .read_write });
+        const file = try dir.openFile(io, slot.file, .{ .mode = .read_write });
         defer file.close(io);
         for ([_]u64{ @offsetOf(Header, "key"), @offsetOf(Header, "checksum"), @sizeOf(Header) }) |offset| {
             var byte: [1]u8 = undefined;
@@ -206,13 +234,13 @@ pub const DiskCache = struct {
             try file.writePositionalAll(io, &.{byte[0] ^ 1}, offset);
             var requested = key;
             if (offset == 0) requested[0] ^= 1;
-            try t.expect((try cache.loadBundle(io, t.allocator, requested)) == null);
+            try t.expect((try cache.loadSlot(io, slot, t.allocator, requested)) == null);
             try file.writePositionalAll(io, &byte, offset);
         }
         try file.setLength(io, @sizeOf(Header) + 2);
-        try t.expect((try cache.loadBundle(io, t.allocator, key)) == null);
+        try t.expect((try cache.loadSlot(io, slot, t.allocator, key)) == null);
         try file.setLength(io, @sizeOf(Header) - 1);
-        try t.expect((try cache.loadBundle(io, t.allocator, key)) == null);
+        try t.expect((try cache.loadSlot(io, slot, t.allocator, key)) == null);
     }
 };
 
