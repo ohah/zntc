@@ -2125,14 +2125,14 @@ fn parseArrayExpression(self: *Parser) ParseError2!NodeIndex {
     self.ends_before_colon = false;
     defer self.ends_before_colon = saved_in_ternary;
 
-    var elements: std.ArrayList(NodeIndex) = .empty;
-    defer elements.deinit(self.allocator);
+    const top = self.saveScratch();
+    defer self.restoreScratch(top);
 
     while (self.current() != .r_bracket and self.current() != .eof) {
         if (self.current() == .comma) {
             // elision (빈 슬롯)
             const hole_span = self.currentSpan();
-            try elements.append(self.allocator, try self.ast.addNode(.{
+            try self.scratch.append(self.allocator, try self.ast.addNode(.{
                 .tag = .elision,
                 .span = hole_span,
                 .data = .{ .none = 0 },
@@ -2141,7 +2141,7 @@ fn parseArrayExpression(self: *Parser) ParseError2!NodeIndex {
             continue;
         }
         const elem = try parseSpreadOrAssignment(self);
-        try elements.append(self.allocator, elem);
+        try self.scratch.append(self.allocator, elem);
         if (!try self.eat(.comma)) break;
         // spread 뒤에 trailing comma가 있고 바로 ]가 오면 플래그를 설정.
         // 이 정보는 coverArrayExpressionToTarget에서 rest trailing comma 에러에 사용된다.
@@ -2153,7 +2153,7 @@ fn parseArrayExpression(self: *Parser) ParseError2!NodeIndex {
     const end = self.currentSpan().end;
     try self.expect(.r_bracket);
 
-    const list = try self.ast.addNodeList(elements.items);
+    const list = try self.ast.addNodeList(self.scratch.items[top..]);
     return try self.ast.addNode(.{
         .tag = .array_expression,
         .span = .{ .start = start, .end = end },

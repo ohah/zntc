@@ -1429,8 +1429,8 @@ pub const Parser = struct {
         const start = self.currentSpan().start;
         try self.expect(.l_curly);
 
-        var stmts: std.ArrayList(NodeIndex) = .empty;
-        defer stmts.deinit(self.allocator);
+        const top = self.saveScratch();
+        defer self.restoreScratch(top);
 
         // directive prologue: 본문 시작의 문자열 리터럴 expression statement 중 "use strict" 감지
         var in_directive_prologue = true;
@@ -1452,7 +1452,7 @@ pub const Parser = struct {
             }
 
             const stmt = try self.parseStatement();
-            try self.appendStatementTrackingPrologue(&stmts, stmt, &in_directive_prologue);
+            try self.appendStatementTrackingPrologue(&self.scratch, stmt, &in_directive_prologue);
 
             if (try self.ensureLoopProgress(loop_guard_pos)) break;
         }
@@ -1460,7 +1460,7 @@ pub const Parser = struct {
         const end = self.currentSpan().end;
         try self.expect(.r_curly);
 
-        const list = try self.ast.addNodeList(stmts.items);
+        const list = try self.ast.addNodeList(self.scratch.items[top..]);
         return try self.ast.addNode(.{
             .tag = .block_statement,
             .span = .{ .start = start, .end = end },

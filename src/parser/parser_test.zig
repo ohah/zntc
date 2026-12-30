@@ -373,6 +373,74 @@ test "Parser: nested call in var initializer (scratch nesting)" {
     try std.testing.expect(parser.errors.items.len == 0);
 }
 
+test "Parser: nested statements and literals share scratch across growth" {
+    const source =
+        \\function f(x) {
+        \\  "use strict";
+        \\  {
+        \\    before();
+        \\    [left,,{ a: 1, b: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,
+        \\                      20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39], c: 3 },right];
+        \\    after();
+        \\  }
+        \\  return x;
+        \\}
+    ;
+    const a = std.testing.allocator;
+    var scanner = try Scanner.init(a, source);
+    defer scanner.deinit();
+    var parser = Parser.init(a, &scanner);
+    defer parser.deinit();
+    // An outer list remains live while the innermost array forces growth.
+    try parser.scratch.append(a, .none);
+    const ast = &parser.ast;
+    const root = try parser.parse();
+    try std.testing.expect(!parser.hasErrors());
+    try std.testing.expectEqual(@as(usize, 1), parser.scratch.items.len);
+    try std.testing.expect(parser.scratch.items[0].isNone());
+    try std.testing.expect(parser.scratch.capacity >= 40);
+
+    var program = ast.iterateExtraList(ast.getNode(root).data.list);
+    const function = ast.getNode(program.next().?);
+    try std.testing.expectEqual(Tag.function_declaration, function.tag);
+    const body = ast.getNode(ast.functionBodyBlock(function).?);
+    var statements = ast.iterateExtraList(body.data.list);
+    try std.testing.expectEqual(Tag.directive, ast.getNode(statements.next().?).tag);
+    const block = ast.getNode(statements.next().?);
+    try std.testing.expectEqual(Tag.block_statement, block.tag);
+    try std.testing.expectEqual(Tag.return_statement, ast.getNode(statements.next().?).tag);
+    try std.testing.expect(statements.next() == null);
+
+    var inner = ast.iterateExtraList(block.data.list);
+    const before = ast.getNode(inner.next().?);
+    const literal = ast.getNode(inner.next().?);
+    const after = ast.getNode(inner.next().?);
+    try std.testing.expect(inner.next() == null);
+    try std.testing.expect(std.mem.startsWith(u8, ast.getText(before.span), "before()"));
+    try std.testing.expect(std.mem.startsWith(u8, ast.getText(after.span), "after()"));
+    const array = ast.getNode(literal.data.unary.operand);
+    try std.testing.expectEqual(Tag.array_expression, array.tag);
+    var elements = ast.iterateExtraList(array.data.list);
+    try std.testing.expectEqualStrings("left", ast.getText(ast.getNode(elements.next().?).span));
+    try std.testing.expectEqual(Tag.elision, ast.getNode(elements.next().?).tag);
+    const object = ast.getNode(elements.next().?);
+    try std.testing.expectEqualStrings("right", ast.getText(ast.getNode(elements.next().?).span));
+    try std.testing.expect(elements.next() == null);
+
+    try std.testing.expectEqual(Tag.object_expression, object.tag);
+    var properties = ast.iterateExtraList(object.data.list);
+    for ([_][]const u8{ "a", "b", "c" }) |key| {
+        const property = ast.getNode(properties.next().?);
+        try std.testing.expectEqualStrings(key, ast.getText(ast.getNode(property.data.binary.left).span));
+        if (key[0] == 'b') {
+            const values = ast.getNode(property.data.binary.right);
+            try std.testing.expectEqual(Tag.array_expression, values.tag);
+            try std.testing.expectEqual(@as(u32, 40), values.data.list.len);
+        }
+    }
+    try std.testing.expect(properties.next() == null);
+}
+
 test "Parser: try-catch" {
     var scanner = try Scanner.init(std.testing.allocator, "try { foo(); } catch (e) { bar(); }");
     defer scanner.deinit();

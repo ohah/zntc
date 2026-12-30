@@ -464,14 +464,14 @@ pub fn parseBlockStatement(self: *Parser) ParseError2!NodeIndex {
     const block_saved = self.ctx;
     self.ctx.is_top_level = false;
 
-    var stmts: std.ArrayList(NodeIndex) = .empty;
-    defer stmts.deinit(self.allocator);
+    const top = self.saveScratch();
+    defer self.restoreScratch(top);
 
     while (self.current() != .r_curly and self.current() != .eof) {
         const loop_guard_pos = self.scanner.token.span.start;
 
         const stmt = try parseStatement(self);
-        if (!stmt.isNone()) try stmts.append(self.allocator, stmt);
+        if (!stmt.isNone()) try self.scratch.append(self.allocator, stmt);
 
         if (try self.ensureLoopProgress(loop_guard_pos)) break;
     }
@@ -481,7 +481,7 @@ pub fn parseBlockStatement(self: *Parser) ParseError2!NodeIndex {
     const end = self.currentSpan().end;
     try self.expect(.r_curly);
 
-    const list = try self.ast.addNodeList(stmts.items);
+    const list = try self.ast.addNodeList(self.scratch.items[top..]);
     return try self.ast.addNode(.{
         .tag = .block_statement,
         .span = .{ .start = start, .end = end },

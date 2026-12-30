@@ -4,7 +4,6 @@
 //!
 //! 참고: references/oxc/crates/oxc_parser/src/js/object.rs
 
-const std = @import("std");
 const ast_mod = @import("ast.zig");
 const Node = ast_mod.Node;
 const Tag = Node.Tag;
@@ -23,13 +22,13 @@ pub fn parseObjectExpression(self: *Parser) ParseError2!NodeIndex {
     self.ends_before_colon = false;
     defer self.ends_before_colon = outer;
 
-    var props: std.ArrayList(NodeIndex) = .empty;
-    defer props.deinit(self.allocator);
+    const top = self.saveScratch();
+    defer self.restoreScratch(top);
 
     while (self.current() != .r_curly and self.current() != .eof) {
         const loop_guard_pos = self.scanner.token.span.start;
         const prop = try parseObjectProperty(self);
-        try props.append(self.allocator, prop);
+        try self.scratch.append(self.allocator, prop);
         if (!try self.eat(.comma)) break;
 
         if (try self.ensureLoopProgress(loop_guard_pos)) break;
@@ -39,7 +38,7 @@ pub fn parseObjectExpression(self: *Parser) ParseError2!NodeIndex {
 
     try self.expect(.r_curly);
 
-    const list = try self.ast.addNodeList(props.items);
+    const list = try self.ast.addNodeList(self.scratch.items[top..]);
     return try self.ast.addNode(.{
         .tag = .object_expression,
         .span = .{ .start = start, .end = end },
