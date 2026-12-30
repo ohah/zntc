@@ -257,7 +257,7 @@ pub const Linker = struct {
     canonical_export_receipts: std.AutoArrayHashMapUnmanaged(usize, ExportReceipt) = .empty,
 
     /// import→export 바인딩 결과: (module_index, local_span_key) → ResolvedBinding
-    resolved_bindings: std.AutoHashMapUnmanaged(BindingKey, ResolvedBinding) = .empty,
+    resolved_bindings: ResolvedBindings = .empty,
     /// The variable that holds all exports of an external module in ES module output, for modules that
     /// a bundled file passes on. No other binding of the bundle has this name.
     external_namespaces: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -650,6 +650,77 @@ pub const Linker = struct {
     const BindingKey = struct {
         module_index: u32,
         span_key: u64,
+    };
+
+    /// The initial pass visits each importer once. Keep its short span list
+    /// together and store the larger resolved values in a separate column.
+    /// Wide importers and additions on a later pass use the hash table, so a
+    /// relink never has to move another importer's range.
+    const ResolvedBindings = struct {
+        const max_small = 8; // at most 64 bytes of span keys per linear search
+        const Range = struct { start: u32 = 0, len: u32 = 0 };
+        const Row = struct { span_key: u64, value: ResolvedBinding };
+        const Slot = struct { value_ptr: *ResolvedBinding, found_existing: bool };
+        const empty: ResolvedBindings = .{};
+
+        ranges: std.ArrayList(Range) = .empty,
+        rows: std.MultiArrayList(Row) = .empty,
+        other: std.AutoHashMapUnmanaged(BindingKey, ResolvedBinding) = .empty,
+
+        fn deinit(self: *ResolvedBindings, allocator: std.mem.Allocator) void {
+            self.ranges.deinit(allocator);
+            self.rows.deinit(allocator);
+            self.other.deinit(allocator);
+        }
+
+        pub fn clearRetainingCapacity(self: *ResolvedBindings) void {
+            self.ranges.clearRetainingCapacity();
+            self.rows.clearRetainingCapacity();
+            self.other.clearRetainingCapacity();
+        }
+
+        pub fn count(self: *const ResolvedBindings) usize {
+            return self.rows.len + self.other.count();
+        }
+
+        fn prepare(self: *ResolvedBindings, allocator: std.mem.Allocator, modules: usize, upper_bound: usize) !void {
+            std.debug.assert(self.rows.len == 0);
+            self.ranges.clearRetainingCapacity();
+            if (upper_bound > std.math.maxInt(u32) or upper_bound > std.math.maxInt(usize) / @sizeOf(Row)) return;
+            if (self.rows.capacity < upper_bound) try self.rows.setCapacity(allocator, upper_bound);
+            try self.ranges.resize(allocator, modules);
+            @memset(self.ranges.items, .{});
+        }
+
+        fn smallPtr(self: *const ResolvedBindings, key: BindingKey) ?*ResolvedBinding {
+            if (key.module_index >= self.ranges.items.len) return null;
+            const range = self.ranges.items[key.module_index];
+            const rows = self.rows.slice();
+            for (rows.items(.span_key)[range.start..][0..range.len], range.start..) |span, index| {
+                if (span == key.span_key) return &rows.items(.value)[index];
+            }
+            return null;
+        }
+
+        pub fn getPtr(self: *const ResolvedBindings, key: BindingKey) ?*ResolvedBinding {
+            return self.smallPtr(key) orelse self.other.getPtr(key);
+        }
+
+        fn getOrPut(self: *ResolvedBindings, allocator: std.mem.Allocator, key: BindingKey, append: bool) !Slot {
+            if (self.smallPtr(key)) |value| return .{ .value_ptr = value, .found_existing = true };
+            if (append and key.module_index < self.ranges.items.len) {
+                const range = &self.ranges.items[key.module_index];
+                const index = self.rows.addOneAssumeCapacity();
+                if (range.len == 0) range.start = @intCast(index);
+                std.debug.assert(index == range.start + range.len and range.len < max_small);
+                range.len += 1;
+                const rows = self.rows.slice();
+                rows.items(.span_key)[index] = key.span_key;
+                return .{ .value_ptr = &rows.items(.value)[index], .found_existing = false };
+            }
+            const slot = try self.other.getOrPut(allocator, key);
+            return .{ .value_ptr = slot.value_ptr, .found_existing = slot.found_existing };
+        }
     };
 
     pub fn init(allocator: std.mem.Allocator, graph: *ModuleGraph, format: types.Format) Linker {
@@ -6750,13 +6821,22 @@ pub const Linker = struct {
         const targets = try self.allocator.alloc(u64, count);
         defer self.allocator.free(targets);
         @memset(targets, 0);
-        for (paths, 0..) |*path, i| path.* = if (self.getModule(@intCast(i))) |module| modulePathHash(module.path) else 0;
+        const fresh = self.resolved_bindings.count() == 0;
+        var small_capacity: usize = 0;
+        for (paths, 0..) |*path, i| {
+            const module = self.getModule(@intCast(i)) orelse {
+                path.* = 0;
+                continue;
+            };
+            path.* = modulePathHash(module.path);
+            if (fresh and module.import_bindings.len <= ResolvedBindings.max_small) small_capacity +|= module.import_bindings.len;
+        }
 
         // Accumulate each destination while its binding is hot. A reused
         // table can retain entries, so reduce its final contents as before.
-        const fresh = self.resolved_bindings.count() == 0;
         for (0..count) |i| {
             const m = self.getModule(@intCast(i)) orelse continue;
+            const append_small = fresh and m.import_bindings.len <= ResolvedBindings.max_small;
             for (m.import_bindings) |ib| {
                 if (ib.callsite_target != null) continue;
                 if (ib.kind == .namespace) continue; // namespace import는 별도 처리 (후순위)
@@ -6848,7 +6928,14 @@ pub const Linker = struct {
                     continue;
                 };
 
-                const slot = try self.resolved_bindings.getOrPut(self.allocator, bk);
+                // Namespace-only or external-only graphs need no rows. Allocate
+                // on the first successful short import list and pack just its
+                // resolved bindings, leaving the unused tail untouched.
+                if (append_small and small_capacity != 0) {
+                    try self.resolved_bindings.prepare(self.allocator, count, small_capacity);
+                    small_capacity = 0;
+                }
+                const slot = try self.resolved_bindings.getOrPut(self.allocator, bk, append_small);
                 // The table is keyed by local span. A repeated key contributes
                 // only its last destination to the module fingerprint.
                 if (fresh and slot.found_existing) targets[i] -%= importTargetHash(bk.span_key, slot.value_ptr.canonical, paths);
@@ -6863,7 +6950,12 @@ pub const Linker = struct {
             if (!m.module_type.isTypeScript()) try self.checkPassedOnNames(m);
         }
         if (!fresh) {
-            var bindings = self.resolved_bindings.iterator();
+            const rows = self.resolved_bindings.rows.slice();
+            for (self.resolved_bindings.ranges.items, 0..) |range, i| {
+                for (range.start..range.start + range.len) |index|
+                    targets[i] +%= importTargetHash(rows.items(.span_key)[index], rows.items(.value)[index].canonical, paths);
+            }
+            var bindings = self.resolved_bindings.other.iterator();
             while (bindings.next()) |binding|
                 targets[binding.key_ptr.module_index] +%= importTargetHash(binding.key_ptr.span_key, binding.value_ptr.canonical, paths);
         }
@@ -8553,7 +8645,7 @@ pub const Linker = struct {
             .module_index = module_index,
             .span_key = types.spanKey(span),
         };
-        return self.resolved_bindings.get(bk);
+        return (self.resolved_bindings.getPtr(bk) orelse return null).*;
     }
 
     /// (#4494) **직접** import(`import x from './a.cjs'`)의 CJS canonical. CJS 가 아니면 null.
@@ -10149,6 +10241,7 @@ test "linker provider pass fingerprints only the winning import for a repeated s
     const reader = graph.findModuleByPath(entry).?;
     const bindings = reader.import_bindings;
     try std.testing.expectEqual(2, bindings.len);
+    const first_span = bindings[0].local_span;
     bindings[0].local_span = bindings[1].local_span;
     var linker = Linker.init(a, &graph, .esm);
     defer linker.deinit();
@@ -10163,6 +10256,61 @@ test "linker provider pass fingerprints only the winning import for a repeated s
     try std.testing.expectEqual(expected, reader.import_targets);
     try linker.resolveImports();
     try std.testing.expectEqual(expected, reader.import_targets);
+
+    // A new key during relink must coexist with the original dense range.
+    bindings[0].local_span = first_span;
+    try linker.resolveImports();
+    const first = linker.getResolvedBinding(reader.index.toU32(), first_span).?;
+    try std.testing.expectEqualStrings("x", first.canonical.export_name);
+    const both = expected +% Linker.importTargetHash(types.spanKey(first_span), first.canonical, paths);
+    try std.testing.expectEqual(both, reader.import_targets);
+    try std.testing.expectEqual(2, linker.resolved_bindings.count());
+    try linker.resolveImports();
+    try std.testing.expectEqual(both, reader.import_targets);
+    linker.resolved_bindings.clearRetainingCapacity();
+    try std.testing.expect(linker.getResolvedBinding(reader.index.toU32(), first_span) == null);
+    try std.testing.expect(linker.getResolvedBinding(reader.index.toU32(), bindings[1].local_span) == null);
+    try linker.resolveImports();
+    try std.testing.expectEqual(both, reader.import_targets);
+    try std.testing.expectEqual(2, linker.resolved_bindings.rows.len);
+    try std.testing.expectEqual(0, linker.resolved_bindings.other.count());
+}
+
+test "linker keeps equal spans distinct across short and wide import lists" {
+    const helpers = @import("../../tests/test_helpers.zig");
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "provider.mjs", "export const a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8,i=9;");
+    try helpers.writeFile(tmp.dir, "left.mjs", "import {a,b} from './provider.mjs'; console.log(a,b);");
+    try helpers.writeFile(tmp.dir, "right.mjs", "import {c,d} from './provider.mjs'; console.log(c,d);");
+    try helpers.writeFile(tmp.dir, "wide.mjs", "import {e,f,g,h,i,a,b,c,d} from './provider.mjs'; console.log(e,f,g,h,i,a,b,c,d);");
+    const left = try helpers.absPath(&tmp, "left.mjs");
+    defer a.free(left);
+    const right = try helpers.absPath(&tmp, "right.mjs");
+    defer a.free(right);
+    const wide = try helpers.absPath(&tmp, "wide.mjs");
+    defer a.free(wide);
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = helpers.inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    try graph.build(std.testing.io, &.{ left, wide, right });
+    var linker = Linker.init(a, &graph, .esm);
+    defer linker.deinit();
+    try linker.link();
+    try std.testing.expectEqual(4, linker.resolved_bindings.rows.len);
+    try std.testing.expectEqual(9, linker.resolved_bindings.other.count());
+    const span = graph.findModuleByPath(left).?.import_bindings[0].local_span;
+    for ([_][]const u8{ left, wide, right }, [_][]const u8{ "a", "e", "c" }) |path, name| {
+        const owner = graph.findModuleByPath(path).?;
+        try std.testing.expectEqual(span, owner.import_bindings[0].local_span);
+        const binding = linker.getResolvedBinding(owner.index.toU32(), span).?;
+        try std.testing.expectEqualStrings(name, binding.canonical.export_name);
+        const before = owner.import_targets;
+        try linker.resolveImports();
+        try std.testing.expectEqual(before, owner.import_targets);
+    }
 }
 
 test "mangle input selects exactly one variable across alternating namespace and ordinary exports" {
