@@ -16,16 +16,11 @@ pub const Files = struct {
         if (files.assets) |assets| freeFiles(a, assets);
     }
 
-    /// Size first. Growing a buffer once per large source map would temporarily
-    /// retain both old and new copies of the bundle.
-    pub fn encode(files: Files, a: Allocator) ![]u8 {
-        var size: Encoder = .{};
-        try size.write(files);
-        const bytes = try a.alloc(u8, size.pos);
-        errdefer a.free(bytes);
-        var out: Encoder = .{ .bytes = bytes };
-        try out.write(files);
-        return bytes;
+    /// The sink can forward large source maps directly to the filesystem.
+    pub fn writeTo(files: Files, writer: *std.Io.Writer) !void {
+        var encoder = Encoder{ .out = writer };
+        try encoder.group(files.chunks);
+        try encoder.group(files.assets);
     }
 
     pub fn decode(bytes: []const u8, a: Allocator) !Files {
@@ -47,12 +42,12 @@ fn freeFiles(a: Allocator, files: []File) void {
 
 const absent = std.math.maxInt(u32);
 const Encoder = struct {
-    bytes: ?[]u8 = null,
+    out: *std.Io.Writer,
     pos: usize = 0,
 
     fn int(e: *Encoder, value: usize) !void {
         if (value > absent or e.pos > limit - 4) return error.TooLarge;
-        if (e.bytes) |b| std.mem.writeInt(u32, b[e.pos..][0..4], @intCast(value), .little);
+        try e.out.writeInt(u32, @intCast(value), .little);
         e.pos += 4;
     }
 
@@ -60,13 +55,8 @@ const Encoder = struct {
         const s = data orelse return e.int(absent);
         try e.int(s.len);
         if (s.len > limit - e.pos) return error.TooLarge;
-        if (e.bytes) |b| @memcpy(b[e.pos..][0..s.len], s);
+        try e.out.writeAll(s);
         e.pos += s.len;
-    }
-
-    fn write(e: *Encoder, files: Files) !void {
-        try e.group(files.chunks);
-        try e.group(files.assets);
     }
 
     fn group(e: *Encoder, items: ?[]const File) !void {

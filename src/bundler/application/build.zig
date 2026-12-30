@@ -3186,7 +3186,7 @@ pub fn Build(comptime Host: type) type {
                     .rename_snapshot = rename_snapshot_out,
                     .rename_snapshot_invalidated = rename_snapshot_invalidated,
                 };
-                if (page_key) |id| page_cache.remember(&self.cache_binding, io, self.allocator, id, discovery_diagnostics, &result);
+                if (page_key) |id| page_cache.remember(&self.cache_binding, io, id, discovery_diagnostics, &result);
                 return result;
             }
         };

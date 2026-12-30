@@ -35,8 +35,10 @@ test "page files restore separately owned chunks, metadata and binary assets" {
     var assets = [_]File{.{ .path = "img.png", .contents = "\x00\xff", .kind = .asset }};
     const files: Files = .{ .chunks = &chunks, .assets = &assets };
     const a = testing.allocator;
-    const bytes = try files.encode(a);
-    defer a.free(bytes);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try files.writeTo(&out.writer);
+    const bytes = out.written();
     try testing.checkAllAllocationFailures(a, decodeOwned, .{bytes});
     for (0..bytes.len) |i| try testing.expectError(error.InvalidData, Files.decode(bytes[0..i], a));
     @memset(bytes[0..4], 0xfe);
@@ -47,7 +49,9 @@ test "page files cannot publish outside the output directory" {
     const a = testing.allocator;
     var chunks = [_]File{.{ .path = "sub/../../escape.js", .contents = "" }};
     const files: Files = .{ .chunks = &chunks, .assets = null };
-    const bytes = try files.encode(a);
-    defer a.free(bytes);
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try files.writeTo(&out.writer);
+    const bytes = out.written();
     try testing.expectError(error.InvalidData, Files.decode(bytes, a));
 }

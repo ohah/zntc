@@ -116,15 +116,25 @@ pub const DiskCache = struct {
         return root.openDir(io, bundle_dir, .{ .follow_symlinks = false });
     }
 
-    pub fn storeBundle(self: *const DiskCache, io: Io, key: [32]u8, bytes: []const u8) !void {
-        if (!validBundleLength(bytes.len)) return;
+    pub fn storeBundle(self: *const DiskCache, io: Io, key: [32]u8, payload: anytype) !void {
         const dir = try self.openBundleDir(io, true);
         defer dir.close(io);
         var tmp = try dir.createFileAtomic(io, bundle_file, .{ .replace = true });
         defer tmp.deinit(io);
-        const header: Header = .{ .key = key, .checksum = bundleChecksum(key, bytes) };
-        try tmp.file.writeStreamingAll(io, std.mem.asBytes(&header));
-        try tmp.file.writeStreamingAll(io, bytes);
+        // Write the header last. A partial encode never replaces the old
+        // slot, and no allocation is proportional to the size of the page.
+        var file = tmp.file.writer(io, &.{});
+        file.pos = @sizeOf(Header);
+        var buffer: [16 * 1024]u8 = undefined;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(&key);
+        var sink = file.interface.hashed(hash, &buffer);
+        try payload.writeTo(&sink.writer);
+        try sink.writer.flush();
+        try file.interface.flush();
+        if (!validBundleLength(file.pos - @sizeOf(Header))) return;
+        const header: Header = .{ .key = key, .checksum = sink.hasher.finalResult() };
+        try tmp.file.writePositionalAll(io, std.mem.asBytes(&header), 0);
         try tmp.replace(io);
     }
 
@@ -170,7 +180,22 @@ pub const DiskCache = struct {
         try t.expect(!validBundleLength(std.math.maxInt(u64)));
 
         const key: [32]u8 = @splat(9);
-        try cache.storeBundle(io, key, "content");
+        const Payload = struct {
+            fail: bool,
+            pub fn writeTo(self: @This(), w: *Io.Writer) !void {
+                if (self.fail) {
+                    try w.writeAll("new incomplete content");
+                    try w.flush();
+                    return error.Interrupted;
+                }
+                try w.writeAll("content");
+            }
+        };
+        try cache.storeBundle(io, key, Payload{ .fail = false });
+        try t.expectError(error.Interrupted, cache.storeBundle(io, key, Payload{ .fail = true }));
+        const preserved = (try cache.loadBundle(io, t.allocator, key)).?;
+        defer t.allocator.free(preserved);
+        try t.expectEqualStrings("content", preserved);
         const dir = try cache.openBundleDir(io, false);
         defer dir.close(io);
         const file = try dir.openFile(io, bundle_file, .{ .mode = .read_write });

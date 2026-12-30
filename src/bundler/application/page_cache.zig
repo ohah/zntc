@@ -110,7 +110,7 @@ pub fn restore(binding: anytype, io: std.Io, a: std.mem.Allocator, id: [32]u8) ?
     return Files.decode(data, a) catch null;
 }
 
-pub fn remember(binding: anytype, io: std.Io, a: std.mem.Allocator, id: [32]u8, discovered: usize, result: anytype) void {
+pub fn remember(binding: anytype, io: std.Io, id: [32]u8, discovered: usize, result: anytype) void {
     // Discovery diagnostics are rebuilt and snapshotted even on a hit. Later
     // stages append diagnostics, which the cached files alone cannot reproduce.
     if (result.getDiagnostics().len != discovered or result.hasErrors() or
@@ -118,9 +118,7 @@ pub fn remember(binding: anytype, io: std.Io, a: std.mem.Allocator, id: [32]u8, 
         result.sourcemap_builder != null or result.outputs_by_format != null or
         result.rename_snapshot != null or result.module_dev_codes != null or result.module_delta) return;
     const files: Files = .{ .chunks = result.outputs orelse return, .assets = result.asset_outputs };
-    const data = files.encode(a) catch return;
-    defer a.free(data);
-    binding.storeBundle(io, id, data);
+    binding.storeBundle(io, id, files);
 }
 
 // Exercise the private signature encoder, including the boundary between two fields.
