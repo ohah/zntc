@@ -4,12 +4,12 @@
 //! - `scopes` / `symbol_ids` / `references`: 고정 폭 배열 단위로 경계를 확인한 뒤 각 필드를 복원한다.
 //! - `symbols`(ArrayList): `synthetic_name`과 `output_name_hint` 텍스트도 arena 에 복사한다.
 //! - HashMap 5개(scope_maps/exported_names/unresolved_references/numeric_const_texts/
-//!   helper_scope_map)는 **PR3**에서 복원한다. 키 문자열은 source/string_table(parse_arena)
-//!   슬라이스라 deserialize 가 주입 arena 에 dupe; 값은 심볼인덱스(usize→u32)/Span/void/텍스트.
+//!   helper_scope_map)는 **PR3**에서 복원한다. 결합 codec 은 원문과 같은 이름을
+//!   ast.source 에서 빌린다. 캐시 바이트와 가변 string_table 을 직접 참조하지 않는다.
 //!
 //! 소유권: `ModuleSemanticData` 는 deinit 이 없고 원본은 `parse_arena` 가 일괄 소유한다.
 //! deserialize 본은 parse_arena 가 없으므로 **caller 가 arena 를 주입** — 모든 배열·문자열을
-//! 그 arena 에 alloc 하고 `arena.deinit()` 가 일괄 해제(원본 모델과 동일).
+//! 그 arena 에 복원하고 `arena.deinit()` 가 일괄 해제(원본 모델과 동일).
 //!
 //! 안전: PR1 ast_codec 과 동일하게 `[MAGIC][VERSION][checksum]` 헤더 + 비배수/오버플로우
 //! 검증 → 실패는 항상 error(fail-safe). host endian/정렬 native(로컬 캐시 전제).
@@ -1398,29 +1398,46 @@ fn checkedMapCount(r: *const Reader, n: u32) Error!u32 {
     return n;
 }
 
-// HashMap 역직렬화 (PR3). checksum 통과 후라도 count 는 손상 가능 → `checkedMapCount` 로
-// payload 길이 대비 sanity 검증 후 ensureTotalCapacity. 키는 payload 슬라이스를 arena 에 dupe.
-fn readStrMapUsize(r: *Reader, arena: std.mem.Allocator) Error!std.StringHashMapUnmanaged(usize) {
+// The serialized key is authoritative. Spans are only hints: escapes, aliases and
+// generated bindings can spell a different name. Only the module's immutable
+// source outlives the pack and remains stable when the AST string table grows.
+fn restoreKey(arena: std.mem.Allocator, source: ?[]const u8, span: Span, key: []const u8) Error![]const u8 {
+    if (source) |text| {
+        const table_bit = @import("../../../parser/ast.zig").Ast.STRING_TABLE_BIT;
+        if (span.start <= span.end and span.end < table_bit and span.end <= text.len and key.len != 0) {
+            const candidate = text[span.start..span.end];
+            if (std.mem.eql(u8, key, candidate)) return candidate;
+        }
+        // Anonymous default exports use these two spellings without a name span.
+        inline for (.{ "_default", "default" }) |name| {
+            if (std.mem.eql(u8, key, name)) return name;
+        }
+    }
+    return arena.dupe(u8, key);
+}
+
+fn readStrMapUsize(r: *Reader, arena: std.mem.Allocator, source: ?[]const u8, symbols: []const Symbol) Error!std.StringHashMapUnmanaged(usize) {
     var m: std.StringHashMapUnmanaged(usize) = .empty;
     const n = try checkedMapCount(r, try r.u32v());
     try m.ensureTotalCapacity(arena, n);
     var i: u32 = 0;
     while (i < n) : (i += 1) {
-        const key = try arena.dupe(u8, try r.bytes());
-        m.putAssumeCapacity(key, @intCast(try r.u32v()));
+        const key = try r.bytes();
+        const index = try r.u32v();
+        const span = if (index < symbols.len) symbols[index].name else Span.EMPTY;
+        m.putAssumeCapacity(try restoreKey(arena, source, span, key), index);
     }
     return m;
 }
-fn readStrMapSpan(r: *Reader, arena: std.mem.Allocator) Error!std.StringHashMapUnmanaged(Span) {
+fn readStrMapSpan(r: *Reader, arena: std.mem.Allocator, source: ?[]const u8) Error!std.StringHashMapUnmanaged(Span) {
     var m: std.StringHashMapUnmanaged(Span) = .empty;
     const n = try checkedMapCount(r, try r.u32v());
     try m.ensureTotalCapacity(arena, n);
     var i: u32 = 0;
     while (i < n) : (i += 1) {
-        const key = try arena.dupe(u8, try r.bytes());
-        const start = try r.u32v();
-        const end = try r.u32v();
-        m.putAssumeCapacity(key, .{ .start = start, .end = end });
+        const key = try r.bytes();
+        const span = Span{ .start = try r.u32v(), .end = try r.u32v() };
+        m.putAssumeCapacity(try restoreKey(arena, source, span, key), span);
     }
     return m;
 }
@@ -1555,6 +1572,12 @@ fn decodeReference(bytes: *const WireReference) Error!Reference {
 /// HashMap 5개 포함). caller 가 `arena.deinit()` 로 일괄 해제(원본 parse_arena 모델과 동일).
 /// 검증 실패는 항상 error(fail-safe 재파싱).
 pub fn deserialize(data: []const u8, arena: std.mem.Allocator) Error!ModuleSemanticData {
+    return deserializeWithSource(data, arena, null);
+}
+
+/// The optional source must be owned by the module for the lifetime of the
+/// returned semantic graph. Never pass the source view into the encoded row.
+pub fn deserializeWithSource(data: []const u8, arena: std.mem.Allocator, source: ?[]const u8) Error!ModuleSemanticData {
     if (data.len < HEADER_LEN) return error.Truncated;
     if (std.mem.bytesToValue(u32, data[0..4]) != MAGIC) return error.BadMagic;
     if (std.mem.bytesToValue(u32, data[4..8]) != FORMAT_VERSION) return error.UnsupportedVersion;
@@ -1590,11 +1613,11 @@ pub fn deserialize(data: []const u8, arena: std.mem.Allocator) Error!ModuleSeman
     // HashMap 5개 (PR3). scope_maps 는 맵 배열 — 길이만큼 alloc 후 각 맵 복원.
     const scope_maps_len = try checkedMapCount(&r, try r.u32v());
     const scope_maps = try arena.alloc(std.StringHashMapUnmanaged(usize), scope_maps_len);
-    for (scope_maps) |*m| m.* = try readStrMapUsize(&r, arena);
-    const exported_names = try readStrMapSpan(&r, arena);
+    for (scope_maps) |*m| m.* = try readStrMapUsize(&r, arena, source, symbols_slice);
+    const exported_names = try readStrMapSpan(&r, arena, source);
     const unresolved_references = try readStrSet(&r, arena);
     const numeric_const_texts = try readNumTexts(&r, arena);
-    const helper_scope_map = try readStrMapUsize(&r, arena);
+    const helper_scope_map = try readStrMapUsize(&r, arena, source, symbols_slice);
     var scope_owner_map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     const owner_count = try checkedMapCount(&r, try r.u32v());
     try scope_owner_map.ensureTotalCapacity(arena, owner_count);

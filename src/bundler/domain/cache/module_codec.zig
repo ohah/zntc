@@ -157,11 +157,71 @@ pub fn deserializeView(view: View, arena: std.mem.Allocator, arena_source: ?[]co
     // 같은 arena 주입 → ast(source 포함)+semantic 이 한 소유권. 하위 codec 의 errdefer/free 는
     // arena 에서 no-op 이고, ast 가 성공한 뒤 semantic 이 실패해도 caller 의 arena.deinit 이 회수.
     const ast = try ast_codec.deserializeView(view.ast, arena, arena_source);
-    const semantic = try semantic_codec.deserialize(view.semantic, arena);
+    const semantic = try semantic_codec.deserializeWithSource(view.semantic, arena, ast.source);
     @import("../linking/strict_function_context.zig").validateContext(&ast, semantic, arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Truncated,
     };
 
     return .{ .ast = ast, .semantic = semantic };
+}
+
+test "module_codec: restore only byte-exact semantic keys from the owned source" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ast = Ast.init(a, "let alpha = 0;");
+    const name = @import("../../../lexer/token.zig").Span{ .start = 4, .end = 9 };
+    var symbols = [_]@import("../../../semantic/symbol.zig").Symbol{.{
+        .name = name,
+        .scope_id = @fromBackingInt(0),
+        .kind = .variable_let,
+        .declaration_span = name,
+    }};
+    var scope: std.StringHashMapUnmanaged(usize) = .empty;
+    try scope.put(a, "alpha", 0);
+    try scope.put(a, "alias", 0);
+    try scope.put(a, "_default", 0);
+    var sem: ModuleSemanticData = .{
+        .symbols = .fromOwnedSlice(&symbols),
+        .scopes = &.{.{ .parent = .none, .kind = .module, .is_strict = true, .symbol_count = 1 }},
+        .scope_maps = &.{scope},
+        .exported_names = .empty,
+        .symbol_ids = &.{},
+        .unresolved_references = .empty,
+    };
+    try sem.helper_scope_map.put(a, "alpha", 0);
+    try sem.exported_names.put(a, "alpha", name);
+    try sem.exported_names.put(a, "default", .EMPTY);
+    try sem.exported_names.put(a, "other", .{ .start = 9, .end = 4 });
+    try sem.exported_names.put(a, "table", .{ .start = Ast.STRING_TABLE_BIT, .end = Ast.STRING_TABLE_BIT + 5 });
+    try sem.exported_names.put(a, "outside", .{ .start = 10, .end = 17 });
+
+    var encoded: std.ArrayList(u8) = .empty;
+    try serialize(&ast, &sem, &encoded, a);
+    const view = try inspect(encoded.items);
+    const standalone = try semantic_codec.deserialize(view.semantic, a);
+    const copied = try deserializeView(view, a, null);
+    const owned = try a.dupe(u8, ast.source);
+    const indexed = try deserializeView(view, a, owned);
+    try testing.expect(indexed.ast.source.ptr == owned.ptr);
+    try testing.expect(copied.ast.source.ptr != view.ast.source.ptr);
+    try testing.expectError(error.Truncated, deserializeView(view, a, "let other = 0;"));
+    @memset(encoded.items, 0xa5);
+
+    try testing.expect(standalone.scope_maps[0].contains("alpha"));
+    try testing.expect(standalone.exported_names.contains("default"));
+    for ([_]*const DeserializedModule{ &copied, &indexed }) |result| {
+        const source_name = result.ast.source[name.start..name.end];
+        const data = &result.semantic;
+        try testing.expect(data.scope_maps[0].getKey("alpha").?.ptr == source_name.ptr);
+        try testing.expect(data.helper_scope_map.getKey("alpha").?.ptr == source_name.ptr);
+        try testing.expect(data.exported_names.getKey("alpha").?.ptr == source_name.ptr);
+        try testing.expectEqual(@as(usize, 0), data.scope_maps[0].get("alias").?);
+        try testing.expect(data.scope_maps[0].contains("_default"));
+        for ([_][]const u8{ "other", "outside", "table", "default" }) |key| {
+            try testing.expect(data.exported_names.contains(key));
+        }
+    }
 }
