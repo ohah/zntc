@@ -4210,8 +4210,21 @@ fn unchangedJavaScriptSyntax(
     for (ast.nodes.items, 0..) |node, raw| switch (node.tag) {
         // Parsing a ? (b = f()) : c speculatively tries a typed arrow.
         // Its parameter and return type can stay in the arena after rollback.
-        // Ignore only discarded nodes, never the same syntax in the program.
-        .assignment_pattern, .ts_type_reference, .ts_parenthesized_type, .ts_literal_type, .ts_null_keyword, .ts_void_keyword => {
+        // A unary alternative like !1 also leaves a failed type (.invalid).
+        // Only ignore nodes outside the program, including for failed types.
+        .assignment_pattern,
+        .invalid,
+        .ts_type_reference,
+        .ts_parenthesized_type,
+        .ts_literal_type,
+        .ts_null_keyword,
+        .ts_void_keyword,
+        .ts_undefined_keyword,
+        .ts_this_type,
+        .ts_type_query,
+        .ts_type_literal,
+        .ts_tuple_type,
+        => {
             if (reachable.values.len == 0) reachable.* = try ast_walk.reachableSet(allocator, ast, root);
             if (reachable.contains(@intCast(raw))) return false;
         },
@@ -17620,6 +17633,43 @@ test "unchanged JavaScript: discarded typed arrow nodes do not exclude ordinary 
     // A real default parameter after the same ternary is reachable, even
     // though it has the same tag as the discarded parameter before it.
     try expectUnchangedJavaScriptParity(source ++ " function use(x = read()) { return x; }", "defaults.js", .{ .sourcemap = true }, false, false);
+}
+
+test "unchanged JavaScript: failed return type guesses after parenthesized assignments" {
+    const source =
+        \\var result;
+        \\function mark(flag) { return flag ? (result = !0) : !1; }
+        \\var a = mark(0) ? (result = 1) : this.value;
+        \\var b = mark(0) ? (result = 2) : typeof result;
+        \\var c = mark(0) ? (result = 3) : undefined;
+        \\var d = mark(0) ? (result = 4) : [];
+        \\var e = mark(0) ? (result = 5) : {};
+    ;
+    for ([_]bool{ false, true }) |maps| try expectUnchangedJavaScriptParity(source, "conditional.js", .{
+        .es_target = .es2022,
+        .unsupported = TransformOptions.compat.fromESTarget(.es2022),
+        .sourcemap = maps,
+    }, true, false);
+}
+
+// Exercise the private syntax gate directly. Parsing an actual syntax error
+// already stops the public transpile pipeline before this gate runs.
+test "unchanged JavaScript: a reachable invalid node still requires the editor" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try Scanner.init(a, "var result = 1;");
+    var parser = Parser.init(a, &scanner);
+    parser.configureFromExtension(".js");
+    const root = try parser.parse();
+    for (parser.ast.nodes.items) |*node| {
+        if (node.tag != .numeric_literal) continue;
+        node.tag = .invalid;
+        var reachable: ast_walk.NodeMap(void) = .empty;
+        try std.testing.expect(!try unchangedJavaScriptSyntax(a, &parser.ast, &.{}, root, &reachable));
+        return;
+    }
+    return error.MissingLiteral;
 }
 
 test "unchanged JavaScript: explicit modern targets share the checked source path" {
