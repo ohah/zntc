@@ -421,20 +421,62 @@ pub const RealpathCache = struct {
     allocator: std.mem.Allocator,
 
     const Shard = struct {
-        // The key owns the directory name. Store a separate canonical name
-        // only when following symlinks actually changed the path.
-        cache: std.StringHashMapUnmanaged(?[]const u8) = .empty,
-        mutex: spin.SpinLock = .{},
+        // The owning map may rehash. Only publish stable directory records
+        // from this cache, never a borrowed probe or a listing from another cache.
+        const Directory = struct {
+            key: []const u8,
+            canonical: ?[]const u8,
 
-        fn find(shard: *Shard, key: StringKey) ?[]const u8 {
+            fn join(dir: *const Directory, allocator: std.mem.Allocator, path: []const u8, basename: []const u8) ![]const u8 {
+                // The caller needs an owned path. Copy it once when joining the
+                // unchanged directory and basename would reproduce it verbatim.
+                const end = dir.key.len;
+                if (dir.canonical == null and end != 0 and basename.len != 0 and
+                    path.len == end + 1 + basename.len and path[end] == std.fs.path.sep and
+                    !std.fs.path.isSep(dir.key[end - 1]))
+                    return allocator.dupe(u8, path);
+                return std.fs.path.join(allocator, &.{ dir.canonical orelse dir.key, basename });
+            }
+        };
+        const Slot = std.atomic.Value(?*const Directory);
+
+        cache: std.StringHashMapUnmanaged(*const Directory) = .empty,
+        directories: std.heap.MemoryPool(Directory) = .empty,
+        mutex: spin.SpinLock = .{},
+        recent: [8]Slot = @splat(.init(null)),
+
+        fn slot(shard: *Shard, key: StringKey) *Slot {
+            // Skip the bits already used to select this shard.
+            return &shard.recent[key.index(num_shards * shard.recent.len) / num_shards];
+        }
+
+        fn find(shard: *Shard, key: StringKey) ?*const Directory {
+            if (shard.slot(key).load(.acquire)) |entry| {
+                if (std.mem.eql(u8, entry.key, key.bytes)) return entry;
+            }
             shard.mutex.lock();
             defer shard.mutex.unlock();
             return shard.findLocked(key);
         }
 
-        fn findLocked(shard: *Shard, key: StringKey) ?[]const u8 {
-            const entry = shard.cache.getEntryAdapted(key, StringKey.Adapter{}) orelse return null;
-            return entry.value_ptr.* orelse entry.key_ptr.*;
+        fn findLocked(shard: *Shard, key: StringKey) ?*const Directory {
+            const entry = shard.cache.getAdapted(key, StringKey.Adapter{}) orelse return null;
+            shard.slot(key).store(entry, .release);
+            return entry;
+        }
+
+        // No removal during a build. Readers may keep a published pointer
+        // even after a sibling replaces that slot. Deinit follows worker join.
+        fn insertLocked(shard: *Shard, allocator: std.mem.Allocator, lookup: StringKey, canonical: []const u8) !*const Directory {
+            try shard.cache.ensureUnusedCapacity(allocator, 1);
+            const same = std.mem.eql(u8, canonical, lookup.bytes);
+            const key = if (same) canonical else try allocator.dupe(u8, lookup.bytes);
+            errdefer if (!same) allocator.free(key);
+            const entry = try shard.directories.create(allocator);
+            entry.* = .{ .key = key, .canonical = if (same) null else canonical };
+            shard.cache.putAssumeCapacityNoClobber(key, entry);
+            shard.slot(lookup).store(entry, .release);
+            return entry;
         }
     };
 
@@ -455,9 +497,10 @@ pub const RealpathCache = struct {
             var it = s.cache.iterator();
             while (it.next()) |entry| {
                 self.allocator.free(entry.key_ptr.*);
-                if (entry.value_ptr.*) |canonical| self.allocator.free(canonical);
+                if (entry.value_ptr.*.canonical) |canonical| self.allocator.free(canonical);
             }
             s.cache.deinit(self.allocator);
+            s.directories.deinit(self.allocator);
         }
     }
 
@@ -507,17 +550,9 @@ pub const RealpathCache = struct {
                 self.allocator.free(new_dir);
                 break :blk existing;
             }
-            if (std.mem.eql(u8, new_dir, dir)) {
-                try shard.cache.put(self.allocator, new_dir, null);
-            } else {
-                const key = try self.allocator.dupe(u8, dir);
-                errdefer self.allocator.free(key);
-                try shard.cache.put(self.allocator, key, new_dir);
-            }
-            break :blk new_dir;
+            break :blk try shard.insertLocked(self.allocator, lookup, new_dir);
         };
-        // resolved_dir + "/" + basename
-        return std.fs.path.join(self.allocator, &.{ resolved_dir, basename });
+        return resolved_dir.join(self.allocator, path, basename);
     }
 };
 
@@ -1935,6 +1970,105 @@ pub fn splitBareSpecifier(specifier: []const u8) BareSpecifierSplit {
     }
 
     return .{ .pkg_name = specifier, .subpath = "." };
+}
+
+test "realpath directory slots keep canonical answers across collisions and map growth" {
+    const t = std.testing;
+    var cache = RealpathCache.init(t.allocator, @import("../../tests/test_helpers.zig").filesystem);
+    defer cache.deinit();
+
+    const key = StringKey.init("logical");
+    const shard = &cache.shards[key.index(RealpathCache.num_shards)];
+    const slot = shard.slot(key);
+    var storage: [64]u8 = undefined;
+    const first = blk: {
+        shard.mutex.lock();
+        defer shard.mutex.unlock();
+        const canonical = try t.allocator.dupe(u8, "physical");
+        errdefer t.allocator.free(canonical);
+        const borrowed = try std.fmt.bufPrint(&storage, "{s}", .{key.bytes});
+        break :blk try shard.insertLocked(t.allocator, .init(borrowed), canonical);
+    };
+    const old_capacity = shard.cache.capacity();
+    try t.expect(slot.load(.acquire).? == first);
+
+    var collisions: usize = 0;
+    for (0..20000) |i| {
+        const other = StringKey.init(try std.fmt.bufPrint(&storage, "sibling-{d}", .{i}));
+        if (other.index(RealpathCache.num_shards) != key.index(RealpathCache.num_shards) or shard.slot(other) != slot) continue;
+        try t.expect(shard.find(other) == null);
+        const inserted = blk: {
+            shard.mutex.lock();
+            defer shard.mutex.unlock();
+            const owned = try t.allocator.dupe(u8, other.bytes);
+            errdefer t.allocator.free(owned);
+            break :blk try shard.insertLocked(t.allocator, other, owned);
+        };
+        try t.expect(slot.load(.acquire).? == inserted);
+        try t.expect(shard.find(other).? == inserted);
+        collisions += 1;
+        if (collisions == 48) break;
+    }
+    try t.expectEqual(48, collisions);
+    try t.expect(shard.cache.capacity() > old_capacity);
+    // A reader may still hold the original pointer after a slot replacement.
+    try t.expectEqualStrings("logical", first.key);
+    try t.expectEqualStrings("physical", first.canonical.?);
+    const found = try cache.resolve(t.io, "logical" ++ std.fs.path.sep_str ++ "file.js", null);
+    defer t.allocator.free(found);
+    try t.expectEqualStrings("physical" ++ std.fs.path.sep_str ++ "file.js", found);
+    try t.expect(slot.load(.acquire).? == first);
+}
+
+test "realpath directory reuse preserves native join semantics and output ownership" {
+    const t = std.testing;
+    const sep = std.fs.path.sep_str;
+    for ([_][]const u8{
+        "src" ++ sep ++ "app.ts",
+        "src" ++ sep ++ sep ++ "app.ts",
+        "src" ++ sep ++ "app.ts" ++ sep,
+        sep ++ "main.ts",
+        "src/child/app.ts",
+    }) |path| {
+        const dir = std.fs.path.dirname(path).?;
+        const name = std.fs.path.basename(path);
+        const expected = try std.fs.path.join(t.allocator, &.{ dir, name });
+        defer t.allocator.free(expected);
+        const same = RealpathCache.Shard.Directory{ .key = dir, .canonical = null };
+        const actual = try same.join(t.allocator, path, name);
+        defer t.allocator.free(actual);
+        try t.expect(actual.ptr != path.ptr);
+        try t.expectEqualStrings(expected, actual);
+    }
+}
+
+test "realpath directory slots publish only successful inserts and own their bytes after a failed join" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator, name: []const u8) !void {
+            var cache = RealpathCache.init(a, @import("../../tests/test_helpers.zig").filesystem);
+            defer cache.deinit();
+            const key = StringKey.init("src");
+            const shard = &cache.shards[key.index(RealpathCache.num_shards)];
+            const entry = blk: {
+                shard.mutex.lock();
+                defer shard.mutex.unlock();
+                const canonical = try a.dupe(u8, name);
+                errdefer a.free(canonical);
+                break :blk shard.insertLocked(a, key, canonical) catch |err| {
+                    try std.testing.expect(shard.slot(key).load(.acquire) == null);
+                    return err;
+                };
+            };
+            const owned = entry.join(a, "src" ++ std.fs.path.sep_str ++ "file", "file") catch |err| {
+                try std.testing.expect(shard.find(key).? == entry);
+                try std.testing.expectEqualStrings(name, entry.canonical orelse entry.key);
+                return err;
+            };
+            defer a.free(owned);
+        }
+    };
+    for ([_][]const u8{ "src", "canonical" }) |name|
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{name});
 }
 
 test "directory listing slots preserve borrowed probes, collisions and watch refreshes" {
