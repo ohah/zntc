@@ -352,25 +352,84 @@ pub const ModulePacks = struct {
         return true;
     }
 
+    /// Discovery has joined all readers and writers. Each dirty bucket
+    /// has a distinct filename, and each task owns its encoding buffer.
     pub fn flush(self: *Packs, io: Io) void {
-        var ready = false;
+        var dirty: [bucket_count]usize = undefined;
+        var count: usize = 0;
+        var total: usize = 0;
         for (&self.buckets, 0..) |*bucket, n| {
             if (!bucket.dirty) continue;
-            if (!ready) {
-                Io.Dir.cwd().createDirPath(io, self.root) catch return;
-                ready = true;
-            }
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const path = self.fileName(n, &buf) catch continue;
-            const bytes = bucket.encode(self.allocator) catch continue;
-            defer self.allocator.free(bytes);
-            publish(io, path, bytes) catch continue;
-            bucket.dirty = false;
+            dirty[count] = n;
+            count += 1;
+            total += bucket.size;
         }
+        if (count == 0) return;
+        Io.Dir.cwd().createDirPath(io, self.root) catch return;
+        if (count < 8 or total < 256 * 1024) {
+            for (dirty[0..count]) |n| self.flushOne(io, n, self.allocator);
+            return;
+        }
+
+        // Limit peak encoding space to four buckets, including the caller.
+        // Page-backed temporary storage avoids concurrently touching a
+        // caller-supplied allocator and returns the pages before linking.
+        const lanes = 4;
+        const Task = struct {
+            fn run(packs: *Packs, runtime: Io, pending: []const usize, lane: usize) void {
+                var i = lane;
+                while (i < pending.len) : (i += lanes) {
+                    packs.flushOne(runtime, pending[i], std.heap.page_allocator);
+                }
+            }
+        };
+        var group: Io.Group = .init;
+        for (1..lanes) |lane| group.async(io, Task.run, .{ self, io, dirty[0..count], lane });
+        Task.run(self, io, dirty[0..count], 0);
+        group.await(io) catch {};
+    }
+
+    fn flushOne(self: *Packs, io: Io, n: usize, scratch: Allocator) void {
+        const bucket = &self.buckets[n];
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = self.fileName(n, &buf) catch return;
+        const bytes = bucket.encode(scratch) catch return;
+        defer scratch.free(bytes);
+        publish(io, path, bytes) catch return;
+        bucket.dirty = false;
     }
 
     pub fn deinit(self: *Packs) void {
         for (&self.buckets) |*bucket| bucket.deinit(self.allocator, self.payloadAllocator());
+    }
+
+    // Exercise the internal pack lanes with gaps and a single failed write.
+    test "workers that publish module packs isolate failures and finish before reopening" {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(path);
+        var packs: Packs = .{ .allocator = a, .root = path };
+        defer packs.deinit();
+        var data: [16 * 1024]u8 = undefined;
+        for (0..32) |i| {
+            @memset(&data, @intCast(i));
+            try std.testing.expect(try packs.put(io, 2 * i, &data));
+        }
+        try tmp.dir.createDir(io, "modules-v1-06", .default_dir);
+        packs.flush(io);
+        for (&packs.buckets, 0..) |*bucket, i| try std.testing.expectEqual(i == 6, bucket.dirty);
+        try tmp.dir.deleteDir(io, "modules-v1-06");
+        packs.flush(io);
+        var reopened: Packs = .{ .allocator = a, .root = path };
+        defer reopened.deinit();
+        for (0..32) |i| {
+            @memset(&data, @intCast(i));
+            try std.testing.expectEqualSlices(u8, &data, reopened.get(io, 2 * i).?);
+            try std.testing.expect(reopened.get(io, 2 * i + 1) == null);
+        }
     }
 
     test "disk_cache: module packs keep immutable rows across growth, flush and reopen" {
