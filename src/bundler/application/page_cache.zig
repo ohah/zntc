@@ -9,14 +9,37 @@ const Files = @import("../domain/cache/page_outputs.zig").Files;
 const Hash = std.crypto.hash.sha2.Sha256;
 const Signature = struct {
     h: Hash = Hash.init(.{}),
+    buf: [1024]u8 = undefined,
+    used: usize = 0,
+
+    /// Most fields on an import edge are one byte or one word. Batch
+    /// these tiny updates, but hash module bodies directly from the graph.
+    fn feed(self: *Signature, data: []const u8) void {
+        if (data.len > self.buf.len - self.used) {
+            self.flush();
+            if (data.len >= self.buf.len / 2) return self.h.update(data);
+        }
+        @memcpy(self.buf[self.used..][0..data.len], data);
+        self.used += data.len;
+    }
+
+    fn flush(self: *Signature) void {
+        if (self.used != 0) self.h.update(self.buf[0..self.used]);
+        self.used = 0;
+    }
+
+    fn finish(self: *Signature) [32]u8 {
+        self.flush();
+        return self.h.finalResult();
+    }
 
     fn bytes(self: *Signature, s: []const u8) void {
         self.number(s.len);
-        self.h.update(s);
+        self.feed(s);
     }
 
     fn number(self: *Signature, n: u64) void {
-        self.h.update(std.mem.asBytes(&n));
+        self.feed(std.mem.asBytes(&n));
     }
 
     /// Hash the option values in declaration order. Slice boundaries and
@@ -24,7 +47,7 @@ const Signature = struct {
     /// Any new non-data option disables the shortcut when supplied.
     fn add(self: *Signature, value: anytype) error{Unsupported}!void {
         switch (@typeInfo(@TypeOf(value))) {
-            .bool => self.h.update(&.{@intFromBool(value)}),
+            .bool => self.feed(&.{@intFromBool(value)}),
             .int => self.number(value),
             .@"enum" => self.number(@backingInt(value)),
             .optional => {
@@ -105,7 +128,7 @@ pub fn key(graph: *Graph, opts: anytype) ?[32]u8 {
             sig.add(.{ record.specifier, record.kind, record.resolved, record.is_external, record.external_specifier, record.resolve_failed, record.mapped_target_missing, record.ts_elided, record.asset_path }) catch return null;
         }
     }
-    return sig.h.finalResult();
+    return sig.finish();
 }
 
 /// Worker reachability and format depend on the shaken parent. Rebuild
@@ -128,7 +151,7 @@ pub fn withWorkers(parent: [32]u8, graph: *Graph, urls: *const @import("worker.z
         sig.bytes(file.path);
         sig.bytes(file.contents);
     }
-    return sig.h.finalResult();
+    return sig.finish();
 }
 
 pub fn restore(binding: anytype, io: std.Io, a: std.mem.Allocator, id: [32]u8) ?View {
@@ -162,7 +185,20 @@ test "page signature distinguishes edge order, string boundaries and absent opti
     try a.add(.{ first, second });
     try b.add(.{ second, first });
     try c.add(.{ empty, second });
-    const digest = a.h.finalResult();
-    try std.testing.expect(!std.mem.eql(u8, &digest, &b.h.finalResult()));
-    try std.testing.expect(!std.mem.eql(u8, &digest, &c.h.finalResult()));
+    const digest = a.finish();
+    try std.testing.expect(!std.mem.eql(u8, &digest, &b.finish()));
+    try std.testing.expect(!std.mem.eql(u8, &digest, &c.finish()));
+}
+
+// Exercise the private buffered encoder across exact and oversized writes.
+test "page signature batches metadata without changing the hashed bytes" {
+    var sig: Signature = .{};
+    var direct = Hash.init(.{});
+    var source: [4096]u8 = undefined;
+    @memset(&source, 0xa3);
+    for ([_]usize{ 0, 1, 8, 1015, 8, 1023, 4096, 31, 1 }) |len| {
+        sig.feed(source[0..len]);
+        direct.update(source[0..len]);
+    }
+    try std.testing.expectEqual(direct.finalResult(), sig.finish());
 }
