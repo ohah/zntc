@@ -1434,7 +1434,7 @@ pub fn emitWithTreeShaking(
         }
         // Reserve the cached mappings and the region and wrapper lines.
         // Additional mappings for blank lines can still grow the list.
-        if (dev_mappings > 0) try bundle_sm.?.mappings.ensureTotalCapacity(allocator, dev_mappings);
+        if (dev_mappings > 0) try bundle_sm.?.mappings.ensureTotalCapacity(bundle_sm.?.mapping_allocator, dev_mappings);
         try module_output.ensureTotalCapacity(allocator, module_output_estimate);
     }
 
@@ -4019,7 +4019,13 @@ pub fn emitModuleWithHolderReservations(
     if (inline_legal) cg.comments = module.legal_comments;
     // Module codegen only hands off mappings and names. The final builder
     // records the source path and contents when it places the module.
-    if (options.sourcemap.enable) cg.line_offsets = module.line_offsets;
+    if (cg.sm_builder) |*sm| {
+        cg.line_offsets = module.line_offsets;
+        scratch.lendMappings(sm);
+    }
+    // Both a failed emit and a completed one return the array. A serial
+    // chunk may still read the points until this worker starts another module.
+    defer if (cg.sm_builder) |*sm| scratch.reclaimMappings(sm);
     if (options.synchronous_module_environment) |environment| {
         try @import("synchronous_instantiation.zig").append(&cg, module, linker orelse return error.InvalidSynchronousModuleOwner, root);
         try cg.write(environment.prefix);

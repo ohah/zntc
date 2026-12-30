@@ -88,7 +88,7 @@ pub fn addModuleMappings(args: ModuleMappingArgs) !void {
     @memset(indices, SourceMap.Mapping.no_name);
     const starts_late = args.maps[0].generated_line != 0 or args.maps[0].generated_column != 0;
     // Reserve the prefix too. It must not consume the body slots used below.
-    try args.sm.mappings.ensureUnusedCapacity(args.sm.allocator, args.maps.len +| args.pre_lines +| @intFromBool(starts_late));
+    try args.sm.mappings.ensureUnusedCapacity(args.sm.mapping_allocator, args.maps.len +| args.pre_lines +| @intFromBool(starts_late));
 
     // 첫 mapping 으로 초기 source/orig 를 정해 pre_lines / 매핑 없는 line / post_lines 채움.
     const first = try resolver.resolve(args.maps[0]);

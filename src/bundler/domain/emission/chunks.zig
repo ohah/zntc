@@ -861,7 +861,7 @@ fn prepareBatchJoin(
     if (results.len < 2) return;
     try output.ensureUnusedCapacity(allocator, bytes);
     if (builder) |sm| {
-        try sm.mappings.ensureUnusedCapacity(sm.allocator, mappings);
+        try sm.mappings.ensureUnusedCapacity(sm.mapping_allocator, mappings);
         try sm.sources.ensureUnusedCapacity(sm.allocator, sources);
         if (sm.sources_content) try sm.source_contents.ensureUnusedCapacity(sm.allocator, sources);
     }

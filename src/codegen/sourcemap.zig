@@ -242,6 +242,9 @@ pub const SourceMapOptions = struct {
 
 pub const SourceMapBuilder = struct {
     mappings: std.ArrayList(Mapping),
+    // A bundler worker can retain just the point array between modules.
+    // Names, source text and JSON always use the builder's own allocator.
+    mapping_allocator: std.mem.Allocator,
     sources: std.ArrayList([]const u8),
     // Eager identity maps can use the graph paths directly. Once an owned
     // source is added, keep the rest owned too, without a flag for each path.
@@ -286,6 +289,7 @@ pub const SourceMapBuilder = struct {
     pub fn init(allocator: std.mem.Allocator) SourceMapBuilder {
         return .{
             .mappings = .empty,
+            .mapping_allocator = allocator,
             .sources = .empty,
             .source_contents = .empty,
             .buf = .empty,
@@ -297,7 +301,7 @@ pub const SourceMapBuilder = struct {
         for (self.sources.items[self.borrowed_source_prefix..]) |s| self.allocator.free(s);
         for (self.source_contents.items) |c| if (!c.borrowed) self.allocator.free(c.text);
         for (self.names.items) |n| self.allocator.free(n);
-        self.mappings.deinit(self.allocator);
+        self.mappings.deinit(self.mapping_allocator);
         self.sources.deinit(self.allocator);
         self.source_contents.deinit(self.allocator);
         self.ignored_sources.deinit(self.allocator);
@@ -424,7 +428,7 @@ pub const SourceMapBuilder = struct {
         }
         self.last_gen_line = mapping.generated_line;
         self.last_gen_col = mapping.generated_column;
-        try self.mappings.append(self.allocator, mapping);
+        try self.mappings.append(self.mapping_allocator, mapping);
     }
 
     /// 소스맵 JSON을 생성한다.
@@ -490,7 +494,7 @@ pub const SourceMapBuilder = struct {
 
         // mappings 인코딩
         try self.encodeMappings();
-        if (consume) self.mappings.clearAndFree(self.allocator);
+        if (consume) self.mappings.clearAndFree(self.mapping_allocator);
 
         try self.buf.append(self.allocator, '"');
 
