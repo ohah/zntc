@@ -846,22 +846,34 @@ fn prepareBatchJoin(
     output: *std.ArrayList(u8),
     builder: ?*SourceMap.SourceMapBuilder,
     results: []const ChunkModuleEmitResult,
+    final_minified_batch: bool,
 ) !void {
     var bytes: usize = 0;
     var mappings: usize = 0;
     var sources: usize = 0;
+    var extra_lines: usize = 0;
     for (results) |result| {
         if (result.err) |err| return err;
         if (result.code) |code| bytes +|= code.len;
         if (result.mappings) |points| {
             mappings +|= points.len;
             sources += @intFromBool(points.len != 0);
+            extra_lines +|= result.extent.line;
         }
     }
     if (results.len < 2) return;
     try output.ensureUnusedCapacity(allocator, bytes);
     if (builder) |sm| {
-        try sm.mappings.ensureUnusedCapacity(sm.mapping_allocator, mappings);
+        // The last batch has no later bodies to amortize geometric growth
+        // over. A minified body may need one leading point and a fill for
+        // each unmapped line. Rewrites can still grow the list on demand.
+        const padding = sources +| extra_lines;
+        if (final_minified_batch and padding < mappings / 2) {
+            const required = std.math.add(usize, sm.mappings.items.len, mappings) catch return error.OutOfMemory;
+            try sm.mappings.ensureTotalCapacityPrecise(sm.mapping_allocator, required +| padding);
+        } else {
+            try sm.mappings.ensureUnusedCapacity(sm.mapping_allocator, mappings);
+        }
         try sm.sources.ensureUnusedCapacity(sm.allocator, sources);
         if (sm.sources_content) try sm.source_contents.ensureUnusedCapacity(sm.allocator, sources);
     }
@@ -877,10 +889,10 @@ test "chunk batch join reserves output and mappings before consuming any result"
     const point = SourceMap.Mapping{ .generated_line = 0, .generated_column = 0, .original_line = 0, .original_column = 0 };
     var results: [256]ChunkModuleEmitResult = @splat(.{ .code = "console.log('a');", .mappings = &.{point} });
     results[255].err = error.BadModule;
-    try std.testing.expectError(error.BadModule, prepareBatchJoin(a, &output, &sm, &results));
+    try std.testing.expectError(error.BadModule, prepareBatchJoin(a, &output, &sm, &results, false));
     try std.testing.expectEqual(0, tracking.allocations);
     results[255].err = null;
-    try prepareBatchJoin(a, &output, &sm, &results);
+    try prepareBatchJoin(a, &output, &sm, &results, false);
     const allocations = tracking.allocations;
     for (&results, 0..) |result, i| {
         try output.appendSlice(a, result.code.?);
@@ -890,6 +902,30 @@ test "chunk batch join reserves output and mappings before consuming any result"
     }
     try std.testing.expectEqual(allocations, tracking.allocations);
     try std.testing.expectEqual(results.len, sm.mappings.items.len);
+}
+
+// Inspect the private join reservation with an existing prefix and a multiline body.
+test "chunk batch join bounds retained mapping capacity after the last minified batch" {
+    const a = std.testing.allocator;
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(a);
+    var sm = SourceMap.SourceMapBuilder.init(a);
+    defer sm.deinit();
+    const points: [256]SourceMap.Mapping = @splat(.{
+        .generated_line = 0,
+        .generated_column = 0,
+        .original_line = 0,
+        .original_column = 0,
+    });
+    try sm.mappings.appendSlice(sm.mapping_allocator, &points);
+    const results = [_]ChunkModuleEmitResult{
+        .{ .mappings = &points, .extent = .{ .line = 3 } },
+        .{ .mappings = &.{} },
+        .{ .mappings = &points },
+    };
+    try prepareBatchJoin(a, &output, &sm, &results, true);
+    try std.testing.expectEqual(points.len, sm.mappings.items.len);
+    try std.testing.expectEqual(3 * points.len + 2 + 3, sm.mappings.capacity);
 }
 
 test "chunk module IDs own one string buffer in execution order" {
@@ -1019,11 +1055,84 @@ test "chunk work ranges isolate heavy modules without reordering the join" {
     try std.testing.expectEqual(1, rangeEnd(&results, 0, 500, 1));
 }
 
-/// Emit the independent module bodies in one chunk. The caller joins the
-/// results in sorted module order before rewriting imports and appending code.
-fn emitChunkModuleRange(
+const max_emit_batch = 2048;
+const EmitRange = struct {
+    lo: u16,
+    hi: u16,
+
+    fn heavier(results: []const ChunkModuleEmitResult, a: EmitRange, b: EmitRange) bool {
+        return results[a.lo].weight > results[b.lo].weight;
+    }
+};
+
+/// Each task consumes many weighted ranges with the same bounded scratch.
+/// Start isolated large modules first. They cannot be split further and a
+/// late one would leave all the other workers waiting at the batch barrier.
+/// Only the ranges move. Results and errors keep their execution indices.
+const EmitQueue = struct {
+    next: std.atomic.Value(usize) = .init(0),
+    len: usize = 0,
+    ranges: [max_emit_batch]EmitRange = undefined,
+
+    fn prepare(self: *EmitQueue, results: []const ChunkModuleEmitResult, target: usize, limit: usize) void {
+        std.debug.assert(results.len <= self.ranges.len);
+        var heavy: usize = 0;
+        var start: usize = 0;
+        while (start < results.len) {
+            const end = rangeEnd(results, start, target, limit);
+            self.ranges[self.len] = .{ .lo = @intCast(start), .hi = @intCast(end) };
+            if (results[start].weight >= target) {
+                if (heavy != self.len) std.mem.swap(EmitRange, &self.ranges[heavy], &self.ranges[self.len]);
+                heavy += 1;
+            }
+            self.len += 1;
+            start = end;
+        }
+        if (heavy > 1) std.mem.sort(EmitRange, self.ranges[0..heavy], results, EmitRange.heavier);
+    }
+
+    fn take(self: *EmitQueue) ?EmitRange {
+        const index = self.next.fetchAdd(1, .monotonic);
+        return if (index < self.len) self.ranges[index] else null;
+    }
+};
+
+// Exercise the private batch scheduler, including one-range-per-module saturation.
+test "workers that emit chunk ranges take heavy bodies first and visit every slot once" {
+    const Count = std.atomic.Value(u32);
+    const Worker = struct {
+        fn run(queue: *EmitQueue, visits: []Count) void {
+            while (queue.take()) |range| {
+                for (visits[range.lo..range.hi]) |*counter| _ = counter.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    const a = std.testing.allocator;
+    const results = try a.alloc(ChunkModuleEmitResult, max_emit_batch);
+    defer a.free(results);
+    @memset(results, .{ .weight = 80 });
+    results[42].weight = 5000;
+    results[results.len - 1].weight = 7000;
+    for ([_]usize{ 640, 1 }) |target| {
+        var queue: EmitQueue = .{};
+        queue.prepare(results, target, 32);
+        try std.testing.expectEqual(results.len - 1, queue.ranges[0].lo);
+        try std.testing.expectEqual(results.len, queue.ranges[0].hi);
+        try std.testing.expectEqual(42, queue.ranges[1].lo);
+        try std.testing.expectEqual(43, queue.ranges[1].hi);
+        if (target == 1) try std.testing.expectEqual(results.len, queue.len);
+        var visits: [max_emit_batch]Count = @splat(.init(0));
+        var group: std.Io.Group = .init;
+        for (0..4) |_| group.async(std.testing.io, Worker.run, .{ &queue, &visits });
+        try group.await(std.testing.io);
+        for (&visits) |*count| try std.testing.expectEqual(1, count.load(.monotonic));
+    }
+}
+
+/// Shared inputs live until the group joins. The serial path can borrow
+/// scratch until the next module, whereas the parallel join requires ownership.
+const ChunkBatch = struct {
     allocator: std.mem.Allocator,
-    serial: ?*parent.ModuleScratch,
     sorted_mods: []const ModuleIndex,
     graph: *const ModuleGraph,
     options: *const EmitOptions,
@@ -1036,69 +1145,91 @@ fn emitChunkModuleRange(
     literals_by_module: *const ModuleLiterals,
     results: []ChunkModuleEmitResult,
     holder_reservations: *@import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations,
-    lo: usize,
-    hi: usize,
-) void {
-    var worker = parent.ModuleScratch.init(allocator);
-    defer worker.deinit();
-    const scratch = serial orelse &worker;
-    var i = lo;
-    while (i < hi) : (i += 1) {
-        const mod_idx = sorted_mods[i];
-        const mi = @backingInt(mod_idx);
-        if (mi >= graph.moduleCount()) continue;
-        const module = graph.getModule(mod_idx) orelse continue;
-        if (@import("runtime/runtime_entry_guard_calls.zig").isArtifact(graph, mod_idx)) continue;
-        const is_entry = if (entry_mod_idx) |ei| mi == ei else false;
-        if (parent.writesNothing(graph, module, options, shaker, is_entry)) continue;
-        const used_names: ?[]const []const u8 = if (mi < used_names_by_modidx.len and !used_names_by_modidx[mi].all_used)
-            used_names_by_modidx[mi].names
-        else
-            null;
-        var module_options = options.*;
-        if (literals_by_module.getPtr(mod_idx)) |literals| {
-            if (literals.count() != 0) module_options.compiler_literal_overrides = literals;
+
+    fn dispatch(self: *const ChunkBatch, io: std.Io, total: usize, parallelism: usize) void {
+        var queue: EmitQueue = .{};
+        queue.prepare(self.results, util.chunkSize(total, parallelism), util.chunkSize(self.results.len, parallelism) * 2);
+        const workers = @min(parallelism, queue.len);
+        std.debug.assert(workers != 0);
+        var group: std.Io.Group = .init;
+        for (1..workers) |_| {
+            // An exhausted I/O pool can run a task inline and drain the queue.
+            if (queue.next.load(.monotonic) >= queue.len) break;
+            group.async(io, run, .{ self, &queue });
         }
-        if (module_options.native_self_default_import) |*capability|
-            capability.emitted = &results[i].native_self_import;
-        module_options.preinitialized_esm_namespace = null;
-        if (module.exports_symbol) |symbol| {
-            const namespace = SymbolID{ .module = module.index, .inner = symbol };
-            if (initialized_namespaces.contains(namespace)) module_options.preinitialized_esm_namespace = namespace;
-        }
-        results[i].code = parent.emitModuleWithHolderReservations(
-            allocator,
-            scratch,
-            module,
-            &module_options,
-            linker,
-            is_entry,
-            used_names,
-            shaker,
-            null,
-            if (with_sourcemap) &results[i].mappings else null,
-            if (with_sourcemap) .{
-                .items = &results[i].names,
-                .storage = &results[i].name_storage,
-                .chunk = &results[i].body,
-                // This result is joined before the next serial beginModule.
-                .borrow = serial != null and sorted_mods.len == 1,
-            } else null,
-            null,
-            null,
-            null,
-            null,
-            holder_reservations,
-        ) catch |err| {
-            results[i].err = err;
-            continue;
-        };
-        if (results[i].mappings != null and options.minify_whitespace)
-            if (results[i].code) |code| {
-                results[i].extent = (TextPosition{}).after(code);
-            };
+        self.run(&queue);
+        group.await(io) catch {};
     }
-}
+
+    fn run(self: *const ChunkBatch, queue: *EmitQueue) void {
+        var worker = parent.ModuleScratch.init(self.allocator);
+        defer worker.deinit();
+        while (queue.take()) |range| self.emit(&worker, range, false);
+    }
+
+    fn emit(self: *const ChunkBatch, scratch: *parent.ModuleScratch, range: EmitRange, borrow: bool) void {
+        const results = self.results;
+        const options = self.options;
+        const graph = self.graph;
+        const used_names_by_modidx = self.used_names_by_modidx;
+        var i: usize = range.lo;
+        while (i < range.hi) : (i += 1) {
+            const mod_idx = self.sorted_mods[i];
+            const mi = @backingInt(mod_idx);
+            if (mi >= graph.moduleCount()) continue;
+            const module = graph.getModule(mod_idx) orelse continue;
+            if (@import("runtime/runtime_entry_guard_calls.zig").isArtifact(graph, mod_idx)) continue;
+            const is_entry = if (self.entry_mod_idx) |ei| mi == ei else false;
+            if (parent.writesNothing(graph, module, options, self.shaker, is_entry)) continue;
+            const used_names: ?[]const []const u8 = if (mi < used_names_by_modidx.len and !used_names_by_modidx[mi].all_used)
+                used_names_by_modidx[mi].names
+            else
+                null;
+            var module_options = options.*;
+            if (self.literals_by_module.getPtr(mod_idx)) |literals| {
+                if (literals.count() != 0) module_options.compiler_literal_overrides = literals;
+            }
+            if (module_options.native_self_default_import) |*capability|
+                capability.emitted = &results[i].native_self_import;
+            module_options.preinitialized_esm_namespace = null;
+            if (module.exports_symbol) |symbol| {
+                const namespace = SymbolID{ .module = module.index, .inner = symbol };
+                if (self.initialized_namespaces.contains(namespace)) module_options.preinitialized_esm_namespace = namespace;
+            }
+            results[i].code = parent.emitModuleWithHolderReservations(
+                self.allocator,
+                scratch,
+                module,
+                &module_options,
+                self.linker,
+                is_entry,
+                used_names,
+                self.shaker,
+                null,
+                if (self.with_sourcemap) &results[i].mappings else null,
+                if (self.with_sourcemap) .{
+                    .items = &results[i].names,
+                    .storage = &results[i].name_storage,
+                    .chunk = &results[i].body,
+                    // This result is joined before the next serial beginModule.
+                    .borrow = borrow,
+                } else null,
+                null,
+                null,
+                null,
+                null,
+                self.holder_reservations,
+            ) catch |err| {
+                results[i].err = err;
+                continue;
+            };
+            if (results[i].mappings != null and options.minify_whitespace)
+                if (results[i].code) |code| {
+                    results[i].extent = (TextPosition{}).after(code);
+                };
+        }
+    }
+};
 
 /// ESM 이 아닌 청크가 자기 CSS 를 런타임 `<link>` 로 로드하는 prologue 를 buf 에 append.
 /// 비-DOM(node/worker)에선 no-op. content-hash 계산 전에 호출돼야 JS 청크 해시가
@@ -4315,10 +4446,10 @@ fn emitChunksWithoutFacades(
         const parallel_emit = io != null and graph.max_threads != 1 and parallelism > 1 and
             (sorted_mods.len >= 32 or (options.format == .esm and !options.dev_mode and !options.preserve_modules and
                 graph.native_async_module_members.count() == 0 and largeChunk(graph, sorted_mods)));
-        // Four workers reduce a 5k-module chunk from five group/await rounds
-        // (80 range tasks) to three (48); local paired median improved 1.035x.
+        // Keep enough bodies in flight to balance workers while bounding the
+        // code and source map memory retained until their ordered join.
         const emit_batch_size = if (parallel_emit)
-            @min(sorted_mods.len, @min(@as(usize, 2048), @max(@as(usize, 1024), parallelism *| @as(usize, 512))))
+            @min(sorted_mods.len, @min(@as(usize, max_emit_batch), @max(@as(usize, 1024), parallelism *| @as(usize, 512))))
         else
             1;
         // A serial batch contains one module. Keep its scratch and the
@@ -4343,6 +4474,21 @@ fn emitChunksWithoutFacades(
                 for (pending) |*result| result.deinit(allocator);
                 if (parallel_emit) allocator.free(module_results);
             }
+            const batch: ChunkBatch = .{
+                .allocator = allocator,
+                .sorted_mods = batch_mods,
+                .graph = graph,
+                .options = module_emit_options,
+                .linker = linker,
+                .entry_mod_idx = body_entry_idx,
+                .used_names_by_modidx = used_names_by_modidx,
+                .shaker = shaker,
+                .with_sourcemap = chunk_sm != null,
+                .initialized_namespaces = &initialized_namespaces,
+                .literals_by_module = &literals_by_module,
+                .results = module_results,
+                .holder_reservations = &holder_reservations,
+            };
             if (parallel_emit) {
                 var total: usize = 0;
                 for (module_results, batch_mods) |*result, index| {
@@ -4355,57 +4501,14 @@ fn emitChunksWithoutFacades(
                 defer if (remotes) |c| c.endBatch();
                 if (linker) |l| @constCast(l).freeze();
                 defer if (linker) |l| @constCast(l).thaw();
-                var group: std.Io.Group = .init;
-                const target = util.chunkSize(total, parallelism);
-                const limit = util.chunkSize(batch_mods.len, parallelism) * 2;
-                var start: usize = 0;
-                while (start < batch_mods.len) {
-                    const end = rangeEnd(module_results, start, target, limit);
-                    group.async(emit_io, emitChunkModuleRange, .{
-                        allocator,
-                        null,
-                        batch_mods,
-                        graph,
-                        module_emit_options,
-                        linker,
-                        body_entry_idx,
-                        used_names_by_modidx,
-                        shaker,
-                        chunk_sm != null,
-                        &initialized_namespaces,
-                        &literals_by_module,
-                        module_results,
-                        &holder_reservations,
-                        start,
-                        end,
-                    });
-                    start = end;
-                }
-                group.await(emit_io) catch {};
+                batch.dispatch(emit_io, total, parallelism);
                 if (remotes) |c| {
                     for (batch_mods) |idx| try c.publish(linker.?.allocator, idx.toUsize());
                 }
             } else {
-                emitChunkModuleRange(
-                    allocator,
-                    &serial,
-                    batch_mods,
-                    graph,
-                    module_emit_options,
-                    linker,
-                    body_entry_idx,
-                    used_names_by_modidx,
-                    shaker,
-                    chunk_sm != null,
-                    &initialized_namespaces,
-                    &literals_by_module,
-                    module_results,
-                    &holder_reservations,
-                    0,
-                    batch_mods.len,
-                );
+                batch.emit(&serial, .{ .lo = 0, .hi = 1 }, true);
             }
-            try prepareBatchJoin(allocator, &chunk_output, if (chunk_sm) |*sm| sm else null, module_results);
+            try prepareBatchJoin(allocator, &chunk_output, if (chunk_sm) |*sm| sm else null, module_results, options.minify_whitespace and batch_end == sorted_mods.len);
 
             for (batch_mods, 0..) |mod_idx, batch_pos| {
                 const module_result = &pending[0];
