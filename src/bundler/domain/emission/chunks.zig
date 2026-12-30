@@ -7048,7 +7048,7 @@ fn resolveContentHashes(
                 edits.clear();
                 try writeHashes(allocator, &out.contents, slots.items[start..range.body_end], known, if (out.sourcemap_builder != null or out.metafile_index != null) &edits else null);
                 if (report) |r| if (r.get(out.metafile_index)) |file| file.rewrite(edits);
-                if (out.sourcemap_builder) |sm| edits.moveAll(&sm.mappings);
+                if (out.sourcemap_builder) |sm| adjustHashMappings(sm, edits);
             }
             try writeHashes(allocator, &out.path, slots.items[range.body_end..range.path_end], known, null);
             start = range.path_end;
@@ -7604,6 +7604,105 @@ fn writeHashes(allocator: std.mem.Allocator, owned: *[]const u8, slots: []const 
     @memmove(text[written..][0 .. text.len - read], text[read..]);
     // Preserve the allocation length on failure for the output owner's cleanup.
     owned.* = try allocator.realloc(text, written + (text.len - read));
+}
+
+/// Hash substitutions shorten a single line without moving any later lines.
+/// Between two slots the column adjustment is constant, even for a minified
+/// line with hundreds of thousands of points. Only touch that one field.
+fn adjustHashMappings(sm: *SourceMap.SourceMapBuilder, edits: text_moves.TextEdits) void {
+    const slots = edits.items.items;
+    const points = sm.mappings.items;
+    if (slots.len == 0 or points.len == 0) return;
+    // Dense edits cost more to locate with binary searches than a linear pass.
+    if (!sm.is_sorted or slots.len > points.len / 64) return edits.moveAll(&sm.mappings);
+    if (atOrBeforeHash(slots[0].start, points[points.len - 1])) return;
+
+    // The start of a slot survives. A mapping strictly inside a placeholder
+    // needs deletion. Check before touching any point so the general edit
+    // path always gets the original coordinates, including duplicate ones.
+    for (slots) |slot| {
+        std.debug.assert(slot.start.line == slot.end.line and slot.end.line == slot.new_end.line);
+        const after = std.sort.partitionPoint(SourceMap.Mapping, points, slot.start, atOrBeforeHash);
+        if (after == points.len) break;
+        if (points[after].generated_line == slot.end.line and points[after].generated_column < slot.end.column)
+            return edits.moveAll(&sm.mappings);
+    }
+
+    var remaining = points;
+    for (slots, 0..) |slot, i| {
+        remaining = remaining[std.sort.partitionPoint(SourceMap.Mapping, remaining, slot.start, atOrBeforeHash)..];
+        if (remaining.len == 0) break;
+        if (remaining[0].generated_line != slot.start.line) continue;
+        // Include the start of the next slot. Its column still has the
+        // preceding adjustment, and all later searches use untouched points.
+        const through = if (i + 1 < slots.len and slots[i + 1].start.line == slot.start.line)
+            slots[i + 1].start
+        else
+            TextPosition{ .line = slot.start.line, .column = std.math.maxInt(u32) };
+        const end = std.sort.partitionPoint(SourceMap.Mapping, remaining, through, atOrBeforeHash);
+        const shift = slot.end.column - slot.new_end.column;
+        for (remaining[0..end]) |*point| point.generated_column -= shift;
+        remaining = remaining[end..];
+    }
+}
+
+fn atOrBeforeHash(pos: TextPosition, point: SourceMap.Mapping) bool {
+    if (point.generated_line != pos.line) return point.generated_line < pos.line;
+    return point.generated_column <= pos.column;
+}
+
+test "chunk hash shifts match general edits across sparse slots, empty lines and repeated coordinates" {
+    const a = std.testing.allocator;
+    const slot = HASH_PLACEHOLDER_PREFIX ++ "0123456789abcdef";
+    const text = "😀" ++ slot ++ slot ++ "가" ++ slot ++ "ok\n\n" ++ slot ++ "ok\n\nx\n" ++ slot;
+    var edits: text_moves.TextEdits = .{};
+    defer edits.deinit(a);
+    while (std.mem.indexOfPos(u8, text, edits.offset, slot)) |at| {
+        try edits.replace(a, text, at, slot.len, "00abcdef");
+    }
+
+    // The first character takes two UTF-16 units. The second slot starts
+    // exactly at the end of the first. The last slot has no mappings.
+    const positions = [_]TextPosition{
+        .{},                                    .{ .column = 2 },                .{ .column = 2 + slot.len },
+        .{ .column = 2 + 2 * slot.len },        .{ .column = 3 + 2 * slot.len }, .{ .column = 3 + 3 * slot.len },
+        .{ .column = 5 + 3 * slot.len },        .{ .line = 2 },                  .{ .line = 2, .column = slot.len },
+        .{ .line = 2, .column = slot.len + 1 }, .{ .line = 4 },
+    };
+    const Case = enum { ordered, interior, unordered, trailer, dense };
+    for (std.enums.values(Case)) |case| {
+        var sm = SourceMap.SourceMapBuilder.init(a);
+        defer sm.deinit();
+        var reference = SourceMap.SourceMapBuilder.init(a);
+        defer reference.deinit();
+        for ([_]*SourceMap.SourceMapBuilder{ &sm, &reference }) |builder| {
+            _ = try builder.addSource("input.js");
+            _ = try builder.addName("beforeRename");
+        }
+
+        const repeats: usize = if (case == .dense) 1 else 32;
+        for (positions, 0..) |position, i| {
+            var pos = position;
+            if (case == .trailer or (case == .unordered and pos.line == 4)) pos = .{};
+            if (case == .interior and pos.line == 2 and pos.column == 0) pos.column = 1;
+            for (0..repeats) |j| {
+                const point = SourceMap.Mapping{
+                    .generated_line = pos.line,
+                    .generated_column = pos.column,
+                    .original_line = @intCast(i),
+                    .original_column = @intCast(j),
+                    .name_index = if (j % 2 == 0) 0 else SourceMap.Mapping.no_name,
+                };
+                try sm.addMapping(point);
+                try reference.addMapping(point);
+            }
+        }
+        try std.testing.expectEqual(case != .unordered, sm.is_sorted);
+        edits.moveAll(&reference.mappings);
+        adjustHashMappings(&sm, edits);
+        try std.testing.expectEqualSlices(SourceMap.Mapping, reference.mappings.items, sm.mappings.items);
+        try std.testing.expectEqualStrings(try reference.generateJSON("entry.js"), try sm.generateJSON("entry.js"));
+    }
 }
 
 test "chunk hash slots preserve repeated imports, unknown markers and source columns" {
