@@ -121,7 +121,9 @@ pub const ModulePacks = struct {
     const row_header = Bucket.row_header;
     allocator: Allocator,
     root: []const u8,
-    staging_allocator: ?Allocator = null,
+    // Original files and staged bytes are borrowed through discovery only.
+    // Keep their backing independent of the small, resizable index tables.
+    payload_allocator: ?Allocator = null,
     prefix: enum { modules, sources } = .modules,
     buckets: [bucket_count]Bucket = @splat(.{}),
 
@@ -164,6 +166,10 @@ pub const ModulePacks = struct {
         return std.fmt.bufPrint(storage, "{s}{c}{s}-v1-{x:0>2}", .{ self.root, std.fs.path.sep, @tagName(self.prefix), n });
     }
 
+    fn payloadAllocator(self: *const Packs) Allocator {
+        return self.payload_allocator orelse self.allocator;
+    }
+
     fn acquire(self: *Packs, io: Io, key: u64) *Bucket {
         const number: usize = @intCast(key % bucket_count);
         const bucket = &self.buckets[number];
@@ -172,8 +178,9 @@ pub const ModulePacks = struct {
             bucket.opened = true;
             var buf: [std.fs.max_path_bytes]u8 = undefined;
             const path = self.fileName(number, &buf) catch return bucket;
-            const data = Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(Bucket.max_bucket)) catch return bucket;
-            bucket.decode(self.allocator, data, number) catch self.allocator.free(data);
+            const backing = self.payloadAllocator();
+            const data = Io.Dir.cwd().readFileAlloc(io, path, backing, .limited(Bucket.max_bucket)) catch return bucket;
+            bucket.decode(self.allocator, data, number) catch backing.free(data);
         }
         return bucket;
     }
@@ -206,7 +213,7 @@ pub const ModulePacks = struct {
         // A failed repair leaves the original lookup path intact. Never
         // change a published table, even after turning off lock-free reads.
         try bucket.pending.ensureUnusedCapacity(self.allocator, 1);
-        const copy = try bucket.stage(self.staging_allocator orelse self.allocator, bytes);
+        const copy = try bucket.stage(self.payloadAllocator(), bytes);
         bucket.pending.putAssumeCapacityNoClobber(key, copy);
         if (original == null) bucket.row_count += 1;
         bucket.size = next_size;
@@ -233,7 +240,7 @@ pub const ModulePacks = struct {
     }
 
     pub fn deinit(self: *Packs) void {
-        for (&self.buckets) |*bucket| bucket.deinit(self.allocator);
+        for (&self.buckets) |*bucket| bucket.deinit(self.allocator, self.payloadAllocator());
     }
 
     test "disk_cache: module packs keep immutable rows across growth, flush and reopen" {
@@ -340,6 +347,45 @@ pub const ModulePacks = struct {
         try std.testing.expectEqual(@as(usize, 128), reopened.buckets[0].row_count);
     }
 
+    test "disk_cache: original and repaired pack bytes return to their payload allocator" {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+        defer a.free(path);
+        {
+            var seed: Packs = .{ .allocator = a, .root = path };
+            defer seed.deinit();
+            try std.testing.expect(try seed.put(io, 0, "original"));
+            seed.flush(io);
+        }
+        var backing = std.testing.FailingAllocator.init(a, .{});
+        {
+            var p: Packs = .{ .allocator = a, .payload_allocator = backing.allocator(), .root = path };
+            defer p.deinit();
+            const original = p.get(io, 0).?;
+            const live = backing.allocated_bytes - backing.freed_bytes;
+            try std.testing.expectEqual(p.buckets[0].original.?.len, live);
+            try std.testing.expect(try p.put(io, 0, "replacement"));
+            try std.testing.expect(backing.allocated_bytes - backing.freed_bytes > live);
+            p.flush(io);
+            try std.testing.expectEqualStrings("original", original);
+            try std.testing.expectEqualStrings("replacement", p.get(io, 0).?);
+        }
+        try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
+
+        // A rejected snapshot is not owned by the bucket, even briefly
+        // beyond the lookup. The failed read must release its own bytes.
+        try tmp.dir.writeFile(io, .{ .sub_path = "modules-v1-00", .data = "bad checksum" });
+        var broken: Packs = .{ .allocator = a, .payload_allocator = backing.allocator(), .root = path };
+        defer broken.deinit();
+        const before = backing.allocated_bytes;
+        try std.testing.expect(broken.get(io, 0) == null);
+        try std.testing.expect(backing.allocated_bytes > before);
+        try std.testing.expectEqual(backing.allocated_bytes, backing.freed_bytes);
+    }
+
     test "disk_cache: failed staging preserves borrowed rows and leaves new keys retryable" {
         const a = std.testing.allocator;
         const io = std.testing.io;
@@ -354,10 +400,11 @@ pub const ModulePacks = struct {
             seed.flush(io);
         }
 
-        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-        var p: Packs = .{ .allocator = a, .staging_allocator = failing.allocator(), .root = path };
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var p: Packs = .{ .allocator = a, .payload_allocator = failing.allocator(), .root = path };
         defer p.deinit();
         const original = p.get(io, 7).?;
+        failing.fail_index = failing.alloc_index;
         const bucket = &p.buckets[7];
         try std.testing.expect(bucket.writes == null);
         const size = bucket.size;

@@ -60,14 +60,15 @@ pub const DiskModuleStore = struct {
     pub fn beginBuild(self: *DiskModuleStore) void {
         const a = self.disk.allocator;
         const packs = a.create(Packs) catch return;
-        // macOS may retain small freed objects in the worker heaps through
-        // linking and emission. Return the arena pages at endBuild instead.
-        const staging = if (@import("builtin").os.tag == .macos) std.heap.page_allocator else a;
-        packs.* = .{ .allocator = a, .root = self.disk.root, .staging_allocator = staging };
+        // Both the cold write arenas and the warm pack files can otherwise
+        // stay resident in worker heaps throughout linking and emission.
+        // Return their pages to macOS as soon as discovery has joined.
+        const backing = if (@import("builtin").os.tag == .macos) std.heap.page_allocator else a;
+        packs.* = .{ .allocator = a, .root = self.disk.root, .payload_allocator = backing };
         self.packs = packs;
         if (@import("builtin").os.tag == .macos) {
             const versions = a.create(Packs) catch return;
-            versions.* = .{ .allocator = a, .root = self.disk.root, .prefix = .sources, .staging_allocator = staging };
+            versions.* = .{ .allocator = a, .root = self.disk.root, .prefix = .sources, .payload_allocator = backing };
             self.versions = versions;
         }
     }

@@ -47,11 +47,11 @@ pub fn stage(self: *Bucket, backing: Allocator, bytes: []const u8) ![]const u8 {
     return self.writes.?.allocator().dupe(u8, bytes);
 }
 
-pub fn deinit(self: *Bucket, a: Allocator) void {
+pub fn deinit(self: *Bucket, a: Allocator, backing: Allocator) void {
     if (self.writes) |*arena| arena.deinit();
     self.pending.deinit(a);
     self.disk_rows.deinit(a);
-    if (self.original) |bytes| a.free(bytes);
+    if (self.original) |bytes| backing.free(bytes);
 }
 
 /// On success the index takes ownership of data.
