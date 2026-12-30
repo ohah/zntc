@@ -20,6 +20,23 @@ pub const Binding = struct {
         if (self.owned) |*store| store.endBuild(io);
     }
 
+    /// Only the build-owned disk store has a bundle slot. Injected ports
+    /// continue to receive module operations only.
+    pub fn canStoreBundle(self: *const Binding) bool {
+        return self.owned != null;
+    }
+
+    /// The caller owns the bytes independently of the discovery packs.
+    pub fn loadBundle(self: *const Binding, io: std.Io, allocator: std.mem.Allocator, key: [32]u8) ?[]u8 {
+        const store = if (self.owned) |*s| s else return null;
+        return store.disk.loadBundle(io, allocator, key) catch null;
+    }
+
+    pub fn storeBundle(self: *const Binding, io: std.Io, key: [32]u8, bytes: []const u8) void {
+        const store = if (self.owned) |*s| s else return;
+        store.disk.storeBundle(io, key, bytes) catch {};
+    }
+
     pub fn select(self: *Binding, allocator: std.mem.Allocator, io: std.Io, options: anytype) ?ModuleCache {
         if (options.module_cache) |port| return port;
         if (options.disk_cache_dir) |dir| {
@@ -54,5 +71,60 @@ test "cache binding never releases a borrowed store and honors an explicit port"
     try std.testing.expect(binding.select(a, std.testing.io, &config).?.context == @as(*const anyopaque, &primary));
     config.module_cache = null;
     try std.testing.expect(binding.select(a, std.testing.io, &config).?.context == @as(*const anyopaque, &fallback));
-    try std.testing.expect(binding.owned == null);
+    try std.testing.expect(!binding.canStoreBundle());
+    try std.testing.expect(binding.loadBundle(std.testing.io, a, @splat(1)) == null);
+}
+
+test "cache binding: one bundle slot outlives discovery and reopens with independent bytes" {
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const key: [32]u8 = @splat(1);
+    const other: [32]u8 = @splat(2);
+    {
+        var binding: Binding = .{ .owned = try DiskStore.initVersioned(a, io, root, 10) };
+        defer binding.deinit();
+        binding.owned.?.beginIndexedBuild(io);
+        binding.finish(io);
+        try t.expect(binding.canStoreBundle());
+        try t.expect(binding.loadBundle(io, a, key) == null);
+        binding.storeBundle(io, key, "initial");
+        var failing = t.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try t.expect(binding.loadBundle(io, failing.allocator(), other) == null);
+        try t.expect(!failing.has_induced_failure);
+        try t.expect(binding.loadBundle(io, failing.allocator(), key) == null);
+        try t.expect(failing.has_induced_failure);
+
+        const first = binding.loadBundle(io, a, key).?;
+        defer a.free(first);
+        binding.storeBundle(io, other, "new");
+        try t.expect(binding.loadBundle(io, a, key) == null);
+        try t.expectEqualStrings("initial", first);
+    }
+    var reopened: Binding = .{ .owned = try DiskStore.initVersioned(a, io, root, 10) };
+    defer reopened.deinit();
+    const latest = reopened.loadBundle(io, a, other).?;
+    defer a.free(latest);
+    try t.expectEqualStrings("new", latest);
+}
+
+test "cache binding: a blocked bundle slot is a miss and leaves existing files intact" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+    defer t.allocator.free(root);
+    var binding: Binding = .{ .owned = try DiskStore.init(t.allocator, root) };
+    defer binding.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "bundle", .data = "existing" });
+    binding.storeBundle(io, @splat(3), "new");
+    try t.expect(binding.loadBundle(io, t.allocator, @splat(3)) == null);
+    const original = try tmp.dir.readFileAlloc(io, "bundle", t.allocator, .limited(16));
+    defer t.allocator.free(original);
+    try t.expectEqualStrings("existing", original);
 }

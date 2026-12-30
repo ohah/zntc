@@ -1,0 +1,138 @@
+//! Cache the publication of a page, not discovery. A file which used to be
+//! absent can become the first resolver candidate without changing any of
+//! the previous inputs. The current graph must select the same edges first.
+const std = @import("std");
+const Graph = @import("../domain/graph/graph.zig").ModuleGraph;
+pub const Files = @import("../domain/cache/page_outputs.zig").Files;
+
+const Hash = std.crypto.hash.sha2.Sha256;
+const Signature = struct {
+    h: Hash = Hash.init(.{}),
+
+    fn bytes(self: *Signature, s: []const u8) void {
+        self.number(s.len);
+        self.h.update(s);
+    }
+
+    fn number(self: *Signature, n: u64) void {
+        self.h.update(std.mem.asBytes(&n));
+    }
+
+    /// Hash the option values in declaration order. Slice boundaries and
+    /// optional presence matter. Neither addresses nor struct padding do.
+    /// Any new non-data option disables the shortcut when supplied.
+    fn add(self: *Signature, value: anytype) error{Unsupported}!void {
+        switch (@typeInfo(@TypeOf(value))) {
+            .bool => self.h.update(&.{@intFromBool(value)}),
+            .int => self.number(value),
+            .@"enum" => self.number(@backingInt(value)),
+            .optional => {
+                try self.add(value != null);
+                if (value) |v| try self.add(v);
+            },
+            .@"struct" => |s| inline for (s.field_names) |name| try self.add(@field(value, name)),
+            .pointer => |p| {
+                if (p.size != .slice) return error.Unsupported;
+                if (p.child == u8) return self.bytes(value);
+                self.number(value.len);
+                for (value) |item| try self.add(item);
+            },
+            else => return error.Unsupported,
+        }
+    }
+
+    fn options(self: *Signature, opts: anytype) !void {
+        @setEvalBranchQuota(30000);
+        inline for (@typeInfo(@TypeOf(opts.*)).@"struct".field_names) |name| {
+            // Only native page builds with the default host are eligible.
+            // The destination is used by publication and the disabled metafile.
+            // The prepared stylesheet directory is temporary. Its logical file
+            // names and the actual bytes it supplied are in the graph below.
+            if (comptime omit(name)) continue;
+            try self.add(@field(opts, name));
+        }
+    }
+
+    fn omit(comptime name: []const u8) bool {
+        for (.{ "filesystem", "runtime", "disk_cache_dir", "outdir", "prepared_styles" }) |skip|
+            if (std.mem.eql(u8, skip, name)) return true;
+        return false;
+    }
+};
+
+pub fn key(graph: *Graph, opts: anytype) ?[32]u8 {
+    if (!opts.code_splitting or opts.format != .esm or opts.platform != .browser or
+        opts.dev_mode or opts.preserve_modules or opts.lazy_compilation or opts.sourcemap.lazy or
+        opts.sourcemap.debug_ids or opts.mf != null or opts.output.len != 0 or
+        opts.plugins.len != 0 or opts.manual_chunks_resolver != null or opts.module_cache != null or
+        opts.disk_module_cache != null or opts.disk_cache_dir == null or opts.inject.len != 0 or
+        opts.metafile or opts.analyze or opts.mangle_report or opts.mangle_report_path != null or
+        opts.polyfills.len != 0 or opts.runtime_polyfills != null or opts.run_before_main.len != 0 or
+        opts.collect_module_codes or opts.skip_bundle_output or opts.skip_initial_output or
+        graph.incremental_mode or graph.worker_entries.items.len != 0 or
+        graph.runtime.trace.categories != 0 or graph.runtime.flags.mem_profile or
+        graph.runtime.flags.debug_synthetic_coverage or graph.runtime.flags.debug_symbol_coverage or
+        graph.diagnostics.items.len != 0) return null;
+
+    var sig: Signature = .{};
+    sig.bytes("zntc-page-v1");
+    sig.number(graph.disk_compiler_build_id);
+    sig.options(opts) catch return null;
+    sig.add(graph.runtime.flags) catch return null;
+    sig.bytes(graph.entry_dir);
+    sig.bytes(graph.project_root);
+    sig.number(graph.moduleCount());
+    // Discovery has renumbered all destinations. Include the ordered import
+    // edges as well as the modules: two edges can swap targets while the set
+    // of reachable paths and all their source bytes stay unchanged.
+    var it = graph.modulesIterator();
+    while (it.next()) |m| {
+        if (m.source_from_plugin or m.glob_dirs.len != 0 or m.plugin_source_maps.len != 0) return null;
+        sig.bytes(m.path);
+        sig.bytes(m.source);
+        sig.add(.{ m.index, m.module_type, m.loader, m.loader_explicit, m.def_format, m.exports_kind, m.wrap_kind, m.is_entry_point, m.is_external, m.is_disabled, m.disabled_throw_on_require, m.side_effects, m.side_effects_user_defined, m.is_module_field, m.prepared_path != null, m.asset_no_inline, m.asset_data != null }) catch return null;
+        if (m.asset_data) |asset| {
+            sig.bytes(asset.raw_content);
+            sig.bytes(asset.output_name);
+        }
+        sig.number(m.import_records.len);
+        for (m.import_records) |*record| {
+            if (record.kind == .worker or record.kind == .require_context) return null;
+            sig.add(.{ record.specifier, record.kind, record.resolved, record.is_external, record.external_specifier, record.resolve_failed, record.mapped_target_missing, record.ts_elided, record.asset_path }) catch return null;
+        }
+    }
+    return sig.h.finalResult();
+}
+
+pub fn restore(binding: anytype, io: std.Io, a: std.mem.Allocator, id: [32]u8) ?Files {
+    const data = binding.loadBundle(io, a, id) orelse return null;
+    defer a.free(data);
+    return Files.decode(data, a) catch null;
+}
+
+pub fn remember(binding: anytype, io: std.Io, a: std.mem.Allocator, id: [32]u8, result: anytype) void {
+    if (result.diagnostics != null or result.output.len != 0 or result.sourcemap != null or
+        result.sourcemap_builder != null or result.outputs_by_format != null or
+        result.rename_snapshot != null or result.module_dev_codes != null or result.module_delta) return;
+    const files: Files = .{ .chunks = result.outputs orelse return, .assets = result.asset_outputs };
+    const data = files.encode(a) catch return;
+    defer a.free(data);
+    binding.storeBundle(io, id, data);
+}
+
+// Exercise the private signature encoder, including the boundary between two fields.
+test "page signature distinguishes edge order, string boundaries and absent options" {
+    const Row = struct { specifier: []const u8, target: []const u8, alias: ?[]const u8 = null };
+    const first: Row = .{ .specifier = "a", .target = "bc" };
+    const second: Row = .{ .specifier = "ab", .target = "c" };
+    const empty: Row = .{ .specifier = "a", .target = "bc", .alias = "" };
+    var a: Signature = .{};
+    var b: Signature = .{};
+    var c: Signature = .{};
+    try a.add(.{ first, second });
+    try b.add(.{ second, first });
+    try c.add(.{ empty, second });
+    const digest = a.h.finalResult();
+    try std.testing.expect(!std.mem.eql(u8, &digest, &b.h.finalResult()));
+    try std.testing.expect(!std.mem.eql(u8, &digest, &c.h.finalResult()));
+}

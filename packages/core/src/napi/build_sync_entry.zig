@@ -178,7 +178,7 @@ pub fn napiBuildAppSync(env: c.napi_env, info: c.napi_callback_info) callconv(.c
     var reports: Reports = .{ .env = env, .js_result = js_result };
     const output_count = zntc_lib.app.build.buildApp(native_alloc, io, .{
         .failure = &failure.writer,
-        .inspector = .{ .context = &reports, .call = Reports.add },
+        .inspector = .{ .context = &reports, .call = Reports.add, .accepts_cached_files = true },
         .unprepared = if (js_unprepared != null) &unprepared else null,
         .root = ownStr(env, opts_obj, "root", &owned_strings) orelse ".",
         .outdir = ownStr(env, opts_obj, "outdir", &owned_strings) orelse "dist",

@@ -84,6 +84,111 @@ pub const DiskCache = struct {
             else => null, // 그 외 모든 read 실패는 cache miss → 재파싱
         };
     }
+
+    // One slot per compiler version. Read the key before allocating a
+    // potentially large payload and bind the checksum to both parts.
+    const bundle_dir = "bundle";
+    const bundle_file = "latest-v1";
+    const max_bundle = 128 * 1024 * 1024;
+    const Header = extern struct { key: [32]u8, checksum: [32]u8 };
+
+    fn validBundleLength(len: u64) bool {
+        return len != 0 and len <= max_bundle;
+    }
+
+    fn bundleChecksum(key: [32]u8, bytes: []const u8) [32]u8 {
+        var digest: [32]u8 = undefined;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(&key);
+        hash.update(bytes);
+        hash.final(&digest);
+        return digest;
+    }
+
+    fn openBundleDir(self: *const DiskCache, io: Io, create: bool) !Io.Dir {
+        if (create) try Io.Dir.cwd().createDirPath(io, self.root);
+        const root = try Io.Dir.cwd().openDir(io, self.root, .{ .follow_symlinks = false });
+        defer root.close(io);
+        if (create) root.createDir(io, bundle_dir, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        return root.openDir(io, bundle_dir, .{ .follow_symlinks = false });
+    }
+
+    pub fn storeBundle(self: *const DiskCache, io: Io, key: [32]u8, bytes: []const u8) !void {
+        if (!validBundleLength(bytes.len)) return;
+        const dir = try self.openBundleDir(io, true);
+        defer dir.close(io);
+        var tmp = try dir.createFileAtomic(io, bundle_file, .{ .replace = true });
+        defer tmp.deinit(io);
+        const header: Header = .{ .key = key, .checksum = bundleChecksum(key, bytes) };
+        try tmp.file.writeStreamingAll(io, std.mem.asBytes(&header));
+        try tmp.file.writeStreamingAll(io, bytes);
+        try tmp.replace(io);
+    }
+
+    pub fn loadBundle(self: *const DiskCache, io: Io, allocator: Allocator, key: [32]u8) !?[]u8 {
+        const dir = try self.openBundleDir(io, false);
+        defer dir.close(io);
+        // Avoid opening a pipe or following a link in a damaged slot.
+        if ((try dir.statFile(io, bundle_file, .{ .follow_symlinks = false })).kind != .file) return null;
+        const file = try dir.openFile(io, bundle_file, .{ .allow_directory = false, .follow_symlinks = false });
+        defer file.close(io);
+        // The slot can be replaced at any point. Use only this open file
+        // for its size, header and payload, including during concurrent writes.
+        const stat = try file.stat(io);
+        if (stat.kind != .file or stat.size < @sizeOf(Header)) return null;
+        const len = stat.size - @sizeOf(Header);
+        if (!validBundleLength(len)) return null;
+        var header: Header = undefined;
+        if (try file.readPositionalAll(io, std.mem.asBytes(&header), 0) != @sizeOf(Header)) return null;
+        if (!std.mem.eql(u8, &header.key, &key)) return null;
+        const bytes = try allocator.alloc(u8, @intCast(len));
+        errdefer allocator.free(bytes);
+        if (try file.readPositionalAll(io, bytes, @sizeOf(Header)) != bytes.len or
+            !std.mem.eql(u8, &header.checksum, &bundleChecksum(key, bytes)))
+        {
+            allocator.free(bytes);
+            return null;
+        }
+        return bytes;
+    }
+
+    test "disk_cache: bundle slot rejects corrupt keys, checksums and payloads, including truncation" {
+        const t = std.testing;
+        const io = t.io;
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", t.allocator);
+        defer t.allocator.free(root);
+        var cache = try DiskCache.init(t.allocator, root);
+        defer cache.deinit();
+        try t.expect(!validBundleLength(0));
+        try t.expect(validBundleLength(max_bundle));
+        try t.expect(!validBundleLength(max_bundle + 1));
+        try t.expect(!validBundleLength(std.math.maxInt(u64)));
+
+        const key: [32]u8 = @splat(9);
+        try cache.storeBundle(io, key, "content");
+        const dir = try cache.openBundleDir(io, false);
+        defer dir.close(io);
+        const file = try dir.openFile(io, bundle_file, .{ .mode = .read_write });
+        defer file.close(io);
+        for ([_]u64{ @offsetOf(Header, "key"), @offsetOf(Header, "checksum"), @sizeOf(Header) }) |offset| {
+            var byte: [1]u8 = undefined;
+            try t.expectEqual(1, try file.readPositionalAll(io, &byte, offset));
+            try file.writePositionalAll(io, &.{byte[0] ^ 1}, offset);
+            var requested = key;
+            if (offset == 0) requested[0] ^= 1;
+            try t.expect((try cache.loadBundle(io, t.allocator, requested)) == null);
+            try file.writePositionalAll(io, &byte, offset);
+        }
+        try file.setLength(io, @sizeOf(Header) + 2);
+        try t.expect((try cache.loadBundle(io, t.allocator, key)) == null);
+        try file.setLength(io, @sizeOf(Header) - 1);
+        try t.expect((try cache.loadBundle(io, t.allocator, key)) == null);
+    }
 };
 
 /// `root_dir` 안의 16-hex 디렉토리 중 `current_hex` 가 아닌 것을 삭제(다른 컴파일러 버전 캐시 GC).

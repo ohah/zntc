@@ -57,6 +57,8 @@ pub const AppBuildOptions = struct {
 };
 
 pub const Inspector = struct {
+    /// May consume materialized files without compiler program objects.
+    accepts_cached_files: bool = false,
     context: *anyopaque,
     call: *const fn (context: *anyopaque, result: *const bundler_mod.BundleResult) anyerror!void,
 };
@@ -395,7 +397,10 @@ pub fn buildApp(allocator: std.mem.Allocator, io: std.Io, opts: AppBuildOptions)
     var bundler = Bundler.init(allocator, bundle_options);
     defer bundler.deinit();
 
-    var result = try bundler.bundle(io);
+    var result = if (opts.inspector == null or opts.inspector.?.accepts_cached_files)
+        try bundler.bundlePage(io)
+    else
+        try bundler.bundle(io);
     defer result.deinit(allocator);
     if (opts.unprepared) |styles| {
         try styles.addBundled(root, opts.bundle.prepared_styles, &result);

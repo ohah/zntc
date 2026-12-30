@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const Inputs = @import("inputs.zig").Inputs;
+const page_cache = @import("page_cache.zig");
 const worker_build = @import("worker.zig");
 const package_path = @import("../../util/package_path.zig");
 const application = @import("phases.zig");
@@ -1725,6 +1726,16 @@ pub fn Build(comptime Host: type) type {
 
             /// 번들 파이프라인 실행: resolve → graph → emit.
             pub fn bundle(self: *Bundler, io: std.Io) !BundleResult {
+                return self.runBundle(io, false);
+            }
+
+            /// The page publisher consumes file bytes and import metadata.
+            /// It does not expose the emitter's in-memory compiler programs.
+            pub fn bundlePage(self: *Bundler, io: std.Io) !BundleResult {
+                return self.runBundle(io, true);
+            }
+
+            fn runBundle(self: *Bundler, io: std.Io, page: bool) !BundleResult {
                 const filesystem = self.options.filesystem;
                 const cache_owner = self.getResolveCache();
                 if (!cache_owner.usesFilesystem(filesystem)) return error.FilesystemOwnerMismatch;
@@ -2015,6 +2026,28 @@ pub fn Build(comptime Host: type) type {
                     timer_last = std.Io.Timestamp.now(io, .awake);
                 }
                 graph_scope.end();
+
+                const page_key = if (page and !has_external_graph and selected_cache != null and
+                    self.cache_binding.canStoreBundle() and filesystem.sameBackend(Host.filesystem))
+                    page_cache.key(graph, &self.options)
+                else
+                    null;
+                if (page_key) |id| {
+                    if (page_cache.restore(&self.cache_binding, io, self.allocator, id)) |files| {
+                        errdefer files.deinit(self.allocator);
+                        // Keep live resolver inputs and output protection. In
+                        // particular a new alias or symlink may name a file
+                        // even when the resulting bytes are identical.
+                        var result = try snapshotInputs(self.allocator, graph, null, &auxiliary);
+                        result.outputs = files.chunks;
+                        result.asset_outputs = files.assets;
+                        result.reparsed_modules = reparsed_count;
+                        result.reparsed_paths = reparsed_paths_out;
+                        result.timings.graph_ns = t_graph;
+                        if (timer_last) |last| result.timings.emit_ns = @intCast(@max(0, last.untilNow(io, .awake).toNanoseconds()));
+                        return result;
+                    }
+                }
 
                 // ZNTC_DEBUG=module_stats → 모듈 분류 히스토그램 (docs/DEBUG.md §1).
                 if (graph.runtime.trace.enabled(.module_stats)) dumpModuleStats(graph);
@@ -3121,7 +3154,7 @@ pub fn Build(comptime Host: type) type {
                     break :blk out;
                 };
 
-                return .{
+                const result: BundleResult = .{
                     .output = output,
                     .module_delta = module_delta,
                     .sourcemap = dev_sourcemap,
@@ -3152,6 +3185,8 @@ pub fn Build(comptime Host: type) type {
                     .rename_snapshot = rename_snapshot_out,
                     .rename_snapshot_invalidated = rename_snapshot_invalidated,
                 };
+                if (page_key) |id| page_cache.remember(&self.cache_binding, io, self.allocator, id, &result);
+                return result;
             }
         };
     };
