@@ -11,19 +11,29 @@ pub const Files = struct {
     chunks: []File,
     assets: ?[]File,
 
-    pub fn deinit(files: Files, a: Allocator) void {
-        freeFiles(a, files.chunks);
-        if (files.assets) |assets| freeFiles(a, assets);
-    }
-
     /// The sink can forward large source maps directly to the filesystem.
     pub fn writeTo(files: Files, writer: *std.Io.Writer) !void {
         var encoder = Encoder{ .out = writer };
         try encoder.group(files.chunks);
         try encoder.group(files.assets);
     }
+};
 
-    pub fn decode(bytes: []const u8, a: Allocator) !Files {
+/// Views own their one verified payload and the slice tables. No file
+/// bytes or names are copied. Individual OutputFiles must stay with the view.
+pub const View = struct {
+    payload: []const u8,
+    chunks: []File,
+    assets: ?[]File,
+
+    pub fn deinit(view: View, a: Allocator) void {
+        freeFiles(a, view.chunks);
+        if (view.assets) |assets| freeFiles(a, assets);
+        a.free(view.payload);
+    }
+
+    /// Transfer ownership of the buffer only on success.
+    pub fn decode(bytes: []const u8, a: Allocator) !View {
         if (bytes.len > limit) return error.InvalidData;
         var reader: Decoder = .{ .bytes = bytes, .a = a };
         const chunks = try reader.files() orelse return error.InvalidData;
@@ -31,12 +41,16 @@ pub const Files = struct {
         const assets = try reader.files();
         errdefer if (assets) |values| freeFiles(a, values);
         if (reader.bytes.len != 0 or chunks.len == 0) return error.InvalidData;
-        return .{ .chunks = chunks, .assets = assets };
+        return .{ .payload = bytes, .chunks = chunks, .assets = assets };
     }
 };
 
+fn freeTables(a: Allocator, file: File) void {
+    inline for (lists) |field| a.free(@field(file, field));
+}
+
 fn freeFiles(a: Allocator, files: []File) void {
-    for (files) |item| item.deinit(a);
+    for (files) |item| freeTables(a, item);
     a.free(files);
 }
 
@@ -101,7 +115,7 @@ const Decoder = struct {
         if (n > d.bytes.len) return error.InvalidData;
         const data = d.bytes[0..n];
         d.bytes = d.bytes[n..];
-        return try d.a.dupe(u8, data);
+        return data;
     }
 
     fn required(d: *Decoder) ![]const u8 {
@@ -112,15 +126,8 @@ const Decoder = struct {
         const n = try d.int();
         if (n > d.bytes.len / 4 or n > limit / @sizeOf([]const u8)) return error.InvalidData;
         const values = try d.a.alloc([]const u8, n);
-        var filled: usize = 0;
-        errdefer {
-            for (values[0..filled]) |s| d.a.free(s);
-            d.a.free(values);
-        }
-        for (values) |*v| {
-            v.* = try d.required();
-            filled += 1;
-        }
+        errdefer d.a.free(values);
+        for (values) |*v| v.* = try d.required();
         return values;
     }
 
@@ -130,7 +137,7 @@ const Decoder = struct {
             @backingInt(File.Kind.asset) => .asset,
             else => return error.InvalidData,
         } };
-        errdefer f.deinit(d.a);
+        errdefer freeTables(d.a, f);
         f.path = try d.required();
         if (f.path.len == 0 or std.fs.path.isAbsolute(f.path) or std.mem.indexOfScalar(u8, f.path, 0) != null)
             return error.InvalidData;
@@ -140,9 +147,6 @@ const Decoder = struct {
         f.sourcemap = try d.optional();
         f.legal_text = try d.optional();
         if (try d.optional()) |path| {
-            errdefer d.a.free(path);
-            // Read both words before transferring ownership. A fallible
-            // field initializer can partially write through the result pointer.
             const module = try d.int();
             const chunk = try d.int();
             f.public_entry_facade = .{
@@ -162,7 +166,7 @@ const Decoder = struct {
         const values = try d.a.alloc(File, n);
         var filled: usize = 0;
         errdefer {
-            for (values[0..filled]) |f| f.deinit(d.a);
+            for (values[0..filled]) |f| freeTables(d.a, f);
             d.a.free(values);
         }
         for (values) |*value| {

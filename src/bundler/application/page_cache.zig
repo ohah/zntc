@@ -3,7 +3,8 @@
 //! the previous inputs. The current graph must select the same edges first.
 const std = @import("std");
 const Graph = @import("../domain/graph/graph.zig").ModuleGraph;
-pub const Files = @import("../domain/cache/page_outputs.zig").Files;
+pub const View = @import("../domain/cache/page_outputs.zig").View;
+const Files = @import("../domain/cache/page_outputs.zig").Files;
 
 const Hash = std.crypto.hash.sha2.Sha256;
 const Signature = struct {
@@ -104,10 +105,12 @@ pub fn key(graph: *Graph, opts: anytype) ?[32]u8 {
     return sig.h.finalResult();
 }
 
-pub fn restore(binding: anytype, io: std.Io, a: std.mem.Allocator, id: [32]u8) ?Files {
+pub fn restore(binding: anytype, io: std.Io, a: std.mem.Allocator, id: [32]u8) ?View {
     const data = binding.loadBundle(io, a, id) orelse return null;
-    defer a.free(data);
-    return Files.decode(data, a) catch null;
+    return View.decode(data, a) catch {
+        a.free(data);
+        return null;
+    };
 }
 
 pub fn remember(binding: anytype, io: std.Io, id: [32]u8, discovered: usize, result: anytype) void {

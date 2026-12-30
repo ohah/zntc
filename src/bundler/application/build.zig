@@ -173,6 +173,8 @@ pub const BundleResult = struct {
     /// 다중 출력 파일. code_splitting=true일 때 사용. allocator 소유.
     /// null이면 단일 파일 모드 (output 필드 사용).
     outputs: ?[]OutputFile = null,
+    /// A page hit keeps both output lists in one owned cache view.
+    cached_page: ?page_cache.View = null,
     /// Multi-format emit 결과 (`BundleOptions.output.len >= 2` 시 사용). allocator 소유.
     /// null 이면 단일 format 모드 (`output`/`outputs` 필드 사용). 첫 entry 의 결과가
     /// `output` 필드에 alias 로 노출되어 backward-compat.
@@ -274,7 +276,9 @@ pub const BundleResult = struct {
         allocator.free(self.output);
         if (self.sourcemap) |sm| allocator.free(sm);
         if (self.sourcemap_builder) |sm| sm.destroy(allocator);
-        if (self.outputs) |outs| {
+        if (self.cached_page) |view| {
+            view.deinit(allocator);
+        } else if (self.outputs) |outs| {
             for (outs) |o| o.deinit(allocator);
             allocator.free(outs);
         }
@@ -311,13 +315,13 @@ pub const BundleResult = struct {
             ModuleDevCode.freeAll(codes, allocator);
         }
         if (self.hot_importers) |importers| importers.deinit(allocator);
-        if (self.asset_outputs) |outs| {
+        if (self.cached_page == null) if (self.asset_outputs) |outs| {
             for (outs) |o| {
                 allocator.free(o.path);
                 allocator.free(o.contents);
             }
             allocator.free(outs);
-        }
+        };
         if (self.rn_asset_metadata) |metas| {
             for (metas) |m| graph_assets.freeRnAssetMetadata(allocator, m);
             allocator.free(metas);
@@ -2040,6 +2044,7 @@ pub fn Build(comptime Host: type) type {
                         // particular a new alias or symlink may name a file
                         // even when the resulting bytes are identical.
                         var result = try snapshotInputs(self.allocator, graph, null, &auxiliary);
+                        result.cached_page = files;
                         result.outputs = files.chunks;
                         result.asset_outputs = files.assets;
                         result.reparsed_modules = reparsed_count;

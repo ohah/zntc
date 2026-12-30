@@ -1,12 +1,21 @@
 const std = @import("std");
+const View = @import("page_outputs.zig").View;
 const Files = @import("page_outputs.zig").Files;
 const File = @import("../emission/output_file.zig").OutputFile;
 const testing = std.testing;
 
 fn decodeOwned(a: std.mem.Allocator, contents: []const u8) !void {
-    const result = try Files.decode(contents, a);
+    const result = blk: {
+        const payload = try a.dupe(u8, contents);
+        errdefer a.free(payload);
+        break :blk try View.decode(payload, a);
+    };
     defer result.deinit(a);
     const out = result.chunks[0];
+    for ([_][]const u8{ out.contents, out.sourcemap.?, out.module_ids[0], result.assets.?[0].contents }) |bytes| {
+        try testing.expect(@intFromPtr(bytes.ptr) >= @intFromPtr(result.payload.ptr));
+        try testing.expect(@intFromPtr(bytes.ptr) + bytes.len <= @intFromPtr(result.payload.ptr) + result.payload.len);
+    }
     try testing.expectEqualStrings("entry.js", out.path);
     try testing.expectEqualStrings("export {}", out.contents);
     try testing.expectEqualStrings("a.ts", out.module_ids[0]);
@@ -20,7 +29,7 @@ fn decodeOwned(a: std.mem.Allocator, contents: []const u8) !void {
     try testing.expect(result.assets.?[0].sourcemap == null);
 }
 
-test "page files restore separately owned chunks, metadata and binary assets" {
+test "page files share a verified payload across chunks, metadata and binary assets" {
     var chunks = [_]File{.{
         .path = "entry.js",
         .contents = "export {}",
@@ -40,9 +49,9 @@ test "page files restore separately owned chunks, metadata and binary assets" {
     try files.writeTo(&out.writer);
     const bytes = out.written();
     try testing.checkAllAllocationFailures(a, decodeOwned, .{bytes});
-    for (0..bytes.len) |i| try testing.expectError(error.InvalidData, Files.decode(bytes[0..i], a));
+    for (0..bytes.len) |i| try testing.expectError(error.InvalidData, View.decode(bytes[0..i], a));
     @memset(bytes[0..4], 0xfe);
-    try testing.expectError(error.InvalidData, Files.decode(bytes, a));
+    try testing.expectError(error.InvalidData, View.decode(bytes, a));
 }
 
 test "page files cannot publish outside the output directory" {
@@ -53,5 +62,5 @@ test "page files cannot publish outside the output directory" {
     defer out.deinit();
     try files.writeTo(&out.writer);
     const bytes = out.written();
-    try testing.expectError(error.InvalidData, Files.decode(bytes, a));
+    try testing.expectError(error.InvalidData, View.decode(bytes, a));
 }
