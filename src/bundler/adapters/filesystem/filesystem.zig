@@ -159,31 +159,96 @@ const DarwinRevision = struct {
     extern "c" fn getattrlistat(c_int, [*:0]const u8, *const Request, *Attributes, usize, c_ulong) c_int;
     extern "c" fn fgetattrlist(c_int, *const Request, *Attributes, usize, c_uint) c_int;
 
+    const name_attr = 0x1; // ATTR_CMN_NAME
+    const pack_invalid = 0x8; // FSOPT_PACK_INVAL_ATTRS
+    const mask_request = Request{ .common = ((Request{}).common & ~@as(u32, user_access)) | access_mask };
+    extern "c" fn getattrlistbulk(c_int, *const Request, [*]u8, usize, u64) c_int;
+
     fn lookup(dir: std.Io.Dir, path: []const u8) ?Attributes {
+        return lookupAt(dir, path, true);
+    }
+
+    fn lookupAt(dir: std.Io.Dir, path: []const u8, comptime with_access: bool) ?Attributes {
         if (builtin.os.tag != .macos) return null;
         var storage: [std.fs.max_path_bytes]u8 = undefined;
         if (path.len >= storage.len or std.mem.indexOfScalar(u8, path, 0) != null) return null;
         @memcpy(storage[0..path.len], path);
         storage[path.len] = 0;
+        const request = if (with_access) Request{} else mask_request;
         var v: Attributes = undefined;
-        if (getattrlistat(dir.handle, storage[0..path.len :0], &.{}, &v, @sizeOf(Attributes), extended) != 0 or !v.usable()) return null;
-        return v;
+        if (getattrlistat(dir.handle, storage[0..path.len :0], &request, &v, @sizeOf(Attributes), extended) != 0) return null;
+        if (!with_access) return maskedVersion(v);
+        return if (v.usable()) v else null;
     }
 
-    // openFile already established read permission. On the descriptor,
-    // asking the kernel to compute USERACCESS again would serialize workers.
-    // ACCESSMASK precedes GEN_COUNT in the returned attribute list, while
-    // USERACCESS follows it. Both are 32-bit fields. Normalize that pair only
-    // after verifying the returned mask, before inspecting the generation.
-    fn opened(file: std.Io.File) ?Attributes {
-        if (builtin.os.tag != .macos) return null;
-        const request = Request{ .common = ((Request{}).common & ~@as(u32, user_access)) | access_mask };
-        var v: Attributes = undefined;
-        if (fgetattrlist(file.handle, &request, &v, @sizeOf(Attributes), extended) != 0 or
-            !v.complete(request)) return null;
+    // ACCESSMASK precedes GEN_COUNT in the returned list, while USERACCESS
+    // follows it. Only normalize the pair after checking the returned mask.
+    // This form describes identity alone. It cannot grant read permission.
+    fn maskedVersion(raw: Attributes) ?Attributes {
+        if (!raw.complete(mask_request)) return null;
+        var v = raw;
         v.generation = v.access;
         v.access = 0;
         return if (v.generation != 0) v else null;
+    }
+
+    fn opened(file: std.Io.File) ?Attributes {
+        if (builtin.os.tag != .macos) return null;
+        var v: Attributes = undefined;
+        if (fgetattrlist(file.handle, &mask_request, &v, @sizeOf(Attributes), extended) != 0) return null;
+        return maskedVersion(v);
+    }
+
+    // The directory cursor is shared, but its results never are. A fresh
+    // call asks for USERACCESS and the write generation together. Only the
+    // requested name may be used, even when siblings were returned with it.
+    const Cursor = struct {
+        mutex: std.Io.Mutex = .init,
+        skip_fd: c_int = -1,
+
+        fn read(self: *Cursor, io: std.Io, dir: std.Io.Dir, buf: []u8) ?usize {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (self.skip_fd == dir.handle) return null;
+            if (std.c.lseek(dir.handle, 0, std.c.SEEK.SET) != 0) return null;
+            const request = Request{ .common = (Request{}).common | name_attr };
+            const count = getattrlistbulk(dir.handle, &request, buf.ptr, buf.len, extended | pack_invalid);
+            // Avoid repeatedly scanning the first page of a large directory.
+            // A collision can only cause another probe. No identity or access
+            // information is associated with the descriptor number.
+            if (count <= 0 or count >= 24) self.skip_fd = dir.handle;
+            return if (count > 0) @intCast(count) else null;
+        }
+    };
+
+    fn findEntry(buf: []const u8, count: usize, name: []const u8) ?Attributes {
+        // ATTR_CMN_NAME adds an attrreference_t just after the returned masks.
+        // Its signed displacement is relative to the reference itself. Names
+        // must follow the fixed fields, so negative offsets are rejected too.
+        const prefix = @offsetOf(Attributes, "device");
+        const fixed = @sizeOf(Attributes) + 8;
+        var rest = buf;
+        for (0..count) |_| {
+            if (rest.len < fixed) return null;
+            const len = std.mem.bytesToValue(u32, rest[0..4]);
+            if (len < fixed or len > rest.len) return null;
+            const record = rest[0..len];
+            rest = rest[len..];
+            var v: Attributes = undefined;
+            @memcpy(std.mem.asBytes(&v)[0..prefix], record[0..prefix]);
+            if (v.common != ((Request{}).common | name_attr) or v.file != (Request{}).file or
+                v.volume != 0 or v.directory != 0 or v.fork != 0) continue;
+            const offset = std.mem.bytesToValue(u32, record[prefix..][0..4]);
+            const n = std.mem.bytesToValue(u32, record[prefix + 4 ..][0..4]);
+            if (n == 0 or n - 1 != name.len or offset < fixed - prefix or offset > len - prefix or n > len - prefix - offset) continue;
+            const bytes = record[prefix + offset ..][0..n];
+            if (bytes[n - 1] != 0 or !std.mem.eql(u8, name, bytes[0 .. n - 1])) continue;
+            @memcpy(std.mem.asBytes(&v)[prefix..], record[prefix + 8 .. fixed]);
+            v.common &= ~@as(u32, name_attr);
+            v.length = @sizeOf(Attributes);
+            return if (v.usable()) v else null;
+        }
+        return null;
     }
 
     fn matches(file: std.Io.File, before: port.SourceVersion) bool {
@@ -231,7 +296,7 @@ pub const RealReadFileCache = struct {
             // Only the reader that installs a new handle needs one here.
             if (max_opening != null) opening.waitUncancelable(io);
             defer if (max_opening != null) opening.post(io);
-            const dir = try std.Io.Dir.cwd().openDir(io, path.bytes, .{});
+            const dir = try std.Io.Dir.cwd().openDir(io, path.bytes, .{ .iterate = builtin.os.tag == .macos });
             self.io = io;
             self.dirs.putAssumeCapacityNoClobber(key, dir);
             return .{ .dir = dir, .hit = false };
@@ -242,6 +307,7 @@ pub const RealReadFileCache = struct {
     const shard_count = 32;
     shards: [shard_count]Shard = @splat(.{}),
     max_dirs_per_shard: usize = std.math.maxInt(usize),
+    cursors: [if (builtin.os.tag == .macos) 256 else 0]DarwinRevision.Cursor = @splat(.{}),
     opening: OpenLimit = .{ .permits = max_opening orelse 0 },
 
     // Directory handles stay open for the life of the graph. Leave at
@@ -310,18 +376,37 @@ pub const RealReadFileCache = struct {
         return self.readOriginal(io, cache_allocator, content_allocator, path, max_bytes, trace, observed);
     }
 
-    // USERACCESS competes with openat for the same kernel resources. Take
+    // Directory enumeration can see names without search permission. Also,
+    // the cached directory may have been moved. Resolve the original path
+    // independently and require the same complete version before accepting
+    // the readable directory entry. Any ambiguity takes the single-file path.
+    fn directoryVersion(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, dir: []const u8, leaf: []const u8, parent: std.Io.Dir, name: []const u8) ?DarwinRevision.Attributes {
+        const cached = (self.getOrOpenDir(io, allocator, dir) catch return null) orelse return null;
+        const cursor = &self.cursors[@as(usize, @intCast(cached.dir.handle)) % self.cursors.len];
+        var buf: [4096]u8 align(8) = undefined;
+        const count = cursor.read(io, cached.dir, &buf) orelse return null;
+        const entry = DarwinRevision.findEntry(&buf, count, leaf) orelse return null;
+        const current = DarwinRevision.lookupAt(parent, name, false) orelse return null;
+        return if (std.mem.eql(u8, &entry.version(), &current.version())) entry else null;
+    }
+
+    // A single-file USERACCESS request competes with openat for the same kernel resources. Take
     // a permit only for the lookup and release it before any miss can open.
     fn lookupVersion(self: *RealReadFileCache, io: std.Io, allocator: std.mem.Allocator, path: []const u8) ?DarwinRevision.Attributes {
         if (builtin.os.tag != .macos) return null;
         var parent = std.Io.Dir.cwd();
         var name = path;
         const dir = std.fs.path.dirname(path) orelse ".";
-        if (sharedParent(path, dir, std.fs.path.basename(path))) |base| {
+        const leaf = std.fs.path.basename(path);
+        if (sharedParent(path, dir, leaf)) |base| {
             const cached = self.getOrOpenDir(io, allocator, base) catch null;
             if (cached) |entry| {
                 parent = entry.dir;
                 name = path[base.len + 1 ..];
+                // With very few slots, keep them for the shared ancestors.
+                if (self.max_dirs_per_shard > 4) {
+                    if (self.directoryVersion(io, allocator, dir, leaf, parent, name)) |version| return version;
+                }
             }
         }
         self.opening.waitUncancelable(io);
@@ -1073,6 +1158,109 @@ test "concurrent source opens keep the limit and return all permits" {
     try std.testing.expect(!readers.exceeded.load(.monotonic));
     try std.testing.expectEqual(3, readers.queue.permits);
     try std.testing.expect(readers.queue.head == null and readers.queue.tail == null);
+}
+
+test "source index directory records reject invalid offsets, partial masks and unreadable entries" {
+    const t = std.testing;
+    const Attr = DarwinRevision.Attributes;
+    const prefix = @offsetOf(Attr, "device");
+    const fixed = @sizeOf(Attr) + 8;
+    const lookup = DarwinRevision.findEntry;
+    var v = std.mem.zeroes(Attr);
+    v.length = fixed + 4;
+    v.common = (DarwinRevision.Request{}).common | DarwinRevision.name_attr;
+    v.file = (DarwinRevision.Request{}).file;
+    v.kind = 1;
+    v.inode = 99;
+    v.generation = 2;
+    v.access = 4;
+    var data: [fixed + 4]u8 = undefined;
+    @memcpy(data[0..prefix], std.mem.asBytes(&v)[0..prefix]);
+    @memcpy(data[prefix..][0..8], std.mem.asBytes(&[2]u32{ fixed - prefix, 4 }));
+    @memcpy(data[prefix + 8 .. fixed], std.mem.asBytes(&v)[prefix..]);
+    @memcpy(data[fixed..], "abc\x00");
+    try t.expectEqual(v.version(), lookup(&data, 1, "abc").?.version());
+    try t.expect(lookup(&data, 1, "ABC") == null);
+    for (0..data.len) |len| try t.expect(lookup(data[0..len], 1, "abc") == null);
+    for ([_]usize{ 0, 4, 16, prefix, prefix + 4, @offsetOf(Attr, "generation") + 8, @offsetOf(Attr, "access") + 8 }) |at| {
+        var bad = data;
+        @memset(bad[at..][0..4], 0);
+        try t.expect(lookup(&bad, 1, "abc") == null);
+    }
+    @memset(data[prefix..][0..4], 0xff);
+    try t.expect(lookup(&data, 1, "abc") == null);
+}
+
+test "source index directory snapshots check the current pathname, not an old directory handle" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "pkg", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/a.js", .data = "one" });
+    const path = try tmp.dir.realPathFileAlloc(io, "pkg/a.js", a);
+    defer a.free(path);
+    const dir = std.fs.path.dirname(path).?;
+    var cache: RealReadFileCache = .{};
+    defer cache.deinit(a);
+    const before = DarwinRevision.lookup(.cwd(), path) orelse return error.SkipZigTest;
+    const first = cache.directoryVersion(io, a, dir, "a.js", .cwd(), path) orelse return error.SkipZigTest;
+    try t.expectEqual(before.version(), first.version());
+    try tmp.dir.symLink(io, "a.js", "pkg/alias", .{});
+    const link = try std.fs.path.join(a, &.{ dir, "alias" });
+    defer a.free(link);
+    try t.expect(cache.directoryVersion(io, a, dir, "alias", .cwd(), link) == null);
+    try t.expectEqual(before.version(), cache.lookupVersion(io, a, link).?.version());
+
+    try tmp.dir.rename("pkg", tmp.dir, "previous", io);
+    try tmp.dir.createDir(io, "pkg", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/a.js", .data = "two" });
+    try t.expect(cache.directoryVersion(io, a, dir, "a.js", .cwd(), path) == null);
+    const after = DarwinRevision.lookup(.cwd(), path).?;
+    try t.expect(!std.mem.eql(u8, &before.version(), &after.version()));
+    try t.expectEqual(after.version(), cache.lookupVersion(io, a, path).?.version());
+}
+
+test "source index directory snapshots serialize cursor rewinds under concurrent reads" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const Reader = struct {
+        path: []const u8,
+        version: port.SourceVersion,
+        passed: bool = false,
+        fn run(self: *@This(), cache: *RealReadFileCache) void {
+            const dir = std.fs.path.dirname(self.path).?;
+            for (0..32) |_| {
+                const current = cache.directoryVersion(std.testing.io, std.testing.allocator, dir, std.fs.path.basename(self.path), .cwd(), self.path) orelse return;
+                if (!std.mem.eql(u8, &self.version, &current.version())) return;
+            }
+            self.passed = true;
+        }
+    };
+    var cache: RealReadFileCache = .{};
+    defer cache.deinit(t.allocator);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var readers: [8]Reader = undefined;
+    for (&readers, 0..) |*reader, i| {
+        const filename = try std.fmt.allocPrint(arena.allocator(), "{d}.js", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = filename, .data = "const a = 1;" });
+        const path = try tmp.dir.realPathFileAlloc(io, filename, arena.allocator());
+        const attr = DarwinRevision.lookup(.cwd(), path) orelse return error.SkipZigTest;
+        reader.* = .{ .path = path, .version = attr.version() };
+    }
+    if (cache.directoryVersion(io, t.allocator, std.fs.path.dirname(readers[0].path).?, "0.js", .cwd(), readers[0].path) == null)
+        return error.SkipZigTest;
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    for (&readers) |*reader| try group.concurrent(io, Reader.run, .{ reader, &cache });
+    try group.await(io);
+    for (readers) |reader| try t.expect(reader.passed);
 }
 
 test "source index requires a complete, readable regular-file write generation" {
