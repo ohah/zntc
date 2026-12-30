@@ -5109,6 +5109,29 @@ fn canEmitUnchangedJavaScript(
     return true;
 }
 
+/// Both standalone stages use the same arena and AST. The output check
+/// reads the IDs from the transformer, as does codegen. Keep the original
+/// array there only on success. The editor needs its own writable copy and
+/// the analyzer's original slots if either the syntax or identity check fails.
+fn takeUnchangedJavaScriptIds(
+    allocator: std.mem.Allocator,
+    file_path: []const u8,
+    transformer: *Transformer,
+    analyzer: *SemanticAnalyzer,
+    root: ast_mod.NodeIndex,
+) error{OutOfMemory}!bool {
+    if (transformer.ast != analyzer.ast or transformer.semantic_source_ast != analyzer.ast or
+        analyzer.symbol_ids.items.len != analyzer.ast.nodes.items.len or transformer.symbol_ids.capacity != 0 or
+        transformer.allocator.ptr != analyzer.allocator.ptr or transformer.allocator.vtable != analyzer.allocator.vtable)
+        return false;
+
+    var accepted = false;
+    std.mem.swap(std.ArrayList(?u32), &transformer.symbol_ids, &analyzer.symbol_ids);
+    defer if (!accepted) std.mem.swap(std.ArrayList(?u32), &transformer.symbol_ids, &analyzer.symbol_ids);
+    accepted = try canEmitUnchangedJavaScript(allocator, file_path, transformer, analyzer, root);
+    return accepted;
+}
+
 fn transpileWithCallbackInternal(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -5333,8 +5356,8 @@ fn transpileConfigured(
         }
     }
     var transformer = try Transformer.initFromOwnedAst(arena_alloc, &parser.ast, effective_opts);
+    var emit_source = false;
     if (analyzer_storage) |*analyzer| {
-        transformer.initSymbolIdsOwned(analyzer.ast, analyzer.symbol_ids.items) catch return error.TransformError;
         transformer.symbols = analyzer.symbols.items;
         transformer.references = analyzer.references.items;
         transformer.scopes = analyzer.scopes.items;
@@ -5355,6 +5378,9 @@ fn transpileConfigured(
         // The producer already marks these exact nodes; retain that sidecar so
         // codegen can deconflict only the source bindings visible from them.
         transformer.record_explicit_global_references = true;
+        emit_source = isUnchangedJavaScriptCandidate(options, &parser, analyzer, snapshot.flags) and
+            try takeUnchangedJavaScriptIds(allocator, file_path, &transformer, analyzer, source_root);
+        if (!emit_source) transformer.initSymbolIdsOwned(analyzer.ast, analyzer.symbol_ids.items) catch return error.TransformError;
     } else if (binding_lite_storage) |*binding_lite| {
         transformer.binding_lite = binding_lite;
     }
@@ -5390,13 +5416,6 @@ fn transpileConfigured(
             snapshot.diagnostics.audit(.source_scope_owners, file_path, &source_scope_owner_audit);
         }
     }
-    // The original graph can go straight to codegen only after the same
-    // output check as an edited graph. No diagnostic callback is repeated.
-    const emit_source = if (analyzer_storage) |*analyzer|
-        isUnchangedJavaScriptCandidate(options, &parser, analyzer, snapshot.flags) and
-            try canEmitUnchangedJavaScript(allocator, file_path, &transformer, analyzer, source_root)
-    else
-        false;
     const root = if (emit_source) source_root else transformer.transform() catch |err| return loweringError(&transformer, err, arena_alloc, on_error, source, file_path, &scanner);
     if (transformer.unsupported_class_heritage_eval_span) |span| {
         if (on_error) |cb| cb(source, file_path, &scanner, &.{.{
@@ -17578,6 +17597,43 @@ fn expectUnchangedJavaScriptParity(source: []const u8, file_path: []const u8, op
         try std.testing.expect(full.sourcemap != null and fast.sourcemap != null);
         try std.testing.expectEqualStrings(full.sourcemap.?, fast.sourcemap.?);
     }
+}
+
+test "unchanged JavaScript: only checked output takes the analyzer's ID storage" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try Scanner.init(a, "var x; flag ? (x = 1) : !0; consume(x);");
+    var parser = Parser.init(a, &scanner);
+    parser.configureFromExtension(".js");
+    const root = try parser.parse();
+    var analyzer = SemanticAnalyzer.init(a, &parser.ast);
+    analyzer.is_module = parser.is_module;
+    analyzer.is_strict_mode = parser.is_strict_mode;
+    analyzer.collect_unresolved_reference_nodes = true;
+    analyzer.enable_exact_declaration_anchors = true;
+    analyzer.enable_source_external_origins = true;
+    try analyzer.analyze();
+    var transformer = try Transformer.initFromOwnedAst(a, &parser.ast, .{});
+    const original = analyzer.symbol_ids.items;
+
+    transformer.semantic_source_ast = null;
+    try std.testing.expect(!try takeUnchangedJavaScriptIds(a, "input.js", &transformer, &analyzer, root));
+    transformer.semantic_source_ast = analyzer.ast;
+    analyzer.symbol_ids.items = original[0 .. original.len - 1];
+    try std.testing.expect(!try takeUnchangedJavaScriptIds(a, "input.js", &transformer, &analyzer, root));
+    analyzer.symbol_ids.items = original;
+
+    // A failing output check must restore the analyzer's array on error.
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, takeUnchangedJavaScriptIds(failing.allocator(), "input.js", &transformer, &analyzer, root));
+    try std.testing.expectEqual(original.ptr, analyzer.symbol_ids.items.ptr);
+    try std.testing.expectEqual(0, transformer.symbol_ids.capacity);
+
+    try std.testing.expect(try takeUnchangedJavaScriptIds(a, "input.js", &transformer, &analyzer, root));
+    try std.testing.expectEqual(original.ptr, transformer.symbol_ids.items.ptr);
+    try std.testing.expectEqual(original.len, transformer.symbol_ids.items.len);
+    try std.testing.expectEqual(0, analyzer.symbol_ids.capacity);
 }
 
 test "unchanged JavaScript: missing source binding identity requires the editor" {
