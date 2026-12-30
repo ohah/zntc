@@ -246,7 +246,10 @@ pub fn appendChildren(allocator: std.mem.Allocator, ast: *const Ast, node: Node,
 
 const Order = enum { source, reversed };
 
-fn appendOrdered(comptime order: Order, allocator: std.mem.Allocator, ast: *const Ast, node: Node, stack: *std.ArrayList(NodeIndex)) std.mem.Allocator.Error!void {
+// Specialize the child layout switch inside walkReachable so it can reuse
+// the kind already read for its leaf check. Other walkers use the two
+// out-of-line entry points above.
+inline fn appendOrdered(comptime order: Order, allocator: std.mem.Allocator, ast: *const Ast, node: Node, stack: *std.ArrayList(NodeIndex)) std.mem.Allocator.Error!void {
     const extras = ast.extra_data.items;
     switch (node.tag.dataKind()) {
         .leaf => {},
@@ -822,11 +825,11 @@ fn walkReachable(
             const node = ast.nodes.items[raw];
             if (node.tag.dataKind() == .leaf) continue;
             if (mode == .membership) {
-                try appendChildren(allocator, ast, node, stack);
+                try appendOrdered(.source, allocator, ast, node, stack);
             } else {
                 // Decorators follow the structural children in preorder.
                 if (mode == .with_decorators) try pushList(.reversed, allocator, decoratorList(ast, node), stack);
-                try pushChildren(allocator, ast, node, stack);
+                try appendOrdered(.reversed, allocator, ast, node, stack);
             }
         }
     }
@@ -1199,6 +1202,28 @@ test "subtree walker resets rejected parents and walks overlapping roots indepen
     try std.testing.expectEqual(@as(usize, 0), (try walker.walk(.none)).len);
     try std.testing.expect(!walker.contains(inner));
     try std.testing.expectEqualSlices(u32, whole, try walker.walk(root));
+}
+
+test "reachability handles class decorators only in source preorder" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try @import("../lexer/scanner.zig").Scanner.init(a, "@logged(1) class A { m() { return 2; } }");
+    var parser = @import("parser.zig").Parser.init(a, &scanner);
+    parser.configureFromExtension(".ts");
+    const root = try parser.parse();
+    try t.expectEqual(0, parser.errors.items.len);
+
+    const tree = &parser.ast;
+    const structural = try collectReachableNodeIndicesFrom(a, tree, root);
+    const source = try collectReachableSourceNodeIndicesFrom(a, tree, root);
+    var members = try reachableSet(a, tree, root);
+    try t.expectEqual(structural.len, members.count());
+    for (structural) |raw| try t.expect(members.contains(raw));
+    try t.expect(source.len > structural.len);
+    try t.expectEqualSlices(u32, structural, source[0..structural.len]);
+    for (source[structural.len..]) |raw| try t.expect(!members.contains(raw));
 }
 
 test "reachability streams a wide list root without losing preorder or following back edges" {
