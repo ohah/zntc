@@ -58,6 +58,10 @@ pub const ModuleMangleInput = struct {
     wrapper_isolated: bool = false,
     /// Keep mangled component bindings uppercase when JSX syntax is preserved.
     preserve_jsx_components: bool = false,
+
+    fn localNameCount(self: *const ModuleMangleInput) usize {
+        return if (self.skip_local_names or self.scopes.len == 0) 0 else self.symbols.len;
+    }
 };
 
 /// Phase A 의 mangling 후보. 호출부가 빈도/필터링을 수행해 넘긴다
@@ -133,7 +137,8 @@ pub const UnifiedMangleResult = struct {
     renames: std.AutoHashMapUnmanaged(ModuleSymKey, []const u8) = .empty,
     /// See `UnifiedMangleInput`. Owned.
     files: []const u32 = &.{},
-    /// Per file and symbol the number of a name in `table`: what is inside of the functions.
+    /// Per-file slices borrow their name numbers from this single allocation.
+    nested_storage: []u32 = &.{},
     nested: []const []const u32 = &.{},
     table: scope_names.Table,
     allocator: std.mem.Allocator,
@@ -143,7 +148,7 @@ pub const UnifiedMangleResult = struct {
     pub fn deinit(self: *UnifiedMangleResult) void {
         self.renames.deinit(self.allocator);
         self.allocator.free(self.name_storage);
-        for (self.nested) |numbers| self.allocator.free(numbers);
+        self.allocator.free(self.nested_storage);
         self.allocator.free(self.nested);
         self.allocator.free(self.files);
         self.table.deinit();
@@ -198,8 +203,10 @@ pub fn mangleAll(
         while (masks.next()) |mask| mask.deinit();
         native_masks.deinit(allocator);
     }
+    var local_name_count: usize = 0;
     for (input.modules, 0..) |module, index| {
         if (module.symbols.len == 0) continue;
+        local_name_count = std.math.add(usize, local_name_count, module.localNameCount()) catch return error.OutOfMemory;
         // bindingMask validates every role, including malformed or lowered
         // ones. Only a file with a native pair needs its bits in later passes.
         _ = arena.reset(.retain_capacity);
@@ -341,20 +348,19 @@ pub fn mangleAll(
     var table: scope_names.Table = .{ .allocator = allocator, .reserved = &global_reserved_set };
     errdefer table.deinit();
     const nested = try allocator.alloc([]const u32, input.modules.len);
-    for (nested) |*numbers| numbers.* = &.{};
-    errdefer {
-        for (nested) |numbers| allocator.free(numbers);
-        allocator.free(nested);
-    }
+    errdefer allocator.free(nested);
+    const nested_storage = try allocator.alloc(u32, local_name_count);
+    errdefer allocator.free(nested_storage);
+    var remaining = nested_storage;
     const files = try allocator.dupe(u32, input.files);
     errdefer allocator.free(files);
     for (input.modules, 0..) |m, i| {
         phase_b_stats[i] = .{};
-        if (m.skip_local_names) {
-            std.debug.assert(m.module_scope_symbols.count() == m.symbols.len);
-            continue;
-        }
-        if (m.scopes.len == 0 or m.symbols.len == 0) continue;
+        if (m.skip_local_names) std.debug.assert(m.module_scope_symbols.count() == m.symbols.len);
+        const numbers = remaining[0..m.localNameCount()];
+        remaining = remaining[numbers.len..];
+        nested[i] = numbers;
+        if (numbers.len == 0) continue;
         _ = arena.reset(.retain_capacity);
         // Only the current file needs these sets. Keep the original order:
         // top-level names by rank, then imports in source order.
@@ -378,7 +384,7 @@ pub fn mangleAll(
             else
                 try file_reserved.put(scratch, name, {});
         }
-        const numbers = try scope_names.assign(scratch, &table, .{
+        try scope_names.assignInto(scratch, &table, .{
             .scopes = m.scopes,
             .symbols = m.symbols,
             .scope_maps = m.scope_maps,
@@ -391,14 +397,13 @@ pub fn mangleAll(
             .preserve_jsx_components = m.preserve_jsx_components,
             .references_are_final = m.references_are_final,
             .block_scopes = m.block_scopes,
-        }, &phase_b_stats[i]);
-        const own = try allocator.dupe(u32, numbers);
-        nested[i] = own;
-        for (own, m.symbols) |*number, symbol| {
+        }, &phase_b_stats[i], numbers);
+        for (numbers, m.symbols) |*number, symbol| {
             if (number.* == scope_names.NONE) continue;
             if (std.mem.eql(u8, symbol.preferredOutputName(m.source), table.texts.items[number.*])) number.* = scope_names.NONE else phase_b_stats[i].renamed_symbol_count += 1;
         }
     }
+    std.debug.assert(remaining.len == 0);
     table.reserved = null;
 
     if (audit_enabled) {
@@ -453,6 +458,7 @@ pub fn mangleAll(
         .name_storage = name_storage,
         .renames = renames,
         .files = files,
+        .nested_storage = nested_storage,
         .nested = nested,
         .table = table,
         .allocator = allocator,
@@ -734,6 +740,8 @@ test "mangleAll: native pairs survive scratch reuse and stale roles still fail" 
             try std.testing.expectEqual(1, result.renames.count());
             try std.testing.expectEqualStrings("n", result.renames.get(.{ .module_index = 7, .symbol_id = 0 }).?);
             try std.testing.expectEqual(3, result.phase_a.reserved_size);
+            try std.testing.expectEqual(args.modules[0].symbols.len, result.nested_storage.len);
+            try std.testing.expectEqual(0, result.nested[1].len);
             for (0..4) |id| try std.testing.expectEqual(null, result.nestedName(0, id));
             try std.testing.expectEqualStrings("n", result.nestedName(0, 4).?);
         }
@@ -780,9 +788,14 @@ test "mangleAll: import uses, file-wide names and text searches have different v
     };
     var next = consumer;
     next.cross_module_imports = &.{};
+    var empty = consumer;
+    empty.scopes = &.{};
+    empty.scope_maps = &.{};
+    empty.references = &.{};
+    empty.cross_module_imports = &.{};
     var result = try mangleAll(a, .{
-        .modules = &.{ consumer, next },
-        .files = &.{ 7, 9 },
+        .modules = &.{ consumer, empty, next },
+        .files = &.{ 7, 8, 9 },
         .top_level_candidates = &.{
             .{ .module_index = 7, .symbol_id = 1, .name = "topLevel", .ref_count = 1, .module_path = "b.js" },
             .{ .module_index = 3, .symbol_id = 0, .name = "e", .ref_count = 4, .module_path = "a.js" },
@@ -792,12 +805,14 @@ test "mangleAll: import uses, file-wide names and text searches have different v
         },
     });
     defer result.deinit();
+    try std.testing.expectEqual(2 * symbols.len, result.nested_storage.len);
+    try std.testing.expectEqual(0, result.nested[1].len);
     try std.testing.expectEqual(5, result.phase_a.reserved_size);
     try std.testing.expectEqual(2, result.phase_b_modules[0].reserved_size);
     try std.testing.expectEqualStrings("i", result.nestedName(0, 2).?);
     try std.testing.expectEqualStrings("e", result.nestedName(0, 3).?);
-    try std.testing.expectEqual(0, result.phase_b_modules[1].reserved_size);
-    try std.testing.expectEqualStrings("e", result.nestedName(1, 2).?);
+    try std.testing.expectEqual(0, result.phase_b_modules[2].reserved_size);
+    try std.testing.expectEqualStrings("e", result.nestedName(2, 2).?);
 }
 
 test "mangleAll: a kept JSX spelling blocks a later ordinary base54 candidate" {

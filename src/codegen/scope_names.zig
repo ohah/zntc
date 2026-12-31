@@ -439,7 +439,15 @@ const Namer = struct {
 
 /// Per symbol the number of its name in `table`, or `NONE`. Memory of `arena`.
 pub fn assign(arena: std.mem.Allocator, table: *Table, input: Input, stats: *mangler.ManglerStats) ![]const u32 {
-    var namer: Namer = .{ .arena = arena, .table = table, .input = input, .numbers = try arena.alloc(u32, input.symbols.len) };
+    const numbers = try arena.alloc(u32, input.symbols.len);
+    try assignInto(arena, table, input, stats, numbers);
+    return numbers;
+}
+
+/// Write directly into the caller's result, leaving only scratch data in the arena.
+pub fn assignInto(arena: std.mem.Allocator, table: *Table, input: Input, stats: *mangler.ManglerStats, numbers: []u32) !void {
+    std.debug.assert(numbers.len == input.symbols.len);
+    var namer: Namer = .{ .arena = arena, .table = table, .input = input, .numbers = numbers };
     @memset(namer.numbers, NONE);
     table.file += 1;
     if (input.reserved) |names| {
@@ -497,5 +505,4 @@ pub fn assign(arena: std.mem.Allocator, table: *Table, input: Input, stats: *man
     for (0..@min(54, table.texts.items.len)) |number| {
         if (!table.free.items[number] or table.file_marks.items[number] == table.file) stats.reserved_skips_1char += 1;
     }
-    return namer.numbers;
 }
