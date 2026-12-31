@@ -163,7 +163,17 @@ fn sortNamespaceExports(allocator: std.mem.Allocator, exports: []NamespaceMember
                 return std.mem.lessThan(u8, a.exported, b.exported);
             }
         }.lessThan);
-        return if (plain) .plain else .mixed;
+        if (plain) return .plain;
+        // Record positions *after* sorting. Namespace and CommonJS members have
+        // their own inclusion rules and must still be visited on a sparse read.
+        var special: CachedNamespace.Special = .{};
+        for (exports, 0..) |*pair, i| {
+            if (pair.ns_target_mod == null and pair.cjs_interop == null) continue;
+            if (special.len == special.positions.len or i > std.math.maxInt(u16)) return .mixed;
+            special.positions[special.len] = @intCast(i);
+            special.len += 1;
+        }
+        return .{ .sparse = special };
     }
     const Entry = struct { pair: NamespaceMember, key: []u16 };
     const entries = try allocator.alloc(Entry, exports.len);
@@ -278,7 +288,12 @@ fn cjsDefaultMember(self: *const Linker, target: u32, exp: NamespaceMember, owne
 /// Immutable after publication. Copy the header under the cache lock. The entries themselves
 /// survive map growth and are released together with the canonical names that they borrow.
 pub const CachedNamespace = struct {
-    const Order = enum { decoded, mixed, plain };
+    const Special = struct {
+        const capacity = 8;
+        positions: [capacity]u16 = undefined,
+        len: u8 = 0,
+    };
+    const Order = union(enum) { decoded, mixed, plain, sparse: Special };
     entries: []const NamespaceMember,
     order: Order = .decoded,
     ambiguity_possible: bool = false,
@@ -302,10 +317,19 @@ pub const CachedNamespace = struct {
     }
 
     /// The same entries as the linear filter, in export order, including a repeated root only
-    /// once. Nested and CommonJS exports have independent rules, so use the full walk for them.
+    /// once. Keep every nested and CommonJS export for its own checks below.
     fn directPositions(self: CachedNamespace, roots: []const []const u8, buffer: []usize) ?[]const usize {
-        if (self.order != .plain or roots.len > buffer.len) return null;
         var len: usize = 0;
+        switch (self.order) {
+            .decoded, .mixed => return null,
+            .plain => {},
+            .sparse => |special| {
+                if (special.len > buffer.len) return null;
+                len = special.len;
+                for (special.positions[0..len], buffer[0..len]) |index, *slot| slot.* = index;
+            },
+        }
+        if (roots.len > buffer.len - len) return null;
         for (roots) |name| {
             const index = self.find(name) orelse continue;
             var i = len;
@@ -550,7 +574,7 @@ pub fn registerNamespaceRewrites(
         for (names, 0..) |name, i| roots[i] = @import("../symbol/namespace_path.zig").first(name);
         break :select roots[0..names.len];
     };
-    var positions: [roots.len]usize = undefined;
+    var positions: [roots.len + CachedNamespace.Special.capacity]usize = undefined;
     const direct_indices = if (direct) |names| namespace.directPositions(names, &positions) else null;
     const outer_count = if (direct_indices) |indices| indices.len else cached_exports.len;
     const count = if (direct) |names| names.len else cached_exports.len;
@@ -1928,9 +1952,19 @@ test "namespace rewrite index preserves export order and deduplicates sparse rea
     try std.testing.expectEqual(@as(usize, 0), namespace.directPositions(&.{"zz"}, &buffer).?.len);
 
     entries[7].ns_target_mod = 42;
+    entries[1].cjs_interop = .{ .module_index = ModuleIndex.fromUsize(8), .export_name = "default" };
+    std.mem.reverse(NamespaceMember, &entries);
+    const sparse: CachedNamespace = .{ .entries = &entries, .order = try sortNamespaceExports(no_space.allocator(), &entries) };
+    try std.testing.expectEqual(@as(?usize, 7), sparse.find("h"));
+    // CJS b and namespace h keep their own handling even when only h was
+    // requested. Keep the sorted order, without visiting h twice.
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 7, 25 }, sparse.directPositions(&.{ "z", "h", "a", "missing", "h" }, &buffer).?);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 7 }, sparse.directPositions(&.{}, &buffer).?);
+    try std.testing.expect(sparse.directPositions(&.{"z"}, buffer[0..2]) == null);
+
+    for (entries[10..][0..CachedNamespace.Special.capacity]) |*entry| entry.ns_target_mod = 42;
     const mixed: CachedNamespace = .{ .entries = &entries, .order = try sortNamespaceExports(no_space.allocator(), &entries) };
     try std.testing.expect(mixed.directPositions(&.{"a"}, &buffer) == null);
-    try std.testing.expectEqual(@as(?usize, 7), mixed.find("h"));
 }
 
 test "namespace rewrite index preserves decoded UTF-16 order and exact syntax lookups" {
