@@ -5356,7 +5356,15 @@ pub const Linker = struct {
         files: ?[]const u32,
         extra_reserved: []const []const u8,
     ) !UnifiedCollect {
-        return self.collectMangleInput(files, extra_reserved, false);
+        // Only callers inspecting the input need a flat list of reserved names.
+        var reserved: std.StringHashMapUnmanaged(void) = .empty;
+        defer reserved.deinit(self.allocator);
+        var collected = try self.collectMangleInput(files, extra_reserved, false, &reserved);
+        errdefer collected.deinit();
+        collected.reserved_names = try self.allocator.alloc([]const u8, reserved.count());
+        var keys = reserved.keyIterator();
+        for (collected.reserved_names) |*name| name.* = keys.next().?.*;
+        return collected;
     }
 
     fn collectMangleInput(
@@ -5364,6 +5372,7 @@ pub const Linker = struct {
         files: ?[]const u32,
         extra_reserved: []const []const u8,
         skip_empty_scopes: bool,
+        reserved: *std.StringHashMapUnmanaged(void),
     ) !UnifiedCollect {
         const um = @import("../../../codegen/unified_mangler.zig");
         // helper module / dead module / sem-less module 모두 같은 빈 입력으로
@@ -5423,8 +5432,6 @@ pub const Linker = struct {
         // 부여하면 SyntaxError. is_external 무관하게 reserved 에 등록.
         var exported: std.StringHashMapUnmanaged(void) = .empty;
         defer exported.deinit(self.allocator);
-        var reserved: std.StringHashMapUnmanaged(void) = .empty;
-        defer reserved.deinit(self.allocator);
 
         // #4045: cross-chunk import 로 이 청크에 바인딩되는 이름(import binding local /
         // deconflict alias). 청크 내부 mangle 이 같은 이름을 다른 binding 의 short name 으로
@@ -5831,21 +5838,13 @@ pub const Linker = struct {
             })) candidate.requires_uppercase_first_char = true;
         };
 
-        // reserved 를 owned slice 로 직접 alloc — ArrayList 중간단계 생략.
-        // string 자체는 module source 가 소유, slice 만 새 array 로 복사.
-        const reserved_names = try self.allocator.alloc([]const u8, reserved.count());
-        errdefer self.allocator.free(reserved_names);
-        var ri: usize = 0;
-        var rit = reserved.iterator();
-        while (rit.next()) |entry| : (ri += 1) reserved_names[ri] = entry.key_ptr.*;
-
         const top_level = try candidates.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(top_level);
         return .{
             .top_level_candidates = top_level,
             .modules = modules,
             .scopes = scopes,
-            .reserved_names = reserved_names,
+            .reserved_names = &.{},
             .import_refs = refs,
             .class_name_slices = try class_name_slices.toOwnedSlice(self.allocator),
             .allocator = self.allocator,
@@ -5896,7 +5895,7 @@ pub const Linker = struct {
         try self.runUnifiedMangle(null, &.{});
     }
 
-    /// `collectUnifiedInput` → `mangleAll` → Phase A 주입 → Phase B 보관 시퀀스.
+    /// 입력 수집 → 이름 축약 → Phase A 주입 → Phase B 보관 시퀀스.
     /// 전역(`computeMangling`)과 per-chunk(`computeChunkMangling`)가 공유한다. 호출자가
     /// `files`/`extra_reserved` 와 `reserved_globals`(전역=collectReservedGlobals,
     /// per-chunk=청크 unresolved)를 미리 세팅한다.
@@ -5906,17 +5905,19 @@ pub const Linker = struct {
         extra_reserved: []const []const u8,
     ) !void {
         const diagnostics = self.mangle_report != null or self.graph.runtime.trace.enabled(.mangle_audit);
-        var collected = try self.collectMangleInput(files, extra_reserved, !diagnostics);
+        var reserved: std.StringHashMapUnmanaged(void) = .empty;
+        defer reserved.deinit(self.allocator);
+        try reserved.ensureTotalCapacity(self.allocator, self.reserved_globals.count());
+        var collected = try self.collectMangleInput(files, extra_reserved, !diagnostics, &reserved);
         // takeScopes transfers the only data kept by the linker.
         defer collected.deinit();
 
-        var result = try unified_mangler.mangleAll(self.allocator, .{
+        var result = try unified_mangler.mangleAllWithReserved(self.allocator, .{
             .trace = self.graph.runtime.trace,
             .modules = collected.modules,
             .files = files orelse &.{},
             .top_level_candidates = collected.top_level_candidates,
-            .global_reserved = collected.reserved_names,
-        });
+        }, &reserved);
         // result 소유권을 linker 로 이관 (deinit 은 linker.deinit 이 담당).
         errdefer result.deinit();
 
@@ -10362,6 +10363,33 @@ test "mangle input selects exactly one variable across alternating namespace and
         }
         if (i == 1) try std.testing.expect(reference.found.items.len >= 2);
     }
+}
+
+test "mangle input keeps public and production reservations independent" {
+    const a = std.testing.allocator;
+    var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{ .inputs = @import("../../tests/test_helpers.zig").inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(a, &cache);
+    defer graph.deinit();
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator, owner: *ModuleGraph) !void {
+            var linker = Linker.init(allocator, owner, .esm);
+            defer linker.deinit();
+            try linker.reserved_globals.put(allocator, "e", {});
+            const extra = &[_][]const u8{ "e", "t", "t", "Component$9999" };
+            var input = try linker.collectUnifiedInput(null, extra);
+            defer input.deinit();
+            try linker.runUnifiedMangle(null, extra);
+            try std.testing.expectEqual(3, input.reserved_names.len);
+            try std.testing.expectEqual(input.reserved_names.len, linker.unified_result.?.phase_a.reserved_size);
+            try std.testing.expectEqual(1, linker.reserved_globals.count());
+            try std.testing.expect(linker.reserved_globals.contains("e"));
+            std.mem.sort([]const u8, input.reserved_names, {}, types.stringLessThan);
+            for (input.reserved_names, [_][]const u8{ "Component$9999", "e", "t" }) |got, expected|
+                try std.testing.expectEqualStrings(expected, got);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{&graph});
 }
 
 test "mangle input keeps independent symbol masks after ownership transfer" {

@@ -184,14 +184,26 @@ pub fn mangleAll(
     allocator: std.mem.Allocator,
     input: UnifiedMangleInput,
 ) !UnifiedMangleResult {
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    return mangleAllWithReserved(allocator, input, &names);
+}
+
+/// Takes the caller's temporary set, allocated with `allocator`, even on error.
+/// Keys are borrowed for this call. Phase A may add names that Phase B must
+/// avoid, so the set must be private to this output.
+pub fn mangleAllWithReserved(
+    allocator: std.mem.Allocator,
+    input: UnifiedMangleInput,
+    collected_names: *std.StringHashMapUnmanaged(void),
+) !UnifiedMangleResult {
+    var global_reserved_set = collected_names.move();
+    defer global_reserved_set.deinit(allocator);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
 
     // Global names constrain both passes. Only the top-level pass needs to
     // avoid the fixed names of unrelated functions in other files.
-    var global_reserved_set: std.StringHashMapUnmanaged(void) = .empty;
-    defer global_reserved_set.deinit(allocator);
     try global_reserved_set.ensureUnusedCapacity(allocator, @intCast(input.global_reserved.len));
     for (input.global_reserved) |r| global_reserved_set.putAssumeCapacity(r, {});
     var reserved: std.StringHashMapUnmanaged(void) = .empty;
@@ -520,6 +532,49 @@ test "mangleAll: global_reserved blocks name assignment" {
 
     const got = result.renames.get(.{ .module_index = 0, .symbol_id = 0 }).?;
     try std.testing.expect(!std.mem.eql(u8, got, "e"));
+}
+
+test "mangleAll: consumes the reserved set on success and allocation failure" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var names: std.StringHashMapUnmanaged(void) = .empty;
+            defer names.deinit(a);
+            try names.put(a, "e", {});
+            var local: std.StringHashMapUnmanaged(usize) = .empty;
+            defer local.deinit(a);
+            try local.put(a, "parameter", 0);
+            var skip = try std.DynamicBitSet.initEmpty(a, 1);
+            defer skip.deinit();
+            var result = mangleAllWithReserved(a, .{
+                .global_reserved = &.{ "e", "t" },
+                .top_level_candidates = &.{
+                    .{ .module_index = 1, .symbol_id = 0, .name = "searched", .ref_count = 1, .module_path = "provider.js", .found_by_text = true },
+                },
+                .modules = &.{.{
+                    .scopes = &.{
+                        .{ .parent = .none, .kind = .module, .is_strict = true },
+                        .{ .parent = @fromBackingInt(@as(u32, 0)), .kind = .function, .is_strict = true },
+                    },
+                    .symbols = &.{testSymbol("parameter", 1, .parameter)},
+                    .scope_maps = &.{ .empty, local },
+                    .module_scope_symbols = skip,
+                    .references = &.{},
+                    .source = "",
+                }},
+            }, &names) catch |err| {
+                try std.testing.expectEqual(0, names.capacity());
+                return err;
+            };
+            defer result.deinit();
+            try std.testing.expectEqual(0, names.capacity());
+            try std.testing.expect(result.table.reserved == null);
+            try std.testing.expectEqual(3, result.phase_a.reserved_size);
+            try std.testing.expectEqualStrings("n", result.renames.get(.{ .module_index = 1, .symbol_id = 0 }).?);
+            // Text searches also keep that name out of unrelated functions.
+            try std.testing.expectEqualStrings("r", result.nestedName(0, 0).?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "mangleAll: an output with a few files of the graph finds them by their number" {
