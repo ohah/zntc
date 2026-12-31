@@ -5457,6 +5457,14 @@ test "unified mangler import reservations tolerate stale and missing cached iden
     const decoy_ref = try entry.checkedSourceImportLocalSymbol(decoy);
     try std.testing.expect(!source_ref.eql(decoy_ref));
 
+    // The local declaration still proves its symbol if the requested export
+    // is stale. Strict consumers must recheck the foreign property each time.
+    var stale = selected.*;
+    try std.testing.expect((try entry.checkedImportBindingSourceSymbol(stale)).eql(source_ref));
+    stale.imported_name = decoy.imported_name;
+    try std.testing.expect((try entry.checkedSourceImportLocalSymbol(stale)).eql(source_ref));
+    try std.testing.expectError(error.InvalidImportLocalSymbol, entry.checkedImportBindingSourceSymbol(stale));
+
     // The output has the names of the provider in place of these two. Only when nothing proves which
     // import a binding is, its own name stays reserved.
     const expect_reserved_names = struct {

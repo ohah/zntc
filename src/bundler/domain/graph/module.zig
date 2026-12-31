@@ -1688,25 +1688,31 @@ pub const Module = struct {
     /// and import record. This remains valid when a materialization moves the
     /// current storage declaration but retains the parser-owned source pair.
     pub fn checkedImportBindingSourceSymbol(self: *const Module, ib: ImportBinding) error{InvalidImportLocalSymbol}!symbol_mod.SymbolRef {
-        const actual = try self.checkedSourceImportLocalSymbol(ib);
-        const ast = if (self.ast) |*value| value else return error.InvalidImportLocalSymbol;
-        const source = sourceImportSpecifier(ib, ast) orelse return error.InvalidImportLocalSymbol;
-        if ((ib.local_role == .import_binding and ib.local_declaration_node != ib.source_local_declaration_node) or
-            !self.sourceImportMatchesBinding(ib, ast, source)) return error.InvalidImportLocalSymbol;
-        return actual;
+        return self.checkSourceImport(ib, true);
     }
 
     /// Scanner-owned source identity is available before Linker publishes the
     /// derived local_symbol field. This entry never reads a spelling to find SID.
     pub fn checkedSourceImportLocalSymbol(self: *const Module, ib: ImportBinding) error{InvalidImportLocalSymbol}!symbol_mod.SymbolRef {
-        const sem = self.semantic orelse return error.InvalidImportLocalSymbol;
+        return self.checkSourceImport(ib, false);
+    }
+
+    // The local and foreign checks use the same specifier. Keep the proof
+    // local to this call since a later edit can invalidate the source pair.
+    fn checkSourceImport(self: *const Module, ib: ImportBinding, comptime check_foreign: bool) error{InvalidImportLocalSymbol}!symbol_mod.SymbolRef {
+        const sem = if (self.semantic) |*value| value else return error.InvalidImportLocalSymbol;
         const ast = if (self.ast) |*value| value else return error.InvalidImportLocalSymbol;
         const actual = binding_scanner.resolveImportLocalSymbol(ib, .{ .module_index = self.index, .ast = ast, .symbol_ids = sem.symbol_ids, .symbols = sem.symbols.items });
-        if (!actual.isValid() or sourceImportSpecifier(ib, ast) == null) return error.InvalidImportLocalSymbol;
+        if (!actual.isValid()) return error.InvalidImportLocalSymbol;
+        const source = sourceImportSpecifier(ib, ast) orelse return error.InvalidImportLocalSymbol;
         const source_local = ib.source_local_symbol_node orelse return error.InvalidImportLocalSymbol;
         const source_raw = @backingInt(source_local);
         if (source_local.isNone() or source_raw >= sem.symbol_ids.len or
             sem.symbol_ids[source_raw] != actual.semanticIndex()) return error.InvalidImportLocalSymbol;
+        if (check_foreign) {
+            if (ib.local_role == .import_binding and ib.local_declaration_node != ib.source_local_declaration_node) return error.InvalidImportLocalSymbol;
+            if (!self.sourceImportMatchesBinding(ib, ast, source)) return error.InvalidImportLocalSymbol;
+        }
         return actual;
     }
 
