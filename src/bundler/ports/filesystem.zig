@@ -85,6 +85,8 @@ pub const SourceSnapshot = struct {
 /// filesystem that resolves paths. Absence of a cache never selects the OS.
 pub const ReadFileCache = struct {
     context: *anyopaque,
+    /// If nonzero, let this many readers supply the graph's automatic scan workers.
+    source_readers: usize = 0,
     /// Bound concurrent metadata checks independently of module reads and transforms.
     validation_parallelism: usize = std.math.maxInt(usize),
     /// Check the original path and read permission without loading a source pack.

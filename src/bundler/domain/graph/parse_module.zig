@@ -294,8 +294,37 @@ pub fn parseModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) void {
 pub const Scratch = @import("parse_scratch.zig").Worker;
 
 pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*Scratch) void {
+    parseInput(self, io, idx, scratch, .pending);
+}
+
+/// A read hands off only the module-owned arena header. The parser installs
+/// its own scratch there. Even a zero-byte script has a successful read.
+pub const Input = union(enum) { pending, loaded: *std.heap.ArenaAllocator, done };
+
+/// Only called for fresh builds without a disk cache. Leave virtual files,
+/// custom loaders and synthesized sources on their usual execution path.
+pub fn readAhead(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) Input {
+    std.debug.assert(self.disk_cache == null and !self.incremental_mode);
+    const module = self.modules.at(@backingInt(idx));
+    if (!module.module_type.isJavaScriptLike() or module.loader.isAsset() or
+        module.source.len != 0 or module.parse_arena != null or module.source_from_plugin or
+        @import("plugins.zig").shouldRunLoad(self, module.path)) return .pending;
+    var hint: ?SourceHint = null;
+    var version: ?@import("../../ports/filesystem.zig").SourceVersion = null;
+    const step = loadInput(self, io, idx, &hint, &version) orelse return .done;
+    std.debug.assert(hint == null and version == null);
+    return .{ .loaded = step };
+}
+
+fn loadInput(
+    self: *ModuleGraph,
+    io: std.Io,
+    idx: ModuleIndex,
+    source_hint: *?SourceHint,
+    source_version: *?@import("../../ports/filesystem.zig").SourceVersion,
+) ?*std.heap.ArenaAllocator {
     const mod_idx = @backingInt(idx);
-    if (mod_idx >= self.modules.count()) return;
+    if (mod_idx >= self.modules.count()) return null;
 
     var module = self.modules.at(mod_idx);
     module.self_namespace_source_receipt = null;
@@ -308,7 +337,7 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
     // Plugin: load 훅 — 모든 module_type 분기 전에 플러그인에게 기회를 줌.
     // 플러그인이 내용을 반환하면 JS 모듈로 전환 (예: .css → JS export).
     const plugin_load_result = self.runPluginLoadForModule(module, plugin_runner);
-    if (plugin_load_result == .done) return;
+    if (plugin_load_result == .done) return null;
     const plugin_load_applied = plugin_load_result != .skipped;
 
     // compiled_cache key 는 mtime 을 요구한다. 디스크 source 를 읽는 경로는
@@ -329,7 +358,7 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
     // JSON 모듈: ESM AST로 변환 → 일반 JS와 동일한 파이프라인
     if (module.module_type == .json) {
         self.parseJsonModule(io, module);
-        return;
+        return null;
     }
 
     // Vite `?worker` (#4467) — 실제 파일 내용 대신 Worker 생성 래퍼 소스를 합성하고
@@ -351,13 +380,13 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
         // asset_registry 모드(.file/.copy)에서만 loader를 .javascript로 전환해
         // 일반 JS 파이프라인이 source의 require()를 ImportRecord로 추출하게 한다.
         // (plugin load hook과 동일한 fall-through 신호)
-        if (module.loader != .javascript) return;
+        if (module.loader != .javascript) return null;
     }
 
     // CSS 모듈: @import 추출 → 모듈 그래프에 등록
     if (module.module_type == .css and module.loader == .css) {
         self.parseCssModule(io, module);
-        return;
+        return null;
     }
 
     if (!module.module_type.isJavaScriptLike()) {
@@ -366,40 +395,48 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
             self.addDiag(.no_loader, .@"error", module.path, Span.EMPTY, .parse, "No loader is configured for this file type", null);
         }
         module.state = .ready;
-        return;
+        return null;
     }
-
-    var setup_scope = profile.begin(.graph_discover_pm_setup);
 
     // 모듈별 Arena: Scanner/Parser/AST 메모리를 소유 (D061)
     // 플러그인 load 훅에서 이미 설정된 경우 건너뜀
     if (module.parse_arena == null) {
         module.parse_arena = module_mod.createParseArena(self.allocator) orelse {
             module.state = .ready;
-            return;
+            return null;
         };
     }
     // Reading a file takes several times the memory of what the module keeps.
     const step = module.parse_arena.?.allocator().create(std.heap.ArenaAllocator) catch {
         module.state = .ready;
-        return;
+        return null;
     };
-    step.* = if (scratch) |s| s.parse.take(self.allocator) else .init(self.allocator);
-    defer if (scratch) |s| s.parse.release(step) else step.deinit();
-    defer keepResult(module, step);
-    const arena_alloc = step.allocator();
-
-    var source_hint: ?SourceHint = null;
-    var source_version: ?@import("../../ports/filesystem.zig").SourceVersion = null;
     // 파일 시스템에서 읽기 (플러그인이 source를 이미 설정한 경우 건너뜀)
     {
         var read_scope = profile.begin(.graph_discover_pm_setup_read);
         defer read_scope.end();
         if (module.source.len == 0) {
             // All of this stays, so it does not have to move.
-            module.source = @import("loaders.zig").readScriptSource(self, io, module, module.parse_arena.?.allocator(), &source_version, &source_hint) orelse return;
+            module.source = @import("loaders.zig").readScriptSource(self, io, module, module.parse_arena.?.allocator(), source_version, source_hint) orelse return null;
         }
     }
+
+    return step;
+}
+
+pub fn parseInput(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*Scratch, input: Input) void {
+    if (input == .done) return;
+    var source_hint: ?SourceHint = null;
+    var source_version: ?@import("../../ports/filesystem.zig").SourceVersion = null;
+    var setup_scope = profile.begin(.graph_discover_pm_setup);
+    defer setup_scope.end();
+    const step = if (input == .loaded) input.loaded else loadInput(self, io, idx, &source_hint, &source_version) orelse return;
+    const module = self.modules.at(@backingInt(idx));
+    step.* = if (scratch) |s| s.parse.take(self.allocator) else .init(self.allocator);
+    defer if (scratch) |s| s.parse.release(step) else step.deinit();
+    defer keepResult(module, step);
+    const arena_alloc = step.allocator();
+    const plugin_runner = self.pluginRunnerWithBuiltins();
 
     // Plugin: transform 훅 — 소스 읽기 후, 파싱 전에 호출 (Rolldown 호환).
     // 플러그인이 코드를 변환하면 변환된 소스로 파싱한다.
@@ -439,7 +476,6 @@ pub fn parseModuleWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, 
             if (source_version) |version| {
                 self.disk_cache.?.sources.?.remember(io, module.diskPath(), version, module.disk_cache_key, module.source);
             }
-            setup_scope.end();
             return;
         }
     }

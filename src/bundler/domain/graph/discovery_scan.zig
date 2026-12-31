@@ -67,7 +67,7 @@ fn scanRange(self: *ModuleGraph, io: std.Io, channel: *MpscChannel(ScanResult), 
     var start = lo;
     while (start < hi) {
         const batch = results[0..@min(hi - start, results.len)];
-        for (batch, start..) |*result, i| result.* = scanWithScratch(self, io, .fromUsize(i), scratch);
+        for (batch, start..) |*result, i| result.* = scanWithScratch(self, io, .fromUsize(i), scratch, .pending);
         ScanResult.publish(batch, self.allocator, io, channel);
         start += batch.len;
     }
@@ -75,16 +75,77 @@ fn scanRange(self: *ModuleGraph, io: std.Io, channel: *MpscChannel(ScanResult), 
 
 /// Workers can take more modules as soon as they finish parsing a group.
 /// The graph owner publishes only contiguous runs of unscanned modules.
-/// A single interval is enough for consecutive appends and never retains
-/// pointers into the graph. No thread waits for a future submission.
+/// Only indices are stored in the shared interval. A transferred batch can
+/// borrow the module's arena until group.await joins the scan workers.
 pub const PendingScans = struct {
     const Range = struct { lo: usize, hi: usize };
+    const max_parsers = 8;
     const batch_size = 4;
+    // Amortize a second task submission over a wider batch only when
+    // reading ahead. Ordinary scan workers still publish four at a time.
+    const read_batch_size = 16;
 
     mutex: @import("../../../util/spin_lock.zig").SpinLock = .{},
     next: usize = 0,
     end: usize = 0,
     active: usize = 0,
+
+    // A reader owns a range until it gives the loaded batch to a parser.
+    // The I/O group itself queues the batches, bounded by the available
+    // parser slots. No producer or consumer waits for a sibling to start.
+    readers: usize = 0,
+    parser_slots: usize = 0,
+
+    // Return scratch to the next batch instead of creating two new arenas
+    // every time a reader hands off a few files. Each slot has one owner.
+    parsers: [max_parsers]parse.Scratch = @splat(.{}),
+    free: [max_parsers]usize = undefined,
+
+    pub fn deinit(self: *PendingScans, allocator: std.mem.Allocator) void {
+        for (self.parsers) |scratch| scratch.deinit(allocator);
+    }
+
+    pub fn init(graph: *const ModuleGraph, limit: usize) PendingScans {
+        const cache = graph.source_read_cache orelse return .{};
+        const readers = cache.source_readers;
+        if (readers == 0 or limit <= readers or graph.disk_cache != null or
+            graph.incremental_mode or graph.plugins.len != 0) return .{};
+        var pending: PendingScans = .{ .readers = readers, .parser_slots = @min(limit - readers, max_parsers) };
+        for (&pending.free, 0..) |*slot, i| slot.* = i;
+        return pending;
+    }
+
+    const Batch = struct {
+        range: Range,
+        inputs: [read_batch_size]parse.Input = @splat(.pending),
+
+        fn scan(batch: *const Batch, graph: *ModuleGraph, io: std.Io, channel: *MpscChannel(ScanResult), scratch: *parse.Scratch) void {
+            var results: [read_batch_size]ScanResult = undefined;
+            const out = results[0 .. batch.range.hi - batch.range.lo];
+            for (out, batch.range.lo.., batch.inputs[0..out.len]) |*result, i, input| {
+                result.* = scanWithScratch(graph, io, .fromUsize(i), scratch, input);
+            }
+            ScanResult.publish(out, graph.allocator, io, channel);
+        }
+    };
+
+    fn reserveParser(self: *PendingScans) ?usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.parser_slots == 0) return null;
+        self.parser_slots -= 1;
+        return self.free[self.parser_slots];
+    }
+
+    fn parseBatch(self: *PendingScans, graph: *ModuleGraph, io: std.Io, channel: *MpscChannel(ScanResult), batch: Batch, slot: usize) void {
+        defer {
+            self.mutex.lock();
+            self.free[self.parser_slots] = slot;
+            self.parser_slots += 1;
+            self.mutex.unlock();
+        }
+        batch.scan(graph, io, channel, &self.parsers[slot]);
+    }
 
     /// Reserve workers while holding the lock. The caller must start them
     /// after unlocking since Group.async may execute the entire task inline.
@@ -97,7 +158,8 @@ pub const PendingScans = struct {
             self.next = lo;
         } else if (lo != self.end) return null;
         self.end = hi;
-        const count = @min(limit - self.active, hi - lo);
+        const cap = if (self.readers != 0) self.readers else limit;
+        const count = @min(cap - self.active, hi - lo);
         self.active += count;
         return count;
     }
@@ -116,16 +178,129 @@ pub const PendingScans = struct {
         // modules and eight workers, taking four at a time starved six.
         // An inline worker may still drain the whole range on its own.
         const available = (self.end - lo) -| (self.active - 1);
-        self.next += @min(batch_size, @max(1, available));
+        const size: usize = if (self.readers == 0) batch_size else read_batch_size;
+        self.next += @min(size, @max(1, available));
         return .{ .lo = lo, .hi = self.next };
     }
 
-    pub fn run(self: *PendingScans, graph: *ModuleGraph, io: std.Io, channel: *MpscChannel(ScanResult)) void {
+    pub fn run(self: *PendingScans, graph: *ModuleGraph, io: std.Io, group: *std.Io.Group, channel: *MpscChannel(ScanResult)) void {
         var scratch: parse.Scratch = .{};
         defer scratch.deinit(graph.allocator);
-        while (self.take()) |range| scanRange(graph, io, channel, &scratch, range.lo, range.hi);
+        while (self.take()) |range| {
+            if (self.readers == 0) {
+                scanRange(graph, io, channel, &scratch, range.lo, range.hi);
+                continue;
+            }
+            var batch: Batch = .{ .range = range };
+            for (range.lo..range.hi, 0..) |i, j| batch.inputs[j] = parse.readAhead(graph, io, .fromUsize(i));
+
+            // This reader is a member of the same group, so await cannot
+            // finish during submission. On saturation, parse here instead
+            // of holding more sources or blocking the graph owner.
+            if (self.reserveParser()) |slot| {
+                group.async(io, parseBatch, .{ self, graph, io, channel, batch, slot });
+            } else {
+                batch.scan(graph, io, channel, &scratch);
+            }
+        }
     }
 };
+
+test "pending scans hand off empty scripts and read errors exactly once even when all work runs inline" {
+    const a = std.testing.allocator;
+    const fs = @import("../../ports/filesystem.zig");
+    const Trace = @import("../../ports/runtime.zig").Trace;
+    const Files = struct {
+        calls: usize = 0,
+
+        pub fn deinit(_: *@This(), _: std.mem.Allocator) void {}
+
+        pub fn readFile(self: *@This(), _: std.Io, _: std.mem.Allocator, alloc: std.mem.Allocator, path: []const u8, _: usize, _: *const Trace) fs.FsError!fs.LoadedModule {
+            self.calls += 1;
+            if (std.mem.eql(u8, path, "/missing.js")) return error.NotFound;
+            const text: []const u8 = if (std.mem.eql(u8, path, "/empty.js")) "" else "export const value = 1;";
+            return .{ .path = path, .contents = try alloc.dupe(u8, text) };
+        }
+
+        pub fn readFileWithStat(_: *@This(), _: std.Io, _: std.mem.Allocator, _: std.mem.Allocator, _: []const u8, _: usize, _: *const Trace) fs.FsError!fs.LoadedModuleWithStat {
+            unreachable;
+        }
+    };
+    var threaded = std.Io.Threaded.init(a, .{ .async_limit = .limited(0) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var resolver = @import("../dependency/resolve_cache.zig").ResolveCache.init(a, .{
+        .inputs = @import("../../tests/test_helpers.zig").inputs,
+        .platform = .node,
+    });
+    defer resolver.deinit();
+    var graph = ModuleGraph.init(a, &resolver);
+    defer graph.deinit();
+    graph.source_read_cache = try fs.ReadFileCache.create(Files, a);
+    const files: *Files = @ptrCast(@alignCast(graph.source_read_cache.?.context));
+    try std.testing.expectEqual(0, PendingScans.init(&graph, 8).readers);
+    graph.source_read_cache.?.source_readers = 2;
+    try std.testing.expectEqual(0, PendingScans.init(&graph, 2).readers);
+    graph.incremental_mode = true;
+    try std.testing.expectEqual(0, PendingScans.init(&graph, 8).readers);
+    graph.incremental_mode = false;
+    const empty = try graph.addModule(io, "/empty.js");
+    const missing = try graph.addModule(io, "/missing.js");
+    const provided = try graph.addModule(io, "/supplied.js");
+    graph.moduleAtMut(provided).?.source = "export default 2;";
+    graph.has_user_load_plugins = true;
+    try std.testing.expect(parse.readAhead(&graph, io, empty) == .pending);
+    graph.has_user_load_plugins = false;
+    try std.testing.expect(parse.readAhead(&graph, io, provided) == .pending);
+    try std.testing.expectEqual(0, files.calls);
+    var paths: [32][32]u8 = undefined;
+    for (&paths, 0..) |*buf, i| _ = try graph.addModule(io, try std.fmt.bufPrint(buf, "/file{d}.js", .{i}));
+
+    var pending = PendingScans.init(&graph, 8);
+    defer pending.deinit(a);
+    var group: std.Io.Group = .init;
+    var channel = MpscChannel(ScanResult).init(a);
+    defer channel.deinit();
+    defer for (channel.queue.items) |item| item.deinit(a);
+    const count = pending.submit(0, graph.modules.count(), 8).?;
+    try std.testing.expectEqual(2, count);
+    for (0..count) |_| group.async(io, PendingScans.run, .{ &pending, &graph, io, &group, &channel });
+    try group.await(io);
+    try std.testing.expectEqual(0, pending.active);
+    try std.testing.expectEqual(6, pending.parser_slots);
+    try std.testing.expectEqual(graph.modules.count(), channel.queue.items.len);
+    for (channel.queue.items, 0..) |item, i| try std.testing.expectEqual(i, @backingInt(item.module_idx));
+    try std.testing.expectEqual(paths.len + 2, files.calls);
+    try std.testing.expectEqual(1, graph.diagnostics.items.len);
+    try std.testing.expectEqualStrings("/missing.js", graph.diagnostics.items[0].file_path);
+    try std.testing.expect(graph.moduleAtMut(empty).?.ast != null);
+    try std.testing.expect(graph.moduleAtMut(missing).?.ast == null);
+    try std.testing.expectEqualStrings("export default 2;", graph.moduleAtMut(provided).?.source);
+
+    // No free parser slots and no memory for publication. The reader
+    // completes the new range itself and reports failure without waiting.
+    const first = graph.modules.count();
+    _ = try graph.addModule(io, "/late.js");
+    var full = PendingScans.init(&graph, 3);
+    defer full.deinit(a);
+    try std.testing.expect(full.reserveParser() != null);
+    try std.testing.expect(full.reserveParser() == null);
+    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var broken = MpscChannel(ScanResult).init(fail.allocator());
+    defer broken.deinit();
+    try std.testing.expectEqual(1, full.submit(first, first + 1, 3).?);
+    group.async(io, PendingScans.run, .{ &full, &graph, io, &group, &broken });
+    try group.await(io);
+    try std.testing.expectEqual(0, full.active);
+    try std.testing.expectEqual(paths.len + 3, files.calls);
+    try std.testing.expectError(error.SendFailed, broken.recv(io));
+
+    for ([_][]const u8{ "/worker.js?worker", "/module.js?custom", "/asset.png", "/data.json" }) |path| {
+        const idx = try graph.addModule(io, path);
+        try std.testing.expect(parse.readAhead(&graph, io, idx) == .pending);
+    }
+    try std.testing.expectEqual(paths.len + 3, files.calls);
+}
 
 test "pending scans split narrow waves and amortize wide waves" {
     var pending: PendingScans = .{};
@@ -191,7 +366,7 @@ pub fn scanModuleRangeSequential(self: *ModuleGraph, io: std.Io, start: usize, e
     while (i < end) : (i += 1) {
         const m = self.modules.at(i);
         if (m.state == .ready) continue;
-        const result = scanWithScratch(self, io, .fromUsize(i), &scratch);
+        const result = scanWithScratch(self, io, .fromUsize(i), &scratch, .pending);
         try self.applyScanResult(io, result);
     }
     return end;
@@ -239,17 +414,17 @@ pub fn applyScanResult(self: *ModuleGraph, io: std.Io, result: ScanResult) !void
 }
 
 pub fn scanModule(self: *ModuleGraph, io: std.Io, idx: ModuleIndex) ScanResult {
-    return scanWithScratch(self, io, idx, null);
+    return scanWithScratch(self, io, idx, null, .pending);
 }
 
-fn scanWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*parse.Scratch) ScanResult {
+fn scanWithScratch(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*parse.Scratch, input: parse.Input) ScanResult {
     var scope = profile.begin(.graph_discover_scan_worker);
     defer scope.end();
 
     {
         var parse_scope = profile.begin(.graph_discover_scan_worker_parse);
         defer parse_scope.end();
-        parse.parseModuleWithScratch(self, io, idx, scratch);
+        parse.parseInput(self, io, idx, scratch, input);
     }
 
     const mod_idx = @backingInt(idx);

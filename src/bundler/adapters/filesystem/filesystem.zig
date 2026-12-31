@@ -571,7 +571,10 @@ pub const RealFS = struct {
         // Darwin version lookups already share three open permits. A fourth
         // reader can check directory listings while those permits are busy.
         // More readers contend on the same directories during page replay.
-        if (builtin.os.tag == .macos) cache.validation_parallelism = 4;
+        if (builtin.os.tag == .macos) {
+            cache.validation_parallelism = 4;
+            cache.source_readers = max_opening.?;
+        }
         return cache;
     }
 

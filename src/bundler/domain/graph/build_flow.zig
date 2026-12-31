@@ -116,7 +116,9 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
         var channel = MpscChannel(graph_discovery_scan.ScanResult).init(self.allocator);
         defer channel.deinit();
 
-        var pending: graph_discovery_scan.PendingScans = .{};
+        const parallelism = self.runtime.parallelism(self.max_threads);
+        var pending = graph_discovery_scan.PendingScans.init(self, @min(self.runtime.shared_scan_workers, parallelism - 1));
+        defer pending.deinit(self.allocator);
         var group: std.Io.Group = .init;
         // #4009: discovery 가 어떤 경로로 빠져나가도(정상 / recv 의 error.SendFailed /
         // applyScanResult error) 워커를 먼저 reap 한 뒤 channel.deinit(아래 defer, LIFO 로
@@ -136,7 +138,6 @@ pub fn build(self: *ModuleGraph, io: std.Io, entry_points: []const []const u8) !
         // 회귀(0.15 Thread.Pool 대비, synthreal 500모듈 +8.6% 실측)를 만든다. pending 비-ready
         // 모듈을 ~parallelism*4 청크의 range-task 로 묶어 dispatch 횟수를 N→~chunks 로 줄여
         // amortize 한다. work-stealing(recv 후 신규 모듈 즉시 dispatch)은 청크 단위로 유지.
-        const parallelism = self.runtime.parallelism(self.max_threads);
 
         // 초기 알려진 모듈(entries/inject/run-before-main) 청크 dispatch.
         dispatchPendingChunked(self, io, &pending, &group, &channel, &spawned_up_to, &inflight, parallelism);
@@ -227,7 +228,7 @@ fn dispatchPendingChunked(
         else
             null;
         if (workers) |n| {
-            for (0..n) |_| group.async(io, graph_discovery_scan.PendingScans.run, .{ pending, self, io, channel });
+            for (0..n) |_| group.async(io, graph_discovery_scan.PendingScans.run, .{ pending, self, io, group, channel });
         } else {
             const chunk = util.chunkSize(hi - lo, parallelism);
             var s = lo;
