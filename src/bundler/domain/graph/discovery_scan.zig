@@ -89,6 +89,7 @@ pub const PendingScans = struct {
     next: usize = 0,
     end: usize = 0,
     active: usize = 0,
+    grain: usize = batch_size,
 
     // A reader owns a range until it gives the loaded batch to a parser.
     // The I/O group itself queues the batches, bounded by the available
@@ -158,6 +159,14 @@ pub const PendingScans = struct {
             self.next = lo;
         } else if (lo != self.end) return null;
         self.end = hi;
+        if (self.readers != 0) {
+            // A reader hands a whole batch to one parser. Size it when
+            // new work arrives so narrow waves can use the parser pool
+            // without fragmenting the tail of every wide wave.
+            const parsers = @min(limit - self.readers, max_parsers);
+            const lanes = @max(self.readers, parsers);
+            self.grain = @min(read_batch_size, 1 + (hi - self.next - 1) / lanes);
+        }
         const cap = if (self.readers != 0) self.readers else limit;
         const count = @min(cap - self.active, hi - lo);
         self.active += count;
@@ -178,8 +187,7 @@ pub const PendingScans = struct {
         // modules and eight workers, taking four at a time starved six.
         // An inline worker may still drain the whole range on its own.
         const available = (self.end - lo) -| (self.active - 1);
-        const size: usize = if (self.readers == 0) batch_size else read_batch_size;
-        self.next += @min(size, @max(1, available));
+        self.next += @min(self.grain, @max(1, available));
         return .{ .lo = lo, .hi = self.next };
     }
 
@@ -317,6 +325,34 @@ test "pending scans split narrow waves and amortize wide waves" {
     while (pending.take() != null) {}
     for (0..7) |_| try std.testing.expect(pending.take() == null);
     try std.testing.expectEqual(0, pending.active);
+}
+
+test "pending scans share narrow read waves across parsers and keep wide batches" {
+    var pending: PendingScans = .{ .readers = 3, .parser_slots = 8 };
+    var lo: usize = 64;
+    for ([_]usize{ 8, 16, 64, 128, 129 }, [_]usize{ 1, 2, 8, 16, 16 }) |width, size| {
+        const hi = lo + width;
+        try std.testing.expectEqual(3, pending.submit(lo, hi, 11).?);
+        while (pending.take()) |part| {
+            try std.testing.expectEqual(lo, part.lo);
+            if (hi - lo >= size + 2) {
+                try std.testing.expectEqual(lo + size, part.hi);
+            } else {
+                // Leave at least one file for each remaining reader if possible.
+                try std.testing.expect(part.hi > lo and part.hi <= hi);
+                try std.testing.expect(part.hi - lo <= size);
+            }
+            lo = part.hi;
+        }
+        try std.testing.expectEqual(hi, lo);
+        try std.testing.expect(pending.take() == null);
+        try std.testing.expect(pending.take() == null);
+    }
+
+    // An extension must include work that readers have not taken yet.
+    try std.testing.expectEqual(3, pending.submit(lo, lo + 8, 11).?);
+    try std.testing.expectEqual(0, pending.submit(lo + 8, lo + 16, 11).?);
+    try std.testing.expectEqual(lo + 2, pending.take().?.hi);
 }
 
 test "scan publication releases all resolve outputs after channel allocation failure" {
