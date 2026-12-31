@@ -230,7 +230,18 @@ test "base54Number finds the number of a name" {
     for ([_][]const u8{ "", "0a", "a-b", "é", "a.b", "longer" }) |name| try std.testing.expect(mangler.base54Number(name) == null);
 }
 
+test "base54Number distinguishes every initial and continuation byte" {
+    for (0..256) |i| {
+        const c: u8 = @intCast(i);
+        const initial = std.ascii.isAlphabetic(c) or c == '_' or c == '$';
+        try std.testing.expectEqual(initial, mangler.base54Number(&.{c}) != null);
+        try std.testing.expectEqual(initial or std.ascii.isDigit(c), mangler.base54Number(&.{ 'e', c }) != null);
+    }
+}
+
 test "isReservedOrGlobal" {
+    try std.testing.expect(!isReservedOrGlobal(""));
+    try std.testing.expect(!isReservedOrGlobal("reservedLongName"));
     try std.testing.expect(isReservedOrGlobal("do"));
     try std.testing.expect(isReservedOrGlobal("if"));
     try std.testing.expect(isReservedOrGlobal("in"));
@@ -259,6 +270,9 @@ test "isReservedOrGlobal: all #1621 runtime helper short names registered" {
     const rt = @import("../runtime_helper_names.zig");
     inline for (rt.PAIRS) |p| {
         try std.testing.expect(isReservedOrGlobal(p.short));
+    }
+    for (rt.RESERVED_SHORT_NAMES) |name| {
+        try std.testing.expect(isReservedOrGlobal(name));
     }
     // 경계 케이스: 정확히 일치할 때만 reserved (prefix/suffix, case 구별).
     // 주의: `$c` 는 CJS_FACTORY_MIN 이라 reserved (#3256 후 단축).

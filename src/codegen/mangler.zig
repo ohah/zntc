@@ -185,6 +185,11 @@ pub fn buildChildrenList(allocator: std.mem.Allocator, scopes: []const Scope) !C
 /// Base54 문자열. gzip 최적화를 위해 빈도 높은 문자가 앞에 배치.
 /// oxc: crates/oxc_mangler/src/base54.rs
 const BASE54_CHARS = "etnriaoscludfpmhg_vybxSCwTEDOkAjMNPFILRzBVHUWGKqJYXZQ$0123456789";
+const BASE54_DIGIT = blk: {
+    var digits: [256]u8 = @splat(BASE54_CHARS.len);
+    for (BASE54_CHARS, 0..) |c, i| digits[c] = @intCast(i);
+    break :blk digits;
+};
 
 /// 숫자 n을 Base54 식별자로 인코딩.
 /// 첫 글자: 54개 (숫자 제외, JS IdentifierStart)
@@ -276,13 +281,16 @@ fn hasFixedOutputName(sym: Symbol) bool {
 /// The `n` of `base54(n)`, null for a name that it does not make.
 pub fn base54Number(name: []const u8) ?u32 {
     if (name.len == 0 or name.len > 4) return null;
+    const first = BASE54_DIGIT[name[0]];
+    if (first >= 54) return null;
     var rest: u32 = 0;
     var i = name.len;
     while (i > 1) {
         i -= 1;
-        rest = rest * 64 + @as(u32, @intCast(std.mem.indexOfScalar(u8, BASE54_CHARS, name[i]) orelse return null)) + 1;
+        const digit = BASE54_DIGIT[name[i]];
+        if (digit >= 64) return null;
+        rest = rest * 64 + digit + 1;
     }
-    const first: u32 = @intCast(std.mem.indexOfScalar(u8, BASE54_CHARS[0..54], name[0]) orelse return null);
     return rest * 54 + first;
 }
 
@@ -312,14 +320,22 @@ pub fn isReservedOrGlobal(name: []const u8) bool {
          "delete", "export", "import",
         "return", "switch", "typeof",
     };
-    for (reserved) |r| {
-        if (std.mem.eql(u8, name, r)) return true;
-    }
     // #1618 / #1621: bundler runtime helper 축약 이름 — base54 가 사용자 심볼에
     //                동일 이름을 배정해 preamble 정의를 덮어쓰는 것을 방지.
     //                #1752: `runtime_helper_names.PAIRS` 공용 모듈 — 단일 소스 + mangler
     //                가 bundler 를 import 하지 않도록 레이어 역전 회피.
-    for (@import("../runtime_helper_names.zig").RESERVED_SHORT_NAMES) |s| {
+    const helpers = @import("../runtime_helper_names.zig").RESERVED_SHORT_NAMES;
+    // Most short candidates have no reserved spelling with this initial and length.
+    const lengths = comptime blk: {
+        var masks: [256]u16 = @splat(0);
+        for (reserved ++ helpers) |word| masks[word[0]] |= 1 << word.len;
+        break :blk masks;
+    };
+    if (name.len == 0 or name.len >= 16 or lengths[name[0]] & (@as(u16, 1) << @intCast(name.len)) == 0) return false;
+    for (reserved) |r| {
+        if (std.mem.eql(u8, name, r)) return true;
+    }
+    for (helpers) |s| {
         if (std.mem.eql(u8, name, s)) return true;
     }
     return false;
