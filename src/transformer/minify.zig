@@ -493,9 +493,23 @@ fn conditionMayFold(ast: *const Ast, ctx: MinifyCtx, idx: NodeIndex) bool {
     };
 }
 
-/// A first iteration with no possible rewrite needs neither a rollback copy
-/// nor a journal. This only applies to the graph prepass, with fresh counters.
+/// A graph prepass can omit the rollback copy and journal only when the
+/// journal would also accept the existing reference anchors.
 pub fn canSkipPrepassMinify(ast: *const Ast, ctx: MinifyCtx) bool {
+    return hasNoRewrites(ast, ctx) and
+        SemanticJournal.hasDistinctAnchors(ctx.references, ast.nodes.items.len, ctx.symbol_ids.len);
+}
+
+/// Inspect the output tree itself. Linking can change the input to folding
+/// even when the earlier graph pass had nothing to do. Keep the normal pass
+/// for callers collecting dead-store observations or carrying prior edits.
+pub fn minifyForOutput(ast: *Ast, ctx: MinifyCtx, scratch: std.mem.Allocator, root: NodeIndex) void {
+    if (ctx.dead_toplevel_audit == null and ctx.semantic_journal == null and
+        ctx.ref_deltas.len == 0 and hasNoRewrites(ast, ctx)) return;
+    minify(ast, ctx, scratch, root);
+}
+
+fn hasNoRewrites(ast: *const Ast, ctx: MinifyCtx) bool {
     for (ast.nodes.items) |node| switch (rewriteFor(node.tag)) {
         .none => switch (node.tag) {
             .variable_declaration => if (!onlyExportedBindings(ast, node, ctx)) return false,
@@ -528,7 +542,7 @@ pub fn canSkipPrepassMinify(ast: *const Ast, ctx: MinifyCtx) bool {
         },
         .unary_expression, .sequence_expression, .expression_statement, .function_expression => return false,
     };
-    return SemanticJournal.hasDistinctAnchors(ctx.references, ast.nodes.items.len, ctx.symbol_ids.len);
+    return true;
 }
 
 /// minify 1 iteration. 변경이 있었으면 true 반환 (fixed-point 종료 판정용).
@@ -1724,12 +1738,22 @@ fn checkMinifySkip(input: []const u8, expected: bool) !void {
     };
     errdefer std.debug.print("input: {s}\n", .{input});
     try std.testing.expectEqual(expected, canSkipPrepassMinify(ast, ctx));
+    // The emitter may drop module-level dead stores as well. An inert
+    // module should not even allocate the reachability bitset.
+    var output = ctx;
+    output.allow_top_level_dead = true;
+    try std.testing.expectEqual(expected, hasNoRewrites(ast, output));
     if (!expected) return;
     const before = try ast.cloneForOutput(a);
-    minify(ast, ctx, a, root);
-    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(before.nodes.items), std.mem.sliceAsBytes(ast.nodes.items));
-    try std.testing.expectEqualSlices(u32, before.extra_data.items, ast.extra_data.items);
-    try std.testing.expectEqualSlices(?u32, analyzer.symbol_ids.items, ids);
+    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    minifyForOutput(ast, output, fail.allocator(), root);
+    try std.testing.expect(!fail.has_induced_failure);
+    for ([_]MinifyCtx{ ctx, output }) |full| {
+        minify(ast, full, a, root);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(before.nodes.items), std.mem.sliceAsBytes(ast.nodes.items));
+        try std.testing.expectEqualSlices(u32, before.extra_data.items, ast.extra_data.items);
+        try std.testing.expectEqualSlices(?u32, analyzer.symbol_ids.items, ids);
+    }
 }
 
 test "prepass minify skip refuses ambiguous or out-of-bounds reference anchors" {

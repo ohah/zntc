@@ -3372,7 +3372,7 @@ pub fn emitModuleWithHolderReservations(
                 } else |_| {}
             }
         }
-        minify_mod.minify(transformer.ast, ctx, arena_alloc, root);
+        minify_mod.minifyForOutput(transformer.ast, ctx, arena_alloc, root);
     }
 
     // 런타임 헬퍼 사용 추적: transformer가 설정한 플래그를 out parameter로 전달
