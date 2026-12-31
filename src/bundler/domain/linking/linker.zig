@@ -7067,12 +7067,8 @@ pub const Linker = struct {
     pub fn resolveSemanticExportSource(self: *const Linker, module_idx: ModuleIndex, name: []const u8) ?bundler_symbol.SymbolRef {
         const chain = self.resolveExportChain(module_idx, name, 0) orelse return null;
         const cm = self.getModule(@backingInt(chain.module_index)) orelse return null;
-        for (cm.export_bindings) |eb| {
-            if (std.mem.eql(u8, eb.exported_name, chain.export_name)) {
-                return if (eb.symbol == .semantic) eb.symbol else null;
-            }
-        }
-        return null;
+        const eb = self.findExport(cm, chain.export_name) orelse return null;
+        return if (eb.symbol == .semantic) eb.symbol else null;
     }
 
     /// (#5583) Whether `name` exported by `module_idx` ends at a TypeScript
@@ -7083,8 +7079,10 @@ pub const Linker = struct {
     pub fn exportIsTsType(self: *const Linker, module_idx: ModuleIndex, name: []const u8, depth: u32) bool {
         if (depth > max_chain_depth) return false;
         const m = self.graph.getModule(module_idx) orelse return false;
-        for (m.export_bindings) |eb| {
-            if (!std.mem.eql(u8, eb.exported_name, name)) continue;
+        // A namespace can ask about every name. Retain the first binding
+        // without scanning the entire barrel for each member.
+        if (self.findExport(m, name)) |binding| {
+            const eb = binding.*;
             switch (eb.kind) {
                 .re_export => {
                     const target = resolvedRecordModule(m.import_records, eb.import_record_index) orelse return false;
@@ -7751,7 +7749,7 @@ pub const Linker = struct {
                 const source = self.graph.getModule(source_mod_idx) orelse continue;
                 // namespace import는 개별 심볼이 아닌 모듈 전체를 가리킴 — skip.
                 if (ib.kind == .namespace) continue;
-                if (source.findExportBinding(ib.imported_name)) |eb| {
+                if (self.findExport(source, ib.imported_name)) |eb| {
                     ib.symbol = eb.symbol;
                 }
             }

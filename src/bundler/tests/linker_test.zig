@@ -7533,14 +7533,14 @@ test "findExport finds what a look at every export finds" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try writeFile(tmp.dir, "many.js",
-        \\export const a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8, i = 9;
+        \\export const a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8, i = 9, x = 10;
         \\export * from './few.js';
         \\export * as few from './few.js';
         \\export { x as y } from './few.js';
         \\export default a;
     );
     try writeFile(tmp.dir, "few.js", "export const x = 1, z = 2;\n");
-    try writeFile(tmp.dir, "main.js", "import * as many from './many.js';\nconsole.log(many);\n");
+    try writeFile(tmp.dir, "main.js", "import * as many from './many.js';\nimport { x as chosen } from './many.js';\nconsole.log(many, chosen);\n");
     var r = try buildAndLink(std.testing.allocator, &tmp, "main.js");
     defer r.linker.deinit();
     defer r.destroyGraph();
@@ -7548,8 +7548,34 @@ test "findExport finds what a look at every export finds" {
 
     const many = r.graph.moduleAtMut(findModuleIdx(r.graph, "many.js").?).?;
     try std.testing.expect(many.export_bindings.len > 8);
-    const names = [_][]const u8{ "a", "i", "few", "y", "default", "*", "x", "none" };
+    const names = [_][]const u8{ "a", "i", "few", "y", "default", "*", "x", "z", "none" };
     for (names) |name| try std.testing.expectEqual(many.findExportBinding(name), r.linker.findExport(many, name));
+
+    // The explicit x hides the one behind the star. The named re-export y
+    // still points at the other x, including for type-only resolution.
+    const few = r.graph.moduleAtMut(findModuleIdx(r.graph, "few.js").?).?;
+    const own_x = many.findExportBinding("x").?.symbol;
+    const other_x = few.findExportBinding("x").?.symbol;
+    try std.testing.expect(!own_x.eql(other_x));
+    try std.testing.expect(own_x.eql(r.linker.resolveSemanticExportSource(many.index, "x").?));
+    try std.testing.expect(other_x.eql(r.linker.resolveSemanticExportSource(many.index, "y").?));
+    r.linker.populateImportSymbols();
+    const main = r.graph.getModule(findModuleIdx(r.graph, "main.js").?).?;
+    for (main.import_bindings) |binding| {
+        if (!std.mem.eql(u8, binding.local_name, "chosen")) continue;
+        try std.testing.expect(own_x.eql(binding.symbol));
+        break;
+    } else return error.MissingImport;
+    {
+        const saved = few.ts_type_export_names;
+        few.ts_type_export_names = .empty;
+        defer few.ts_type_export_names = saved;
+        defer few.ts_type_export_names.deinit(std.testing.allocator);
+        try few.ts_type_export_names.put(std.testing.allocator, "x", {});
+        try std.testing.expect(!r.linker.exportIsTsType(many.index, "x", 0));
+        try std.testing.expect(r.linker.exportIsTsType(many.index, "y", 0));
+    }
+
     // A list that the map was not made from.
     const other = try std.testing.allocator.dupe(@TypeOf(many.export_bindings[0]), many.export_bindings);
     defer std.testing.allocator.free(other);
@@ -7558,6 +7584,12 @@ test "findExport finds what a look at every export finds" {
     defer many.export_bindings = own;
     many.export_bindings = other;
     for (names) |name| try std.testing.expectEqual(many.findExportBinding(name), r.linker.findExport(many, name));
+    // A replacement list may repeat a spelling. Its first owner wins even
+    // if a later owner still has a valid symbol of the same module.
+    other[0].exported_name = "x";
+    other[0].symbol = many.findExportBinding("i").?.symbol;
+    try std.testing.expect(!own_x.eql(other[0].symbol));
+    try std.testing.expect(other[0].symbol.eql(r.linker.resolveSemanticExportSource(many.index, "x").?));
 }
 
 test "how a CommonJS file is read: each importer counts, in whatever order they were found" {
