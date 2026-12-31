@@ -285,7 +285,8 @@ pub fn validate(log: *const Log, io: Io, reader: *Reader, threads: usize) !bool 
         total += len;
     }
     if (total == 0) return false;
-    const lanes = if (total < 32 * 1024) 1 else @max(1, @min(shard_count, threads));
+    const limit_lanes = if (v.cache) |cache| cache.validation_parallelism else shard_count;
+    const lanes = if (total < 32 * 1024) 1 else @max(1, @min(shard_count, threads, limit_lanes));
     var group: Io.Group = .init;
     for (1..lanes) |i| group.async(io, Validation.run, .{ &v, io, i, lanes });
     v.run(io, 0, lanes);

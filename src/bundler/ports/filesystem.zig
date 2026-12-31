@@ -85,6 +85,8 @@ pub const SourceSnapshot = struct {
 /// filesystem that resolves paths. Absence of a cache never selects the OS.
 pub const ReadFileCache = struct {
     context: *anyopaque,
+    /// Bound concurrent metadata checks independently of module reads and transforms.
+    validation_parallelism: usize = std.math.maxInt(usize),
     /// Check the original path and read permission without loading a source pack.
     matchesVersionFn: ?*const fn (*anyopaque, std.Io, Allocator, []const u8, SourceVersion) bool = null,
     /// Returns caller-owned bytes. Only a stable disk read sets observed.

@@ -565,9 +565,14 @@ pub const RealReadFileCache = struct {
 /// 호스트 OS 의 std.fs.cwd() 를 wrapping. NAPI / CLI 빌드의 default 구현.
 pub const RealFS = struct {
     pub fn newCache(_: RealFS, a: std.mem.Allocator) ?ReadFileCache {
-        return ReadFileCache.createInitialized(a, RealReadFileCache{
+        var cache = ReadFileCache.createInitialized(a, RealReadFileCache{
             .max_dirs_per_shard = RealReadFileCache.directoryLimit(),
-        }) catch null;
+        }) catch return null;
+        // Darwin version lookups already share three open permits. A fourth
+        // reader can check directory listings while those permits are busy.
+        // More readers contend on the same directories during page replay.
+        if (builtin.os.tag == .macos) cache.validation_parallelism = 4;
+        return cache;
     }
 
     pub fn init() RealFS {
