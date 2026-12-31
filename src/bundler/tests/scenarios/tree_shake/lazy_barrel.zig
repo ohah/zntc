@@ -512,3 +512,53 @@ test "LazyBarrel: a later named import through an unused namespace only activate
         }
     }
 }
+
+test "LazyBarrel: defer a namespace forwarded through local aliases until an importer needs one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(tmp.dir, "node_modules/pkg/package.json",
+        \\{"name":"pkg","main":"index.js","sideEffects":false}
+    );
+    try writeFile(tmp.dir, "node_modules/pkg/all.js",
+        \\export { default as a } from './a.js';
+        \\export { default as b } from './b.js';
+    );
+    try writeFile(tmp.dir, "node_modules/pkg/a.js", "export default 'ICON_A';");
+    try writeFile(tmp.dir, "node_modules/pkg/b.js", "export default 'ICON_B';");
+    const barrel =
+        \\"use strict";
+        \\import * as catalog from './all.js';
+        \\export { catalog as icons, catalog as more };
+        \\export { default as a } from './a.js';
+        \\export { default as b } from './b.js';
+    ;
+    try writeFile(tmp.dir, "late.js", "import { more } from 'pkg'; export function late() { return Object.keys(more); }");
+    const named = "import { a } from 'pkg'; console.log(a);";
+    const Case = struct { entry: []const u8, module: []const u8 = barrel, full: bool = true };
+    const entry = try absPath(&tmp, "entry.js");
+    defer std.testing.allocator.free(entry);
+
+    for ([_]Case{
+        .{ .entry = named, .full = false },
+        .{ .entry = "import { icons } from 'pkg'; console.log(Object.keys(icons));" },
+        .{ .entry = named ++ "import { late } from './late.js'; console.log(late());" },
+        .{ .entry = named, .module = barrel ++ "console.log(catalog.b);" },
+        .{ .entry = "import { read } from 'pkg'; console.log(read());", .module = barrel ++ "export function read() { return catalog.b; }" },
+    }) |case| {
+        try writeFile(tmp.dir, "entry.js", case.entry);
+        try writeFile(tmp.dir, "node_modules/pkg/index.js", case.module);
+        var b = Bundler.init(std.testing.allocator, .{
+            .entry_points = &.{entry},
+            .tree_shaking = true,
+            .max_threads = 1,
+        });
+        defer b.deinit();
+        const result = try b.bundle(std.testing.io);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(!result.hasErrors());
+        try expectModulePathEnding(&result, "/a.js", true);
+        try expectModulePathEnding(&result, "/all.js", case.full);
+        try expectModulePathEnding(&result, "/b.js", case.full);
+        try std.testing.expectEqual(case.full, std.mem.indexOf(u8, result.output, "ICON_B") != null);
+    }
+}

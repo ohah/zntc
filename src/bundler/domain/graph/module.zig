@@ -961,7 +961,8 @@ pub const Module = struct {
     is_wrapper_barrel: bool = false,
     /// `.local` export binding (`export class`/`export const x = …`/`export function`) 보유 —
     /// 순수 re-export barrel 이 아니므로 `isLazyBarrelCandidate` 에서 제외 (body 가 import 참조).
-    /// `is_wrapper_barrel` 과 같은 패스에서 채워지는 hot-path 캐시.
+    /// A namespace only forwarded by local export specifiers is the exception.
+    /// The linker keeps its local binding while discovery can defer its import.
     has_local_export: bool = false,
     /// import·export 와 함수 선언 말고 로드할 때 실행되는 최상위 문장이 있는지. 다른 모듈이 이
     /// 모듈을 거쳐 이름을 가져오기만 해도 그 문장이 실행되므로, import 를 미룰 수 없다.

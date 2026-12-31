@@ -91,9 +91,43 @@ pub fn computeBarrelFlags(m: *Module) void {
         if (eb.isNamedLocalDefault()) default_named_local = true;
     }
     m.is_wrapper_barrel = is_wrapper;
-    m.has_local_export = has_local;
+    m.has_local_export = has_local and !forwardsNamespaceOnly(m);
     m.runs_own_code = if (m.ast) |*ast| runsOwnCode(ast) else false;
     m.default_export_named_local = default_named_local;
+}
+
+/// A namespace exported as a local still needs its local binding at link
+/// time. For discovery only, a pure alias can wait for a request just like
+/// `export * as icons from "./icons"`. Require the same semantic symbol at
+/// every local export. Never infer this from the spelling of the alias.
+fn forwardsNamespaceOnly(m: *const Module) bool {
+    if (m.import_bindings.len != 1) return false;
+    const ib = m.import_bindings[0];
+    if (ib.kind != .namespace or ib.local_role != .import_binding) return false;
+    if (ib.import_record_index >= m.import_records.len) return false;
+    const record = m.import_records[ib.import_record_index];
+    if (record.kind != .static_import or record.ts_elided) return false;
+    const ids = (m.semantic orelse return false).symbol_ids;
+    const binding = @backingInt(ib.local_symbol_node orelse return false);
+    if (binding >= ids.len) return false;
+    const id = ids[binding] orelse return false;
+    for (m.export_bindings) |eb| {
+        if (eb.kind != .local) continue;
+        if (eb.source_specifier_node == null) return false;
+        const ref = @backingInt(eb.local_symbol_node orelse return false);
+        if (ref >= ids.len or ids[ref] != id) return false;
+    }
+    const ast = if (m.ast) |*tree| tree else return false;
+    const root = ast.program() orelse return false;
+    for (0..root.data.list.len) |offset| {
+        const stmt = ast.getNode(ast.readExtraNode(root.data.list.start, @intCast(offset)));
+        switch (stmt.tag) {
+            .import_declaration, .empty_statement, .directive => {},
+            .export_named_declaration => if (!ast.readExtraNode(stmt.data.extra, 0).isNone()) return false,
+            else => return false,
+        }
+    }
+    return true;
 }
 
 fn runsOwnCode(ast: *const Ast) bool {
@@ -164,6 +198,15 @@ pub fn shouldLinkResolvedRecordForModule(self: anytype, mod_idx: usize, rec_i: u
     const key: u32 = @intCast(mod_idx);
     const req = self.requested_exports.getPtr(key) orelse return true;
     if (req.* == .all) return true;
+    // Only a forwarded namespace can still have a local binding here.
+    // If requested, link the full barrel even when this request arrives
+    // later. The linker needs the original namespace and all its aliases.
+    if (m.import_bindings.len == 1 and m.import_bindings[0].kind == .namespace) {
+        for (req.names()) |name| {
+            const eb = m.findExportBinding(name) orelse continue;
+            if (eb.kind == .local) return true;
+        }
+    }
     return reExportRecordMatchesRequest(m, rec_i, req);
 }
 
