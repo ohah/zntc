@@ -18800,41 +18800,6 @@ fn collectParserUnresolvedNodes(
     }
 }
 
-/// transformer pre-pass — graph 단계에서 1회 실행.
-/// 결과: `module.ast` 를 transformer 결과 AST 로 교체, `module.transform_cache` set,
-/// final AST 기준 분석 데이터 refresh.
-/// 실패 시 error diagnostic 을 남기고 모듈 파싱을 중단한다. stale semantic/binding
-/// 데이터로 tree-shaker/linker 가 진행하는 silent bug 를 막기 위한 정책 (#1913).
-fn captureWorkletFactoryLocalBindings(
-    allocator: std.mem.Allocator,
-    ast: *const ast_mod.Ast,
-    semantic: *const ModuleSemanticData,
-) ![]const WorkletFactoryLocalBinding {
-    var binding_nodes: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    defer binding_nodes.deinit(allocator);
-    for (ast.nodes.items, 0..) |node, raw| {
-        if (node.tag != .binding_identifier or raw >= semantic.symbol_ids.len) continue;
-        const raw_symbol_id = semantic.symbol_ids[raw] orelse continue;
-        if (raw_symbol_id >= semantic.symbols.items.len) return error.InvalidWorkletFactorySymbolId;
-        if (semantic.symbols.items[raw_symbol_id].synthetic_kind != .worklet_factory_local) continue;
-        if (try binding_nodes.fetchPut(allocator, raw_symbol_id, @intCast(raw)) != null)
-            return error.AmbiguousWorkletFactoryBinding;
-    }
-
-    var bindings: std.ArrayListUnmanaged(WorkletFactoryLocalBinding) = .empty;
-    for (semantic.symbols.items, 0..) |symbol, symbol_index| {
-        if (symbol.synthetic_kind != .worklet_factory_local) continue;
-        if (symbol.output_name_hint.len == 0) return error.MissingWorkletFactoryOutputName;
-        const raw_symbol_id: u32 = @intCast(symbol_index);
-        const raw = binding_nodes.get(raw_symbol_id) orelse return error.MissingWorkletFactoryBinding;
-        try bindings.append(allocator, .{
-            .node_index = raw,
-            .output_name_hint = symbol.output_name_hint,
-        });
-    }
-    return bindings.toOwnedSlice(allocator);
-}
-
 fn captureOpaqueDefineScopeOwnerNodes(
     allocator: std.mem.Allocator,
     ast: *const ast_mod.Ast,
@@ -18936,46 +18901,154 @@ test "post-graph output bindings validate their exact producer kinds" {
     try std.testing.expect(isPostGraphOutputBindingKind(.arguments_capture_binding, .parameter));
 }
 
-/// Preserve exact producer binding nodes for names selected by
-/// the linker after semantic reanalysis. Names are never recovered by text.
-fn capturePostGraphOutputBindings(
-    allocator: std.mem.Allocator,
+const GeneratedBindings = struct {
+    worklet: []const WorkletFactoryLocalBinding = &.{},
+    post_graph: []const PostGraphOutputBinding = &.{},
+};
+
+/// Both kinds of generated names use the exact same binding-identifier index.
+/// Keep only the temporary SymbolId → NodeIndex map in the worker scratch.
+/// Validate even discarded declarations before filtering the published rows.
+fn captureGeneratedBindings(
+    arena: std.mem.Allocator,
+    scratch: std.mem.Allocator,
     ast: *const ast_mod.Ast,
     semantic: *const ModuleSemanticData,
-) ![]const PostGraphOutputBinding {
+    live: ?*const std.DynamicBitSet,
+) !GeneratedBindings {
     var binding_nodes: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    defer binding_nodes.deinit(allocator);
-
+    var worklet_count: usize = 0;
+    var post_graph_count: usize = 0;
     for (ast.nodes.items, 0..) |node, raw| {
         if (node.tag != .binding_identifier or raw >= semantic.symbol_ids.len) continue;
-        const raw_symbol_id = semantic.symbol_ids[raw] orelse continue;
-        if (raw_symbol_id >= semantic.symbols.items.len) return error.InvalidPostGraphOutputSymbolId;
-        const symbol = semantic.symbols.items[raw_symbol_id];
-        const kind = symbol.synthetic_kind orelse continue;
-        if (!isPostGraphOutputNameKind(kind)) continue;
-        if (!isValidPostGraphOutputNameHint(kind, symbol.output_name_hint) or symbol.scope_id.isNone() or
-            !isPostGraphOutputBindingKind(kind, symbol.kind))
-            return error.InvalidPostGraphOutputBindingMetadata;
-        if (try binding_nodes.fetchPut(allocator, raw_symbol_id, @intCast(raw)) != null)
+        const id = semantic.symbol_ids[raw] orelse continue;
+        if (id >= semantic.symbols.items.len) return error.InvalidGeneratedBindingSymbolId;
+        const kind = semantic.symbols.items[id].synthetic_kind orelse continue;
+        if (kind != .worklet_factory_local and !isPostGraphOutputNameKind(kind)) continue;
+        if (try binding_nodes.fetchPut(scratch, id, @intCast(raw)) != null) {
+            if (kind == .worklet_factory_local) return error.AmbiguousWorkletFactoryBinding;
             return error.AmbiguousPostGraphOutputBinding;
+        }
+        if (live) |set| if (!isNodeReachableInOutputGraph(@intCast(raw), set)) continue;
+        if (kind == .worklet_factory_local) worklet_count += 1 else post_graph_count += 1;
     }
 
-    var bindings: std.ArrayListUnmanaged(PostGraphOutputBinding) = .empty;
-    for (semantic.symbols.items, 0..) |symbol, raw_symbol_id| {
+    // Publish in symbol order, even if the bindings were encountered in a
+    // different order. A missing producer must fail even when the map is empty.
+    var worklet = try std.ArrayListUnmanaged(WorkletFactoryLocalBinding).initCapacity(arena, worklet_count);
+    var post_graph = try std.ArrayListUnmanaged(PostGraphOutputBinding).initCapacity(arena, post_graph_count);
+    for (semantic.symbols.items, 0..) |*symbol, id| {
         const kind = symbol.synthetic_kind orelse continue;
+        if (kind == .worklet_factory_local) {
+            if (symbol.output_name_hint.len == 0) return error.MissingWorkletFactoryOutputName;
+            const raw = binding_nodes.get(@intCast(id)) orelse return error.MissingWorkletFactoryBinding;
+            if (live) |set| if (!isNodeReachableInOutputGraph(raw, set)) continue;
+            worklet.appendAssumeCapacity(.{ .node_index = raw, .output_name_hint = symbol.output_name_hint });
+            continue;
+        }
         if (!isPostGraphOutputNameKind(kind)) continue;
         if (!isValidPostGraphOutputNameHint(kind, symbol.output_name_hint) or symbol.scope_id.isNone() or
             !isPostGraphOutputBindingKind(kind, symbol.kind))
             return error.InvalidPostGraphOutputBindingMetadata;
-        const raw = binding_nodes.get(@intCast(raw_symbol_id)) orelse return error.MissingPostGraphOutputBinding;
-        try bindings.append(allocator, .{
+        const raw = binding_nodes.get(@intCast(id)) orelse return error.MissingPostGraphOutputBinding;
+        if (live) |set| if (!isNodeReachableInOutputGraph(raw, set)) continue;
+        post_graph.appendAssumeCapacity(.{
             .node_index = raw,
             .output_name_hint = symbol.output_name_hint,
             .synthetic_kind = kind,
             .binding_kind = symbol.kind,
         });
     }
-    return bindings.toOwnedSlice(allocator);
+    std.debug.assert(worklet.items.len == worklet_count and post_graph.items.len == post_graph_count);
+    return .{ .worklet = worklet.items, .post_graph = post_graph.items };
+}
+
+test "generated binding capture preserves exact symbol order and validates discarded nodes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var temporary = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer temporary.deinit();
+    const scratch = temporary.allocator();
+    var ast = ast_mod.Ast.init(a, "");
+    var ids = [_]?u32{ 2, 1, 0, 3 };
+    for (ids) |_| _ = try ast.addNode(.{ .tag = .binding_identifier, .span = Span.EMPTY, .data = .{ .string_ref = Span.EMPTY } });
+    var symbols: [4]SemanticSymbol = @splat(testRenameSymbol(.variable_var, false));
+    for (&symbols) |*symbol| symbol.scope_id = @fromBackingInt(@as(u32, 0));
+    symbols[0].synthetic_kind = .this_capture_binding;
+    symbols[0].output_name_hint = "_this";
+    symbols[1].synthetic_kind = .worklet_factory_local;
+    symbols[1].output_name_hint = "factory";
+    symbols[2].synthetic_kind = .arguments_capture_binding;
+    symbols[2].output_name_hint = "_arguments";
+    const semantic: ModuleSemanticData = .{
+        .symbols = .fromOwnedSlice(&symbols),
+        .scopes = &.{},
+        .scope_maps = &.{},
+        .exported_names = .empty,
+        .symbol_ids = &ids,
+        .unresolved_references = .empty,
+    };
+    const both = try captureGeneratedBindings(a, scratch, &ast, &semantic, null);
+    _ = temporary.reset(.free_all);
+    try std.testing.expectEqual(1, both.worklet.len);
+    try std.testing.expectEqual(1, both.worklet[0].node_index);
+    try std.testing.expectEqual(2, both.post_graph.len);
+    try std.testing.expectEqual(2, both.post_graph[0].node_index);
+    try std.testing.expectEqual(0, both.post_graph[1].node_index);
+    var live = try std.DynamicBitSet.initEmpty(a, ids.len);
+    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const dropped = try captureGeneratedBindings(fail.allocator(), scratch, &ast, &semantic, &live);
+    try std.testing.expectEqual(0, dropped.worklet.len + dropped.post_graph.len);
+    try std.testing.expect(!fail.has_induced_failure);
+    live.set(0);
+    const kept = try captureGeneratedBindings(a, scratch, &ast, &semantic, &live);
+    try std.testing.expectEqual(0, kept.worklet.len);
+    try std.testing.expectEqual(1, kept.post_graph.len);
+    try std.testing.expectEqualStrings("_arguments", kept.post_graph[0].output_name_hint);
+    ids[3] = symbols.len;
+    try std.testing.expectError(error.InvalidGeneratedBindingSymbolId, captureGeneratedBindings(a, scratch, &ast, &semantic, &live));
+    ids[3] = 1;
+    try std.testing.expectError(error.AmbiguousWorkletFactoryBinding, captureGeneratedBindings(a, scratch, &ast, &semantic, &live));
+    ids[3] = 0;
+    try std.testing.expectError(error.AmbiguousPostGraphOutputBinding, captureGeneratedBindings(a, scratch, &ast, &semantic, &live));
+    ids[3] = null;
+    ids[1] = null;
+    try std.testing.expectError(error.MissingWorkletFactoryBinding, captureGeneratedBindings(a, scratch, &ast, &semantic, &live));
+    ids[1] = 1;
+    symbols[0].output_name_hint = "_bad";
+    try std.testing.expectError(error.InvalidPostGraphOutputBindingMetadata, captureGeneratedBindings(a, scratch, &ast, &semantic, &live));
+}
+
+test "generated binding capture checks runtime helper identity before discarding dead imports" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ast = ast_mod.Ast.init(a, "h");
+    const span: Span = .{ .start = 0, .end = 1 };
+    _ = try ast.addNode(.{ .tag = .identifier_reference, .span = span, .data = .{ .string_ref = span } });
+    var symbols = [_]SemanticSymbol{testRenameSymbol(.import_binding, false)};
+    symbols[0].scope_id = @fromBackingInt(@as(u32, 0));
+    symbols[0].synthetic_kind = .runtime_helper_import;
+    symbols[0].synthetic_name = "h";
+    symbols[0].output_name_hint = "h";
+    const semantic: ModuleSemanticData = .{
+        .symbols = .fromOwnedSlice(&symbols),
+        .scopes = &.{},
+        .scope_maps = &.{},
+        .exported_names = .empty,
+        .symbol_ids = &.{0},
+        .unresolved_references = .empty,
+    };
+    var imports: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    try imports.put(a, 0, 0);
+    const live = try std.DynamicBitSet.initEmpty(a, 1);
+    const kept = try captureRuntimeHelperImportOutputBindings(a, &ast, &semantic, &imports, null);
+    try std.testing.expectEqualStrings("h", kept[0].output_name_hint);
+    const dropped = try captureRuntimeHelperImportOutputBindings(a, &ast, &semantic, &imports, &live);
+    try std.testing.expectEqual(0, dropped.len);
+    ast.nodes.items[0].data.string_ref = Span.EMPTY;
+    try std.testing.expectError(error.RuntimeHelperImportNameMismatch, captureRuntimeHelperImportOutputBindings(a, &ast, &semantic, &imports, &live));
 }
 
 /// Preserve generated runtime-import identity metadata through post-transform
@@ -18986,6 +19059,7 @@ fn captureRuntimeHelperImportOutputBindings(
     ast: *const ast_mod.Ast,
     semantic: *const ModuleSemanticData,
     import_bindings: *const std.AutoHashMapUnmanaged(u32, u32),
+    live: ?*const std.DynamicBitSet,
 ) ![]const RuntimeHelperImportOutputBinding {
     var bindings: std.ArrayListUnmanaged(RuntimeHelperImportOutputBinding) = .empty;
     var it = import_bindings.iterator();
@@ -19006,6 +19080,7 @@ fn captureRuntimeHelperImportOutputBindings(
             return error.InvalidRuntimeHelperImportNode;
         if (!std.mem.eql(u8, ast.getText(node.data.string_ref), symbol.synthetic_name))
             return error.RuntimeHelperImportNameMismatch;
+        if (live) |set| if (!isNodeReachableInOutputGraph(raw_node, set)) continue;
         try bindings.append(allocator, .{
             .node_index = raw_node,
             .output_name_hint = symbol.output_name_hint,
@@ -22450,15 +22525,6 @@ fn dropMinifiedNodes(allocator: std.mem.Allocator, transformer: *Transformer, li
     }
 }
 
-fn keepLiveBindings(comptime Binding: type, allocator: std.mem.Allocator, bindings: []const Binding, live: ?*const std.DynamicBitSet) ![]const Binding {
-    const reachable = live orelse return bindings;
-    var kept: std.ArrayListUnmanaged(Binding) = .empty;
-    for (bindings) |binding| {
-        if (isNodeReachableInOutputGraph(binding.node_index, reachable)) try kept.append(allocator, binding);
-    }
-    return kept.toOwnedSlice(allocator);
-}
-
 fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../../semantic/class_self_sidecars.zig").Source, source_receipt: *const @import("../../../semantic/class_self_sidecars.zig").Receipt, arena_alloc: std.mem.Allocator, work_arena: *std.heap.ArenaAllocator, candidate_completed: *bool, candidate_diagnosed: *bool, published_exact: *?@import("../../../transformer/symbol_coverage.zig").ExactReport) void {
     if (module.ast == null) return;
     const work = work_arena.allocator();
@@ -23172,21 +23238,18 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         }
         break :blk &[_]u32{};
     } else &[_]u32{};
-    const owned_worklet_factory_local_bindings = if (module.semantic) |*semantic|
-        keepLiveBindings(WorkletFactoryLocalBinding, arena_alloc, captureWorkletFactoryLocalBindings(arena_alloc, transformer.ast, semantic) catch return, live_after_minify) catch return
+    const generated: GeneratedBindings = if (module.semantic) |*semantic|
+        captureGeneratedBindings(arena_alloc, work, transformer.ast, semantic, live_after_minify) catch return
     else
-        &[_]WorkletFactoryLocalBinding{};
-    const owned_post_graph_output_bindings = if (module.semantic) |*semantic|
-        keepLiveBindings(PostGraphOutputBinding, arena_alloc, capturePostGraphOutputBindings(arena_alloc, transformer.ast, semantic) catch return, live_after_minify) catch return
-    else
-        &[_]PostGraphOutputBinding{};
+        .{};
     const owned_runtime_helper_import_output_bindings = if (module.semantic) |*semantic|
-        keepLiveBindings(RuntimeHelperImportOutputBinding, arena_alloc, captureRuntimeHelperImportOutputBindings(
+        captureRuntimeHelperImportOutputBindings(
             arena_alloc,
             transformer.ast,
             semantic,
             &transformer.runtime_helper_import_bindings,
-        ) catch return, live_after_minify) catch return
+            live_after_minify,
+        ) catch return
     else
         &[_]RuntimeHelperImportOutputBinding{};
     // #2869 helper marker sidecar — sorted u32 slice. resync analyzer 가 binary search.
@@ -23213,8 +23276,8 @@ fn runCandidate(self: anytype, module: *Module, source_classes: @import("../../.
         .opaque_define_scope_owner_nodes = owned_opaque_define_scope_owner_nodes,
         .destructuring_temp_bindings = transformer.destructuring_temp_bindings,
         .preserved_class_name_nodes = owned_preserved_class_names,
-        .worklet_factory_local_bindings = owned_worklet_factory_local_bindings,
-        .post_graph_output_bindings = owned_post_graph_output_bindings,
+        .worklet_factory_local_bindings = generated.worklet,
+        .post_graph_output_bindings = generated.post_graph,
         .runtime_helper_import_output_bindings = owned_runtime_helper_import_output_bindings,
         .ref_deltas = prepass_ref_deltas,
     };
