@@ -137,6 +137,30 @@ test "Scanner: whitespace and newlines set has_newline_before" {
     try std.testing.expect(scanner.token.has_newline_before);
 }
 
+test "Scanner: spaces and tabs stop at tokens and line terminators across vector boundaries" {
+    var padding: [34]u8 = undefined;
+    for (&padding, 0..) |*c, i| c.* = if (i % 2 == 0) ' ' else '\t';
+    for (0..padding.len + 1) |len| {
+        var buf: [8 + 5 * padding.len]u8 = undefined;
+        const gap = padding[0..len];
+        const source = try std.fmt.bufPrint(&buf, "a{s}={s}\r\n{s}\u{2028}{s}b{s}", .{ gap, gap, gap, gap, gap });
+        var scanner = try Scanner.init(std.testing.allocator, source);
+        defer scanner.deinit();
+        try scanner.next();
+        try scanner.next();
+        try std.testing.expectEqual(Kind.eq, scanner.token.kind);
+        try std.testing.expectEqual(1 + len, scanner.token.span.start);
+        try std.testing.expect(!scanner.token.has_newline_before);
+        try scanner.next();
+        try std.testing.expectEqualStrings("b", scanner.tokenText());
+        try std.testing.expect(scanner.token.has_newline_before);
+        try std.testing.expectEqualSlices(u32, &.{ 0, @intCast(4 + len * 2), @intCast(7 + len * 3) }, scanner.line_offsets.items);
+        try scanner.next();
+        try std.testing.expectEqual(Kind.eof, scanner.token.kind);
+        try std.testing.expectEqual(source.len, scanner.token.span.start);
+    }
+}
+
 test "Scanner: CRLF counts as one newline" {
     const source = "a\r\nb";
     var scanner = try Scanner.init(std.testing.allocator, source);

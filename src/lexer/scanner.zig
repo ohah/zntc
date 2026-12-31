@@ -389,34 +389,33 @@ pub const Scanner = struct {
         }
     }
 
-    /// 공백 문자를 스킵한다.
-    /// 줄바꿈을 만나면 has_newline_before를 true로 설정.
-    fn skipWhitespace(self: *Scanner) !void {
-        // SIMD fast path: 16바이트씩 ASCII 공백/탭 스킵
-        while (self.current + 16 <= self.source.len) {
+    /// 들여쓰기처럼 공백이 연속할 때만 벡터로 읽는다. 줄바꿈과 유니코드
+    /// 공백은 skipWhitespace가 처리하므로 그 직전에서 멈춘다.
+    inline fn skipHorizontalRun(self: *Scanner) void {
+        while (self.source.len - self.current >= 16) {
             const chunk: @Vector(16, u8) = self.source[self.current..][0..16].*;
-            // 공백(' '=0x20) 또는 탭('\t'=0x09) 이외의 문자가 있으면 중단
             const spaces = chunk == @as(@Vector(16, u8), @splat(@as(u8, ' ')));
             const tabs = chunk == @as(@Vector(16, u8), @splat(@as(u8, '\t')));
             const ws_mask = @as(u16, @bitCast(spaces | tabs));
-            if (ws_mask == 0xFFFF) {
-                // 16바이트 모두 공백/탭
-                self.current += 16;
-            } else {
-                // 첫 번째 비공백 위치로 이동
-                const skip = @ctz(~ws_mask);
-                self.current += skip;
-                break;
+            if (ws_mask != 0xFFFF) {
+                self.current += @ctz(~ws_mask);
+                return;
             }
+            self.current += 16;
         }
+    }
 
-        // 스칼라 루프: 나머지 + 줄바꿈/유니코드 공백 처리
+    /// 공백 문자를 스킵한다.
+    /// 줄바꿈을 만나면 has_newline_before를 true로 설정.
+    fn skipWhitespace(self: *Scanner) !void {
         while (!self.isAtEnd()) {
             const c = self.peek();
             switch (c) {
                 ' ', '\t', 0x0B, 0x0C => {
-                    // 일반 공백: space, tab, vertical tab, form feed
                     self.current += 1;
+                    // 토큰이 붙어 있거나 한 칸만 떨어진 경우 벡터 비교를 생략한다.
+                    const following = self.peek();
+                    if (following == ' ' or following == '\t') self.skipHorizontalRun();
                 },
                 '\n', '\r' => {
                     // 줄바꿈
