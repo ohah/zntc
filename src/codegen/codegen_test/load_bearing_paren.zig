@@ -161,6 +161,17 @@ test "load-bearing: 주석이 arrow body object 마크 무력화 ()=>(/*c*/{a:1}
     try expectParenSurvives(r.output, "({ a: 1 })");
 }
 
+test "load-bearing: pending comments wait for their arrow body during minification" {
+    var r = try helpers.e2eWithComments(
+        std.testing.allocator,
+        "before();var f=()=>(/*drop*//*!keep*/{a:1});after();",
+        .{ .minify_whitespace = true },
+        ".js",
+    );
+    defer r.deinit();
+    try std.testing.expectEqualStrings("before();var f=()=>/*!keep*/({a:1});after();", r.output);
+}
+
 test "load-bearing: for-init sequence 의 in 누수 for((a in b),c;;)" {
     var r = try e2e(std.testing.allocator, "for ((a in b), c;;) {}");
     defer r.deinit();

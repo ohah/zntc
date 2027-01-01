@@ -79,7 +79,10 @@ pub fn emitExpr(self: anytype, idx: NodeIndex, level: Level, flags: ExprFlags) E
     // With a runtime helper preamble, leading Program comments belong between
     // the preamble and the first source statement. emitProgram flushes them there.
     const defer_program_comments = node.tag == .program and self.options.program_preamble.len > 0;
-    if (!defer_program_comments and node.span.start != node.span.end and node.span.start & Ast.STRING_TABLE_BIT == 0) {
+    if (self.next_comment_idx < self.comments.len and !defer_program_comments and
+        node.span.start != node.span.end and node.span.start & Ast.STRING_TABLE_BIT == 0 and
+        self.comments[self.next_comment_idx].start <= node.span.start)
+    {
         // 주석이 buf 위치를 밀면 statement-start 마크(stmt_start/arrow_expr_start 등)와
         // 어긋나 `(/*c*/{a:1}).b` 같은 object/class/destructuring 의 wrap 이 유실된다
         // (legal 주석은 minify 에서도 살아남아 프로덕션 깨짐). save/restore 로 마크를 주석
