@@ -14,10 +14,13 @@ previous: Arena.State = .init,
 pub const Worker = struct {
     parse: Scratch = .{},
     transform: Scratch = .{},
+    aliases: @import("../../../util/relocation.zig").Relocation.Index = .empty,
 
     pub fn deinit(self: Worker, allocator: std.mem.Allocator) void {
         self.parse.deinit(allocator);
         self.transform.deinit(allocator);
+        var aliases = self.aliases;
+        aliases.deinit(allocator);
     }
 };
 

@@ -260,9 +260,11 @@ fn resultArrayBytes(module: *const module_mod.Module) usize {
 
 /// The module keeps what it holds at the end of the step. If there is no memory for a copy, it keeps
 /// everything.
-fn keepResult(module: *module_mod.Module, step: *std.heap.ArenaAllocator) void {
+fn keepResult(module: *module_mod.Module, step: *std.heap.ArenaAllocator, scratch: ?*Scratch) void {
     const relocation = @import("../../../util/relocation.zig");
     var move = relocation.Relocation.init(step, module.parse_arena.?.allocator()) catch return relocation.adopt(module.parse_arena.?, step);
+    if (scratch) |s| move.takeIndex(&s.aliases);
+    defer if (scratch) |s| move.returnIndex(&s.aliases);
     var storage: ResultStorage = undefined;
     if (module.ast) |*ast| {
         if (ast.nodes.items.len != 0 and move.holds(@intFromPtr(ast.nodes.items.ptr))) {
@@ -434,7 +436,7 @@ pub fn parseInput(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*S
     const module = self.modules.at(@backingInt(idx));
     step.* = if (scratch) |s| s.parse.take(self.allocator) else .init(self.allocator);
     defer if (scratch) |s| s.parse.release(step) else step.deinit();
-    defer keepResult(module, step);
+    defer keepResult(module, step, scratch);
     const arena_alloc = step.allocator();
     const plugin_runner = self.pluginRunnerWithBuiltins();
 

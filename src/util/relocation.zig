@@ -13,7 +13,7 @@ pub const Relocation = struct {
     ranges: []const Range,
     /// Two fields can hold the same list, and some code compares addresses to see that. They get
     /// the same copy.
-    moved: std.AutoHashMapUnmanaged(Range, usize) = .empty,
+    moved: std.AutoHashMap(Range, usize),
     /// Copies of texts that names point into.
     texts: std.ArrayList(Text) = .empty,
 
@@ -34,7 +34,29 @@ pub const Relocation = struct {
             range.* = .{ .start = @intFromPtr(used), .end = @intFromPtr(used) + size };
             node = used.next;
         }
-        return .{ .from = from, .to = to, .owner = to, .ranges = ranges };
+        return .{ .from = from, .to = to, .owner = to, .ranges = ranges, .moved = .init(from.allocator()) };
+    }
+
+    // The alias index is temporary even if the caller adopts the entire
+    // source arena on failure. A worker can keep its empty buckets between
+    // files by allocating them independently of that arena.
+    pub const Index = std.AutoHashMapUnmanaged(Range, usize);
+
+    pub fn takeIndex(self: *Relocation, index: *Index) void {
+        std.debug.assert(self.moved.capacity() == 0 and index.count() == 0);
+        self.moved = index.move().promote(self.from.child_allocator);
+    }
+
+    pub fn returnIndex(self: *Relocation, index: *Index) void {
+        std.debug.assert(index.capacity() == 0);
+        // A large dependency should not increase the cost of clearing the
+        // table for every small file that follows it.
+        if (self.moved.capacity() > 256) {
+            self.moved.clearAndFree();
+        } else {
+            self.moved.clearRetainingCapacity();
+            index.* = self.moved.unmanaged.move();
+        }
     }
 
     /// Copy a finished edit into its own blocks. Growing the module's last
@@ -130,7 +152,7 @@ pub const Relocation = struct {
             const copy = try self.to.allocWithOptions(info.child, at.len, .of(info.child), comptime info.sentinel());
             @memcpy(copy, at.*);
             at.* = copy;
-            try self.moved.put(self.from.allocator(), old, @intFromPtr(copy.ptr));
+            try self.moved.put(old, @intFromPtr(copy.ptr));
         }
         if (comptime holdsPointer(info.child)) for (@constCast(at.*)) |*element| try self.value(element);
     }
@@ -144,7 +166,7 @@ pub const Relocation = struct {
             // What lies elsewhere can point into `from`, too. A type that relocates itself has an
             // owner who does that.
             if (comptime !holdsPointer(Child) or (@typeInfo(Child) == .@"struct" and @hasDecl(Child, "relocate"))) return;
-            const known = try self.moved.getOrPut(self.from.allocator(), old);
+            const known = try self.moved.getOrPut(old);
             if (known.found_existing) return;
             known.value_ptr.* = start;
             return self.value(@constCast(at.*));
@@ -156,7 +178,7 @@ pub const Relocation = struct {
         const copy = try self.to.create(Child);
         copy.* = at.*.*;
         at.* = copy;
-        try self.moved.put(self.from.allocator(), old, @intFromPtr(copy));
+        try self.moved.put(old, @intFromPtr(copy));
         try self.value(copy);
     }
 
@@ -173,7 +195,7 @@ pub const Relocation = struct {
         const capacity = std.math.add(usize, at.items.len, extra) catch return error.OutOfMemory;
         const copy = try self.to.alloc(T, capacity);
         @memcpy(copy[0..at.items.len], at.items);
-        try self.moved.put(self.from.allocator(), old, @intFromPtr(copy.ptr));
+        try self.moved.put(old, @intFromPtr(copy.ptr));
         at.items = copy[0..at.items.len];
         at.capacity = capacity;
     }
@@ -209,7 +231,7 @@ pub const Relocation = struct {
                 for (at.keys(), at.values()) |key, *value_ptr| copy.putAssumeCapacityNoClobber(key, value_ptr.*);
             }
             at.* = copy;
-            try self.moved.put(self.from.allocator(), old, @intFromPtr(at));
+            try self.moved.put(old, @intFromPtr(at));
         }
         if (comptime !holdsPointer(Map.Data)) return;
         var entries = at.iterator();
@@ -229,7 +251,7 @@ pub const Relocation = struct {
                 return;
             }
             at.* = try at.clone(self.to);
-            try self.moved.put(self.from.allocator(), old, @intFromPtr(at));
+            try self.moved.put(old, @intFromPtr(at));
         }
         if (comptime !holdsPointer(Map.KV)) return;
         var entries = at.iterator();
@@ -278,6 +300,72 @@ fn holdsPointer(comptime T: type) bool {
         } else false,
         else => false,
     };
+}
+
+test "relocation reuses empty buckets even when the next file occupies the same addresses" {
+    const a = std.testing.allocator;
+    var step = std.heap.ArenaAllocator.init(a);
+    defer step.deinit();
+    var owner = std.heap.ArenaAllocator.init(a);
+    defer owner.deinit();
+    var index: Relocation.Index = .empty;
+    defer index.deinit(a);
+    _ = try step.allocator().alloc(u8, 4096);
+    var address: usize = 0;
+    var buckets: usize = 0;
+    var first: []const u8 = undefined;
+    for ([_][]const u8{ "first", "other" }, 0..) |name, i| {
+        try std.testing.expect(step.reset(.retain_capacity));
+        const source = try step.allocator().dupe(u8, name);
+        if (i == 0) address = @intFromPtr(source.ptr);
+        try std.testing.expectEqual(address, @intFromPtr(source.ptr));
+        var refs = [_][]const u8{ source, source };
+        var move = try Relocation.init(&step, owner.allocator());
+        move.takeIndex(&index);
+        defer move.returnIndex(&index);
+        try std.testing.expectEqual(0, move.moved.count());
+        try move.value(&refs);
+        try std.testing.expect(refs[0].ptr == refs[1].ptr);
+        try std.testing.expect(refs[0].ptr != source.ptr);
+        if (i == 0) {
+            first = refs[0];
+            buckets = @intFromPtr(move.moved.unmanaged.metadata.?);
+        }
+        try std.testing.expectEqual(buckets, @intFromPtr(move.moved.unmanaged.metadata.?));
+        try std.testing.expectEqualStrings("first", first);
+        try std.testing.expectEqualStrings(name, refs[0]);
+    }
+    try std.testing.expectEqual(0, index.count());
+    var large = try Relocation.init(&step, owner.allocator());
+    large.takeIndex(&index);
+    try large.moved.ensureTotalCapacity(257);
+    large.returnIndex(&index);
+    try std.testing.expectEqual(0, index.capacity());
+}
+
+test "relocation returns the alias index after a failed copy adopts the input" {
+    const a = std.testing.allocator;
+    var index: Relocation.Index = .empty;
+    defer index.deinit(a);
+    var owner = std.heap.ArenaAllocator.init(a);
+    defer owner.deinit();
+    var step = std.heap.ArenaAllocator.init(a);
+    defer step.deinit();
+    var first = try step.allocator().dupe(u8, "first");
+    var second = try step.allocator().dupe(u8, "second");
+    var failing = std.testing.FailingAllocator.init(owner.allocator(), .{ .fail_index = 1 });
+    {
+        var move = try Relocation.init(&step, failing.allocator());
+        move.takeIndex(&index);
+        defer move.returnIndex(&index);
+        try move.value(&first);
+        try std.testing.expectError(error.OutOfMemory, move.value(&second));
+        adopt(&owner, &step);
+    }
+    try std.testing.expect(index.capacity() > 0);
+    try std.testing.expectEqual(0, index.count());
+    try std.testing.expectEqualStrings("first", first);
+    try std.testing.expectEqualStrings("second", second);
 }
 
 test "reserving space during relocation preserves aliases and the next append" {
