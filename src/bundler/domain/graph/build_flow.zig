@@ -969,7 +969,7 @@ fn collectRnAssetMetadata(self: *ModuleGraph) !void {
     while (i < count) : (i += 1) {
         const m = self.modules.at(i);
         if (m.rn_asset_metadata) |meta| {
-            try self.rn_asset_metadata.append(self.allocator, meta);
+            try self.rn_asset_metadata.append(self.allocator, meta.*);
         }
     }
 }

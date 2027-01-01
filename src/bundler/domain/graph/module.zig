@@ -1092,8 +1092,9 @@ pub const Module = struct {
     /// #4438 디스크 캐시 무효화 키(parse 시 계산, parser flags 가 살아있을 때 캡처). 0 = 미설정
     /// (디스크 캐시 비활성 또는 가상 모듈). graph 의 디스크 store/load 가 이 키로 디스크를 조회.
     disk_cache_key: u64 = 0,
-    /// file/copy 로더의 asset 출력 정보. null이면 asset이 아님.
-    asset_data: ?AssetData = null,
+    /// Loader metadata lives with its payload in the module's parse arena.
+    /// Script modules need only the pointers, even in a graph with no assets.
+    asset_data: ?*const AssetData = null,
     /// 이 asset 은 data URL 로 인라인하면 안 된다 (#4466).
     ///
     /// CSS 가 `url(./sprite.svg#icon)` / `url(./f.eot?#iefix)` 처럼 **suffix 를 달아**
@@ -1112,9 +1113,9 @@ pub const Module = struct {
     /// RN AssetRegistry metadata (이미지 모듈만, asset_registry 활성 시). parse_arena 소유 —
     /// finalize 의 collectRnAssetMetadata 가 graph 단위 list 로 borrow 재수집하고, reparse/store
     /// 가 arena 라이프사이클로 자동 정합한다(위상 보존 경로에서 unchanged 모듈 metadata 보존).
-    rn_asset_metadata: ?RnAssetMetadata = null,
+    rn_asset_metadata: ?*const RnAssetMetadata = null,
     /// CSS 번들링 메타데이터. null이면 CSS 모듈이 아님.
-    css_data: ?CssData = null,
+    css_data: ?*const CssData = null,
 
     /// file/copy 로더용 asset 메타데이터. parse_arena 소유.
     /// emitter가 asset 파일을 출력 디렉토리에 복사할 때 사용.
@@ -1125,8 +1126,6 @@ pub const Module = struct {
         content_hash: [8]u8,
         /// 출력 파일명 (예: "logo-a1b2c3d4.png"). parse_arena 할당.
         output_name: []const u8,
-        /// 원본 확장자 (dot 포함, 예: ".png")
-        ext: []const u8,
         /// RN scale variants — 항상 오름차순. @1.5x/@2x 파일 발견 시 [1,1.5,2].
         /// Metro AssetRegistry의 `scales` 필드에 직렬화.
         scales: []const Scale = &.{1},

@@ -32,6 +32,17 @@ pub fn sourceArena(self: *ModuleGraph, module: *Module) ?std.mem.Allocator {
     return module.parse_arena.?.allocator();
 }
 
+/// Publish only a complete record. Its slices already live in this arena.
+fn loaderMetadata(graph: *ModuleGraph, module: *Module, arena: std.mem.Allocator, value: anytype) ?*const @TypeOf(value) {
+    const record = arena.create(@TypeOf(value)) catch {
+        graph.addDiag(.read_error, .@"error", module.path, Span.EMPTY, .parse, "Out of memory while storing loader metadata", null);
+        module.state = .ready;
+        return null;
+    };
+    record.* = value;
+    return record;
+}
+
 /// CSS 모듈을 파싱한다.
 /// 파일을 읽어서 @import 규칙을 추출하고, import_records에 등록한다.
 /// CSS 소스는 module.source에 보존하여 css_emitter에서 사용한다.
@@ -123,15 +134,58 @@ pub fn parseCssModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
         module.import_records = records;
     }
 
-    module.css_data = .{
+    module.css_data = loaderMetadata(self, module, arena_alloc, Module.CssData{
         .import_count = import_count,
         .url_count = url_count,
         .strip_end = strip_end,
         .prefix_decls = scan_result.prefix_decls,
-    };
+    }) orelse return;
     module.exports_kind = .esm; // CSS는 ESM side-effect import로 처리
     module.side_effects = true; // CSS는 항상 side-effect
     module.state = .parsed;
+}
+
+test "CSS loader metadata follows the module arena and failure keeps the sheet unpublished" {
+    const t = std.testing;
+    const ResolveCache = @import("../dependency/resolve_cache.zig").ResolveCache;
+    var cache = ResolveCache.init(t.allocator, .{ .inputs = @import("../../tests/test_helpers.zig").inputs });
+    defer cache.deinit();
+    var graph = ModuleGraph.init(t.allocator, &cache);
+    defer graph.deinit();
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    var module = Module.init(.fromUsize(0), "/style.css");
+    defer module.deinit(t.allocator);
+    // Only fail allocations inside the arena. Its header transfers to the store.
+    const arena = try t.allocator.create(std.heap.ArenaAllocator);
+    arena.* = .init(failing.allocator());
+    module.parse_arena = arena;
+    module.source_from_plugin = true;
+    module.source = "p{color:red}";
+    parseCssModule(&graph, t.io, &module);
+    try t.expect(failing.has_induced_failure);
+    try t.expect(module.css_data == null and module.state == .ready);
+    try t.expectEqual(1, graph.diagnostics.items.len);
+    try t.expectEqual(.read_error, graph.diagnostics.items[0].code);
+    try t.expect(graph.preserved_graph_invalidated);
+
+    failing.fail_index = std.math.maxInt(usize);
+    module.source = "@import 'common.css';p{background:url(image.png)}";
+    parseCssModule(&graph, t.io, &module);
+    try t.expectEqual(.parsed, module.state);
+    const css = module.css_data.?;
+    try t.expectEqual(1, css.import_count);
+    try t.expectEqual(1, css.url_count);
+    try t.expectEqualStrings("common.css", module.import_records[0].specifier);
+    try t.expectEqualStrings("image.png", module.import_records[1].specifier);
+
+    var store = @import("module_store.zig").PersistentModuleStore.init(t.allocator);
+    defer store.deinit();
+    store.putModule(module.path, &module, 1);
+    try t.expect(module.parse_arena == null);
+    const cached = store.getIfFresh(module.path, 1) orelse return error.CacheMiss;
+    try t.expect(cached.module.css_data == css);
+    try t.expectEqual(1, cached.module.css_data.?.url_count);
+    try t.expectEqualStrings("image.png", cached.module.import_records[1].specifier);
 }
 
 /// The file that a `url()` names. Module paths cannot hold `#` and `?`, which start a suffix there.
@@ -275,18 +329,17 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
             else
                 ScaleCollection{ .scales = &.{1}, .variants = &.{} };
 
-            module.asset_data = .{
+            module.asset_data = loaderMetadata(self, module, arena_alloc, Module.AssetData{
                 .raw_content = raw,
                 .content_hash = hash,
                 .output_name = output_name,
-                .ext = ext,
                 .scales = scales_result.scales,
                 .scale_variants = scales_result.variants,
                 .scale_inputs = scales_result.candidates,
                 // 이 시점 module.loader 는 아직 원본(.file/.copy) — 아래 asset_registry 분기가
                 // .javascript 로 전환하기 전이다. reparse 가 복원할 원본 loader 를 보존.
                 .original_loader = module.loader,
-            };
+            }) orelse return;
 
             // On Node the value is also used as a path, and React Native looks the name up.
             const is_url = self.resolve_cache.platform != .node and self.asset_registry == null;
@@ -323,10 +376,10 @@ pub fn parseAssetModule(self: *ModuleGraph, io: std.Io, module: *Module) void {
                     module.state = .ready;
                     return;
                 };
-                module.source = emitted.source;
                 // metadata(parse_arena 소유)를 module 에 저장 — finalize 의 collectRnAssetMetadata
                 // 가 graph list 로 재수집한다. graph 공유 list 직접 append 가 사라져 mutex 불요.
-                module.rn_asset_metadata = emitted.metadata;
+                module.rn_asset_metadata = loaderMetadata(self, module, arena_alloc, emitted.metadata) orelse return;
+                module.source = emitted.source;
                 module.module_type = .js;
                 module.loader = .javascript;
                 return;
