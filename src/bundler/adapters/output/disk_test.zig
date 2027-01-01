@@ -69,3 +69,42 @@ test "workers that check inputs in parallel reject a clean that would remove a t
     try t.expectEqual(0, disk.written_count);
     try t.expectEqualStrings("before", try tmp.dir.readFileAlloc(io, "dist/alias.js", a, .limited(64)));
 }
+
+test "workers that check inputs honor path order across ranges and resolve missing leaves under links" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dist");
+    tmp.dir.symLink(io, "dist", "alias", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    try tmp.dir.symLink(io, "gone", "dangling", .{});
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const dangling = try fs_path.join(a, &.{ root, "dangling" });
+    const missing = try fs_path.join(a, &.{ root, "alias", "next.js" });
+    const report_path = try fs_path.join(a, &.{ root, "report.json" });
+
+    // With two workers the second range belongs to worker 1, the third
+    // to worker 0. Reducing by worker number would reverse their errors.
+    for ([_]bool{ true, false }) |report_first| {
+        var disk = DiskOutput.init(allocator, io, root);
+        defer disk.deinit();
+        var report: DiskOutput.Report = .{ .path = report_path };
+        disk.report = &report;
+        try disk.writeFile("dist/next.js", "never written");
+        var inputs: [1024][]const u8 = @splat("");
+        inputs[64] = if (report_first) report_path else dangling;
+        inputs[128] = missing;
+        inputs[192] = if (report_first) dangling else report_path;
+        try disk.protectAll(&inputs);
+        try t.expectError(if (report_first) error.WouldOverwriteInput else error.InvalidOutputPath, disk.flush());
+        try t.expectEqual(@as(?anyerror, if (report_first) error.OutputPathCollision else null), report.failure);
+        try t.expectEqual(0, disk.written_count);
+    }
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "dist/next.js", .{}));
+}

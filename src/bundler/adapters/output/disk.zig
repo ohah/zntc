@@ -86,28 +86,36 @@ fn key(a: std.mem.Allocator, name: []const u8) ![]const u8 {
 
 /// Resolve the deepest existing ancestor. A dangling link is not a new path.
 fn canonical(self: *DiskOutput, name: []const u8) ![]const u8 {
+    return self.canonicalPath(name, false);
+}
+
+fn canonicalPath(self: *DiskOutput, name: []const u8, known_missing: bool) ![]const u8 {
     const a = self.arena.allocator();
     var base = name;
     while (true) {
-        const real = cwd().realPathFileAlloc(self.io, base, a) catch |err| switch (err) {
-            error.FileNotFound => {
-                // Creating a missing directory can turn "missing/../source"
-                // into an alias for an existing file after the stat pass.
-                if (std.mem.eql(u8, fs_path.basename(base), "..")) return error.InvalidOutputPath;
-                if (cwd().statFile(self.io, base, .{ .follow_symlinks = false })) |stat| {
-                    if (stat.kind == .sym_link) return error.InvalidOutputPath;
-                } else |e| if (e != error.FileNotFound) return e;
-                base = fs_path.dirname(base) orelse {
-                    const here = try std.process.currentPathAlloc(self.io, a);
-                    return key(a, try fs_path.resolve(a, &.{ here, name }));
-                };
-                continue;
-            },
-            else => return err,
+        // The input stat already ruled out an existing target. Still check for
+        // a dangling symlink and resolve the parent just as for a failed realpath.
+        if (!known_missing or base.len < name.len) {
+            const resolved = cwd().realPathFileAlloc(self.io, base, a) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return err,
+            };
+            if (resolved) |real| {
+                if (base.len == name.len) return key(a, real);
+                const rest = std.mem.trimStart(u8, name[base.len..], if (fs_path.sep == '/') "/" else "/\\");
+                return key(a, try fs_path.resolve(a, &.{ real, rest }));
+            }
+        }
+        // Creating a missing directory can turn "missing/../source"
+        // into an alias for an existing file after the stat pass.
+        if (std.mem.eql(u8, fs_path.basename(base), "..")) return error.InvalidOutputPath;
+        if (cwd().statFile(self.io, base, .{ .follow_symlinks = false })) |stat| {
+            if (stat.kind == .sym_link) return error.InvalidOutputPath;
+        } else |e| if (e != error.FileNotFound) return e;
+        base = fs_path.dirname(base) orelse {
+            const here = try std.process.currentPathAlloc(self.io, a);
+            return key(a, try fs_path.resolve(a, &.{ here, name }));
         };
-        if (base.len == name.len) return key(a, real);
-        const rest = std.mem.trimStart(u8, name[base.len..], if (fs_path.sep == '/') "/" else "/\\");
-        return key(a, try fs_path.resolve(a, &.{ real, rest }));
     }
 }
 
@@ -250,9 +258,9 @@ pub fn validate(self: *DiskOutput) !void {
     if (escaped) return error.InvalidOutputPath;
 }
 
-/// Every input checks the same immutable output layout. Each range owns its
-/// path scratch and records only its first failure and any earlier report
-/// collision. Commit the results in input order before allowing a single write.
+/// Workers share an immutable output layout and reuse private path scratch.
+/// Each range records its first failure and any earlier report collision.
+/// Commit in input order before allowing a single write.
 const InputCheck = struct {
     paths: *const Paths,
     allow_overwrite: bool,
@@ -271,31 +279,48 @@ const InputCheck = struct {
         const inputs = disk.inputs.items;
         if (inputs.len == 0) return;
         const limit = 8;
-        var results: [limit]Result = @splat(.{});
-        const workers = if (builtin.single_threaded or inputs.len < 1024) 1 else @min(limit, inputs.len / 512, std.Thread.getCpuCount() catch 1);
-        const count = std.math.divCeil(usize, inputs.len, workers) catch unreachable;
+        const workers: usize = if (builtin.single_threaded or inputs.len < 1024) 1 else @min(limit, inputs.len / 512, std.Thread.getCpuCount() catch 1);
+        // Missing probes cluster at the end and need real paths even without
+        // --clean. Spread small ranges across workers while retaining input order.
+        const per_worker = 8;
+        const width = std.math.divCeil(usize, inputs.len, if (workers == 1) 1 else workers * per_worker) catch unreachable;
+        var storage: [limit * per_worker]Result = @splat(.{});
+        const results = storage[0 .. std.math.divCeil(usize, inputs.len, width) catch unreachable];
         var group: std.Io.Group = .init;
-        for (results[0..workers], 0..) |*result, i| {
-            const range = inputs[i * count .. @min(inputs.len, (i + 1) * count)];
+        for (0..workers) |i| {
             if (i + 1 == workers) {
-                check.worker(disk.io, range, result);
+                check.worker(disk.io, inputs, results, width, i, workers);
             } else {
-                group.async(disk.io, worker, .{ check, disk.io, range, result });
+                group.async(disk.io, worker, .{ check, disk.io, inputs, results, width, i, workers });
             }
         }
         if (workers > 1) try group.await(disk.io);
-        for (results[0..workers]) |result| {
+        for (results) |result| {
             if (result.report_collision) disk.report.?.failure = error.OutputPathCollision;
             if (result.failure) |err| return err;
         }
     }
 
-    fn worker(check: *const InputCheck, io: std.Io, inputs: []const []const u8, result: *Result) void {
+    fn worker(
+        check: *const InputCheck,
+        io: std.Io,
+        inputs: []const []const u8,
+        results: []Result,
+        width: usize,
+        first: usize,
+        stride: usize,
+    ) void {
         var reader = DiskOutput.init(std.heap.page_allocator, io, "");
         defer reader.deinit();
-        check.inspect(&reader, inputs, result) catch |err| {
-            result.failure = err;
-        };
+        var i = first;
+        while (i < results.len) : (i += stride) {
+            const start = i * width;
+            const range = inputs[start..][0..@min(width, inputs.len - start)];
+            check.inspect(&reader, range, &results[i]) catch |err| {
+                results[i].failure = err;
+                return;
+            };
+        }
     }
 
     fn inspect(check: *const InputCheck, reader: *DiskOutput, inputs: []const []const u8, result: *Result) !void {
@@ -311,7 +336,7 @@ const InputCheck = struct {
                 if (check.clean_root == null) continue;
             }
             defer _ = reader.arena.reset(.retain_capacity);
-            const protected = reader.canonical(input) catch |err| switch (err) {
+            const protected = reader.canonicalPath(input, stat == null) catch |err| switch (err) {
                 // The lookups of a linked file include names below that file
                 // (`linked.js/package.json`). Nothing can exist or be written there.
                 error.NotDir => continue,
