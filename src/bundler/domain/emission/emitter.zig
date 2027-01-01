@@ -4021,6 +4021,9 @@ pub fn emitModuleWithHolderReservations(
     // records the source path and contents when it places the module.
     if (cg.sm_builder) |*sm| {
         cg.line_offsets = module.line_offsets;
+        // Workers copy names when publishing an owned body. A serial join
+        // consumes them while this module and its source are still live.
+        sm.borrowNamesFrom(module.source);
         scratch.lendMappings(sm);
     }
     // Both a failed emit and a completed one return the array. A serial

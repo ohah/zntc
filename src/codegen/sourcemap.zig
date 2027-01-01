@@ -278,8 +278,11 @@ pub const SourceMapBuilder = struct {
     /// minified 식별자를 원본 이름으로 표시하는 데 사용.
     names: std.ArrayList([]const u8) = .empty,
     /// names 배열 dedup 용 — 같은 원본 이름 여러 번 등장 시 같은 인덱스 반환.
-    /// 키는 builder allocator 로 dupe 된 문자열 (names 배열과 ownership 공유).
+    /// Each key points to the same text as its entry in names.
     name_index_map: std.StringHashMapUnmanaged(u32) = .empty,
+    // Only a module-local builder can use source slices as interned keys.
+    // Final maps can outlive the graph and keep their own copies.
+    name_source: []const u8 = &.{},
 
     const SourceContent = struct {
         text: []const u8,
@@ -300,7 +303,7 @@ pub const SourceMapBuilder = struct {
     pub fn deinit(self: *SourceMapBuilder) void {
         for (self.sources.items[self.borrowed_source_prefix..]) |s| self.allocator.free(s);
         for (self.source_contents.items) |c| if (!c.borrowed) self.allocator.free(c.text);
-        for (self.names.items) |n| self.allocator.free(n);
+        for (self.names.items) |n| if (!self.borrowsName(n)) self.allocator.free(n);
         self.mappings.deinit(self.mapping_allocator);
         self.sources.deinit(self.allocator);
         self.source_contents.deinit(self.allocator);
@@ -383,19 +386,31 @@ pub const SourceMapBuilder = struct {
         try self.source_contents.append(self.allocator, .{ .text = content, .borrowed = true });
     }
 
-    /// names 배열에 식별자 추가 — 같은 이름은 첫 인덱스 반환 (dedup). 키는 builder
-    /// allocator 로 dupe 되어 names 배열과 ownership 공유. mangler rename 발생 시
-    /// 원본 이름을 등록해 mapping.name_index 로 참조.
+    /// The source must stay immutable through the last use of this builder's
+    /// names. Transformed names can point into a growable string table instead.
+    pub fn borrowNamesFrom(self: *SourceMapBuilder, source: []const u8) void {
+        std.debug.assert(self.names.items.len == 0);
+        self.name_source = source;
+    }
+
+    fn borrowsName(self: *const SourceMapBuilder, name: []const u8) bool {
+        if (name.len == 0 or name.len > self.name_source.len) return false;
+        const offset = @intFromPtr(name.ptr) -% @intFromPtr(self.name_source.ptr);
+        return offset <= self.name_source.len - name.len;
+    }
+
+    /// Intern the first spelling. Copy any text outside the stable source.
     pub fn addName(self: *SourceMapBuilder, name: []const u8) !u32 {
         const entry = try self.name_index_map.getOrPut(self.allocator, name);
         if (entry.found_existing) return entry.value_ptr.*;
         errdefer _ = self.name_index_map.remove(name);
         if (self.names.items.len >= Mapping.max_names) return error.OutOfMemory;
-        const copy = try self.allocator.dupe(u8, name);
-        errdefer self.allocator.free(copy);
+        const borrowed = self.borrowsName(name);
+        const text = if (borrowed) name else try self.allocator.dupe(u8, name);
+        errdefer if (!borrowed) self.allocator.free(text);
         const idx: u32 = @intCast(self.names.items.len);
-        try self.names.append(self.allocator, copy);
-        entry.key_ptr.* = copy;
+        try self.names.append(self.allocator, text);
+        entry.key_ptr.* = text;
         entry.value_ptr.* = idx;
         return idx;
     }

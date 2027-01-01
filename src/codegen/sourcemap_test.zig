@@ -3,6 +3,37 @@ const sourcemap = @import("sourcemap.zig");
 const encodeVLQ = sourcemap.encodeVLQ;
 const SourceMapBuilder = sourcemap.SourceMapBuilder;
 
+test "source map names borrow only complete source slices until module publication" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var local = SourceMapBuilder.init(a);
+            defer local.deinit();
+            var published = SourceMapBuilder.init(a);
+            defer published.deinit();
+            var source = "first last!".*;
+            local.borrowNamesFrom(source[0..10]);
+            var generated = "other".*;
+            try std.testing.expectEqual(0, try local.addName(source[0..5]));
+            try std.testing.expectEqual(1, try local.addName(&generated));
+            try std.testing.expectEqual(2, try local.addName(source[6..10]));
+            try std.testing.expectEqual(3, try local.addName(source[6..]));
+            try std.testing.expectEqual(0, try local.addName("first"));
+            try std.testing.expect(local.names.items[0].ptr == source[0..5].ptr);
+            try std.testing.expect(local.names.items[2].ptr == source[6..10].ptr);
+            try std.testing.expect(local.names.items[3].ptr != source[6..].ptr);
+            @memset(&generated, 'x');
+            try std.testing.expectEqual(1, try local.addName("other"));
+            for (local.names.items, 0..) |name, i| {
+                try std.testing.expectEqual(i, try published.addName(name));
+                try std.testing.expect(published.names.items[i].ptr != name.ptr);
+            }
+            try std.testing.expectEqualStrings("other", published.names.items[1]);
+            try std.testing.expectEqualStrings("last!", published.names.items[3]);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
 test "VLQ: consecutive short deltas and both ends of the lookup table" {
     const a = std.testing.allocator;
     var buf: std.ArrayList(u8) = .empty;
