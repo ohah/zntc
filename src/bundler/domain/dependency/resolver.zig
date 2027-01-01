@@ -106,7 +106,7 @@ fn matchTsPathEntry(entry: @import("../../../config.zig").TsConfig.PathEntry, sp
 /// 포인터가 이후 다른 스레드의 삽입(map rehash)에도 dangling 되지 않게 한다.
 pub const DirEntryCache = struct {
     filesystem: fs.FileSystem,
-    /// 디렉토리 절대 경로 → 엔트리 집합. null이면 디렉토리가 존재하지 않음 (negative 캐시).
+    /// Absolute directory paths. A null value records an unavailable listing.
     cache: std.StringHashMapUnmanaged(?*EntrySet) = .empty,
     rwlock: spin.SpinRwLock = .{},
     // Sibling imports can read the same immutable listing without competing
@@ -127,6 +127,10 @@ pub const DirEntryCache = struct {
         absent: std.AutoHashMapUnmanaged(u64, void) = .empty,
         absent_lock: spin.SpinLock = .{},
         realpath_loader: std.Io.Mutex = .init,
+        // Only a direct NotFound from listDir can start a shortcut. The
+        // length names a prefix of this same path, never another allocation.
+        not_found: bool = false,
+        next_search: std.atomic.Value(usize) = .init(0),
 
         fn isLink(set: *const EntrySet, name: []const u8) bool {
             return set.dirs.contains(name) and set.files.contains(name);
@@ -276,7 +280,8 @@ pub const DirEntryCache = struct {
     pub fn reread(self: *DirEntryCache, io: std.Io, dir_path: []const u8, allocator: std.mem.Allocator, list: *std.ArrayList([]const u8)) !void {
         const slot = self.cache.getPtr(dir_path) orelse return;
         const old = slot.* orelse return;
-        const now = self.buildEntrySet(io, old.key) orelse return;
+        if (old.not_found) return;
+        const now = self.buildEntrySet(io, old.key, false) orelse return;
         errdefer self.destroyEntrySet(now);
         for ([_]Kind{ .file, .dir }) |kind| {
             const names, const known = switch (kind) {
@@ -313,8 +318,7 @@ pub const DirEntryCache = struct {
         self.recent[set.key.index(self.recent.len)].store(set, .release);
     }
 
-    // A cached null means the directory was missing. Only the outer null
-    // requires a filesystem lookup.
+    // Only the outer null requires a filesystem lookup.
     fn lookup(self: *DirEntryCache, key: StringKey) ??*EntrySet {
         if (self.recent[key.index(self.recent.len)].load(.acquire)) |set| {
             if (set.key.hash_value == key.hash_value and std.mem.eql(u8, set.key.bytes, key.bytes)) return set;
@@ -327,6 +331,11 @@ pub const DirEntryCache = struct {
     }
 
     fn getOrLoad(self: *DirEntryCache, io: std.Io, dir_path: []const u8) ?*EntrySet {
+        const entry = self.load(io, dir_path, false) orelse return null;
+        return if (entry.not_found) null else entry;
+    }
+
+    fn load(self: *DirEntryCache, io: std.Io, dir_path: []const u8, remember_not_found: bool) ?*EntrySet {
         const query = StringKey.init(dir_path);
         if (self.lookup(query)) |cached| return cached;
 
@@ -338,7 +347,7 @@ pub const DirEntryCache = struct {
         if (self.lookup(query)) |cached| return cached;
 
         const key = self.allocator.dupe(u8, dir_path) catch return null;
-        const built = self.buildEntrySet(io, .{ .bytes = key, .hash_value = query.hash_value });
+        const built = self.buildEntrySet(io, .{ .bytes = key, .hash_value = query.hash_value }, remember_not_found);
         self.rwlock.lock();
         const slot = self.cache.getOrPutAdapted(self.allocator, query, StringKey.Adapter{}) catch {
             self.rwlock.unlock();
@@ -354,10 +363,15 @@ pub const DirEntryCache = struct {
         return built;
     }
 
-    /// readdir() 후 heap 에 `EntrySet` 을 만들어 반환. 디렉토리가 없거나 OOM 이면 null
-    /// (호출자는 negative 로 캐시) — 기존 동작과 동일.
-    fn buildEntrySet(self: *DirEntryCache, io: std.Io, key: StringKey) ?*EntrySet {
-        const entries = self.filesystem.listDir(io, self.allocator, key.bytes) catch return null;
+    /// Missing package directories can be skipped on later walks. A failed
+    /// or partial listing provides no such evidence.
+    fn buildEntrySet(self: *DirEntryCache, io: std.Io, key: StringKey, remember_not_found: bool) ?*EntrySet {
+        const entries = self.filesystem.listDir(io, self.allocator, key.bytes) catch |err| {
+            if (err != error.NotFound or !remember_not_found) return null;
+            const missing = self.allocator.create(EntrySet) catch return null;
+            missing.* = .{ .key = key, .not_found = true };
+            return missing;
+        };
         // entries 의 name 은 hashmap 으로 소유권 이전되거나 free 됨 — slice 자체만 free.
         defer self.allocator.free(entries);
 
@@ -1537,13 +1551,47 @@ pub const Resolver = struct {
         var candidate = try std.ArrayList(u8).initCapacity(temp, storage.len);
         defer candidate.deinit(temp);
 
+        // Cache only the absent prefix of a search. A nearer package may
+        // satisfy a different subpath, and a different scope has its own
+        // directory. Watchers and failed-lookup replay need every probe.
+        const cache = if (std.fs.path.sep == '/' and self.missing == null and
+            !self.disable_hierarchical_lookup and std.fs.path.isAbsolute(source_dir) and
+            self.dir_cache != null and !self.dir_cache.?.keeps_absent) self.dir_cache else null;
+        var first_missing: ?*DirEntryCache.EntrySet = null;
         var current_dir = source_dir;
         while (true) {
             candidate.clearRetainingCapacity();
             try std.fs.path.resolveAppend(temp, &candidate, &.{ current_dir, "node_modules", pkg_name });
             const pkg_dir_path = candidate.items;
 
-            if (self.dirExists(pkg_dir_path)) {
+            const exists = probe: {
+                // Prefix lengths are interchangeable only for normalized
+                // paths. Leave dot segments and root joining to dirExists.
+                if (cache == null or pkg_dir_path.len != current_dir.len + "/node_modules/".len + pkg_name.len or
+                    !std.mem.startsWith(u8, pkg_dir_path, current_dir))
+                {
+                    first_missing = null;
+                    break :probe self.dirExists(pkg_dir_path);
+                }
+                const parent = std.fs.path.dirname(pkg_dir_path).?;
+                const listing = cache.?.load(self.io, parent, true);
+                if (listing) |set| if (set.not_found) {
+                    const next = set.next_search.load(.monotonic);
+                    if (next != 0) {
+                        std.debug.assert(next < current_dir.len and current_dir[next] == '/');
+                        current_dir = current_dir[0..next];
+                        continue;
+                    }
+                    if (first_missing == null) first_missing = set;
+                    break :probe false;
+                };
+                // Stop even on an inconclusive probe. The recorded prefix
+                // ends before this directory, so it will always be retried.
+                if (first_missing) |start| start.next_search.store(current_dir.len, .monotonic);
+                first_missing = null;
+                break :probe if (listing) |set| set.dirs.contains(std.fs.path.basename(pkg_dir_path)) else false;
+            };
+            if (exists) {
                 if (try self.resolvePackage(pkg_dir_path, subpath)) |result| {
                     return result;
                 }
@@ -2225,6 +2273,83 @@ test "node_modules probes retain every missing scoped path after reusing short a
             try t.expect(missing.contains(expected));
             parent = std.fs.path.dirname(parent) orelse break;
         }
+    }
+}
+
+test "node_modules skips only consecutive missing directories in the same scope" {
+    if (std.fs.path.sep != '/') return error.SkipZigTest;
+    const t = std.testing;
+    const helpers = @import("../../tests/test_helpers.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "src/a/b/entry.js", "");
+    try helpers.writeFile(tmp.dir, "src/node_modules/@one/near/index.js", "");
+    try helpers.writeFile(tmp.dir, "src/a/node_modules/@two/other/index.js", "");
+    try helpers.writeFile(tmp.dir, "src/a/node_modules/plain/index.js", "");
+    try helpers.writeFile(tmp.dir, "node_modules/@one/far/index.js", "");
+    const dir = try helpers.absPath(&tmp, "src/a/b");
+    defer t.allocator.free(dir);
+    const local = try helpers.absPath(&tmp, "src");
+    defer t.allocator.free(local);
+    var dirs = DirEntryCache.init(t.allocator, helpers.filesystem);
+    defer dirs.deinit();
+    var resolver = Resolver.init(t.allocator, helpers.filesystem);
+    resolver.dir_cache = &dirs;
+    resolver.preserve_symlinks = true;
+
+    const far = try resolver.resolve(t.io, dir, "@one/far");
+    defer t.allocator.free(far.path);
+    try t.expect(std.mem.endsWith(u8, far.path, "/node_modules/@one/far/index.js"));
+    const first = try std.fs.path.join(t.allocator, &.{ dir, "node_modules/@one" });
+    defer t.allocator.free(first);
+    const miss = dirs.lookup(.init(first)).?.?;
+    try t.expectEqual(local.len, miss.next_search.load(.monotonic));
+    try t.expect(dirs.getOrLoad(t.io, first) == null);
+
+    for ([_][]const u8{ "@one/near", "@two/other", "plain" }, [_][]const u8{
+        "src/node_modules/@one/near/index.js", "src/a/node_modules/@two/other/index.js", "src/a/node_modules/plain/index.js",
+    }) |name, suffix| {
+        const found = try resolver.resolve(t.io, dir, name);
+        defer t.allocator.free(found.path);
+        try t.expect(std.mem.endsWith(u8, found.path, suffix));
+    }
+
+    resolver.disable_hierarchical_lookup = true;
+    try t.expectError(error.ModuleNotFound, resolver.resolve(t.io, dir, "@one/near"));
+    resolver.disable_hierarchical_lookup = false;
+    var missing = InputSet{ .allocator = t.allocator };
+    defer missing.deinit();
+    resolver.missing = &missing;
+    try t.expectError(error.ModuleNotFound, resolver.resolve(t.io, dir, "@one/missing"));
+    const between = try std.fs.path.join(t.allocator, &.{ local, "a/node_modules/@one/missing" });
+    defer t.allocator.free(between);
+    try t.expect(missing.contains(between));
+}
+
+test "node_modules probes follow the filesystem's case and symlink rules" {
+    if (std.fs.path.sep != '/') return error.SkipZigTest;
+    const t = std.testing;
+    const helpers = @import("../../tests/test_helpers.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "app/src/deep/entry.js", "");
+    try helpers.writeFile(tmp.dir, "installed/pkg/index.js", "");
+    try helpers.writeFile(tmp.dir, "node_modules/pkg/index.js", "");
+    tmp.dir.symLink(t.io, "../installed", "app/Node_Modules", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    const dir = try helpers.absPath(&tmp, "app/src/deep");
+    defer t.allocator.free(dir);
+    const expected: []const u8 = if (tmp.dir.access(t.io, "app/node_modules/pkg", .{})) |_| "/installed/pkg/index.js" else |_| "/node_modules/pkg/index.js";
+    var dirs = DirEntryCache.init(t.allocator, helpers.filesystem);
+    defer dirs.deinit();
+    var resolver = Resolver.init(t.allocator, helpers.filesystem);
+    resolver.dir_cache = &dirs;
+    for (0..2) |_| {
+        const result = try resolver.resolve(t.io, dir, "pkg");
+        defer t.allocator.free(result.path);
+        try t.expect(std.mem.endsWith(u8, result.path, expected));
     }
 }
 
