@@ -1313,10 +1313,16 @@ pub const Ast = struct {
         @setEvalBranchQuota(100_000);
         const interns = self.string_interns;
         self.string_interns = .empty;
+        errdefer self.string_interns = interns;
         try relocation.text(&self.source);
-        const table = self.string_table.items.ptr;
-        try relocation.text(&self.string_table.items);
-        if (self.string_table.items.ptr != table) self.string_table.capacity = self.string_table.items.len;
+        {
+            const table = self.string_table.items.ptr;
+            // Recording the new text range may fail after the copy.
+            defer if (self.string_table.items.ptr != table) {
+                self.string_table.capacity = self.string_table.items.len;
+            };
+            try relocation.text(&self.string_table.items);
+        }
         inline for (@typeInfo(Ast).@"struct".field_names) |name|
             if (comptime !std.mem.eql(u8, name, "string_interns")) try relocation.value(&@field(self, name));
         self.string_interns = if (interns.metadata != null and relocation.holds(@intFromPtr(interns.metadata.?)))

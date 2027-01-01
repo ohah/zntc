@@ -262,7 +262,13 @@ fn resultArrayBytes(module: *const module_mod.Module) usize {
 /// everything.
 fn keepResult(module: *module_mod.Module, step: *std.heap.ArenaAllocator, scratch: ?*Scratch) void {
     const relocation = @import("../../../util/relocation.zig");
-    var move = relocation.Relocation.init(step, module.parse_arena.?.allocator()) catch return relocation.adopt(module.parse_arena.?, step);
+    const owner = module.parse_arena.?.allocator();
+    // Even building the relocation index can fail. Adoption moves blocks,
+    // not the allocator used by later edits to the installed tree.
+    if (module.ast) |*ast| {
+        if (ast.allocator.ptr == step.allocator().ptr) ast.allocator = owner;
+    }
+    var move = relocation.Relocation.init(step, owner) catch return relocation.adopt(module.parse_arena.?, step);
     if (scratch) |s| move.takeIndex(&s.aliases);
     defer if (scratch) |s| move.returnIndex(&s.aliases);
     var storage: ResultStorage = undefined;
@@ -1017,6 +1023,40 @@ test "cold parse and disk cache index the installed statements after skipped, pu
             }
         }
     }
+}
+
+test "parse result storage can grow its string table after alias index allocation fails" {
+    var child = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = child.allocator();
+    var scratch: Scratch = .{};
+    defer scratch.deinit(a);
+    var owner = std.heap.ArenaAllocator.init(a);
+    defer owner.deinit();
+    var step = scratch.parse.take(a);
+    defer step.deinit();
+    // Both arenas have room. Only the independent index needs to grow.
+    for ([_]*std.heap.ArenaAllocator{ &owner, &step }) |arena| {
+        _ = try arena.allocator().alloc(u8, 4096);
+        try std.testing.expect(arena.reset(.retain_capacity));
+    }
+    var module = module_mod.Module.init(.fromUsize(0), "/entry.js");
+    module.parse_arena = &owner;
+    module.ast = .init(step.allocator(), "");
+    const ast = &module.ast.?;
+    try ast.string_table.ensureTotalCapacity(step.allocator(), 64);
+    const first = try ast.addString("first");
+    const original = ast.string_table.items.ptr;
+    child.fail_index = child.alloc_index;
+    keepResult(&module, &step, &scratch);
+    try std.testing.expect(child.has_induced_failure);
+    child.fail_index = std.math.maxInt(usize);
+    scratch.parse.release(&step);
+    try std.testing.expect(ast.allocator.ptr == owner.allocator().ptr);
+    try std.testing.expect(ast.string_table.items.ptr == original or ast.string_table.capacity == ast.string_table.items.len);
+    try std.testing.expectEqual(first, try ast.addString("first"));
+    const span = try ast.addString("next");
+    try std.testing.expectEqualStrings("next", ast.getText(span));
+    try std.testing.expectEqualStrings("first", ast.string_table.items[0..5]);
 }
 
 test "parse result storage spills to the owner and keeps the parser allocator out of published values" {

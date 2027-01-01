@@ -151,8 +151,8 @@ pub const Relocation = struct {
             };
             const copy = try self.to.allocWithOptions(info.child, at.len, .of(info.child), comptime info.sentinel());
             @memcpy(copy, at.*);
-            at.* = copy;
             try self.moved.put(old, @intFromPtr(copy.ptr));
+            at.* = copy;
         }
         if (comptime holdsPointer(info.child)) for (@constCast(at.*)) |*element| try self.value(element);
     }
@@ -177,8 +177,8 @@ pub const Relocation = struct {
         }
         const copy = try self.to.create(Child);
         copy.* = at.*.*;
-        at.* = copy;
         try self.moved.put(old, @intFromPtr(copy));
+        at.* = copy;
         try self.value(copy);
     }
 
@@ -207,8 +207,12 @@ pub const Relocation = struct {
             return;
         }
         const start = at.items.ptr;
+        // A nested pointer can fail after the list itself moved. Even when
+        // the owner adopts the original blocks, the new list fits only len.
+        defer if (at.items.ptr != start) {
+            at.capacity = at.items.len;
+        };
         try self.slice(&at.items);
-        if (at.items.ptr != start) at.capacity = at.items.len;
     }
 
     fn arrayMap(self: *Relocation, at: anytype) Allocator.Error!void {
@@ -230,8 +234,8 @@ pub const Relocation = struct {
                 try copy.ensureTotalCapacity(self.to, at.count());
                 for (at.keys(), at.values()) |key, *value_ptr| copy.putAssumeCapacityNoClobber(key, value_ptr.*);
             }
-            at.* = copy;
             try self.moved.put(old, @intFromPtr(at));
+            at.* = copy;
         }
         if (comptime !holdsPointer(Map.Data)) return;
         var entries = at.iterator();
@@ -250,8 +254,9 @@ pub const Relocation = struct {
                 at.* = @as(*const Map, @ptrFromInt(first)).*;
                 return;
             }
-            at.* = try at.clone(self.to);
+            const copy = try at.clone(self.to);
             try self.moved.put(old, @intFromPtr(at));
+            at.* = copy;
         }
         if (comptime !holdsPointer(Map.KV)) return;
         var entries = at.iterator();
@@ -366,6 +371,28 @@ test "relocation returns the alias index after a failed copy adopts the input" {
     try std.testing.expectEqual(0, index.count());
     try std.testing.expectEqualStrings("first", first);
     try std.testing.expectEqualStrings("second", second);
+}
+
+test "relocation does not keep spare list capacity after a nested copy fails" {
+    const a = std.testing.allocator;
+    var owner = std.heap.ArenaAllocator.init(a);
+    defer owner.deinit();
+    var step = std.heap.ArenaAllocator.init(a);
+    defer step.deinit();
+    const s = step.allocator();
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.ensureTotalCapacity(s, 8);
+    list.appendAssumeCapacity(try s.dupe(u8, "still live"));
+    const original = list.items.ptr;
+    var failing = std.testing.FailingAllocator.init(owner.allocator(), .{ .fail_index = 1 });
+    var move = try Relocation.init(&step, failing.allocator());
+    try std.testing.expectError(error.OutOfMemory, move.value(&list));
+    adopt(&owner, &step);
+    try std.testing.expect(original != list.items.ptr);
+    try std.testing.expectEqual(list.items.len, list.capacity);
+    try list.append(owner.allocator(), "next");
+    try std.testing.expectEqualStrings("still live", list.items[0]);
+    try std.testing.expectEqualStrings("next", list.items[1]);
 }
 
 test "reserving space during relocation preserves aliases and the next append" {
