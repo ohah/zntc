@@ -267,15 +267,12 @@ pub const PersistentModuleStore = struct {
             return;
         };
         // 기존 캐시가 있으면 제거. (#3755 sweep) freeCachedModule 가 contents 만 free
-        // 하므로 entry 자체는 그대로 — 다음 단계에서 map.put 으로 *값* 만 update.
+        // 하므로 entry 자체는 그대로 — 다음 단계에서 *값* 만 update.
         // OOM rollback 으로 put 에 도달 못하면 entry 가 dangling 으로 남기 때문에
         // rollback 분기에서 반드시 `modules.remove(path)` 호출 필요.
-        const had_existing = self.modules.contains(path);
-        if (had_existing) {
-            if (self.modules.getPtr(path)) |old| {
-                self.freeCachedModule(old);
-            }
-        }
+        const existing = self.modules.getEntry(path);
+        const had_existing = existing != null;
+        if (existing) |entry| self.freeCachedModule(entry.value_ptr);
 
         // Module 복사 — parse_arena 소유권 이전
         var cached_module = module.*;
@@ -316,7 +313,8 @@ pub const PersistentModuleStore = struct {
             };
             const new_rd = if (dep.resolve_dir) |rd|
                 clonePathRefIfNeeded(self.allocator, rd) catch {
-                    new_path.deinit(self.allocator);
+                    // An existing .owned path still belongs to the graph.
+                    if (dep.path == .interned) new_path.deinit(self.allocator);
                     rollbackOomCloned(cached_module.resolved_deps.items[0..i], self.allocator);
                     self.abortPutModule(path, had_existing, specs, providers);
                     return;
@@ -336,6 +334,15 @@ pub const PersistentModuleStore = struct {
         // 해제, store 가 dangling 안 되도록). 다음 rebuild 의 injectEmittedChunks 가 재구성.
         cached_module.implicitly_loaded_after_one_of = .empty;
         cached_module.implicitly_loaded_before = .empty;
+
+        // The graph still reads arena-backed strings after putModule. Finish
+        // all fallible work before moving the arena, even on a new map entry.
+        cached_module.path = if (existing) |entry| entry.key_ptr.* else self.prepareNewKey(path) catch {
+            if (cached_module.prepared_path) |prepared| self.allocator.free(prepared);
+            rollbackOomCloned(cached_module.resolved_deps.items, self.allocator);
+            self.abortPutModule(path, false, specs, providers);
+            return;
+        };
 
         // parse_arena / alias_table 소유권 이전: module → store.
         // alias_table 은 AliasTable struct (ArrayList backing) 로 graph module 과
@@ -359,41 +366,26 @@ pub const PersistentModuleStore = struct {
         module.import_records = &.{};
         module.resolved_deps = .empty;
 
-        if (had_existing) {
-            // 기존 키 재사용 — put은 값만 업데이트
-            cached_module.path = self.modules.getKey(path).?;
-            self.modules.put(self.allocator, path, .{
-                .pm_cjs_module_environments = self.pm_cjs_module_environments,
-                .injected_names = self.injected_names,
-                .mtime = mtime,
-                .module = cached_module,
-                .import_specifiers = specs,
-                .const_providers = providers,
-            }) catch {
-                var orphan: CachedModule = .{ .pm_cjs_module_environments = self.pm_cjs_module_environments, .mtime = mtime, .module = cached_module, .import_specifiers = specs, .const_providers = providers };
-                self.freeCachedModule(&orphan);
-            };
+        const cached: CachedModule = .{
+            .pm_cjs_module_environments = self.pm_cjs_module_environments,
+            .injected_names = self.injected_names,
+            .mtime = mtime,
+            .module = cached_module,
+            .import_specifiers = specs,
+            .const_providers = providers,
+        };
+        if (existing) |entry| {
+            entry.value_ptr.* = cached;
         } else {
-            const key = self.allocator.dupe(u8, path) catch {
-                var orphan: CachedModule = .{ .pm_cjs_module_environments = self.pm_cjs_module_environments, .mtime = mtime, .module = cached_module, .import_specifiers = specs, .const_providers = providers };
-                self.freeCachedModule(&orphan);
-                return;
-            };
-            cached_module.path = key;
-
-            self.modules.put(self.allocator, key, .{
-                .pm_cjs_module_environments = self.pm_cjs_module_environments,
-                .injected_names = self.injected_names,
-                .mtime = mtime,
-                .module = cached_module,
-                .import_specifiers = specs,
-                .const_providers = providers,
-            }) catch {
-                self.allocator.free(key);
-                var orphan: CachedModule = .{ .pm_cjs_module_environments = self.pm_cjs_module_environments, .mtime = mtime, .module = cached_module, .import_specifiers = specs, .const_providers = providers };
-                self.freeCachedModule(&orphan);
-            };
+            self.modules.putAssumeCapacityNoClobber(cached_module.path, cached);
         }
+    }
+
+    fn prepareNewKey(self: *PersistentModuleStore, path: []const u8) ![]const u8 {
+        const key = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(key);
+        try self.modules.ensureUnusedCapacity(self.allocator, 1);
+        return key;
     }
 
     /// (#3755 sweep) putModule rollback 통합 cleanup. 다음 두 P0 시나리오 차단:
@@ -820,6 +812,51 @@ test "PersistentModuleStore: putModule had_existing + OOM rollback 시 map entry
 // H2/.plugin OOM rollback test 들은 `.plugin` variant 제거 (production unused) 와 함께
 // 삭제 — `.interned` 케이스는 위 #3755 의 첫 OOM rollback test 가 이미 동일하게 커버.
 // rollbackOomCloned 는 PathRef variant 무관 (PathRef.deinit 호출 일관).
+
+test "PersistentModuleStore: putModule OOM keeps arena-backed data alive through new key and map allocation" {
+    const testing = std.testing;
+    const path = "/virtual/asset.js";
+    // Inject failures through the final map growth. The graph still reads
+    // arena-backed strings after putModule, even when caching failed.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var store = PersistentModuleStore.init(failing.allocator());
+        defer store.deinit();
+        var module = Module.init(@fromBackingInt(0), path);
+        defer module.deinit(testing.allocator);
+        const arena = Module_mod.createParseArena(testing.allocator) orelse return error.OutOfMemory;
+        module.parse_arena = arena;
+        const specifier = try arena.allocator().dupe(u8, "./icon.png");
+        module.import_records = try arena.allocator().alloc(types.ImportRecord, 1);
+        module.import_records[0] = .{ .specifier = specifier, .kind = .static_import, .span = .{ .start = 0, .end = 0 } };
+        module.const_providers = &.{"/virtual/provider.js"};
+        module.prepared_path = "/virtual/prepared.js";
+        try module.resolved_deps.ensureUnusedCapacity(testing.allocator, 2);
+        module.resolved_deps.appendAssumeCapacity(.{ .kind = .static_import, .target = .file, .path = .{ .interned = "/virtual/icon.png" } });
+        // A failed resolve_dir clone must leave a pre-owned path for module.deinit.
+        module.resolved_deps.appendAssumeCapacity(.{
+            .kind = .static_import,
+            .target = .file,
+            .path = .{ .owned = try testing.allocator.dupe(u8, "/virtual/provider.js") },
+            .resolve_dir = .{ .interned = "/virtual" },
+        });
+
+        store.putModule(path, &module, 1);
+        if (!failing.has_induced_failure) {
+            try testing.expect(module.parse_arena == null);
+            const cached = store.getIfFresh(path, 1) orelse return error.CacheMiss;
+            try testing.expectEqual(arena, cached.module.parse_arena.?);
+            try testing.expectEqualStrings(specifier, cached.import_specifiers[0]);
+            try testing.expectEqualStrings(module.const_providers[0], cached.const_providers[0]);
+            try testing.expectEqualStrings(module.prepared_path.?, cached.module.prepared_path.?);
+            break;
+        }
+        try testing.expect(!store.modules.contains(path));
+        try testing.expect(module.parse_arena == arena);
+        try testing.expectEqualStrings("./icon.png", module.import_records[0].specifier);
+    }
+}
 
 test "PersistentModuleStore: worker failure evicts only its importer without taking graph ownership" {
     const allocator = std.testing.allocator;
