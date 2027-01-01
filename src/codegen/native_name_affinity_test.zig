@@ -5,6 +5,64 @@ const Analyzer = @import("../semantic/analyzer.zig").SemanticAnalyzer;
 const Codegen = @import("codegen.zig").Codegen;
 const Metadata = @import("codegen.zig").LinkingMetadata;
 
+test "identifier emission preserves explicit rename mappings and standalone escaping" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try Scanner.init(a, "let value;");
+    var parser = Parser.init(a, &scanner);
+    _ = try parser.parse();
+    var analyzer = Analyzer.init(a, &parser.ast);
+    try analyzer.analyze();
+    const index = for (parser.ast.nodes.items, 0..) |node, i| {
+        if (node.tag == .binding_identifier) break i;
+    } else return error.MissingBinding;
+    const sid = analyzer.symbol_ids.items[index] orelse return error.MissingSymbol;
+    var metadata: Metadata = .{
+        .skip_nodes = try std.DynamicBitSet.initEmpty(a, parser.ast.nodes.items.len),
+        .renames = .empty,
+        .final_exports = null,
+        .symbol_ids = analyzer.symbol_ids.items,
+        .allocator = a,
+    };
+    const prefix = "{\"version\":3,\"file\":\"out.js\",\"sourceRoot\":\"\",\"sources\":[\"in.js\"],\"names\":";
+    const unnamed = prefix ++ "[],\"mappings\":\"AAAI\"}";
+    const named = prefix ++ "[\"value\"],\"mappings\":\"AAAIA\"}";
+    const Case = struct {
+        linked: bool = true,
+        rename: ?[]const u8 = null,
+        override: ?[]const u8 = null,
+        output: []const u8,
+        map: []const u8,
+    };
+    for ([_]Case{
+        .{ .output = "value", .map = unnamed },
+        .{ .override = "value", .output = "value", .map = unnamed },
+        .{ .rename = "value", .override = "unused", .output = "value", .map = named },
+        .{ .rename = "module.value", .output = "module.value", .map = named },
+        .{ .override = "\\u{61}", .output = "\\u{61}", .map = named },
+        .{ .linked = false, .override = "\\u{61}", .output = "a", .map = named },
+    }) |case| {
+        metadata.renames.clearRetainingCapacity();
+        if (case.rename) |name| try metadata.renames.put(a, sid, name);
+        var overrides: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+        if (case.override) |name| try overrides.put(a, sid, name);
+        var generator = Codegen.initWithOptions(a, &parser.ast, .{
+            .linking_metadata = if (case.linked) &metadata else null,
+            .semantic_symbols = analyzer.symbols.items,
+            .semantic_symbol_ids = analyzer.symbol_ids.items,
+            .semantic_symbol_name_overrides = &overrides,
+            .lower_unicode_brace = true,
+            .sourcemap = true,
+            .sources_content = false,
+        });
+        try generator.addSourceFile("in.js");
+        try generator.emitNode(@fromBackingInt(@as(u32, @intCast(index))));
+        try std.testing.expectEqualStrings(case.output, generator.buf.items);
+        try std.testing.expectEqualStrings(case.map, (try generator.generateSourceMap("out.js")).?);
+    }
+}
+
 test "native Annex B output names follow the exact outer variable without merging lexical identity" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -41,6 +99,11 @@ test "native Annex B output names follow the exact outer variable without mergin
     }
     _ = metadata.renames.remove(variable);
     try std.testing.expectEqualStrings("read", generator.finalSymbolName(local).?);
+    try std.testing.expect(generator.selectedSymbolName(local).?.explicit_rename);
+    _ = metadata.renames.remove(local);
+    try metadata.renames.put(allocator, variable, "read");
+    try std.testing.expect(!generator.selectedSymbolName(local).?.explicit_rename);
+    try std.testing.expect(generator.selectedSymbolName(variable).?.explicit_rename);
 }
 
 test "native body-var FDI names follow the exact parameter until its AST copy owns initialization" {

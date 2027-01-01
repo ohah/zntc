@@ -474,14 +474,29 @@ pub const Codegen = struct {
     /// Source-backed identifiers keep their own span spelling for byte-stable
     /// output when no rename was selected.
     pub fn finalSymbolName(self: *Codegen, sid: u32) ?[]const u8 {
+        return (self.selectedSymbolName(sid) orelse return null).text;
+    }
+
+    /// An explicit linker rename gets a source map name even when the output
+    /// spelling matches the source. Native pairs share a spelling, but that
+    /// decision still belongs to the original symbol.
+    pub fn selectedSymbolName(self: *Codegen, sid: u32) ?struct { text: []const u8, explicit_rename: bool } {
         const output_sid = if (sid < self.options.semantic_symbols.len)
             @backingInt(@import("../semantic/native_name_affinity.zig").representative(self.options.semantic_symbols, @fromBackingInt(sid)) catch
                 std.debug.panic("invalid native binding spelling affinity", .{}))
         else
             sid;
+        var explicit_rename = false;
         if (self.options.linking_metadata) |metadata| {
-            if (metadata.renames.get(output_sid)) |renamed| return renamed;
+            const renamed = metadata.renames.get(output_sid);
+            explicit_rename = if (output_sid == sid) renamed != null else metadata.renames.contains(sid);
+            if (renamed) |text| return .{ .text = text, .explicit_rename = explicit_rename };
         }
+        const fallback = self.semanticSymbolName(sid, output_sid) orelse return null;
+        return .{ .text = fallback, .explicit_rename = explicit_rename };
+    }
+
+    fn semanticSymbolName(self: *Codegen, sid: u32, output_sid: u32) ?[]const u8 {
         if (self.options.semantic_symbol_name_overrides) |names| {
             if (names.get(output_sid)) |name| return name;
         }

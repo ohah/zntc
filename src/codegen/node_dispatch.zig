@@ -266,8 +266,8 @@ pub fn emitExpr(self: anytype, idx: NodeIndex, level: Level, flags: ExprFlags) E
                 return;
             }
 
-            if (self.options.linking_metadata) |meta| {
-                if (sym_id) |sid| {
+            if (sym_id) |sid| {
+                if (self.options.linking_metadata) |meta| {
                     // 상수 인라인: import symbol이 상수이면 리터럴로 대체.
                     // 값이 음수(`-2`) 또는 `void 0` 면 출력이 prefix 단항으로 시작하므로
                     // 위 `void 0` 과 같은 이유로 level 기반 괄호가 필요하다 (#4482).
@@ -288,26 +288,18 @@ pub fn emitExpr(self: anytype, idx: NodeIndex, level: Level, flags: ExprFlags) E
                         try self.write(inline_name);
                         return;
                     }
-                    // mangler rename — 원본 이름 names 등록.
-                    if (self.finalSymbolName(sid)) |new_name| {
-                        const original = self.ast.getText(node.data.string_ref);
-                        if (meta.renames.get(sid) != null or !std.mem.eql(u8, original, new_name)) {
-                            try self.addSourceMappingWithName(node.span, original);
-                            try self.write(new_name);
-                            return;
-                        }
-                    }
                 }
-            }
-            // The selected spelling belongs to the SymbolId. This also covers
-            // transformed references whose copied AST text still has the
-            // source spelling, plus virtual enum/namespace/helper bindings.
-            if (sym_id) |sid| {
-                if (self.finalSymbolName(sid)) |output_name| {
+                // The same lookup supplies both the output and its map name.
+                // Linker output can be an expression. Standalone overrides
+                // are identifiers and still need target-specific escaping.
+                if (self.selectedSymbolName(sid)) |selected| {
                     const original = self.ast.getText(node.data.string_ref);
-                    if (!std.mem.eql(u8, original, output_name)) {
+                    if (selected.explicit_rename or !std.mem.eql(u8, original, selected.text)) {
                         try self.addSourceMappingWithName(node.span, original);
-                        try self.writeIdentifierText(output_name);
+                        if (self.options.linking_metadata != null)
+                            try self.write(selected.text)
+                        else
+                            try self.writeIdentifierText(selected.text);
                         return;
                     }
                 }
