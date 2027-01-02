@@ -518,6 +518,18 @@ pub const RealpathCache = struct {
         }
     }
 
+    /// The real path of `dir` without asking the system, when both the real path and the listing of its
+    /// parent are at hand and the listing has `dir` as a folder. A link is listed as a file, too.
+    fn inKnownParent(self: *RealpathCache, dir: []const u8, entries: ?*DirEntryCache) error{OutOfMemory}!?[]const u8 {
+        const known = entries orelse return null;
+        const name = std.fs.path.basename(dir);
+        // `.` and `..` are in no listing.
+        const listing = (known.lookup(StringKey.init(std.fs.path.dirname(dir) orelse return null)) orelse return null) orelse return null;
+        if (listing.not_found or !listing.dirs.contains(name) or listing.files.contains(name)) return null;
+        const parent = self.shards[listing.key.index(num_shards)].find(listing.key) orelse return null;
+        return try std.fs.path.join(self.allocator, &.{ parent.canonical orelse parent.key, name });
+    }
+
     /// path 의 realpath 를 owned slice 로 반환.
     /// dir-level 캐시 적중 시 syscall 0. 캐시 miss 면 dir 만 realpath 후 cache + join.
     pub fn resolve(self: *RealpathCache, io: std.Io, path: []const u8, entries: ?*DirEntryCache) error{OutOfMemory}![]const u8 {
@@ -553,8 +565,8 @@ pub const RealpathCache = struct {
 
             // realpath 실패는 논리 경로로 대신한다 — 이 값은 module identity 로 쓰이므로
             // 한 빌드 안에서 같은 디렉토리가 항상 같은 답을 줘야 한다.
-            const new_dir = self.filesystem.realpath(io, self.allocator, dir) catch
-                self.allocator.dupe(u8, dir) catch return error.OutOfMemory;
+            const new_dir = try self.inKnownParent(dir, entries) orelse (self.filesystem.realpath(io, self.allocator, dir) catch
+                self.allocator.dupe(u8, dir) catch return error.OutOfMemory);
 
             errdefer self.allocator.free(new_dir);
             shard.mutex.lock();
@@ -2383,4 +2395,40 @@ test "node_modules probes preserve import extension priority and exact require t
     defer t.allocator.free(cjs.path);
     try t.expectEqualStrings("esm.ts", std.fs.path.basename(esm.path));
     try t.expectEqualStrings("common.cjs", std.fs.path.basename(cjs.path));
+}
+
+test "real paths of folders in a known parent are the ones the system reports" {
+    const t = std.testing;
+    const a = t.allocator;
+    const helpers = @import("../../tests/test_helpers.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try helpers.writeFile(tmp.dir, "real/app/one/a.ts", "");
+    try helpers.writeFile(tmp.dir, "real/app/two/b.ts", "");
+    try helpers.writeFile(tmp.dir, "real/app/main.ts", "");
+    try helpers.writeFile(tmp.dir, "real/lib/c.ts", "");
+    tmp.dir.symLink(t.io, "real", "link", .{ .is_directory = true }) catch return error.SkipZigTest;
+    try tmp.dir.symLink(t.io, "../lib", "real/app/lib", .{ .is_directory = true });
+    const root = try helpers.absPath(&tmp, ".");
+    defer a.free(root);
+
+    // The parent comes first, as for a file that imports from the folders beside it.
+    const names = [_][]const u8{ "link/app/main.ts", "link/app/one/a.ts", "link/app/two/b.ts", "link/app/lib/c.ts", "real/app/main.ts", "real/app/one/a.ts" };
+    const derived = [_]bool{ false, true, true, false, false, true };
+    var dirs = DirEntryCache.init(a, helpers.filesystem);
+    defer dirs.deinit();
+    var cache = RealpathCache.init(a, helpers.filesystem);
+    defer cache.deinit();
+    for (names, derived) |name, expected| {
+        const path = try std.fs.path.join(a, &.{ root, name });
+        defer a.free(path);
+        const own = try cache.inKnownParent(std.fs.path.dirname(path).?, &dirs);
+        defer if (own) |text| a.free(text);
+        try t.expectEqual(expected, own != null);
+        const actual = try cache.resolve(t.io, path, &dirs);
+        defer a.free(actual);
+        const real = try helpers.filesystem.realpath(t.io, a, path);
+        defer a.free(real);
+        try t.expectEqualStrings(real, actual);
+    }
 }
