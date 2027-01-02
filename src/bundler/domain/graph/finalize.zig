@@ -1949,23 +1949,14 @@ pub fn propagateTopLevelAwait(self: *ModuleGraph) !void {
     // stale 로 남는다 — 예: dep 가 await 를 제거했는데 그 importer 가 여전히 true → emit 이
     // fresh(sync) 와 달리 async wrapper 를 박아 byte 가 갈린다. self 로 base 를 깔면 그 stale 이
     // 지워진다. fresh full 빌드에선 모든 모듈이 reparse 되어 `uses==self` 라 이 loop 는 no-op.
-    {
-        var i: usize = 0;
-        while (i < count) : (i += 1) {
-            const m = self.modules.at(i);
-            m.uses_top_level_await = m.self_uses_top_level_await;
-        }
-    }
-
-    // Fast path: TLA 모듈이 없으면 전파할 것도 없다.
+    // Reset every importer even after finding an async module. Count only
+    // each module's own await here, before propagation starts.
     var has_tla = false;
     {
         var it = self.modules.iterator(0);
         while (it.next()) |m| {
-            if (m.uses_top_level_await) {
-                has_tla = true;
-                break;
-            }
+            m.uses_top_level_await = m.self_uses_top_level_await;
+            has_tla = has_tla or m.self_uses_top_level_await;
         }
     }
     if (!has_tla) return;
