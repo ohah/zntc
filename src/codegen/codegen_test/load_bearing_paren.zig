@@ -32,6 +32,14 @@ test "load-bearing: optional-chain 끊기 (a?.b).c" {
     try expectParenSurvives(r.output, "(a?.b)");
 }
 
+test "load-bearing: minify에서도 optional call의 체인 경계만 감싼다" {
+    // PURE 주석을 생략해도 (a?.())()의 두 번째 호출은 단락 평가 밖에 남아야 한다.
+    const source = "(a?.())();a?.()();f()();";
+    var r = try e2eWithOptions(std.testing.allocator, source, .{ .minify_whitespace = true });
+    defer r.deinit();
+    try std.testing.expectEqualStrings(source, r.output);
+}
+
 test "load-bearing: numeric-then-dot (42).toString()" {
     var r = try e2e(std.testing.allocator, "(42).toString();");
     defer r.deinit();

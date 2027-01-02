@@ -521,16 +521,12 @@ pub fn exprNeedsParens(self: anytype, node: ast_mod.Node, level: Level, flags: E
         .binary_expression, .logical_expression => blk: {
             const op: Kind = @fromBackingInt(@intCast(node.data.binary.flags));
             const entry = precedence.binaryOpLevel(op) orelse break :blk false;
-            // logical 단락 폴드 시 right 가 logical 자리에 옴 → 자기(right) wrap 으로
-            // 위임하고 여기선 wrap 안 함(emitBinary 가 right 를 부모 level 로 투과).
-            if (expression_emit.foldedOutput(self, node) != null) break :blk false;
-            break :blk level.gte(entry) or (op == .kw_in and flags.forbid_in);
+            // 폴드 결과는 emitFoldedOutput이 직접 감싸므로, 괄호가 필요한 자리에서만
+            // 폴드 여부를 미리 확인한다. 실제 출력 시 emitBinary/emitConditional이 판정한다.
+            const needs_wrap = level.gte(entry) or (op == .kw_in and flags.forbid_in);
+            break :blk needs_wrap and expression_emit.foldedOutput(self, node) == null;
         },
-        .conditional_expression => blk: {
-            // conditional 폴드(상수 test) 시 분기가 그 자리 → 자기 wrap 으로 위임.
-            if (expression_emit.foldedOutput(self, node) != null) break :blk false;
-            break :blk level.gte(.conditional);
-        },
+        .conditional_expression => level.gte(.conditional) and expression_emit.foldedOutput(self, node) == null,
         .assignment_expression => level.gte(.assign) or
             // destructuring 할당(`({a}=b)`)이 statement-start / arrow body-start 면 괄호
             // 필수 — `{` 가 block 으로 오파싱되는 것을 막는다 (esbuild binaryExprVisitor).
@@ -567,25 +563,27 @@ pub fn exprNeedsParens(self: anytype, node: ast_mod.Node, level: Level, flags: E
         // call wrap = level>=new(즉 new 의 callee) | forbid_call | optional-chain 끊기
         // | pure-comment at postfix (esbuild ECall). `new (foo())`, `(a?.())()` 등.
         .call_expression => blk: {
+            const required = level.gte(.new) or flags.forbid_call;
+            const check_pure = level.gte(.postfix) and !self.options.minify_whitespace;
+            if (!required and !flags.has_non_optional_chain_parent and !check_pure) break :blk false;
             const e = node.data.extra;
             if (!self.ast.hasExtra(e, 3)) break :blk false;
+            if (required) break :blk true;
             const call_flags = self.ast.readExtra(e, 3);
-            const is_pure = (call_flags & ast_mod.CallFlags.is_pure) != 0;
-            const chain_break = flags.has_non_optional_chain_parent and
+            if (check_pure and (call_flags & ast_mod.CallFlags.is_pure) != 0) break :blk true;
+            break :blk flags.has_non_optional_chain_parent and
                 ((call_flags & ast_mod.CallFlags.optional_chain) != 0 or
                     call_emit.objectContinuesOptionalChain(self, self.ast.readExtraNode(e, 0)));
-            break :blk level.gte(.new) or flags.forbid_call or chain_break or
-                (is_pure and !self.options.minify_whitespace and level.gte(.postfix));
         },
         // new wrap = level>=call (member/call 의 타겟) | pure-comment at postfix
         // (esbuild ENew). `(new X).y`, `(new X)()` 처럼 뒤에 `.`/`()` 가 붙는 경우.
         .new_expression => blk: {
+            const required = level.gte(.call);
+            const check_pure = level.gte(.postfix) and !self.options.minify_whitespace;
+            if (!required and !check_pure) break :blk false;
             const e = node.data.extra;
             if (!self.ast.hasExtra(e, 3)) break :blk false;
-            const new_flags = self.ast.readExtra(e, 3);
-            const is_pure = (new_flags & ast_mod.CallFlags.is_pure) != 0;
-            break :blk level.gte(.call) or
-                (is_pure and !self.options.minify_whitespace and level.gte(.postfix));
+            break :blk required or (self.ast.readExtra(e, 3) & ast_mod.CallFlags.is_pure) != 0;
         },
         // import() call (esbuild EImportCall): call 과 동일 (level>=new | forbid_call).
         .import_expression => level.gte(.new) or flags.forbid_call,
