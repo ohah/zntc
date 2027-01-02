@@ -372,7 +372,7 @@ fn stableIdentifierText(allocator: std.mem.Allocator, ast: *const Ast, node: Nod
 }
 
 /// AST에서 import 바인딩 상세를 추출한다.
-/// import_record_map: import source span → ImportRecord 인덱스 매핑
+/// import source 노드로 ImportRecord 인덱스를 찾는다.
 /// `helper_ref_nodes` 가 non-null 이면 import_specifier 의 local_node idx 가 그 slice 에
 /// 있을 때 해당 binding 에 `is_helper=true` 를 set 한다. 이 marker는 semantic-less
 /// caller의 격리된 helper scope 선택에 쓰인다. 분석된 import의 local_symbol은 사용자와
@@ -387,6 +387,25 @@ pub fn extractImportBindings(
     import_records: []const types.ImportRecord,
     helper_ref_nodes: ?[]const u32,
 ) ![]ImportBinding {
+    if (import_records.len == 0) return &.{};
+    for (ast.nodes.items) |node| {
+        if (node.tag == .import_declaration) break;
+    } else return &.{};
+    const reachable = try ast_walk.collectReachableNodeIndices(allocator, ast);
+    defer allocator.free(reachable);
+    return extractImportBindingsAmong(allocator, ast, import_records, helper_ref_nodes, reachable);
+}
+
+/// Reuse the program walk from the import scan. The order must match
+/// collectReachableNodeIndices on the same tree, including generated imports.
+pub fn extractImportBindingsAmong(
+    allocator: std.mem.Allocator,
+    ast: *const Ast,
+    import_records: []const types.ImportRecord,
+    helper_ref_nodes: ?[]const u32,
+    reachable: []const u32,
+) ![]ImportBinding {
+    if (import_records.len == 0) return &.{};
     var bindings: std.ArrayList(ImportBinding) = .empty;
     errdefer bindings.deinit(allocator);
 
@@ -397,12 +416,6 @@ pub fn extractImportBindings(
         const key = @backingInt(rec.source_node);
         try source_to_record.put(allocator, key, @intCast(i));
     }
-
-    for (ast.nodes.items) |node| {
-        if (node.tag == .import_declaration) break;
-    } else return &.{};
-    const reachable = try ast_walk.collectReachableNodeIndices(allocator, ast);
-    defer allocator.free(reachable);
 
     for (reachable) |ni| {
         const node = ast.nodes.items[ni];
@@ -503,6 +516,46 @@ pub fn extractImportBindings(
     }
 
     return bindings.toOwnedSlice(allocator);
+}
+
+test "import binding reuses the transformed program walk" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scanner = try Scanner.init(a,
+        \\import base from './dep';
+        \\import removed from './dep';
+        \\import { type T, value as helper } from './dep';
+    );
+    var parser = @import("../../../parser/parser.zig").Parser.init(a, &scanner);
+    parser.configureForBundler(".ts");
+    parser.enable_scan = true;
+    const root = try parser.parse();
+    try std.testing.expectEqual(0, parser.errors.items.len);
+    const ast = &parser.ast;
+    const records = try @import("../dependency/import_scanner.zig").extractImports(a, ast);
+    const imports = parser.scan_import_bindings.items;
+    try std.testing.expectEqual(3, imports.len);
+    const helpers = [_]u32{imports[2].local_symbol_node_index.?};
+
+    // Keep even the detached declaration's record so only the program walk
+    // decides which bindings survive and in what order.
+    const body = try ast.addNodeList(&.{
+        @fromBackingInt(imports[2].local_declaration_node_index.?),
+        @fromBackingInt(imports[0].local_declaration_node_index.?),
+    });
+    ast.transformed_root = try ast.addListNode(.program, ast.getNode(root).span, body);
+    const reachable = try ast_walk.collectReachableNodeIndices(a, ast);
+    const shared = try extractImportBindingsAmong(a, ast, records, &helpers, reachable);
+    const fresh = try extractImportBindings(a, ast, records, &helpers);
+    try std.testing.expectEqualDeep(fresh, shared);
+    try std.testing.expectEqual(2, shared.len);
+    try std.testing.expectEqualStrings("helper", shared[0].local_name);
+    try std.testing.expect(shared[0].is_helper);
+    try std.testing.expectEqual(2, shared[0].import_record_index);
+    try std.testing.expectEqualStrings("base", shared[1].local_name);
+    try std.testing.expect(!shared[1].is_helper);
+    try std.testing.expectEqual(0, shared[1].import_record_index);
 }
 
 /// AST에서 export 바인딩 상세를 추출한다.

@@ -28022,11 +28022,12 @@ fn resyncModuleGraphMetadata(
             }
         }
 
-        const refreshed_import_bindings = try binding_scanner_mod.extractImportBindings(
+        const refreshed_import_bindings = try binding_scanner_mod.extractImportBindingsAmong(
             arena_alloc,
             ast,
             module.import_records,
             helper_refs,
+            reachable,
         );
         try carrySourceTypeOnlyImportClassificationsAcrossAstRescan(
             arena_alloc,
