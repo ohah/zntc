@@ -527,7 +527,7 @@ pub fn minifyForOutput(ast: *Ast, ctx: MinifyCtx, scratch: std.mem.Allocator, ro
 }
 
 fn hasNoRewrites(ast: *const Ast, ctx: MinifyCtx) bool {
-    for (ast.nodes.items) |node| switch (rewriteFor(node.tag)) {
+    for (ast.nodes.items, 0..) |node, index| switch (rewriteFor(node.tag)) {
         .none => switch (node.tag) {
             .variable_declaration => if (!declarationsNeedNoRewrite(ast, node, ctx)) return false,
             .return_statement => if (node.data.unary.operand.isNone()) return false,
@@ -557,7 +557,13 @@ fn hasNoRewrites(ast: *const Ast, ctx: MinifyCtx) bool {
             const receiver = staticMemberObject(ast, target) orelse return false;
             if (receiver.tag == .string_literal) return false;
         },
-        .unary_expression, .sequence_expression, .expression_statement, .function_expression => return false,
+        .sequence_expression => {
+            // Parsing (a, b) => ... can leave a comma expression outside
+            // the live tree. runOnce ignores it when it has an exact walk.
+            const live = ctx.reachable orelse return false;
+            if (!ctx.hasSemantic() or live.present.bit_length != ast.nodes.items.len or live.present.isSet(index)) return false;
+        },
+        .unary_expression, .expression_statement, .function_expression => return false,
     };
     return true;
 }
@@ -1736,7 +1742,17 @@ test "prepass minify skip keeps possible folds, inlining and side effects on the
     }
 }
 
+test "prepass minify skip requires proof that the comma expression is detached" {
+    try checkMinifyWithWalk("export const sum = (a, b) => a + b;", true, true);
+    try checkMinifyWithWalk("export const read = (a, b) => (a, b);", false, true);
+    try checkMinifyWithWalk("export const sum = (a, b) => a + (1 + 2);", false, true);
+}
+
 fn checkMinifySkip(input: []const u8, expected: bool) !void {
+    return checkMinifyWithWalk(input, expected, false);
+}
+
+fn checkMinifyWithWalk(input: []const u8, expected: bool, use_walk: bool) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1752,7 +1768,7 @@ fn checkMinifySkip(input: []const u8, expected: bool) !void {
     analyzer.enable_exact_declaration_anchors = true;
     try analyzer.analyze();
     const ids = try a.dupe(?u32, analyzer.symbol_ids.items);
-    const ctx: MinifyCtx = .{
+    var ctx: MinifyCtx = .{
         .symbols = analyzer.symbols.items,
         .symbol_ids = ids,
         .symbol_ids_mut = ids,
@@ -1762,6 +1778,13 @@ fn checkMinifySkip(input: []const u8, expected: bool) !void {
         .allow_top_level_inline = true,
     };
     errdefer std.debug.print("input: {s}\n", .{input});
+    var live: ast_walk.NodeMap(void) = .empty;
+    if (use_walk) {
+        try std.testing.expect(!canSkipPrepassMinify(ast, ctx));
+        ctx.reachable = &live;
+        try std.testing.expect(!canSkipPrepassMinify(ast, ctx));
+        live = try ast_walk.reachableSet(a, ast, root);
+    }
     try std.testing.expectEqual(expected, canSkipPrepassMinify(ast, ctx));
     // The emitter may drop module-level dead stores as well. An inert
     // module should not even allocate the reachability bitset.

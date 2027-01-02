@@ -211,15 +211,20 @@ fn walkProgram(comptime keep_identifiers: bool, allocator: std.mem.Allocator, as
 
 /// The result of an earlier walk, when it still holds for `root`. Whoever keeps one does not change
 /// the edges of the tree meanwhile, and builds with safety look if that is true.
-pub fn reuseProgram(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex, earlier: ?*const Program) error{OutOfMemory}!Program {
-    const program = earlier orelse return collectProgram(allocator, ast, root);
-    if (program.root != root or program.reachable.values.len != ast.nodes.items.len) return collectProgram(allocator, ast, root);
+pub fn knownProgram(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex, earlier: ?*const Program) error{OutOfMemory}!?*const Program {
+    const program = earlier orelse return null;
+    if (program.root != root or program.reachable.values.len != ast.nodes.items.len) return null;
     if (std.debug.runtime_safety) {
         var current = try collectProgram(allocator, ast, root);
         defer current.deinit(allocator);
         std.debug.assert(std.mem.eql(u32, program.nodes, current.nodes) and program.uses.present.eql(current.uses.present));
     }
-    return program.*;
+    return program;
+}
+
+pub fn reuseProgram(allocator: std.mem.Allocator, ast: *const Ast, root: NodeIndex, earlier: ?*const Program) error{OutOfMemory}!Program {
+    if (try knownProgram(allocator, ast, root, earlier)) |program| return program.*;
+    return collectProgram(allocator, ast, root);
 }
 
 fn markEdges(entries: []NodeIndex, bits: u32) void {

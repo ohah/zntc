@@ -18782,6 +18782,7 @@ fn collectParserUnresolvedNodes(
     provenance: *const @import("../../../semantic/node_scope_provenance.zig").Map,
     unresolved_nodes: *std.AutoHashMapUnmanaged(u32, void),
 ) !void {
+    if (unresolved_references.count() == 0) return;
     const parser_len = @min(@as(usize, parser_node_count), ast.nodes.items.len);
     for (ast.nodes.items[0..parser_len], 0..) |node, raw| {
         if (node.tag == .jsx_identifier) {
@@ -22299,7 +22300,9 @@ fn minifyGenericPrepassGraph(
         const KnownFunction = @import("../../../semantic/editor.zig").KnownUnreachableFunction;
         // Optional syntax optimization publishes AST and semantic rows together.
         // Everything happens in `work`. The module gets a copy of the result.
-        const initial = minify_mod.MinifyCtx.fromSemantic(semantic, transformer.symbol_ids.items, self.transform_options_base.minify_syntax);
+        const known_program = try reference_walk.knownProgram(work, transformer.ast, root, transformer.output_program);
+        var initial = minify_mod.MinifyCtx.fromSemantic(semantic, transformer.symbol_ids.items, self.transform_options_base.minify_syntax);
+        if (known_program) |program| initial.reachable = &program.reachable;
         if (minify_mod.canSkipPrepassMinify(transformer.ast, initial)) break :minify_transaction null;
 
         var original_ast = try transformer.ast.cloneForOutput(work);
@@ -22312,7 +22315,7 @@ fn minifyGenericPrepassGraph(
                 self.runtime.diagnostics.emit(.raw, "zntc: symbol-identity-minify-refused {s}\n", .{module.path});
         };
         if (semantic.scopes.len != semantic.scope_maps.len) break :minify_transaction null;
-        const source = try reference_walk.reuseProgram(work, transformer.ast, root, transformer.output_program);
+        const source = if (known_program) |program| program.* else try reference_walk.collectProgram(work, transformer.ast, root);
         var journal = minify_mod.SemanticJournal.init(work, semantic.references, .{ .domain = transformer.ast, .root = root, .symbol_ids = transformer.symbol_ids.items, .owners = &semantic.scope_owner_map, .expressions = &semantic.node_scope_provenance, .class_self = &transformer.class_self_symbol_map, .symbols = semantic.symbols.items, .scopes = semantic.scopes, .source_scope_count = semantic.scope_history.source_scopes.len, .source_epoch = @intCast(semantic.scope_history.events.len), .scope_maps = semantic.scope_maps, .program = &source }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidReferenceIdentity,
@@ -22363,7 +22366,9 @@ fn minifyGenericPrepassGraph(
             .references = .fromOwnedSlice(@constCast(semantic.references)),
             .symbol_ids = transformer.symbol_ids,
             .source_owned_retirements = semantic.source_owned_retirements,
-            .scope_history = @import("../../../semantic/scope_frame_history.zig").Recorder.fromHistory(work, semantic.scope_history) catch |err| switch (err) {
+            // The retirement plan borrows this editor until the end of the
+            // transaction. It needs no history copy without source functions.
+            .scope_history = if (source_functions.items.len == 0) .{} else @import("../../../semantic/scope_frame_history.zig").Recorder.fromHistory(work, semantic.scope_history) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => break :minify_transaction null,
             },
