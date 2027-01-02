@@ -120,6 +120,31 @@ fn candidateLessThan(candidates: []const TopLevelCandidate, lhs: RankedCandidate
     return a.symbol_id < b.symbol_id;
 }
 
+/// What `candidateLessThan` compares first. Most names are used a few times, so the start of the name
+/// decides nearly always, and the many comparisons need no look at the candidates.
+const SortRow = struct {
+    uses: u64,
+    start: u64,
+    index: u32,
+
+    fn init(candidate: TopLevelCandidate, index: u32) SortRow {
+        var start: [8]u8 = @splat(0);
+        const len = @min(start.len, candidate.name.len);
+        @memcpy(start[0..len], candidate.name[0..len]);
+        return .{
+            .uses = (@as(u64, @intFromBool(!candidate.needed)) << 32) | (std.math.maxInt(u32) - candidate.ref_count),
+            .start = std.mem.readInt(u64, &start, .big),
+            .index = index,
+        };
+    }
+
+    fn lessThan(candidates: []const TopLevelCandidate, a: SortRow, b: SortRow) bool {
+        if (a.uses != b.uses) return a.uses < b.uses;
+        if (a.start != b.start) return a.start < b.start;
+        return candidateLessThan(candidates, .{ .index = a.index }, .{ .index = b.index });
+    }
+};
+
 pub const UnifiedMangleInput = struct {
     trace: runtime.Trace = .{},
     modules: []const ModuleMangleInput,
@@ -248,11 +273,16 @@ pub fn mangleAllWithReserved(
     const sorted = try allocator.alloc(RankedCandidate, count);
     defer allocator.free(sorted);
     var has_uppercase = false;
-    for (sorted, input.top_level_candidates, 0..) |*row, candidate, index| {
-        row.* = .{ .index = @intCast(index) };
-        has_uppercase = has_uppercase or candidate.requires_uppercase_first_char;
+    {
+        const rows = try allocator.alloc(SortRow, count);
+        defer allocator.free(rows);
+        for (rows, input.top_level_candidates, 0..) |*row, candidate, index| {
+            row.* = .init(candidate, @intCast(index));
+            has_uppercase = has_uppercase or candidate.requires_uppercase_first_char;
+        }
+        std.mem.sortUnstable(SortRow, rows, input.top_level_candidates, SortRow.lessThan);
+        for (sorted, rows) |*ranked, row| ranked.* = .{ .index = row.index };
     }
-    std.mem.sortUnstable(RankedCandidate, sorted, input.top_level_candidates, candidateLessThan);
 
     var renames: std.AutoHashMapUnmanaged(ModuleSymKey, []const u8) = .empty;
     errdefer renames.deinit(allocator);
@@ -482,6 +512,24 @@ pub fn mangleAllWithReserved(
 // ============================================================
 // Tests
 // ============================================================
+
+test "the first bytes of a name sort like the whole name" {
+    const names = [_][]const u8{ "", "a", "a$1", "aa", "abcdefgh", "abcdefghi", "abcdefgi", "b", "\u{ac00}", "z" };
+    const counts = [_]u32{ 0, 1, 2, std.math.maxInt(u32) };
+    var candidates: [names.len * counts.len * 2]TopLevelCandidate = undefined;
+    for (&candidates, 0..) |*candidate, i| candidate.* = .{
+        .module_index = 0,
+        .symbol_id = @intCast(i),
+        .name = names[i % names.len],
+        .ref_count = counts[i / names.len % counts.len],
+        .needed = i < candidates.len / 2,
+        .module_path = "a.js",
+    };
+    for (candidates, 0..) |a, i| for (candidates, 0..) |b, j| {
+        const expected = candidateLessThan(&candidates, .{ .index = @intCast(i) }, .{ .index = @intCast(j) });
+        try std.testing.expectEqual(expected, SortRow.lessThan(&candidates, .init(a, @intCast(i)), .init(b, @intCast(j))));
+    };
+}
 
 test "mangleAll: empty input" {
     var result = try mangleAll(std.testing.allocator, .{

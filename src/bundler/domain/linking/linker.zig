@@ -1353,7 +1353,7 @@ pub const Linker = struct {
     }
 
     fn forEachTopLevelOwnerName(
-        self: *Linker,
+        self: *const Linker,
         m: *const Module,
         comptime Ctx: type,
         ctx: Ctx,
@@ -2019,47 +2019,93 @@ pub const Linker = struct {
     /// 모듈 스코프의 모든 심볼 + export default 합성 _default 이름을 등록.
     /// import binding은 다른 모듈의 심볼을 참조하므로 건너뛴다.
     fn collectModuleNames(
-        self: *Linker,
+        self: *const Linker,
         m: *const Module,
         module_index: u32,
         name_to_owners: *NameToOwnersMap,
+    ) !void {
+        const Ctx = struct {
+            linker: *const Linker,
+            map: *NameToOwnersMap,
+
+            fn add(c: @This(), name: []const u8, owner: NameOwner) !void {
+                try c.linker.addNameOwner(c.map, name, owner);
+            }
+        };
+        try self.forEachNameOwner(m, module_index, Ctx{ .linker = self, .map = name_to_owners }, Ctx.add);
+    }
+
+    /// The same for many modules. The threads of the build find the names and their owners, and this
+    /// thread enters them in the order of `modules`.
+    fn collectNamesOfModules(self: *const Linker, modules: []const ModuleIndex, name_to_owners: *NameToOwnersMap) !void {
+        const threads = if (modules.len < 64) null else self.moduleWorkerIo();
+        if (threads == null) {
+            for (modules) |index| if (self.graph.getModule(index)) |m| try self.collectModuleNames(m, index.toU32(), name_to_owners);
+            return;
+        }
+        const Row = struct { name: []const u8, owner: NameOwner };
+        const Work = struct {
+            linker: *const Linker,
+            modules: []const ModuleIndex,
+            found: []std.ArrayList(Row),
+            failed: module_workers.FirstError(anyerror) = .{},
+
+            const Target = struct {
+                allocator: std.mem.Allocator,
+                rows: *std.ArrayList(Row),
+
+                fn add(target: @This(), name: []const u8, owner: NameOwner) !void {
+                    try target.rows.append(target.allocator, .{ .name = name, .owner = owner });
+                }
+            };
+
+            fn step(work: *@This(), place: usize) void {
+                work.found[place] = .empty;
+                const index = work.modules[place];
+                const m = work.linker.graph.getModule(index) orelse return;
+                work.linker.forEachNameOwner(m, index.toU32(), Target{ .allocator = work.linker.allocator, .rows = &work.found[place] }, Target.add) catch |err|
+                    work.failed.set(place, err);
+            }
+        };
+        var work: Work = .{ .linker = self, .modules = modules, .found = try self.allocator.alloc(std.ArrayList(Row), modules.len) };
+        defer self.allocator.free(work.found);
+        module_workers.forEach(threads, self.graph.runtime.parallelism(self.graph.max_threads), modules.len, &work, Work.step);
+        defer for (work.found) |*rows| rows.deinit(self.allocator);
+        try work.failed.check();
+        for (work.found) |rows| for (rows.items) |row| try self.addNameOwner(name_to_owners, row.name, row.owner);
+    }
+
+    fn forEachNameOwner(
+        self: *const Linker,
+        m: *const Module,
+        module_index: u32,
+        context: anytype,
+        comptime add: fn (@TypeOf(context), []const u8, NameOwner) anyerror!void,
     ) !void {
         // The scheduler owns one exact output binding planned separately,
         // before ordinary source names. An inactive candidate owns no output.
         if (self.graph.dynamic_import_ast_provider) |provider| if (provider.module_index == m.index) return;
         const Ctx = struct {
-            linker: *Linker,
-            map: *NameToOwnersMap,
+            context: @TypeOf(context),
             owner: NameOwner,
-            fn add(c: @This(), name: []const u8, identity: TopLevelOwnerIdentity) anyerror!void {
+
+            fn topLevel(c: @This(), name: []const u8, identity: TopLevelOwnerIdentity) anyerror!void {
                 var owner = c.owner;
                 owner.symbol_id = identity.symbol_id;
                 owner.preserve_preferred_spelling = identity.preserve_preferred_spelling;
-                try c.linker.addNameOwner(c.map, name, owner);
+                try add(c.context, name, owner);
+            }
+
+            fn hoisted(c: @This(), name: []const u8, symbol_index: u32) anyerror!void {
+                var owner = c.owner;
+                owner.symbol_id = bundler_symbol.SymbolID.make(@fromBackingInt(@intCast(c.owner.module_index)), symbol_index);
+                owner.is_hoisted_block = true;
+                try add(c.context, name, owner);
             }
         };
-        const owner: NameOwner = .{ .module_index = module_index, .exec_index = m.exec_index, .path = m.path };
-        try self.forEachTopLevelOwnerName(m, Ctx, .{
-            .linker = self,
-            .map = name_to_owners,
-            .owner = owner,
-        }, Ctx.add);
-        const HoistedCtx = struct {
-            linker: *Linker,
-            map: *NameToOwnersMap,
-            owner: NameOwner,
-            fn add(c: @This(), name: []const u8, symbol_index: u32) anyerror!void {
-                var block_owner = c.owner;
-                block_owner.symbol_id = bundler_symbol.SymbolID.make(@fromBackingInt(@intCast(c.owner.module_index)), symbol_index);
-                block_owner.is_hoisted_block = true;
-                try c.linker.addNameOwner(c.map, name, block_owner);
-            }
-        };
-        try self.forEachHoistedBlockOwner(m, HoistedCtx, .{
-            .linker = self,
-            .map = name_to_owners,
-            .owner = owner,
-        }, HoistedCtx.add);
+        const ctx: Ctx = .{ .context = context, .owner = .{ .module_index = module_index, .exec_index = m.exec_index, .path = m.path } };
+        try self.forEachTopLevelOwnerName(m, Ctx, ctx, Ctx.topLevel);
+        try self.forEachHoistedBlockOwner(m, Ctx, ctx, Ctx.hoisted);
     }
 
     /// 후보 이름이 사용 가능한지 확인.
@@ -2299,13 +2345,25 @@ pub const Linker = struct {
         suffix_ptr: *u32,
         name_to_owners: *const NameToOwnersMap,
     ) ![]const u8 {
-        var candidate = try std.fmt.allocPrint(self.allocator, "{s}${d}", .{ base_name, suffix_ptr.* });
-        while (!self.isCandidateAvailable(candidate, module_index, name_to_owners)) {
+        while (true) : (suffix_ptr.* += 1) {
+            const candidate = try self.allocNumbered(base_name, suffix_ptr.*);
+            if (self.isCandidateAvailable(candidate, module_index, name_to_owners)) return candidate;
             self.allocator.free(candidate);
-            suffix_ptr.* += 1;
-            candidate = try std.fmt.allocPrint(self.allocator, "{s}${d}", .{ base_name, suffix_ptr.* });
         }
-        return candidate;
+    }
+
+    /// `base$12`. An app where many files use the same names needs thousands of them.
+    fn allocNumbered(self: *const Linker, base: []const u8, number: u32) std.mem.Allocator.Error![]const u8 {
+        var digits: [10]u8 = undefined;
+        var start = digits.len;
+        var rest = number;
+        while (true) {
+            start -= 1;
+            digits[start] = '0' + @as(u8, @intCast(rest % 10));
+            rest /= 10;
+            if (rest == 0) break;
+        }
+        return std.mem.concat(self.allocator, u8, &.{ base, "$", digits[start..] });
     }
 
     /// name_to_owners에서 충돌하는 이름을 찾아 리네임을 계산한다.
@@ -3136,19 +3194,48 @@ pub const Linker = struct {
             try names.add(self.allocator, name);
             try names.repeated.put(self.allocator, name, {});
         }
-        var modules = self.graph.modulesIterator();
-        while (modules.next()) |module| {
-            if (module.semantic) |sem| {
-                var unresolved = sem.unresolved_references.keyIterator();
-                while (unresolved.next()) |name| try names.add(self.allocator, name.*);
-                for (sem.scope_maps) |scope_map| {
-                    var scope_names = scope_map.keyIterator();
-                    while (scope_names.next()) |name| try names.add(self.allocator, name.*);
-                }
+        // Few names of a file look like a helper, so the threads of the build pick them out.
+        const Pick = struct {
+            linker: *const Linker,
+            picked: []std.ArrayList([]const u8),
+            failed: module_workers.FirstError(std.mem.Allocator.Error) = .{},
+
+            fn step(pick: *@This(), index: usize) void {
+                pick.picked[index] = .empty;
+                const module = pick.linker.getModule(@intCast(index)) orelse return;
+                forEachSourceName(module, pick, index, add) catch |err| pick.failed.set(index, err);
             }
-            for ([_]?[]const u8{ module.getInitName(null), module.getExportsName(null), module.getRequireName(null) }) |wrapper| {
-                if (wrapper) |name| try names.add(self.allocator, name);
+
+            fn add(pick: *@This(), index: usize, name: []const u8) std.mem.Allocator.Error!void {
+                if (GraphSourceNames.startsLikeHelper(name)) try pick.picked[index].append(pick.linker.allocator, name);
             }
+        };
+        const threads = if (names.every_name) null else self.moduleWorkerIo();
+        if (threads == null) {
+            var modules = self.graph.modulesIterator();
+            while (modules.next()) |module| try forEachSourceName(module, names, self.allocator, GraphSourceNames.add);
+            return;
+        }
+        var pick: Pick = .{ .linker = self, .picked = try self.allocator.alloc(std.ArrayList([]const u8), self.graph.moduleCount()) };
+        defer self.allocator.free(pick.picked);
+        module_workers.forEach(threads, self.graph.runtime.parallelism(self.graph.max_threads), pick.picked.len, &pick, Pick.step);
+        defer for (pick.picked) |*picked| picked.deinit(self.allocator);
+        try pick.failed.check();
+        for (pick.picked) |picked| for (picked.items) |name| try names.add(self.allocator, name);
+    }
+
+    /// The names that one file declares or reads from outside, and those of its wrapper.
+    fn forEachSourceName(module: *const Module, context: anytype, argument: anytype, comptime add: anytype) !void {
+        if (module.semantic) |*sem| {
+            var unresolved = sem.unresolved_references.keyIterator();
+            while (unresolved.next()) |name| try add(context, argument, name.*);
+            for (sem.scope_maps) |*scope_map| {
+                var scope_names = scope_map.keyIterator();
+                while (scope_names.next()) |name| try add(context, argument, name.*);
+            }
+        }
+        for ([_]?[]const u8{ module.getInitName(null), module.getExportsName(null), module.getRequireName(null) }) |wrapper| {
+            if (wrapper) |name| try add(context, argument, name);
         }
     }
 
@@ -3881,24 +3968,37 @@ pub const Linker = struct {
     /// Find a unique raw runtime producer, or the first parse-backed module
     /// that can own new identities. Only a graph without semantics has neither.
     fn findRawInteropOwner(self: *const Linker) !?ModuleIndex {
+        const Check = struct {
+            linker: *const Linker,
+            failed: module_workers.FirstError(error{ EsmInteropRuntimeIdentityMissing, EsmInteropRuntimeInternalSymbolsMissing }) = .{},
+
+            fn step(check: *@This(), index: usize) void {
+                const m = check.linker.getModule(@intCast(index)) orelse return;
+                const sem = if (m.semantic) |*value| value else return;
+                const helpers = if (sem.runtime_identities) |ids| ids.interop_helpers else null;
+                const internals = if (sem.runtime_identities) |ids| ids.interop_internal else null;
+                if (helpers == null and (m.esm_interop_runtime_helper_symbols != null or
+                    @import("../graph/module.zig").hasEsmInteropHelperRows(sem.symbols.items)))
+                    return check.failed.set(index, error.EsmInteropRuntimeIdentityMissing);
+                if (internals == null and (m.esm_interop_runtime_internal_symbols != null or
+                    @import("../graph/module.zig").hasEsmInteropInternalRows(sem.symbols.items)))
+                    return check.failed.set(index, error.EsmInteropRuntimeInternalSymbolsMissing);
+                if (internals != null and helpers == null) check.failed.set(index, error.EsmInteropRuntimeIdentityMissing);
+            }
+        };
+        var check: Check = .{ .linker = self };
+        module_workers.forEach(self.moduleWorkerIo(), self.graph.runtime.parallelism(self.graph.max_threads), self.graph.moduleCount(), &check, Check.step);
+
         var has_semantic_module = false;
         var anchor_index: ?ModuleIndex = null;
         var helper_owner_index: ?ModuleIndex = null;
         var modules = self.graph.modulesIterator();
         while (modules.next()) |m| {
-            const sem = m.semantic orelse continue;
+            if (m.index.toUsize() == check.failed.index) try check.failed.check();
+            const sem = if (m.semantic) |*value| value else continue;
             has_semantic_module = true;
             if (m.parse_arena != null and anchor_index == null) anchor_index = m.index;
-            const roles = sem.runtime_identities;
-            const helpers = if (roles) |ids| ids.interop_helpers else null;
-            const internals = if (roles) |ids| ids.interop_internal else null;
-            if (helpers == null and (m.esm_interop_runtime_helper_symbols != null or
-                @import("../graph/module.zig").hasEsmInteropHelperRows(sem.symbols.items)))
-                return error.EsmInteropRuntimeIdentityMissing;
-            if (internals == null and (m.esm_interop_runtime_internal_symbols != null or
-                @import("../graph/module.zig").hasEsmInteropInternalRows(sem.symbols.items)))
-                return error.EsmInteropRuntimeInternalSymbolsMissing;
-            if (internals != null and helpers == null) return error.EsmInteropRuntimeIdentityMissing;
+            const helpers = if (sem.runtime_identities) |ids| ids.interop_helpers else null;
             if (helpers != null) {
                 if (helper_owner_index) |existing| {
                     if (existing != m.index) return error.EsmInteropRuntimeHelperOwnerAmbiguous;
@@ -4613,19 +4713,40 @@ pub const Linker = struct {
     /// 1회 빌드. 키는 borrow(scope_maps 소유). OOM 시 그 모듈의 부분 set 을 폐기하고 에러 전파
     /// (부분 캐시는 false-negative 멤버십을 내 byte-difference 를 만들 수 있으므로 절대 사용 금지).
     fn buildNestedBindingCache(self: *Linker, name_to_owners: *const NameToOwnersMap) !void {
+        const Set = struct { module_index: u32, names: std.StringHashMapUnmanaged(void) = .empty };
+        const Work = struct {
+            linker: *const Linker,
+            sets: []Set,
+            failed: module_workers.FirstError(std.mem.Allocator.Error) = .{},
+
+            fn step(work: *@This(), index: usize) void {
+                const set = &work.sets[index];
+                work.linker.addNestedNames(set.module_index, work.linker.allocator, &set.names) catch |err| work.failed.set(index, err);
+            }
+        };
+        var sets: std.ArrayList(Set) = .empty;
+        defer sets.deinit(self.allocator);
+        // Empty until all sets are complete.
+        errdefer for (sets.items) |*set| {
+            set.names.deinit(self.allocator);
+            _ = self.nested_binding_cache.remove(set.module_index);
+        };
         var vit = name_to_owners.valueIterator();
         while (vit.next()) |owners| {
             for (owners.items) |owner| {
                 const gop = try self.nested_binding_cache.getOrPut(self.allocator, owner.module_index);
                 if (gop.found_existing) continue; // 같은 모듈 중복 빌드 방지
                 gop.value_ptr.* = .empty;
-                self.addNestedNames(owner.module_index, self.allocator, gop.value_ptr) catch |err| {
-                    gop.value_ptr.deinit(self.allocator);
+                sets.append(self.allocator, .{ .module_index = owner.module_index }) catch |err| {
                     _ = self.nested_binding_cache.remove(owner.module_index);
                     return err;
                 };
             }
         }
+        var work: Work = .{ .linker = self, .sets = sets.items };
+        module_workers.forEach(if (sets.items.len < 64) null else self.moduleWorkerIo(), self.graph.runtime.parallelism(self.graph.max_threads), sets.items.len, &work, Work.step);
+        try work.failed.check();
+        for (sets.items) |set| self.nested_binding_cache.getPtr(set.module_index).?.* = set.names;
     }
 
     /// The names inside of the functions and blocks of a module. ES5 output calls some of them
@@ -5605,6 +5726,38 @@ pub const Linker = struct {
             try reserved.put(self.allocator, name.*, {});
         }
 
+        // Each import is checked against the tree of its own file, by the threads of the build. What its
+        // name means for the other files is decided here, in order.
+        const Identities = struct {
+            linker: *const Linker,
+            files: ?[]const u32,
+            /// By place, the first row of the file.
+            starts: []usize,
+            rows: []?Module.CheckedImportBindingIdentity,
+
+            fn step(work: *const @This(), place: usize) void {
+                const m = work.linker.getModule(if (work.files) |list| list[place] else @intCast(place)).?;
+                if (work.linker.tree_shaker_active and !m.is_included) return;
+                for (m.import_bindings, work.rows[work.starts[place]..][0..m.import_bindings.len]) |ib, *row|
+                    row.* = m.checkedImportBindingIdentity(ib) catch null;
+            }
+        };
+        const starts = try self.allocator.alloc(usize, mod_count);
+        defer self.allocator.free(starts);
+        var import_count: usize = 0;
+        for (starts, 0..) |*start, place| {
+            start.* = import_count;
+            import_count += self.getModule(if (files) |list| list[place] else @intCast(place)).?.import_bindings.len;
+        }
+        const identities: Identities = .{
+            .linker = self,
+            .files = files,
+            .starts = starts,
+            .rows = try self.allocator.alloc(?Module.CheckedImportBindingIdentity, import_count),
+        };
+        defer self.allocator.free(identities.rows);
+        module_workers.forEach(if (mod_count < 64) null else self.moduleWorkerIo(), self.graph.runtime.parallelism(self.graph.max_threads), mod_count, &identities, Identities.step);
+
         for (0..mod_count) |place| {
             const m = self.getModule(if (files) |list| list[place] else @intCast(place)).?;
             // The names of files that are left out do not meet the names here.
@@ -5619,7 +5772,7 @@ pub const Linker = struct {
                     try reserved.put(self.allocator, local_name, {});
                 }
             }
-            for (m.import_bindings) |ib| {
+            for (m.import_bindings, identities.rows[starts[place]..][0..m.import_bindings.len]) |ib, identity| {
                 if (ib.import_record_index >= m.import_records.len) continue;
                 // External import bindings may not have a semantic local symbol when the
                 // import is only preserved for output syntax. In that case the scanner
@@ -5628,7 +5781,6 @@ pub const Linker = struct {
                 // scanner-backed identity when available; stale/missing identity
                 // falls back to the scanner spelling instead of entering the
                 // strict accessor's panic path or trusting a different SID.
-                const identity = m.checkedImportBindingIdentity(ib) catch null;
                 const local_name = if (identity) |known| known.name else ib.local_name;
                 if (m.import_records[ib.import_record_index].is_external or self.externalImport(m, ib) != null) {
                     try exported.put(self.allocator, local_name, {});
@@ -9446,18 +9598,26 @@ pub const Linker = struct {
         // 이 청크와 무관한 래퍼 이름까지 예약하면 그 이름과 동명인 **다른 청크의 사용자 심볼**이
         // 불필요하게 리네임돼 content-hash 파일명이 흔들린다. (a)+(b) 로 청크 범위에 한정한다.
         for (self.global_identifiers) |name| try self.reserved_globals.put(self.allocator, name, {});
+        // Nearly every file imports the same few wrapped modules, for example the JSX runtime.
+        var has_wrapper_names = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, self.graph.moduleCount());
+        defer has_wrapper_names.deinit(self.allocator);
         for (module_indices) |mod_idx| {
             const cm = self.graph.getModule(mod_idx) orelse continue;
             try self.reserveWrapperNames(cm); // (a) 선언측
             // (b) 참조측 — 이 청크가 참조하는 래퍼(일반 import + require.context)를 예약해
             // pickConsumerShadowName 후보가 형제 래퍼와 안 겹치게. 단일 iterator 로 shadow/게이트와 정합.
             const C = struct {
-                fn cb(l: *Linker, w: *const Module, _: bool) !bool {
-                    try l.reserveWrapperNames(w);
+                linker: *Linker,
+                done: *std.DynamicBitSetUnmanaged,
+
+                fn cb(c: @This(), w: *const Module, _: bool) !bool {
+                    if (c.done.isSet(w.index.toUsize())) return false;
+                    c.done.set(w.index.toUsize());
+                    try c.linker.reserveWrapperNames(w);
                     return false;
                 }
             };
-            try self.forEachWrapperImportTarget(cm, self, C.cb);
+            try self.forEachWrapperImportTarget(cm, C{ .linker = self, .done = &has_wrapper_names }, C.cb);
         }
         if (needs_cjs_runtime) try self.reserveCjsRuntimeName();
         if (needs_esm_runtime) try self.reserveEsmRuntimeName();
@@ -9493,10 +9653,7 @@ pub const Linker = struct {
             });
         }
 
-        for (module_indices) |mod_idx| {
-            const m = self.graph.getModule(mod_idx) orelse continue;
-            try self.collectModuleNames(m, mod_idx.toU32(), &name_to_owners);
-        }
+        try self.collectNamesOfModules(module_indices, &name_to_owners);
         try self.addCjsRuntimeNameOwner(&name_to_owners);
 
         // (#4563) nested-binding 캐시 — calculateRenames/resolveNestedShadowConflicts/

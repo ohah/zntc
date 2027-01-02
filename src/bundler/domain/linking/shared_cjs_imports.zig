@@ -75,10 +75,35 @@ pub fn collect(l: *Linker, modules: []const ModuleIndex) !void {
     }
     std.mem.sort(*const Module, files.items, {}, Module.bundleOrderLessThan);
 
+    // Which member an import reads does not depend on the other files. The threads of the build find out.
+    const Keys = struct {
+        linker: *const Linker,
+        files: []const *const Module,
+        /// By file, its first row.
+        starts: []usize,
+        rows: []?Key,
+
+        fn step(self: *const @This(), index: usize) void {
+            const module = self.files[index];
+            for (module.import_bindings, self.rows[self.starts[index]..][0..module.import_bindings.len]) |binding, *row|
+                row.* = keyOf(self.linker, module, binding);
+        }
+    };
+    const starts = try l.allocator.alloc(usize, files.items.len);
+    defer l.allocator.free(starts);
+    var count: usize = 0;
+    for (starts, files.items) |*start, module| {
+        start.* = count;
+        count += module.import_bindings.len;
+    }
+    const keys: Keys = .{ .linker = l, .files = files.items, .starts = starts, .rows = try l.allocator.alloc(?Key, count) };
+    defer l.allocator.free(keys.rows);
+    @import("../graph/module_workers.zig").forEach(if (files.items.len < 64) null else l.moduleWorkerIo(), l.graph.runtime.parallelism(l.graph.max_threads), files.items.len, &keys, Keys.step);
+
     var first: std.HashMapUnmanaged(Key, SymbolID, Key.Context, std.hash_map.default_max_load_percentage) = .empty;
     defer first.deinit(l.allocator);
-    for (files.items) |module| for (module.import_bindings) |binding| {
-        const key = keyOf(l, module, binding) orelse continue;
+    for (files.items, starts) |module, start| for (module.import_bindings, keys.rows[start..][0..module.import_bindings.len]) |*binding, found| {
+        const key = found orelse continue;
         const symbol = binding.local_symbol.semanticIndex() orelse continue;
         const id = SymbolID.make(module.index, symbol);
         const reads = module.semantic.?.symbols.items[symbol].reference_count;

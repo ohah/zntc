@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const css_scanner = @import("../dependency/css_scanner.zig");
 const types = @import("../types.zig");
 const ModuleIndex = types.ModuleIndex;
+const module_workers = @import("../graph/module_workers.zig");
 const ModuleType = types.ModuleType;
 const WrapKind = types.WrapKind;
 const rt = @import("runtime/runtime_helpers.zig");
@@ -2896,7 +2897,7 @@ fn emitChunksWithoutFacades(
     // 를 emitModule 에 전달해 emitter.zig 의 statement_shaker 게이트를 활성화한다.
     const shaker: ?*const Reachability = chunk_graph.reachability;
     const used_names_by_modidx: []const UsedNamesEntry = if (shaker) |s|
-        try collectUsedNames(allocator, .{ .split = .{ .chunks = chunk_graph, .only = options.restrict_to_chunk, .for_emit = true } }, graph, s)
+        try collectUsedNames(allocator, io, .{ .split = .{ .chunks = chunk_graph, .only = options.restrict_to_chunk, .for_emit = true } }, graph, s)
     else
         &.{};
     defer {
@@ -8171,8 +8172,8 @@ const ExportUses = struct {
     offsets: []usize,
     entries: []Entry,
 
-    fn init(allocator: std.mem.Allocator, graph: *const ModuleGraph, s: *const Reachability) !ExportUses {
-        return build(allocator, graph, s, null);
+    fn init(allocator: std.mem.Allocator, io: ?std.Io, graph: *const ModuleGraph, s: *const Reachability) !ExportUses {
+        return build(allocator, io, graph, s, null);
     }
 
     // A split ESM build only reads lists for selected fallback providers.
@@ -8180,13 +8181,13 @@ const ExportUses = struct {
     // in other chunks and even when the corresponding import is dead.
     const Role = enum { skip, provider, namespace };
 
-    fn forSplit(allocator: std.mem.Allocator, graph: *const ModuleGraph, s: *const Reachability, split: UsedNamesOrder.Split) !ExportUses {
+    fn forSplit(allocator: std.mem.Allocator, io: ?std.Io, graph: *const ModuleGraph, s: *const Reachability, split: UsedNamesOrder.Split) !ExportUses {
         const roles = try allocator.alloc(Role, graph.moduleCount());
         defer allocator.free(roles);
         var modules = graph.modulesIterator();
         for (roles, 0..) |*role, i| {
-            const m = modules.next() orelse return init(allocator, graph, s);
-            if (m.index != ModuleIndex.fromUsize(i)) return init(allocator, graph, s);
+            const m = modules.next() orelse return init(allocator, io, graph, s);
+            if (m.index != ModuleIndex.fromUsize(i)) return init(allocator, io, graph, s);
             const ci = split.chunks.getModuleChunk(m.index);
             if ((!split.for_emit or needsFallback(m)) and !ci.isNone() and
                 !chunkRestrictSkip(split.chunks.getChunk(ci), @backingInt(ci), split.only))
@@ -8195,75 +8196,108 @@ const ExportUses = struct {
                 continue;
             }
             role.* = .skip;
-            for (m.export_bindings) |eb| if (eb.kind == .re_export_namespace) {
+            for (m.export_bindings) |*eb| if (eb.kind == .re_export_namespace) {
                 role.* = .namespace;
                 break;
             };
         }
-        return build(allocator, graph, s, roles);
+        return build(allocator, io, graph, s, roles);
     }
 
     fn needsFallback(m: *const Module) bool {
         return m.semantic == null or m.wrap_kind == .cjs;
     }
 
-    fn build(allocator: std.mem.Allocator, graph: *const ModuleGraph, s: *const Reachability, roles: ?[]const Role) !ExportUses {
+    /// What one file reads of others, in the order of its bindings. The threads of the build look at
+    /// the files, and the lists are put together by what they read.
+    const Scan = struct {
+        const Row = struct { target: u32, entry: Entry };
+
+        allocator: std.mem.Allocator,
+        graph: *const ModuleGraph,
+        reachability: *const Reachability,
+        roles: ?[]const Role,
+        /// By importing module.
+        rows: []std.ArrayListUnmanaged(Row),
+        failed: module_workers.FirstError(std.mem.Allocator.Error) = .{},
+
+        fn step(self: *Scan, index: usize) void {
+            self.rows[index] = .empty;
+            const importer = self.graph.getModule(ModuleIndex.fromUsize(index)) orelse return;
+            self.read(importer, &self.rows[index]) catch |err| self.failed.set(index, err);
+        }
+
+        fn targetOf(self: *const Scan, importer: *const Module, record: ?u32) ?u32 {
+            const index = record orelse return null;
+            if (index >= importer.import_records.len) return null;
+            const target = importer.import_records[index].resolved;
+            return if (target.isNone() or target.toUsize() >= self.graph.moduleCount()) null else target.toU32();
+        }
+
+        fn read(self: *const Scan, importer: *const Module, rows: *std.ArrayListUnmanaged(Row)) !void {
+            for (importer.export_bindings) |*eb| {
+                if (!eb.kind.isReExportAll() and eb.kind != .re_export) continue;
+                const target = self.targetOf(importer, eb.import_record_index) orelse continue;
+                if (self.roles) |r| if (r[target] != .provider) continue;
+                try rows.append(self.allocator, .{ .target = target, .entry = .{
+                    .importer_module_index = importer.index.toU32(),
+                    .name = if (eb.kind == .re_export_namespace) eb.exported_name else importer.exportBindingLocalName(eb.*),
+                    .kind = switch (eb.kind) {
+                        .re_export_star => .re_export_star,
+                        .re_export_namespace => .re_export_namespace,
+                        else => .re_export,
+                    },
+                } });
+            }
+            for (importer.import_bindings) |*ib| {
+                const target = self.targetOf(importer, ib.import_record_index) orelse continue;
+                const role = if (self.roles) |r| r[target] else Role.provider;
+                if (role == .skip or (role == .namespace and (ib.kind != .named or ib.usedNames() != null))) continue;
+                try rows.append(self.allocator, .{ .target = target, .entry = .{
+                    .importer_module_index = importer.index.toU32(),
+                    .name = ib.imported_name,
+                    .kind = if (ib.kind == .named) .import_binding_named else .import_binding_other,
+                    .live = role == .provider and self.reachability.isImportBindingLive(importer, ib.*),
+                    .opaque_consumer = ib.kind == .named and ib.usedNames() == null,
+                } });
+            }
+        }
+    };
+
+    fn build(allocator: std.mem.Allocator, io: ?std.Io, graph: *const ModuleGraph, s: *const Reachability, roles: ?[]const Role) !ExportUses {
         const offsets = try allocator.alloc(usize, graph.moduleCount() + 1);
         errdefer allocator.free(offsets);
         @memset(offsets, 0);
-        var entries: []Entry = &.{};
+        var scan: Scan = .{
+            .allocator = allocator,
+            .graph = graph,
+            .reachability = s,
+            .roles = roles,
+            .rows = try allocator.alloc(std.ArrayListUnmanaged(Scan.Row), graph.moduleCount()),
+        };
+        defer allocator.free(scan.rows);
+        const parallelism = graph.runtime.parallelism(graph.max_threads);
+        module_workers.forEach(if (parallelism < 2) null else io, parallelism, scan.rows.len, &scan, Scan.step);
+        defer for (scan.rows) |*rows| rows.deinit(allocator);
+        try scan.failed.check();
 
-        // Count into the next slot. The second pass advances each start to
-        // its end, leaving adjacent offsets, in the original binding order.
-        inline for (.{ false, true }) |fill| {
-            var modules = graph.modulesIterator();
-            while (modules.next()) |importer| {
-                for (importer.export_bindings) |eb| {
-                    if (!eb.kind.isReExportAll() and eb.kind != .re_export) continue;
-                    const record = eb.import_record_index orelse continue;
-                    if (record >= importer.import_records.len) continue;
-                    const target = importer.import_records[record].resolved;
-                    if (target.isNone() or target.toUsize() >= graph.moduleCount()) continue;
-                    if (roles) |r| if (r[target.toUsize()] != .provider) continue;
-                    const cursor = &offsets[target.toUsize() + 1];
-                    if (fill) entries[cursor.*] = .{
-                        .importer_module_index = importer.index.toU32(),
-                        .name = if (eb.kind == .re_export_namespace) eb.exported_name else importer.exportBindingLocalName(eb),
-                        .kind = switch (eb.kind) {
-                            .re_export_star => .re_export_star,
-                            .re_export_namespace => .re_export_namespace,
-                            else => .re_export,
-                        },
-                    };
-                    cursor.* += 1;
-                }
-                for (importer.import_bindings) |ib| {
-                    if (ib.import_record_index >= importer.import_records.len) continue;
-                    const target = importer.import_records[ib.import_record_index].resolved;
-                    if (target.isNone() or target.toUsize() >= graph.moduleCount()) continue;
-                    const role = if (roles) |r| r[target.toUsize()] else Role.provider;
-                    if (role == .skip or (role == .namespace and (ib.kind != .named or ib.usedNames() != null))) continue;
-                    const cursor = &offsets[target.toUsize() + 1];
-                    if (fill) entries[cursor.*] = .{
-                        .importer_module_index = importer.index.toU32(),
-                        .name = ib.imported_name,
-                        .kind = if (ib.kind == .named) .import_binding_named else .import_binding_other,
-                        .live = role == .provider and s.isImportBindingLive(importer, ib),
-                        .opaque_consumer = ib.kind == .named and ib.usedNames() == null,
-                    };
-                    cursor.* += 1;
-                }
-            }
-            if (!fill) {
-                var total: usize = 0;
-                for (offsets[1..]) |*count| {
-                    const size = count.*;
-                    count.* = total;
-                    total += size;
-                }
-                entries = try allocator.alloc(Entry, total);
-            }
+        // Count into the next slot. Filling advances each start to its end,
+        // leaving adjacent offsets, in the original binding order.
+        for (scan.rows) |rows| for (rows.items) |row| {
+            offsets[row.target + 1] += 1;
+        };
+        var total: usize = 0;
+        for (offsets[1..]) |*count| {
+            const size = count.*;
+            count.* = total;
+            total += size;
         }
+        const entries = try allocator.alloc(Entry, total);
+        for (scan.rows) |rows| for (rows.items) |row| {
+            const cursor = &offsets[row.target + 1];
+            entries[cursor.*] = row.entry;
+            cursor.* += 1;
+        };
         return .{ .offsets = offsets, .entries = entries };
     }
 
@@ -8298,17 +8332,19 @@ const UsedNamesOrder = union(enum) {
 /// Single-file emission consumes names in module order.
 pub fn computeAllUsedNames(
     allocator: std.mem.Allocator,
+    io: ?std.Io,
     sorted: []*const Module,
     graph: *const ModuleGraph,
     shaker: ?*const Reachability,
 ) ![]UsedNamesEntry {
-    return collectUsedNames(allocator, .{ .sorted = sorted }, graph, shaker);
+    return collectUsedNames(allocator, io, .{ .sorted = sorted }, graph, shaker);
 }
 
 /// Split emission indexes the result directly by ModuleIndex. Importers
 /// still come from the entire graph, even for a single requested chunk.
 fn collectUsedNames(
     allocator: std.mem.Allocator,
+    io: ?std.Io,
     order: UsedNamesOrder,
     graph: *const ModuleGraph,
     shaker: ?*const Reachability,
@@ -8354,9 +8390,9 @@ fn collectUsedNames(
             @memset(list, .{ .names = &.{}, .all_used = true });
         }
         if (reverse == null) reverse = if (order == .split and (fallbacks_only or !order.split.for_emit))
-            try ExportUses.forSplit(allocator, graph, s, order.split)
+            try ExportUses.forSplit(allocator, io, graph, s, order.split)
         else
-            try ExportUses.init(allocator, graph, s);
+            try ExportUses.init(allocator, io, graph, s);
         const uses = reverse.?;
 
         var names_buf: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -8481,7 +8517,7 @@ fn expectOutputNamesFailClosed(
     shaker: *const Reachability,
     module_slot: usize,
 ) !void {
-    const used_names = try computeAllUsedNames(allocator, sorted, graph, shaker);
+    const used_names = try computeAllUsedNames(allocator, null, sorted, graph, shaker);
     defer {
         for (used_names) |entry| if (!entry.all_used) allocator.free(entry.names);
         allocator.free(used_names);
@@ -8522,11 +8558,11 @@ test "used output export names distinguish same-spelled namespace re-exports acr
     const view = try shaker.reachability(&graph);
     try std.testing.checkAllAllocationFailures(a, struct {
         fn check(allocator: std.mem.Allocator, g: *const ModuleGraph, s: *const Reachability) !void {
-            const uses = try ExportUses.init(allocator, g, s);
+            const uses = try ExportUses.init(allocator, null, g, s);
             defer uses.deinit(allocator);
         }
     }.check, .{ &graph, &view });
-    const uses = try ExportUses.init(a, &graph, &view);
+    const uses = try ExportUses.init(a, null, &graph, &view);
     defer uses.deinit(a);
     var chunks = try ChunkGraph.init(a, graph.moduleCount());
     defer chunks.deinit();
@@ -8545,7 +8581,7 @@ test "used output export names distinguish same-spelled namespace re-exports acr
         try std.testing.expectEqual(i == 1, uses.hasOpaqueConsumer(edges[0].importer_module_index, "M"));
     }
     // The importers aren't being emitted, yet the selected chunk needs their uses.
-    const limited = try ExportUses.forSplit(a, &graph, &view, .{ .chunks = &chunks, .only = @backingInt(ci) });
+    const limited = try ExportUses.forSplit(a, null, &graph, &view, .{ .chunks = &chunks, .only = @backingInt(ci) });
     defer limited.deinit(a);
     try std.testing.expect(limited.entries.len < uses.entries.len);
     for (sources, 0..) |source, i| {
@@ -8553,14 +8589,14 @@ test "used output export names distinguish same-spelled namespace re-exports acr
         try std.testing.expectEqualStrings("M", edge.name);
         try std.testing.expectEqual(i == 1, limited.hasOpaqueConsumer(edge.importer_module_index, edge.name));
     }
-    const names = try collectUsedNames(a, .{ .split = .{ .chunks = &chunks, .only = @backingInt(ci) } }, &graph, &view);
+    const names = try collectUsedNames(a, null, .{ .split = .{ .chunks = &chunks, .only = @backingInt(ci) } }, &graph, &view);
     defer {
         for (names) |entry| a.free(entry.names);
         a.free(names);
     }
     try std.testing.expect(!names[sources[0].toUsize()].all_used);
     try std.testing.expect(names[sources[1].toUsize()].all_used);
-    const emit = try collectUsedNames(std.testing.failing_allocator, .{ .split = .{ .chunks = &chunks, .only = @backingInt(ci), .for_emit = true } }, &graph, &view);
+    const emit = try collectUsedNames(std.testing.failing_allocator, null, .{ .split = .{ .chunks = &chunks, .only = @backingInt(ci), .for_emit = true } }, &graph, &view);
     try std.testing.expectEqual(0, emit.len);
 }
 
@@ -8673,7 +8709,7 @@ test "used output export names survive ten stale export SID carriers" {
         }
         const slot = provider_slot orelse return error.MissingProviderSlot;
         {
-            const baseline = try computeAllUsedNames(std.testing.allocator, sorted, &graph, &view);
+            const baseline = try computeAllUsedNames(std.testing.allocator, null, sorted, &graph, &view);
             defer {
                 for (baseline) |entry| if (!entry.all_used) std.testing.allocator.free(entry.names);
                 std.testing.allocator.free(baseline);
@@ -8776,7 +8812,7 @@ test "used output export names survive ten stale export SID carriers" {
         binding.symbol = original_symbol;
         binding.local_symbol_node = original_anchor;
 
-        const used_names = try computeAllUsedNames(std.testing.allocator, sorted, &graph, &view);
+        const used_names = try computeAllUsedNames(std.testing.allocator, null, sorted, &graph, &view);
         defer {
             for (used_names) |entry| if (!entry.all_used) std.testing.allocator.free(entry.names);
             std.testing.allocator.free(used_names);

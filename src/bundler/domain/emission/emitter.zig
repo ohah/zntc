@@ -1135,7 +1135,7 @@ pub fn emitWithTreeShaking(
     var module_pass_scope = profile.begin(.emit_module_pass);
 
     // Phase 1: used_names 사전 계산 (순차 — 모듈 간 의존)
-    const used_names_list = try computeAllUsedNames(allocator, sorted.items, graph, shaker);
+    const used_names_list = try computeAllUsedNames(allocator, io, sorted.items, graph, shaker);
     defer {
         for (used_names_list) |un| {
             allocator.free(un.names);
