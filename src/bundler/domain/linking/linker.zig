@@ -10319,15 +10319,25 @@ test "mangle input selects exactly one variable across alternating namespace and
     defer tmp.cleanup();
     try helpers.writeFile(tmp.dir, "pair.mjs", "export const x = 1, y = 2;");
     try helpers.writeFile(tmp.dir, "one.mjs", "export const z = 3;");
+    try helpers.writeFile(tmp.dir, "many.mjs",
+        \\export * from "./cycle.mjs";
+        \\export * from "./tail.mjs";
+    );
+    try helpers.writeFile(tmp.dir, "cycle.mjs",
+        \\export * from "./many.mjs";
+        \\export * from "./pair.mjs";
+    );
+    try helpers.writeFile(tmp.dir, "tail.mjs", "export const a = 5, b = 6;");
     try helpers.writeFile(tmp.dir, "middle.mjs",
         \\export * as pair from "./pair.mjs";
         \\export * as one from "./one.mjs";
+        \\export * as many from "./many.mjs";
         \\export { x as renamed } from "./pair.mjs";
         \\export const local = 4;
     );
     try helpers.writeFile(tmp.dir, "entry.mjs",
-        \\import {pair, one, local, renamed} from "./middle.mjs";
-        \\console.log(pair, one, local, renamed);
+        \\import {pair, one, many, local, renamed} from "./middle.mjs";
+        \\console.log(pair, one, many, local, renamed);
     );
     const entry = try helpers.absPath(&tmp, "entry.mjs");
     defer a.free(entry);
@@ -10345,11 +10355,11 @@ test "mangle input selects exactly one variable across alternating namespace and
     const Collector = @import("namespace_names.zig").Collector;
     var scratch: Collector = .{ .linker = &linker };
     defer scratch.deinit();
-    for ([_][]const u8{ "local", "pair", "renamed", "one", "missing", "one", "pair", "local" }, 0..) |name, i| {
+    for ([_][]const u8{ "local", "pair", "many", "renamed", "one", "missing", "many", "one", "pair", "local" }, 0..) |name, i| {
+        const actual = try scratch.singleVariable(mid, name);
         var reference: Collector = .{ .linker = &linker };
         defer reference.deinit();
         try reference.export_(mid, name);
-        const actual = try scratch.singleVariable(mid, name);
         try std.testing.expectEqual(reference.found.items.len == 1, actual != null);
         if (actual) |got| {
             const want = reference.found.items[0];
@@ -10362,6 +10372,10 @@ test "mangle input selects exactly one variable across alternating namespace and
             try std.testing.expectEqual(0, scratch.found.capacity);
         }
         if (i == 1) try std.testing.expect(reference.found.items.len >= 2);
+        if (std.mem.eql(u8, name, "many")) {
+            try std.testing.expect(reference.found.items.len >= 4);
+            try std.testing.expect(scratch.seen.count() < reference.seen.count());
+        }
     }
 }
 

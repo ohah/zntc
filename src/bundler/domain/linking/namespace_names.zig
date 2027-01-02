@@ -103,14 +103,32 @@ pub const Collector = struct {
     }
 
     /// Name reservation only asks whether exactly one variable replaces an
-    /// import. An ordinary export already has that answer. Namespace objects
-    /// still need the full cycle-aware walk, with scratch shared across queries.
+    /// import. An ordinary export already has that answer. For a namespace
+    /// the second variable settles it, even if both refer to the same symbol.
     pub fn singleVariable(self: *Collector, module: ModuleIndex, name: []const u8) std.mem.Allocator.Error!?Variable {
         const meaning = meaningOf(self.linker, module, name);
         if (meaning.object.isNone()) return meaning.variable;
         self.clear();
-        try self.add(meaning);
-        return if (self.found.items.len == 1) self.found.items[0] else null;
+        var first = meaning.variable;
+        if (try self.hasSecondVariable(meaning.object, &first)) return null;
+        return first;
+    }
+
+    /// Follow the same edges as all() without storing variables or wrapper
+    /// names. Only the current walk stops early. The shared lists stay complete.
+    fn hasSecondVariable(self: *Collector, module: ModuleIndex, first: *?Variable) std.mem.Allocator.Error!bool {
+        const file = self.linker.graph.getModule(module) orelse return false;
+        if ((try self.seen.getOrPut(self.linker.allocator, module)).found_existing) return false;
+        const known = &@constCast(self.linker).namespace_members;
+        for (try known.of(self.linker, file)) |meaning| {
+            if (meaning.variable) |variable| {
+                if (first.* != null) return true;
+                first.* = variable;
+            }
+            const next = if (!meaning.star.isNone()) meaning.star else meaning.object;
+            if (!next.isNone() and try self.hasSecondVariable(next, first)) return true;
+        }
+        return false;
     }
 
     fn add(self: *Collector, meaning: Meaning) std.mem.Allocator.Error!void {
