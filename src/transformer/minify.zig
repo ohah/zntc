@@ -447,9 +447,9 @@ inline fn rewriteFor(tag: Node.Tag) Rewrite {
     };
 }
 
-// All three declaration passes leave an exported binding alone. The initializer
-// is checked independently, along with every other node (even detached ones).
-fn onlyExportedBindings(ast: *const Ast, node: Node, ctx: MinifyCtx) bool {
+// Match dead-store removal, single-use inlining, and top-level constant
+// propagation. The outer scan still checks every initializer for folds.
+fn declarationsNeedNoRewrite(ast: *const Ast, node: Node, ctx: MinifyCtx) bool {
     const e = node.data.extra;
     if (!ast.hasExtra(e, 2)) return false;
     const first = ast.readExtra(e, 1);
@@ -462,7 +462,24 @@ fn onlyExportedBindings(ast: *const Ast, node: Node, ctx: MinifyCtx) bool {
         const raw = ast.readExtra(decl.data.extra, 0);
         if (raw >= ast.nodes.items.len or ast.nodes.items[raw].tag != .binding_identifier or raw >= ctx.symbol_ids.len) return false;
         const sid = ctx.symbol_ids[raw] orelse return false;
-        if (sid >= ctx.symbols.len or !ctx.symbols[sid].isExported()) return false;
+        if (sid >= ctx.symbols.len) return false;
+        const sym = ctx.symbols[sid];
+        if (sym.isExported() or sym.write_count != 0) continue;
+
+        const reads = ctx.effectiveRefCount(sid);
+        if (reads == 0) return false;
+        const init_raw = ast.readExtra(decl.data.extra, 2);
+        if (init_raw >= ast.nodes.items.len) return false;
+        const init: NodeIndex = @fromBackingInt(@intCast(init_raw));
+        // Primitive constants at module scope can be propagated to many uses.
+        if (@backingInt(sym.scope_id) == 0 and isPrimitiveConstantExpr(ast, init)) return false;
+        if (reads > 1) continue;
+
+        // A single read is eligible for inlining only with a pure initializer.
+        switch (ast.nodes.items[init_raw].tag) {
+            .call_expression, .new_expression => if (purity.isExprPure(ast, init, ctx.unresolved_globals)) return false,
+            else => return false,
+        }
     }
     return true;
 }
@@ -512,7 +529,7 @@ pub fn minifyForOutput(ast: *Ast, ctx: MinifyCtx, scratch: std.mem.Allocator, ro
 fn hasNoRewrites(ast: *const Ast, ctx: MinifyCtx) bool {
     for (ast.nodes.items) |node| switch (rewriteFor(node.tag)) {
         .none => switch (node.tag) {
-            .variable_declaration => if (!onlyExportedBindings(ast, node, ctx)) return false,
+            .variable_declaration => if (!declarationsNeedNoRewrite(ast, node, ctx)) return false,
             .return_statement => if (node.data.unary.operand.isNone()) return false,
             else => {},
         },
@@ -1652,6 +1669,10 @@ test "prepass minify skip agrees with a full iteration on inert trees" {
         "export * from './mod.js';",
         "import {render} from './ui.js'; export function view(x) { return render(x); }",
         "export const version = 1, description = {key:'text'};",
+        "export function view() { const result = getData(); return result.name; }",
+        "export function view() { const result = new Widget(); return result; }",
+        "export function view(x) { const v = x.name; return v + v; }",
+        "const result = getData(); export const a = result.x, b = result.y;",
         "export function noop(){}",
         "export const id = x => x;",
         "export function total(x, y) { return x + y * 3; }",
@@ -1701,6 +1722,10 @@ test "prepass minify skip keeps possible folds, inlining and side effects on the
         "export function f() { return 1; sideEffect(); }",
         "export function f() { if (false) never(); }",
         "export function f() { while (false) never(); }",
+        "const used = 2; export const a = used, b = used;",
+        "export function view() { const result = getData(1 + 2); return result.name; }",
+        "export function view() { const result = /* @__PURE__ */ getData(); return result; }",
+        "export function view() { const result = getData(); return 2; }",
         "const used = 2; export default used;",
         "function f(){const unused = 1;}",
         "export const a=1; const privateName=2;",
