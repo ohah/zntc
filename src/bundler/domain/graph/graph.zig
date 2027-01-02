@@ -467,6 +467,7 @@ pub const ModuleGraph = struct {
 
     pub const init = graph_lifecycle.init;
     pub const deinit = graph_lifecycle.deinit;
+    pub const deinitWithIo = graph_lifecycle.deinitWithIo;
     /// RFC_GRAPH_PERSISTENCE Sub-PR-B.1 — graph-global state reset (modules 보존).
     /// 호출자 없음 (Sub-PR-B.3 에서 wire-up).
     pub const reset = graph_lifecycle.reset;

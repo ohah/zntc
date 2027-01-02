@@ -200,6 +200,11 @@ pub fn prepareForPreservedRebuild(self: *ModuleGraph) void {
 }
 
 pub fn deinit(self: *ModuleGraph) void {
+    self.deinitWithIo(null);
+}
+
+/// `deinit` that frees the modules on the threads of the build. None of them shares memory with another.
+pub fn deinitWithIo(self: *ModuleGraph, io: ?std.Io) void {
     self.native_async_module_members.deinit(self.allocator);
     self.own_module_numbers.deinit(self.allocator);
     self.output_runtime_registry.deinit(self.allocator);
@@ -210,12 +215,16 @@ pub fn deinit(self: *ModuleGraph) void {
     // 로의 borrow 또는 user-set borrow 라 별도 free 안 함.
     if (self.entry_dir.len > 0) self.allocator.free(self.entry_dir);
     if (self.injected_names) |*names| names.deinit();
-    var mod_it = self.modules.iterator(0);
-    while (mod_it.next()) |m| {
-        // import_records, import_bindings, export_bindings는 parse_arena 소유.
-        // parse_arena.deinit()이 일괄 해제하므로 명시적 free 불필요.
-        m.deinit(self.allocator); // parse_arena.deinit() + dependencies/importers 해제
-    }
+    const Modules = struct {
+        fn step(graph: *ModuleGraph, index: usize) void {
+            // import_records, import_bindings, export_bindings는 parse_arena 소유.
+            // parse_arena.deinit()이 일괄 해제하므로 명시적 free 불필요.
+            graph.modules.at(index).deinit(graph.allocator); // parse_arena.deinit() + dependencies/importers 해제
+        }
+    };
+    const count = self.modules.count();
+    const threads = if (count >= 1024 and self.max_threads != 1) io else null;
+    @import("module_workers.zig").forEach(threads, self.runtime.parallelism(self.max_threads), count, self, Modules.step);
     self.modules.deinit(self.allocator);
     // PR-Z4: path_to_module key 메모리는 path_arena 가 owned — 개별 free 불요, 일괄 해제.
     self.path_to_module.deinit(self.allocator);

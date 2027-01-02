@@ -2001,7 +2001,7 @@ pub fn Build(comptime Host: type) type {
                 graph.lazy_compilation = self.options.lazy_compilation;
                 graph.lazy_force_parse = self.options.lazy_force_parse;
                 // RFC #3933 Sub-PR-B.2: external_graph 면 deinit skip (caller 보존).
-                defer if (!has_external_graph) graph.deinit();
+                defer if (!has_external_graph) graph.deinitWithIo(io);
                 defer if (graph.deadToplevelAudit()) |audit| audit.dump();
 
                 const page_store = page and !has_external_graph and selected_cache != null and
