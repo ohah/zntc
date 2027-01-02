@@ -685,6 +685,8 @@ pub const Module = struct {
     /// The file with the contents, if a host has prepared this stylesheet (`types.PreparedStyles`).
     /// Lives as long as `path`.
     prepared_path: ?[]const u8 = null,
+    /// The resolver has followed all links in `path`, so it is the real path of a regular file.
+    is_real_path: bool = false,
     /// dependency lookup 시작 디렉토리. null 이면 dirname(path)를 사용한다.
     /// preserve_symlinks=true 에서는 보통 null 로 두어 logical dirname 이 1차 기준이
     /// 되게 한다. realpath sibling lookup 은 resolver fallback 에서 처리한다.

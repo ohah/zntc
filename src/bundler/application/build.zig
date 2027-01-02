@@ -185,6 +185,8 @@ pub const BundleResult = struct {
     diagnostics: ?[]OwnedDiagnostic,
     /// Watch inputs, including worker subgraphs and explicit polyfills. Allocator owned.
     module_paths: ?[]const []const u8 = null,
+    /// Those of module_paths that are real paths of regular files, as the resolver has found them.
+    real_inputs: []const []const u8 = &.{},
     /// Loaded styles in the parent graph, independent of watch subscriptions.
     css_module_paths: []const []const u8 = &.{},
     /// Borrowed part of full_reload_inputs retained for the protectedInputs API.
@@ -301,6 +303,7 @@ pub const BundleResult = struct {
             for (paths) |path| allocator.free(path);
             allocator.free(paths);
         }
+        allocator.free(self.real_inputs);
         if (self.module_paths) |paths| {
             for (paths) |p| allocator.free(p);
             allocator.free(paths);
@@ -341,7 +344,7 @@ pub const BundleResult = struct {
     /// The watch set includes every resolver input. Deferred imports also
     /// need protection before a lazy build has loaded their source.
     pub fn protectInputs(self: *const BundleResult, disk: anytype) !void {
-        try disk.protectAll(self.readPaths());
+        try disk.protectFound(self.readPaths(), self.real_inputs);
         try disk.protectAll(self.lazy_seed_paths orelse &.{});
     }
 
@@ -3223,6 +3226,7 @@ pub fn Build(comptime Host: type) type {
                     .outputs_by_format = outputs_by_format,
                     .diagnostics = inputs.diagnostics,
                     .module_paths = inputs.module_paths,
+                    .real_inputs = inputs.real_inputs,
                     .css_module_paths = inputs.css_module_paths,
                     .protected_inputs = inputs.protected_inputs,
                     .full_reload_inputs = inputs.full_reload_inputs,

@@ -18,6 +18,8 @@ inputs: std.ArrayList([]const u8) = .empty,
 /// Regular files by their real paths, for example all sources of an app. An output replaces one of them
 /// only under the same name or through a hard link, so nobody has to look at each.
 sources: []const []const u8 = &.{},
+/// The same kind of files, as far as the bundler has found them itself.
+real_inputs: []const []const u8 = &.{},
 files: std.ArrayList(File) = .empty,
 /// Successful prefix, even if the next write fails.
 written_count: usize = 0,
@@ -46,6 +48,17 @@ pub fn protect(self: *DiskOutput, input: []const u8) !void {
 
 pub fn protectAll(self: *DiskOutput, inputs: []const []const u8) !void {
     try self.inputs.appendSlice(self.arena.allocator(), inputs);
+}
+
+/// `protectAll` for inputs of which some are in `real`, the same strings in the same order.
+pub fn protectFound(self: *DiskOutput, inputs: []const []const u8, real: []const []const u8) !void {
+    try self.inputs.ensureUnusedCapacity(self.arena.allocator(), inputs.len - real.len);
+    var next: usize = 0;
+    for (inputs) |input| {
+        if (next < real.len and real[next].ptr == input.ptr) next += 1 else self.inputs.appendAssumeCapacity(input);
+    }
+    std.debug.assert(next == real.len);
+    self.real_inputs = real;
 }
 
 pub fn write(self: *DiskOutput, file: Artifact) !void {
@@ -89,9 +102,38 @@ fn key(a: std.mem.Allocator, name: []const u8) ![]const u8 {
     return name;
 }
 
+/// Whether `key(name)` begins with `prefix`, which is a part of a key. The ends differ first.
+fn beginsWith(name: []const u8, prefix: []const u8) bool {
+    if (name.len < prefix.len) return false;
+    const folds = builtin.os.tag == .windows or builtin.os.tag == .macos;
+    var i = prefix.len;
+    while (i > 0) {
+        i -= 1;
+        if ((if (folds) std.ascii.toLower(name[i]) else name[i]) != prefix[i]) return false;
+    }
+    return true;
+}
+
 /// Resolve the deepest existing ancestor. A dangling link is not a new path.
 fn canonical(self: *DiskOutput, name: []const u8) ![]const u8 {
     return self.canonicalPath(name, false);
+}
+
+/// `canonical` for one of many files. Most are new, so only the folders they share have to be resolved.
+fn canonicalIn(self: *DiskOutput, folders: *std.StringHashMapUnmanaged([]const u8), name: []const u8) ![]const u8 {
+    const a = self.arena.allocator();
+    const base = fs_path.basename(name);
+    const folder = fs_path.dirname(name) orelse return self.canonical(name);
+    if (std.mem.eql(u8, base, "..") or std.mem.eql(u8, base, ".")) return self.canonical(name);
+    if (cwd().statFile(self.io, name, .{ .follow_symlinks = false })) |_| return self.canonical(name) else |err| {
+        if (err != error.FileNotFound) return self.canonical(name);
+    }
+    const known = try folders.getOrPut(a, folder);
+    if (!known.found_existing) known.value_ptr.* = self.canonical(folder) catch |err| {
+        folders.removeByPtr(known.key_ptr);
+        return err;
+    };
+    return fs_path.join(a, &.{ known.value_ptr.*, try key(a, base) });
 }
 
 fn canonicalPath(self: *DiskOutput, name: []const u8, known_missing: bool) ![]const u8 {
@@ -133,15 +175,25 @@ const Paths = struct {
     names: std.StringHashMapUnmanaged(void) = .empty,
     inodes: std.AutoHashMapUnmanaged(std.Io.File.INode, void) = .empty,
     parents: std.StringHashMapUnmanaged(void) = .empty,
+    basenames: std.StringHashMapUnmanaged(void) = .empty,
 
     fn insert(self: *Paths, a: std.mem.Allocator, name: []const u8, stat: ?std.Io.File.Stat) !void {
         if ((try self.names.getOrPut(a, name)).found_existing or self.parents.contains(name)) return error.OutputPathCollision;
         if (stat) |s| if ((try self.inodes.getOrPut(a, s.inode)).found_existing) return error.OutputPathCollision;
+        try self.basenames.put(a, fs_path.basename(name), {});
         var parent = fs_path.dirname(name);
         while (parent) |dir| : (parent = fs_path.dirname(dir)) {
             if (self.names.contains(dir)) return error.OutputPathCollision;
             if ((try self.parents.getOrPut(a, dir)).found_existing) break;
         }
+    }
+
+    /// What the names of all outputs begin with.
+    fn sharedPrefix(self: *const Paths) []const u8 {
+        var names = self.names.keyIterator();
+        var shared: []const u8 = (names.next() orelse return "").*;
+        while (names.next()) |name| shared = shared[0 .. std.mem.indexOfDiff(u8, shared, name.*) orelse shared.len];
+        return shared;
     }
 
     fn matches(self: *const Paths, name: []const u8, stat: ?std.Io.File.Stat) bool {
@@ -195,8 +247,9 @@ pub fn validate(self: *DiskOutput) !void {
     var paths: Paths = .{};
     var escaped = false;
     var has_hard_links = false;
+    var folders: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (self.files.items) |file| {
-        const target = try self.canonical(file.name);
+        const target = try self.canonicalIn(&folders, file.name);
         // 직접 적은 경로는 `/dev/null` 같은 장치여도 된다. 결과를 버리고 시간이나 오류만 볼 때 쓴다.
         const stat = outputStat(self.io, file.name, .{ .allow_device = file.root == null }) catch |err| switch (err) {
             error.FileNotFound => null,
@@ -210,7 +263,9 @@ pub fn validate(self: *DiskOutput) !void {
             return err;
         };
         if (file.root) |root| {
-            const boundary = try self.canonical(root);
+            const known = try folders.getOrPut(a, root);
+            if (!known.found_existing) known.value_ptr.* = try self.canonical(root);
+            const boundary = known.value_ptr.*;
             if (!within(boundary, target)) escaped = true;
         }
     }
@@ -239,7 +294,12 @@ pub fn validate(self: *DiskOutput) !void {
         break :blk target;
     } else null;
     if (!self.allow_overwrite or self.clean or self.report != null) {
-        for (self.sources) |source| {
+        // Nearly all files are far away from the output. Few characters tell, and no name has to be made.
+        const shared = paths.sharedPrefix();
+        for ([_][]const []const u8{ self.sources, self.real_inputs }) |files| for (files) |source| {
+            if (!has_hard_links and !beginsWith(source, shared) and
+                (clean_root == null or !beginsWith(source, clean_root.?)) and
+                (report_key == null or !beginsWith(source, report_key.?))) continue;
             const name = try key(a, source);
             const inode = if (has_hard_links) if (try self.fileStat(source)) |stat| stat.inode else null else null;
             if (!self.allow_overwrite and (paths.names.contains(name) or (inode != null and paths.inodes.contains(inode.?))))
@@ -248,7 +308,7 @@ pub fn validate(self: *DiskOutput) !void {
             if (report_key) |target| if (std.mem.eql(u8, name, target)) {
                 self.report.?.failure = error.OutputPathCollision;
             };
-        }
+        };
         const check: InputCheck = .{
             .paths = &paths,
             .allow_overwrite = self.allow_overwrite,
@@ -331,6 +391,21 @@ const InputCheck = struct {
         }
     }
 
+    /// The bundler also looks for thousands of files that do not exist. No output can take the place of
+    /// one whose name none of them has, so its real path does not matter. A broken link does.
+    fn isFarFrom(check: *const InputCheck, reader: *DiskOutput, missing: []const u8) !bool {
+        if (check.clean_root != null or check.report_key != null) return false;
+        const name = fs_path.basename(missing);
+        if (std.mem.eql(u8, name, "..") or std.mem.eql(u8, name, ".")) return false;
+        if (check.paths.basenames.contains(try key(reader.arena.allocator(), name))) return false;
+        if (cwd().statFile(reader.io, missing, .{ .follow_symlinks = false })) |_| return false else |err| {
+            if (err != error.FileNotFound) return false;
+        }
+        const folder = fs_path.dirname(missing) orelse return false;
+        const stat = cwd().statFile(reader.io, folder, .{}) catch return false;
+        return stat.kind == .directory;
+    }
+
     fn inspect(check: *const InputCheck, reader: *DiskOutput, inputs: []const []const u8, result: *Result) !void {
         const a = reader.arena.allocator();
         for (inputs) |input| {
@@ -344,6 +419,7 @@ const InputCheck = struct {
                 if (check.clean_root == null) continue;
             }
             defer _ = reader.arena.reset(.retain_capacity);
+            if (stat == null and try check.isFarFrom(reader, input)) continue;
             const protected = reader.canonicalPath(input, stat == null) catch |err| switch (err) {
                 // The lookups of a linked file include names below that file
                 // (`linked.js/package.json`). Nothing can exist or be written there.
@@ -557,4 +633,41 @@ test "disk stages result maps by reference and snapshots temporary JSON" {
     @memset(&temp, 'x');
     try t.expect(disk.files.items[0].contents.ptr == map[0..].ptr);
     try t.expectEqualStrings("[]", disk.files.items[1].contents);
+}
+
+test "inputs found by their real paths are protected like the sources of an app" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "dist");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.js", .data = "a" });
+    try tmp.dir.hardLink("src/a.js", tmp.dir, "dist/linked.js", io, .{});
+    const root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(root);
+    const input = try fs_path.join(allocator, &.{ root, "src", "a.js" });
+    defer allocator.free(input);
+    const html = try fs_path.join(allocator, &.{ root, "index.html" });
+    defer allocator.free(html);
+
+    const Case = struct { file: []const u8, outdir: []const u8 = "", clean: bool = false, failure: ?anyerror = null };
+    for ([_]Case{
+        .{ .file = "dist/b.js" },
+        .{ .file = "src/b.js" },
+        .{ .file = "src/a.js", .failure = error.WouldOverwriteInput },
+        .{ .file = "dist/linked.js", .failure = error.WouldOverwriteInput },
+        .{ .file = "b.js", .outdir = "dist", .clean = true },
+        .{ .file = "b.js", .outdir = "src", .clean = true, .failure = error.UnsafeCleanDirectory },
+    }) |case| {
+        const outdir = try fs_path.join(allocator, &.{ root, case.outdir });
+        defer allocator.free(outdir);
+        var disk = init(allocator, io, outdir);
+        defer disk.deinit();
+        disk.clean = case.clean;
+        try disk.protectFound(&.{ html, input }, &.{input});
+        try std.testing.expectEqual(1, disk.inputs.items.len);
+        try disk.writeFile(case.file, "b");
+        if (case.failure) |expected| try std.testing.expectError(expected, disk.validate()) else try disk.validate();
+    }
 }

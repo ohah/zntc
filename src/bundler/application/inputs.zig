@@ -112,6 +112,9 @@ pub const Inputs = struct {
         defer paths.deinit(a);
         errdefer for (paths.items) |path| a.free(path);
         try paths.ensureTotalCapacity(a, graph.moduleCount() + aux.len + missing.len + resolver.len);
+        var real: std.ArrayList([]const u8) = .empty;
+        errdefer real.deinit(a);
+        try real.ensureTotalCapacity(a, graph.moduleCount());
         var it = graph.modulesIterator();
         while (it.next()) |module| {
             const path = module.diskPath();
@@ -122,6 +125,8 @@ pub const Inputs = struct {
             }
             if (self.reload.contains(path) or self.resolver.contains(path)) continue;
             paths.appendAssumeCapacity(try a.dupe(u8, path));
+            if (module.is_real_path and module.prepared_path == null and module.module_type.isJavaScriptLike())
+                real.appendAssumeCapacity(paths.items[paths.items.len - 1]);
         }
         const reload_start = paths.items.len;
         for (aux) |path| {
@@ -135,6 +140,7 @@ pub const Inputs = struct {
             paths.appendAssumeCapacity(try a.dupe(u8, path));
         }
         result.css_module_paths = try css.toOwnedSlice(a);
+        result.real_inputs = try real.toOwnedSlice(a);
         if (paths.items.len != 0) {
             const owned = try paths.toOwnedSlice(a);
             result.module_paths = owned;

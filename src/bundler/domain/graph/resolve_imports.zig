@@ -633,7 +633,11 @@ pub fn applyResolveResult(
                     return;
                 }
 
+                const known = self.modules.count();
                 const dep_idx = try self.addModuleWithResolveDir(io, f.path, f.resolve_dir);
+                // A worker may already read a module that is not new.
+                if (self.modules.count() > known and self.plugins.len == 0 and self.resolve_cache.followsLinks())
+                    self.modules.at(@backingInt(dep_idx)).is_real_path = true;
                 if (f.is_module_field or self.modules.at(mod_idx).is_module_field) {
                     self.modules.at(@backingInt(dep_idx)).is_module_field = true;
                 }

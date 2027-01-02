@@ -509,6 +509,11 @@ pub const ResolveCache = struct {
         return self.resolveInner(.new, io, source_dir, specifier, kind);
     }
 
+    /// Whether the files it finds are named by their real paths.
+    pub fn followsLinks(self: *const ResolveCache) bool {
+        return !self.resolver.preserve_symlinks;
+    }
+
     /// 스캔 스레드용. 디렉터리 목록과 package.json 도 이 빌드의 캐시에서 읽는다.
     pub fn resolveThreadSafe(
         self: *ResolveCache,
