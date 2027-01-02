@@ -168,6 +168,9 @@ fn walkProgram(comptime keep_identifiers: bool, allocator: std.mem.Allocator, as
                 if (keep_identifiers) try identifiers.append(allocator, @fromBackingInt(raw));
             }
         }
+        // Leaves can themselves be uses, but have no structural or extra
+        // reference edges. Finish them before setting up a child walk.
+        if (node.tag.dataKind() == .leaf) continue;
         const has_uses = searches and !endsSearch(ast, node);
         if (!is_new and !has_uses) continue;
         const edges: u32 = (if (has_uses) 0 else no_use) | (if (is_new) 0 else only_use);
@@ -786,7 +789,7 @@ test "#4819 reference walk: value Reference node set matches analyzer on resolve
     }
 }
 
-test "the kinds that skip the slot rules have none" {
+test "reference walk skips child checks only for leaves and kinds without slot rules" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -803,8 +806,12 @@ test "the kinds that skip the slot rules have none" {
     const ast = &parser.ast;
     var seen: usize = 0;
     for (ast.nodes.items) |node| {
-        if (!hasOnlyUses(node.tag)) continue;
-        seen += 1;
+        if (node.tag.dataKind() == .leaf) {
+            var leaf = ast_walk.children(ast, node);
+            try std.testing.expect(leaf.next() == null);
+        } else if (hasOnlyUses(node.tag)) {
+            seen += 1;
+        } else continue;
         var it = ast_walk.children(ast, node);
         while (it.next()) |child| {
             const slot = it.cursor - 1;

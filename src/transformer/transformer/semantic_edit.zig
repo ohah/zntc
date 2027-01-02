@@ -1444,9 +1444,11 @@ pub fn bindOutputScopesAndReferencesChecked(self: *Transformer, root: NodeIndex,
             }
             continue;
         }
+        if (node.tag.dataKind() == .leaf) continue;
+        // Enqueue in source order so the stack still visits the last child first.
         children.clearRetainingCapacity();
-        try ast_walk.pushChildren(self.allocator, self.ast, node, &children);
-        while (children.pop()) |child| {
+        try ast_walk.appendChildren(self.allocator, self.ast, node, &children);
+        for (children.items) |child| {
             const child_scope = if (childSkipsOutputScope(self.ast, raw, @backingInt(child))) work.scope else scope;
             try stack.append(self.allocator, .{ .node = child, .scope = child_scope, .parent = work.node, .grandparent = work.parent });
         }
