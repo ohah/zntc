@@ -10,6 +10,7 @@ const Module = @import("../graph/module.zig").Module;
 const Semantic = @import("../graph/module.zig").ModuleSemanticData;
 const Graph = @import("../graph/graph.zig").ModuleGraph;
 const purity = @import("cross_module_purity.zig");
+const module_workers = @import("../graph/module_workers.zig");
 const Allocator = std.mem.Allocator;
 const Factories = @This();
 const Key = struct { module: u32, symbol: u32 };
@@ -81,36 +82,64 @@ fn symbol(sem: *const Semantic, node: NodeIndex) ?u32 {
     return id;
 }
 
-pub fn collect(self: *Factories, a: Allocator, graph: *const Graph) !void {
-    var modules = graph.modulesIterator();
-    while (modules.next()) |m| {
-        if (!m.exports_kind.isEsm() or m.wrap_kind == .cjs) continue;
-        const sem = &(m.semantic orelse continue);
-        const ast = &(m.ast orelse continue);
-        const root = ast.program() orelse continue;
-        for (ast.extra_data.items[root.data.list.start..][0..root.data.list.len], 1..) |raw, pos| {
-            const node = declaration(ast, raw) orelse continue;
-            const e = node.data.extra;
-            if (node.tag == .function_declaration) {
-                if (!returnsClosure(ast, node)) continue;
-                const id = symbol(sem, ast.readExtraNode(e, syntax.FunctionExtra.name)) orelse continue;
-                if (sem.symbols.items[id].kind != .function_decl) continue;
-                try self.ready.put(a, .{ .module = @backingInt(m.index), .symbol = id }, 0);
-            } else if (node.tag == .variable_declaration and ast.readExtra(e, 0) == @backingInt(syntax.VariableDeclarationKind.@"const")) {
-                var decls = ast.iterateExtraList(.{ .start = ast.readExtra(e, 1), .len = ast.readExtra(e, 2) });
-                while (decls.next()) |decl| {
-                    const d = ast.getNode(decl).data.extra;
-                    const init = ast.readExtraNode(d, 2);
-                    if (init.isNone() or !returnsClosure(ast, ast.getNode(init))) continue;
-                    const binding = ast.readExtraNode(d, 0);
-                    if (binding.isNone() or ast.getNode(binding).tag != .binding_identifier) continue;
-                    const id = symbol(sem, binding) orelse continue;
-                    if (sem.symbols.items[id].kind != .variable_const) continue;
-                    try self.ready.put(a, .{ .module = @backingInt(m.index), .symbol = id }, @intCast(pos));
-                }
+/// Few files have such a function. The threads of `io` look for them.
+pub fn collect(self: *Factories, a: Allocator, graph: *const Graph, io: ?std.Io) !void {
+    const Scan = struct {
+        graph: *const Graph,
+        found: []bool,
+
+        fn step(scan: *const @This(), index: usize) void {
+            const module = scan.graph.getModule(.fromUsize(index));
+            // Without a table nothing is stored, and no memory is needed.
+            scan.found[index] = module != null and (collectFrom(module.?, null) catch unreachable);
+        }
+    };
+    const scan: Scan = .{ .graph = graph, .found = try a.alloc(bool, graph.moduleCount()) };
+    defer a.free(scan.found);
+    module_workers.forEach(io, graph.runtime.parallelism(graph.max_threads), scan.found.len, &scan, Scan.step);
+    for (scan.found, 0..) |found, index| {
+        if (found) _ = try collectFrom(graph.getModule(.fromUsize(index)).?, .{ .factories = self, .allocator = a });
+    }
+}
+
+const Target = struct {
+    factories: *Factories,
+    allocator: Allocator,
+
+    fn put(self: Target, m: *const Module, id: u32, pos: u32) Allocator.Error!void {
+        try self.factories.ready.put(self.allocator, .{ .module = @backingInt(m.index), .symbol = id }, pos);
+    }
+};
+
+/// Whether `m` has a function that only returns a closure. Without a target the first one is enough.
+fn collectFrom(m: *const Module, target: ?Target) Allocator.Error!bool {
+    if (!m.exports_kind.isEsm() or m.wrap_kind == .cjs) return false;
+    const sem = &(m.semantic orelse return false);
+    const ast = &(m.ast orelse return false);
+    const root = ast.program() orelse return false;
+    for (ast.extra_data.items[root.data.list.start..][0..root.data.list.len], 1..) |raw, pos| {
+        const node = declaration(ast, raw) orelse continue;
+        const e = node.data.extra;
+        if (node.tag == .function_declaration) {
+            if (!returnsClosure(ast, node)) continue;
+            const id = symbol(sem, ast.readExtraNode(e, syntax.FunctionExtra.name)) orelse continue;
+            if (sem.symbols.items[id].kind != .function_decl) continue;
+            try (target orelse return true).put(m, id, 0);
+        } else if (node.tag == .variable_declaration and ast.readExtra(e, 0) == @backingInt(syntax.VariableDeclarationKind.@"const")) {
+            var decls = ast.iterateExtraList(.{ .start = ast.readExtra(e, 1), .len = ast.readExtra(e, 2) });
+            while (decls.next()) |decl| {
+                const d = ast.getNode(decl).data.extra;
+                const init = ast.readExtraNode(d, 2);
+                if (init.isNone() or !returnsClosure(ast, ast.getNode(init))) continue;
+                const binding = ast.readExtraNode(d, 0);
+                if (binding.isNone() or ast.getNode(binding).tag != .binding_identifier) continue;
+                const id = symbol(sem, binding) orelse continue;
+                if (sem.symbols.items[id].kind != .variable_const) continue;
+                try (target orelse return true).put(m, id, @intCast(pos));
             }
         }
     }
+    return target != null;
 }
 
 fn eligible(self: *const Factories, a: Allocator, graph: *const Graph, m: *const Module, sem: *const Semantic, id: u32, pos: usize) bool {
@@ -134,12 +163,27 @@ fn eligible(self: *const Factories, a: Allocator, graph: *const Graph, m: *const
 }
 
 pub fn mark(self: *const Factories, a: Allocator, graph: *const Graph, m: *Module) ![]const u32 {
-    if (!m.exports_kind.isEsm() or m.wrap_kind == .cjs) return &.{};
-    const ast = &(m.ast orelse return &.{});
-    const sem = &(m.semantic orelse return &.{});
-    const root = ast.program() orelse return &.{};
     var calls: std.ArrayList(u32) = .empty;
     defer calls.deinit(a);
+    _ = try self.findCalls(m, .{ .allocator = a, .graph = graph, .calls = &calls });
+    const result = try calls.toOwnedSlice(a);
+    for (result) |e| m.ast.?.extra_data.items[e + 3] |= syntax.CallFlags.is_pure;
+    return result;
+}
+
+/// Whether `mark` is worth a try. This reads only the file itself.
+pub fn mayMark(self: *const Factories, m: *const Module) bool {
+    return self.findCalls(m, null) catch unreachable;
+}
+
+const Calls = struct { allocator: Allocator, graph: *const Graph, calls: *std.ArrayList(u32) };
+
+/// The initializers that only construct a closure. Without a list the first one that could is enough.
+fn findCalls(self: *const Factories, m: *const Module, out: ?Calls) Allocator.Error!bool {
+    if (!m.exports_kind.isEsm() or m.wrap_kind == .cjs) return false;
+    const ast = &(m.ast orelse return false);
+    const sem = &(m.semantic orelse return false);
+    const root = ast.program() orelse return false;
     for (ast.extra_data.items[root.data.list.start..][0..root.data.list.len], 1..) |raw, pos| {
         const node = declaration(ast, raw) orelse continue;
         if (node.tag != .variable_declaration) continue;
@@ -162,13 +206,13 @@ pub fn mark(self: *const Factories, a: Allocator, graph: *const Graph, m: *Modul
             if (target.tag == .identifier_reference) {
                 if (self.ready.count() == 0) continue;
                 const id = symbol(sem, callee) orelse continue;
-                if (!self.eligible(a, graph, m, sem, id, pos)) continue;
+                const list = out orelse return true;
+                if (!self.eligible(list.allocator, list.graph, m, sem, id, pos)) continue;
             } else if (!returnsClosure(ast, target)) continue;
             // The normal purity check still visits every argument.
-            try calls.append(a, call.data.extra);
+            const list = out orelse return true;
+            try list.calls.append(list.allocator, call.data.extra);
         }
     }
-    const result = try calls.toOwnedSlice(a);
-    for (result) |e| ast.extra_data.items[e + 3] |= syntax.CallFlags.is_pure;
-    return result;
+    return out != null;
 }

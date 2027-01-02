@@ -166,6 +166,8 @@ test {
     _ = @import("domain/symbol/canonical_export.zig");
     _ = @import("domain/linking/statement_owner_projection.zig"); // erased declaration coordinate regressions
     _ = @import("domain/analysis/exports_reads.zig");
+    _ = @import("domain/analysis/used_exports.zig");
+    _ = @import("domain/linking/export_chains.zig");
     _ = @import("domain/emission/runtime/runtime_interop_ast.zig");
     _ = @import("domain/emission/runtime/interop_callsite.zig");
     _ = @import("domain/linking/strict_function_context.zig");

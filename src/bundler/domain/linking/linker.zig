@@ -77,6 +77,7 @@ const namespace_access = @import("namespace_access.zig");
 const namespace_path = @import("../symbol/namespace_path.zig");
 const shared_namespace = @import("shared_namespace.zig");
 const external_reexport = @import("external_reexport.zig");
+const module_workers = @import("../graph/module_workers.zig");
 pub const PreambleWriter = preamble_writer.PreambleWriter;
 pub const cjsImportNeedsToEsmInterop = preamble_writer.cjsImportNeedsToEsmInterop;
 pub const LinkingMetadata = @import("metadata_types.zig").LinkingMetadata;
@@ -207,7 +208,6 @@ pub const ResolvedBinding = struct {
 
 const ExportReceipt = @import("../symbol/canonical_export.zig").Receipt;
 const ExportKey = @import("../symbol/symbol.zig").ExportKey;
-const ExportKeyContext = @import("../symbol/symbol.zig").ExportKeyContext;
 
 /// Generated factory parameter and its host global name for one UMD/AMD/IIFE
 /// external. `global_name` is used by the wrapper caller; `parameter_name` is
@@ -244,12 +244,12 @@ pub const Linker = struct {
     graph: *ModuleGraph,
     /// Build-scope import fanout, separate from the semantic graph's local
     /// Reference rows. Only mangler priority consumes local + imported weight.
-    semantic_import_fanout: std.AutoHashMapUnmanaged(bundler_symbol.SymbolID, u32) = .empty,
+    semantic_import_fanout: std.HashMapUnmanaged(bundler_symbol.SymbolID, u32, bundler_symbol.SymbolID.Context, 80) = .empty,
     /// 출력 포맷.
     format: types.Format,
 
     /// 모듈별 export 맵: (module_index, exported_name) → ExportEntry. 키는 name 을 borrow.
-    export_map: std.HashMapUnmanaged(ExportKey, ExportEntry, ExportKeyContext, 80) = .empty,
+    export_map: @import("export_map.zig").ExportMap = .empty,
     /// The exports of each file that `export_map` was made from.
     mapped_exports: std.ArrayListUnmanaged([]const ExportBinding) = .empty,
     /// Receipts carry complete binding and provider snapshots. Keep them in
@@ -481,11 +481,13 @@ pub const Linker = struct {
     unified_module_scopes: ?*ModuleScopeMasks = null,
 
     /// resolveExportChain 메모이제이션 캐시.
-    /// 키: ModuleKey 형식 (4바이트 module_index + 0x00 + name).
     /// Phase 1(fixpoint) + Phase 2(BFS) 간 중복 resolve를 제거.
-    /// re-export chain이 있을 때만 활성화 (단순 그래프에서는 오버헤드).
-    chain_cache: std.StringHashMapUnmanaged(ChainCacheEntry) = .empty,
-    chain_cache_enabled: bool = false,
+    /// re-export chain이 있을 때만 만든다 (단순 그래프에서는 오버헤드).
+    chains: ?*ExportChains = null,
+    /// By module, whether it can pass on a namespace. Empty: not known. See `findNamespaceExporters`.
+    namespace_exporters: []const bool = &.{},
+    /// By module, whether an import of it can be a namespace.
+    namespace_importers: []const bool = &.{},
     /// Set by `freeze` to the sizes of all maps and lists that no lock protects.
     frozen_sizes: ?u64 = null,
     /// Set by `freeze` in debug builds to a hash of the syntax trees of all modules.
@@ -559,9 +561,7 @@ pub const Linker = struct {
     /// See `forkForChunks`.
     is_fork: bool = false,
 
-    const ChainCacheEntry = struct {
-        result: ?SymbolRef,
-    };
+    const ExportChains = @import("export_chains.zig").ExportChains(SymbolRef);
 
     const GraphSourceNames = struct {
         /// A helper named `__esm` becomes `__esm$1` at worst, and nearly all helpers start with
@@ -594,12 +594,7 @@ pub const Linker = struct {
         var_name: []const u8,
     };
 
-    const ExportEntry = struct {
-        binding: ExportBinding,
-        module_index: ModuleIndex,
-        /// The first export of the file with this name, in `export_bindings`.
-        position: u32,
-    };
+    const ExportEntry = @import("export_map.zig").ExportMap.Entry;
 
     /// Exact ordinary provider selected by the export resolver. The semantic
     /// identity proves this is a binding rather than an interop/member value.
@@ -652,6 +647,15 @@ pub const Linker = struct {
     const BindingKey = struct {
         module_index: u32,
         span_key: u64,
+
+        const Context = struct {
+            pub fn hash(_: Context, key: BindingKey) u64 {
+                return std.hash.int(key.span_key ^ (@as(u64, key.module_index) *% 0x9e3779b97f4a7c15));
+            }
+            pub fn eql(_: Context, a: BindingKey, b: BindingKey) bool {
+                return a.span_key == b.span_key and a.module_index == b.module_index;
+            }
+        };
     };
 
     /// The initial pass visits each importer once. Keep its short span list
@@ -667,7 +671,7 @@ pub const Linker = struct {
 
         ranges: std.ArrayList(Range) = .empty,
         rows: std.MultiArrayList(Row) = .empty,
-        other: std.AutoHashMapUnmanaged(BindingKey, ResolvedBinding) = .empty,
+        other: std.HashMapUnmanaged(BindingKey, ResolvedBinding, BindingKey.Context, 80) = .empty,
 
         fn deinit(self: *ResolvedBindings, allocator: std.mem.Allocator) void {
             self.ranges.deinit(allocator);
@@ -825,10 +829,7 @@ pub const Linker = struct {
         self.clearConsumerImportLocal();
         self.consumer_import_local.deinit(self.allocator);
         self.split_factory_reads.deinit(self.allocator);
-        // chain_cache: 키는 allocator로 dupe됨
-        var cc_it = self.chain_cache.keyIterator();
-        while (cc_it.next()) |key| self.allocator.free(key.*);
-        self.chain_cache.deinit(self.allocator);
+        if (self.chains) |chains| chains.destroy();
         // ns_export_cache: 슬라이스 + owned local 해제
         self.freeNsExportCacheEntries();
         self.ns_export_cache.deinit(self.allocator);
@@ -989,15 +990,20 @@ pub const Linker = struct {
     /// Which calls `ns.f()` hand the namespace to a function that can read it. That depends on other files, so
     /// it is asked again in each link.
     fn findNamespaceReceivers(self: *Linker) void {
+        self.findNamespaceExporters() catch {};
+        defer self.forgetNamespaceExporters();
+        module_workers.forEach(self.moduleWorkerIo(), self.graph.runtime.parallelism(self.graph.max_threads), self.graph.moduleCount(), @as(*const Linker, self), findReceiversOf);
+    }
+
+    /// Only the importing file has the answers, and no other one reads them here.
+    fn findReceiversOf(self: *const Linker, index: usize) void {
         const reads = @import("../graph/export_reads_this.zig");
-        for (0..self.graph.moduleCount()) |i| {
-            const importer = self.moduleAtMut(@intCast(i)) orelse continue;
-            for (importer.import_bindings) |ib| {
-                if (ib.namespace_called.len == 0) continue;
-                const source = self.importedModule(importer, ib.import_record_index) orelse continue;
-                const target = if (ib.kind == .namespace) source.index else self.exportedNamespace(source.index, ib.imported_name) orelse continue;
-                for (ib.namespace_called, ib.namespace_receivers) |name, *receives| receives.* = reads.ofExport(self.graph, target, name) == .yes;
-            }
+        const importer = self.getModule(@intCast(index)) orelse return;
+        for (importer.import_bindings) |*ib| {
+            if (ib.namespace_called.len == 0) continue;
+            const source = self.importedModule(importer, ib.import_record_index) orelse continue;
+            const target = if (ib.kind == .namespace) source.index else self.exportedNamespace(source.index, ib.imported_name) orelse continue;
+            for (ib.namespace_called, ib.namespace_receivers) |name, *receives| receives.* = reads.ofExport(self.graph, target, name) == .yes;
         }
     }
 
@@ -1005,8 +1011,69 @@ pub const Linker = struct {
     /// `import * as ns; export { ns }`, also behind other files.
     pub fn exportedNamespace(self: *const Linker, module: ModuleIndex, name: []const u8) ?ModuleIndex {
         const nsReExportTarget = @import("../chunk/chunk.zig").nsReExportTarget;
+        if (self.passesNoNamespace(module)) return null;
         const canonical = self.resolveExportChain(module, name, 0) orelse return nsReExportTarget(self.graph, module, name);
+        if (self.passesNoNamespace(canonical.module_index)) return null;
         return nsReExportTarget(self.graph, canonical.module_index, canonical.export_name);
+    }
+
+    /// Whether no export of `module` can be a namespace. Without the table nothing is ruled out.
+    pub fn passesNoNamespace(self: *const Linker, module: ModuleIndex) bool {
+        const index = module.toUsize();
+        return index < self.namespace_exporters.len and !self.namespace_exporters[index];
+    }
+
+    /// Whether no import of `module` can be a namespace, neither `import * as ns` nor one that
+    /// another file passes on.
+    pub fn importsNoNamespace(self: *const Linker, module: ModuleIndex) bool {
+        const index = module.toUsize();
+        return index < self.namespace_importers.len and !self.namespace_importers[index];
+    }
+
+    /// Prepares many calls of `exportedNamespace`, which most files can answer without a look at the
+    /// name. The links of the files must not change until `forgetNamespaceExporters`.
+    pub fn findNamespaceExporters(self: *Linker) std.mem.Allocator.Error!void {
+        const Scan = struct {
+            graph: *const ModuleGraph,
+            exporters: []bool,
+            importers: []bool,
+
+            fn exports(scan: *const @This(), index: usize) void {
+                const module = scan.graph.getModule(.fromUsize(index));
+                scan.exporters[index] = module == null or mayExportNamespace(module.?);
+            }
+
+            fn imports(scan: *const @This(), index: usize) void {
+                scan.importers[index] = false;
+                const module = scan.graph.getModule(.fromUsize(index)) orelse return;
+                for (module.import_bindings) |*binding| {
+                    if (binding.import_record_index >= module.import_records.len) continue;
+                    const source = module.import_records[binding.import_record_index].resolved;
+                    if (source.isNone()) continue;
+                    if (binding.kind != .namespace and source.toUsize() < scan.exporters.len and !scan.exporters[source.toUsize()]) continue;
+                    scan.importers[index] = true;
+                    return;
+                }
+            }
+        };
+        self.forgetNamespaceExporters();
+        const count = self.graph.moduleCount();
+        const exporters = try self.allocator.alloc(bool, count);
+        errdefer self.allocator.free(exporters);
+        const importers = try self.allocator.alloc(bool, count);
+        const scan: Scan = .{ .graph = self.graph, .exporters = exporters, .importers = importers };
+        const parallelism = self.graph.runtime.parallelism(self.graph.max_threads);
+        module_workers.forEach(self.moduleWorkerIo(), parallelism, count, &scan, Scan.exports);
+        module_workers.forEach(self.moduleWorkerIo(), parallelism, count, &scan, Scan.imports);
+        self.namespace_exporters = exporters;
+        self.namespace_importers = importers;
+    }
+
+    pub fn forgetNamespaceExporters(self: *Linker) void {
+        self.allocator.free(self.namespace_exporters);
+        self.allocator.free(self.namespace_importers);
+        self.namespace_exporters = &.{};
+        self.namespace_importers = &.{};
     }
 
     /// Whether the export `name` of `module` is a namespace of a plain file of which all names are known.
@@ -1038,24 +1105,25 @@ pub const Linker = struct {
         self.commonjs_names.deinit(self.allocator);
         self.commonjs_names = .empty;
         self.commonjs_names = try @import("star_sources.zig").passing(self.allocator, self.graph);
-        self.exports_commonjs_namespace = @import("star_sources.zig").exportsCommonJsNamespace(self.graph);
+        self.exports_commonjs_namespace = @import("star_sources.zig").exportsCommonJsNamespace(self.graph, self.moduleWorkerIo());
         try self.buildExportMap();
 
         // re-export chain이 있으면 resolveExportChain 캐시 활성화.
         // 단순 그래프(re-export 없음)에서는 캐시 오버헤드가 이득보다 크므로 비활성.
-        {
+        if (self.chains == null) {
             var scan_scope = profile.begin(.link_chain_cache_scan);
             defer scan_scope.end();
             var it = self.graph.modulesIterator();
+            var has_re_exports = false;
+            var imports: usize = 0;
             while (it.next()) |m| {
-                for (m.export_bindings) |eb| {
-                    if (eb.kind.isAnyReExport()) {
-                        self.chain_cache_enabled = true;
-                        break;
-                    }
-                }
-                if (self.chain_cache_enabled) break;
+                imports += m.import_bindings.len;
+                if (!has_re_exports) for (m.export_bindings) |*eb| {
+                    if (eb.kind.isAnyReExport()) has_re_exports = true;
+                };
             }
+            // Of the names that the files import, about every third is a different one.
+            if (has_re_exports) self.chains = try ExportChains.create(self.allocator, imports / 2);
         }
 
         try self.resolveImports();
@@ -6667,7 +6735,7 @@ pub const Linker = struct {
         const is_mapped = exports.len > 8 and index < self.mapped_exports.items.len and
             self.mapped_exports.items[index].ptr == exports.ptr and self.mapped_exports.items[index].len == exports.len;
         if (!is_mapped or std.mem.eql(u8, name, "*")) return m.findExportBinding(name);
-        const entry = self.export_map.getPtr(.{ .module_index = m.index.toU32(), .name = name }) orelse return null;
+        const entry = self.export_map.get(.{ .module_index = m.index.toU32(), .name = name }) orelse return null;
         return &exports[entry.position];
     }
 
@@ -6743,49 +6811,81 @@ pub const Linker = struct {
         defer scope.end();
         const receipts = &self.canonical_export_receipts;
         receipts.clearRetainingCapacity();
-        self.export_map.clearRetainingCapacity();
 
         // Count the immutable inputs before taking any pointers into the
         // table. A star contributes no public name and a type has no receipt.
-        var receipt_count: usize = 0;
-        var export_count: u32 = 0;
-        for (0..self.graph.moduleCount()) |i| {
-            const m = self.getModule(@intCast(i)) orelse continue;
-            for (m.export_bindings) |*binding| {
-                if (std.mem.eql(u8, binding.exported_name, "*")) continue;
-                export_count = std.math.add(u32, export_count, 1) catch return error.OutOfMemory;
-                if (ExportReceipt.required(m, binding)) receipt_count += 1;
-            }
-        }
-        if (receipts.entries.capacity < receipt_count)
-            try receipts.entries.setCapacity(self.canonical_export_allocator, receipt_count);
-        try receipts.ensureTotalCapacity(self.canonical_export_allocator, receipt_count);
-        try self.export_map.ensureTotalCapacity(self.allocator, export_count);
-
+        const module_count = self.graph.moduleCount();
+        const starts = try self.allocator.alloc(ExportCapture.Start, module_count);
+        defer self.allocator.free(starts);
+        var counts: ExportCapture.Start = .{ .entry = 0, .receipt = 0 };
         self.mapped_exports.clearRetainingCapacity();
-        try self.mapped_exports.appendNTimes(self.allocator, &.{}, self.graph.moduleCount());
-
-        for (0..self.graph.moduleCount()) |i| {
+        try self.mapped_exports.appendNTimes(self.allocator, &.{}, module_count);
+        for (starts, 0..) |*start, i| {
+            start.* = counts;
             const m = self.getModule(@intCast(i)) orelse continue;
-            const mod_idx: ModuleIndex = @fromBackingInt(@intCast(@as(u32, @intCast(i))));
             const actual = self.moduleAtMut(@intCast(i)) orelse return error.InvalidCrossChunkExport;
             if (actual != m) return error.InvalidCrossChunkExport;
             if (actual.semantic) |*sem| _ = sem.captureOwnerToken();
             self.mapped_exports.items[i] = m.export_bindings;
-            try ExportReceipt.captureModule(self, m);
-            for (m.export_bindings, 0..) |*binding, position| {
-                const eb = binding.*;
-                if (std.mem.eql(u8, eb.exported_name, "*")) continue;
-                // 키는 name borrow → 중복 키는 value 만 덮어씀(free 불필요).
-                const entry = try self.export_map.getOrPut(self.allocator, .{ .module_index = @intCast(i), .name = eb.exported_name });
-                entry.value_ptr.* = .{
-                    .binding = eb,
-                    .module_index = mod_idx,
-                    .position = if (entry.found_existing) entry.value_ptr.position else @intCast(position),
-                };
+            for (m.export_bindings) |*binding| {
+                if (std.mem.eql(u8, binding.exported_name, "*")) continue;
+                counts.entry = std.math.add(u32, counts.entry, 1) catch return error.OutOfMemory;
+                if (ExportReceipt.required(m, binding)) counts.receipt += 1;
             }
         }
+        if (receipts.entries.capacity < counts.receipt)
+            try receipts.entries.setCapacity(self.canonical_export_allocator, counts.receipt);
+        const hashes = try self.allocator.alloc(u64, counts.entry);
+        defer self.allocator.free(hashes);
+        const entries = try self.export_map.prepare(self.allocator, counts.entry);
+
+        // Both tables get their rows from the threads of the build, and then the index over them.
+        errdefer receipts.clearRetainingCapacity();
+        receipts.entries.len = counts.receipt;
+        const rows = receipts.entries.slice();
+        var capture: ExportCapture = .{
+            .linker = self,
+            .starts = starts,
+            .entries = entries,
+            .hashes = hashes,
+            .receipt_keys = rows.items(.key),
+            .receipts = rows.items(.value),
+        };
+        module_workers.forEach(self.moduleWorkerIo(), self.graph.runtime.parallelism(self.graph.max_threads), module_count, &capture, ExportCapture.step);
+        self.export_map.index(hashes);
+        try capture.failed.check();
+        try receipts.reIndex(self.canonical_export_allocator);
     }
+
+    /// Describes the exports of one file after the other. Checking who owns an export reads only its
+    /// own file, and the places of the rows are known before.
+    const ExportCapture = struct {
+        const Start = struct { entry: u32, receipt: u32 };
+
+        linker: *const Linker,
+        /// By module, the first rows of its exports.
+        starts: []const Start,
+        entries: []ExportEntry,
+        hashes: []u64,
+        receipt_keys: []usize,
+        receipts: []ExportReceipt,
+        failed: module_workers.FirstError(@import("../symbol/canonical_export.zig").Error) = .{},
+
+        fn step(self: *ExportCapture, index: usize) void {
+            const module = self.linker.getModule(@intCast(index)) orelse return;
+            const start = self.starts[index];
+            var row = start.entry;
+            for (module.export_bindings, 0..) |binding, position| {
+                if (std.mem.eql(u8, binding.exported_name, "*")) continue;
+                self.entries[row] = .{ .binding = binding, .module_index = .fromUsize(index), .position = @intCast(position) };
+                self.hashes[row] = @import("export_map.zig").ExportMap.hashOf(&self.entries[row]);
+                row += 1;
+            }
+            const end = if (index + 1 < self.starts.len) self.starts[index + 1].receipt else self.receipts.len;
+            ExportReceipt.captureModule(self.linker, module, self.receipt_keys[start.receipt..end], self.receipts[start.receipt..end]) catch |err|
+                self.failed.set(index, err);
+        }
+    };
 
     pub const PreparedCanonicalExports = struct {
         const Receipt = @import("../symbol/canonical_export.zig").Receipt;
@@ -6899,6 +6999,69 @@ pub const Linker = struct {
         for (pending.items) |update| update.target.* = update.value;
     }
 
+    /// The bundled file of which `ib` reads one export. A namespace is linked member by member.
+    fn namedImportSource(m: *const Module, ib: ImportBinding) ?ModuleIndex {
+        if (ib.callsite_target != null or ib.kind == .namespace or ib.import_record_index >= m.import_records.len) return null;
+        const source = m.import_records[ib.import_record_index].resolved;
+        return if (source.isNone()) null else source; // external 또는 미해석
+    }
+
+    /// Where the imports and the passed on exports of each file lead. No file stores anything that
+    /// another one reads here, so the threads of the build share them.
+    const ImportEnds = struct {
+        const Row = struct {
+            provided: ?SymbolRef = null,
+            /// Whether an external module can have the value.
+            outside: bool = false,
+            /// See `importTargetHash`.
+            hash: u64 = 0,
+        };
+
+        linker: *const Linker,
+        /// The path of each file as a hash.
+        paths: []u64,
+        /// By module, where its rows begin.
+        starts: []const u32,
+        rows: []Row,
+        /// By module, the sum of the hashes of what it passes on.
+        passed_on: []u64,
+        /// Results of files with more imports than `ResolvedBindings` keeps in a short list.
+        wide: std.atomic.Value(u32) = .init(0),
+
+        fn hashPath(self: *ImportEnds, index: usize) void {
+            self.paths[index] = if (self.linker.getModule(@intCast(index))) |module| modulePathHash(module.path) else 0;
+        }
+
+        fn step(self: *ImportEnds, index: usize) void {
+            const l = self.linker;
+            self.passed_on[index] = 0;
+            const m = l.getModule(@intCast(index)) orelse return;
+            var found: u32 = 0;
+            for (m.import_bindings, self.rows[self.starts[index]..][0..m.import_bindings.len]) |ib, *row| {
+                row.* = .{};
+                const source = namedImportSource(m, ib) orelse continue;
+                // re-export 체인을 따라가서 canonical export 찾기. synthetic_named_exports(직접 import
+                // 또는 barrel re-export forwarding)는 resolveExportChain 이 canonical.synthetic_member 로
+                // 전달한다(한 곳 통합).
+                row.provided = l.resolveExportChain(source, ib.imported_name, 0);
+                if (row.provided) |end| {
+                    found += 1;
+                    row.outside = external_reexport.isNamespace(l, end.module_index, end.export_name);
+                    row.hash = importTargetHash(types.spanKey(ib.local_span), end, self.paths);
+                } else {
+                    // An error is met again, and reported, where the result is stored.
+                    row.outside = if (external_reexport.find(l, source, ib.imported_name)) |origin| origin != null else |_| true;
+                }
+            }
+            if (m.import_bindings.len > ResolvedBindings.max_small) _ = self.wide.fetchAdd(found, .monotonic);
+            for (m.export_bindings, 0..) |binding, position| {
+                if (binding.kind != .re_export) continue;
+                const end = l.resolveExportChain(m.index, binding.exported_name, 0) orelse continue;
+                self.passed_on[index] +%= importTargetHash(position, end, self.paths);
+            }
+        }
+    };
+
     /// 모든 모듈의 import 바인딩을 해석하여 canonical export에 연결.
     fn resolveImports(self: *Linker) !void {
         var scope = profile.begin(.link_resolve_imports);
@@ -6910,110 +7073,47 @@ pub const Linker = struct {
         const targets = try self.allocator.alloc(u64, count);
         defer self.allocator.free(targets);
         @memset(targets, 0);
+        const starts = try self.allocator.alloc(u32, count);
+        defer self.allocator.free(starts);
         const fresh = self.resolved_bindings.count() == 0;
         var small_capacity: usize = 0;
-        for (paths, 0..) |*path, i| {
-            const module = self.getModule(@intCast(i)) orelse {
-                path.* = 0;
-                continue;
-            };
-            path.* = modulePathHash(module.path);
+        var row_count: u32 = 0;
+        for (starts, 0..) |*start, i| {
+            start.* = row_count;
+            const module = self.getModule(@intCast(i)) orelse continue;
+            row_count = std.math.add(u32, row_count, @intCast(module.import_bindings.len)) catch return error.OutOfMemory;
             if (fresh and module.import_bindings.len <= ResolvedBindings.max_small) small_capacity +|= module.import_bindings.len;
         }
+        const rows = try self.allocator.alloc(ImportEnds.Row, row_count);
+        defer self.allocator.free(rows);
+        const passed_on = try self.allocator.alloc(u64, count);
+        defer self.allocator.free(passed_on);
+        var ends: ImportEnds = .{ .linker = self, .paths = paths, .starts = starts, .rows = rows, .passed_on = passed_on };
+        const threads = self.moduleWorkerIo();
+        const parallelism = self.graph.runtime.parallelism(self.graph.max_threads);
+        module_workers.forEach(threads, parallelism, count, &ends, ImportEnds.hashPath);
+        module_workers.forEach(threads, parallelism, count, &ends, ImportEnds.step);
+        if (fresh) try self.resolved_bindings.other.ensureTotalCapacity(self.allocator, ends.wide.raw);
 
         // Accumulate each destination while its binding is hot. A reused
         // table can retain entries, so reduce its final contents as before.
         for (0..count) |i| {
             const m = self.getModule(@intCast(i)) orelse continue;
             const append_small = fresh and m.import_bindings.len <= ResolvedBindings.max_small;
-            for (m.import_bindings) |ib| {
-                if (ib.callsite_target != null) continue;
-                if (ib.kind == .namespace) continue; // namespace import는 별도 처리 (후순위)
-
-                const source_record = if (ib.import_record_index < m.import_records.len)
-                    m.import_records[ib.import_record_index]
-                else
-                    continue;
-
-                if (source_record.resolved.isNone()) continue; // external 또는 미해석
-
-                // re-export 체인을 따라가서 canonical export 찾기. synthetic_named_exports(직접 import
-                // 또는 barrel re-export forwarding)는 resolveExportChain 이 canonical.synthetic_member 로
-                // 전달한다(한 곳 통합).
-                const provided = self.resolveExportChain(source_record.resolved, ib.imported_name, 0);
+            for (m.import_bindings, rows[starts[i]..][0..m.import_bindings.len]) |ib, row| {
+                const source = namedImportSource(m, ib) orelse continue;
                 const bk = BindingKey{
                     .module_index = @intCast(i),
                     .span_key = types.spanKey(ib.local_span),
                 };
-                if (provided == null or external_reexport.isNamespace(self, provided.?.module_index, provided.?.export_name)) {
-                    if (try external_reexport.find(self, source_record.resolved, ib.imported_name)) |origin| {
+                if (row.outside) {
+                    if (try external_reexport.find(self, source, ib.imported_name)) |origin| {
                         try self.external_imports.put(self.allocator, bk, origin);
                         continue;
                     }
                 }
-                const canonical = provided orelse {
-                    // export를 찾을 수 없음 — 내부 진단(self.diagnostics, 테스트/디버그용) 유지.
-                    self.addDiag(
-                        .missing_export,
-                        .@"error",
-                        m.path,
-                        ib.local_span,
-                        .link,
-                        "Imported name not found in module",
-                        ib.imported_name,
-                    );
-                    // (#3978) 사용자 노출(BundleResult)은 *진짜 누락*만. resolveExportChain
-                    // null 은 CJS 동적 exports / TS namespace·interface·const-enum / default-fn /
-                    // handled-elsewhere 등 false-null 이 대부분(계측: unit 137 중 ~133 false).
-                    // semantic.exported_names(analyzer 가 type-space 포함 *모든* export 이름 기록)를
-                    // chain-aware 로 조회해 진짜 누락만 가려낸다. CJS/helper/type-only/shim 은 제외.
-                    // esbuild/rolldown parity. (export_bindings 는 TS 구문 미기록이라 사용 불가.)
-                    const tgt_cjs = if (self.graph.getModule(source_record.resolved)) |t| t.wrap_kind == .cjs else true;
-                    var type_only = false;
-                    // Unknown/malformed exact identity cannot prove this import is
-                    // unused. Keep diagnostics conservative; never repair an analyzed
-                    // binding from its spelling or from a stale local_symbol.
-                    var value_used = true;
-                    if (m.semantic) |*sem| {
-                        const local = m.checkedSourceImportLocalSymbol(ib) catch bundler_symbol.SymbolRef.invalid;
-                        if (local.semanticIndex()) |sym_idx| {
-                            var exact_binding = ib;
-                            exact_binding.local_symbol = local;
-                            type_only = metadata_mod.isImportBindingTypeOnly(m, sem, exact_binding);
-                            value_used = false;
-                            for (sem.references) |r| {
-                                if (@backingInt(r.symbol_id) == sym_idx and r.isValueUse()) {
-                                    value_used = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    // (#3982) ambiguous export*: 같은 이름이 2+ distinct star 소스에서
-                    // 도달하면 resolveExportChain 이 null 을 주지만 이는 *누락*이 아니라
-                    // *모호*다(ESM spec). named import 는 esbuild/rolldown/Node 처럼 build
-                    // error 로 surface. 값으로 쓰는 import 만(미사용/type-only 제외).
-                    if (value_used and !ib.is_helper and
-                        self.resolveStarExport(source_record.resolved, ib.imported_name, 0) == .ambiguous)
-                    {
-                        const msg = std.fmt.allocPrint(self.allocator, "Ambiguous import \"{s}\" — exported by multiple modules via \"export *\"", .{ib.imported_name}) catch {
-                            continue;
-                        };
-                        self.fatal_diagnostics.append(self.allocator, .{
-                            .code = .ambiguous_export,
-                            .severity = .@"error",
-                            .message = msg,
-                            .file_path = m.path,
-                            .span = ib.local_span,
-                            .step = .link,
-                            .suggestion = ib.imported_name,
-                        }) catch self.allocator.free(msg);
-                        continue;
-                    }
-                    const genuine = value_used and !ib.is_helper and !tgt_cjs and !type_only and
-                        !self.shim_missing_exports and
-                        !self.moduleHasExportName(source_record.resolved, ib.imported_name, 0);
-                    if (genuine) try self.reportMissingExport(m, ib.imported_name, ib.local_span);
+                const canonical = row.provided orelse {
+                    try self.reportUnresolvedImport(m, ib, source);
                     continue;
                 };
 
@@ -7033,36 +7133,91 @@ pub const Linker = struct {
                     .local_span = ib.local_span,
                     .canonical = canonical,
                 };
-                if (fresh) targets[i] +%= importTargetHash(bk.span_key, canonical, paths);
+                if (fresh) targets[i] +%= row.hash;
             }
             // In TypeScript such a name is a type (`exportIsTsType`).
             if (!m.module_type.isTypeScript()) try self.checkPassedOnNames(m);
         }
         if (!fresh) {
-            const rows = self.resolved_bindings.rows.slice();
+            const small = self.resolved_bindings.rows.slice();
             for (self.resolved_bindings.ranges.items, 0..) |range, i| {
                 for (range.start..range.start + range.len) |index|
-                    targets[i] +%= importTargetHash(rows.items(.span_key)[index], rows.items(.value)[index].canonical, paths);
+                    targets[i] +%= importTargetHash(small.items(.span_key)[index], small.items(.value)[index].canonical, paths);
             }
             var bindings = self.resolved_bindings.other.iterator();
             while (bindings.next()) |binding|
                 targets[binding.key_ptr.module_index] +%= importTargetHash(binding.key_ptr.span_key, binding.value_ptr.canonical, paths);
         }
-        try self.findRedirectedImports(paths, targets);
+        for (targets, passed_on) |*target, more| target.* +%= more;
+        try self.findRedirectedImports(targets);
+    }
+
+    /// No bundled file has the export that `ib` reads.
+    fn reportUnresolvedImport(self: *Linker, m: *const Module, ib: ImportBinding, source: ModuleIndex) !void {
+        // export를 찾을 수 없음 — 내부 진단(self.diagnostics, 테스트/디버그용) 유지.
+        self.addDiag(
+            .missing_export,
+            .@"error",
+            m.path,
+            ib.local_span,
+            .link,
+            "Imported name not found in module",
+            ib.imported_name,
+        );
+        // (#3978) 사용자 노출(BundleResult)은 *진짜 누락*만. resolveExportChain
+        // null 은 CJS 동적 exports / TS namespace·interface·const-enum / default-fn /
+        // handled-elsewhere 등 false-null 이 대부분(계측: unit 137 중 ~133 false).
+        // semantic.exported_names(analyzer 가 type-space 포함 *모든* export 이름 기록)를
+        // chain-aware 로 조회해 진짜 누락만 가려낸다. CJS/helper/type-only/shim 은 제외.
+        // esbuild/rolldown parity. (export_bindings 는 TS 구문 미기록이라 사용 불가.)
+        if (ib.is_helper) return;
+        // (#3982) ambiguous export*: 같은 이름이 2+ distinct star 소스에서
+        // 도달하면 resolveExportChain 이 null 을 주지만 이는 *누락*이 아니라
+        // *모호*다(ESM spec). named import 는 esbuild/rolldown/Node 처럼 build
+        // error 로 surface. 값으로 쓰는 import 만(미사용/type-only 제외).
+        const ambiguous = self.resolveStarExport(source, ib.imported_name, 0) == .ambiguous;
+        if (!ambiguous) {
+            const provider = self.graph.getModule(source) orelse return;
+            if (provider.wrap_kind == .cjs or self.shim_missing_exports or self.moduleHasExportName(source, ib.imported_name, 0)) return;
+        }
+        var type_only = false;
+        // Unknown/malformed exact identity cannot prove this import is
+        // unused. Keep diagnostics conservative; never repair an analyzed
+        // binding from its spelling or from a stale local_symbol.
+        if (m.semantic) |*sem| {
+            const local = m.checkedSourceImportLocalSymbol(ib) catch bundler_symbol.SymbolRef.invalid;
+            if (local.semanticIndex()) |sym_idx| {
+                var exact_binding = ib;
+                exact_binding.local_symbol = local;
+                type_only = metadata_mod.isImportBindingTypeOnly(m, sem, exact_binding);
+                for (sem.references) |r| {
+                    if (@backingInt(r.symbol_id) == sym_idx and r.isValueUse()) break;
+                } else return;
+            }
+        }
+        if (!ambiguous) {
+            if (!type_only) try self.reportMissingExport(m, ib.imported_name, ib.local_span);
+            return;
+        }
+        const msg = std.fmt.allocPrint(self.allocator, "Ambiguous import \"{s}\" — exported by multiple modules via \"export *\"", .{ib.imported_name}) catch return;
+        self.fatal_diagnostics.append(self.allocator, .{
+            .code = .ambiguous_export,
+            .severity = .@"error",
+            .message = msg,
+            .file_path = m.path,
+            .span = ib.local_span,
+            .step = .link,
+            .suggestion = ib.imported_name,
+        }) catch self.allocator.free(msg);
     }
 
     /// A barrel can send an import somewhere else while the importing file stays as it is. Such a
     /// file has to be linked and printed again: its code names the export where the import ends.
-    fn findRedirectedImports(self: *Linker, paths: []const u64, targets: []u64) !void {
-        for (0..targets.len) |i| {
+    fn findRedirectedImports(self: *Linker, targets: []const u64) !void {
+        for (targets, 0..) |target, i| {
             const module = self.moduleAtMut(@intCast(i)) orelse continue;
-            for (module.export_bindings, 0..) |binding, position| {
-                if (binding.kind != .re_export) continue;
-                const target = self.resolveExportChain(module.index, binding.exported_name, 0) orelse continue;
-                targets[i] +%= importTargetHash(position, target, paths);
-            }
-            if (module.import_targets == targets[i]) continue;
-            module.import_targets = targets[i];
+            if (module.import_targets == target) continue;
+            module.import_targets = target;
             if (self.graph.changed_emit_paths != null) try self.redirected.put(self.allocator, @intCast(i), {});
         }
     }
@@ -7324,29 +7479,15 @@ pub const Linker = struct {
         const mod_i = @backingInt(module_idx);
         if (mod_i >= self.graph.moduleCount()) return null;
 
-        // 메모이제이션: chain_cache가 활성화된 경우에만 캐시 조회/저장.
-        // re-export chain이 없는 단순 그래프에서는 캐시 오버헤드가 이득보다 큼.
+        // re-export chain이 없는 단순 그래프에서는 캐시 오버헤드가 이득보다 커서 캐시가 없다.
         // depth=0에서만 캐시 (재귀 호출은 chain 내부라 캐시 불필요).
-        if (depth == 0 and self.chain_cache_enabled) {
-            var cache_mk: types.ModuleKey = .{};
-            defer cache_mk.deinit(self.allocator);
-            // 키 생성 실패(OOM)는 캐시를 우회하고 직접 계산 — 정확성에는 영향 없음.
-            const cache_key = cache_mk.make(self.allocator, @intCast(mod_i), name) catch
-                return self.resolveExportChainInner(module_idx, name, depth, true);
-            if (self.chain_cache.get(cache_key)) |entry| {
-                return entry.result;
-            }
-
-            const result = self.resolveExportChainInner(module_idx, name, depth, true);
-            if (self.frozen_sizes != null) return result;
-
-            const owned_key = self.allocator.dupe(u8, cache_key) catch return result;
-            const mutable_self: *Linker = @constCast(self);
-            mutable_self.chain_cache.put(self.allocator, owned_key, .{ .result = result }) catch {
-                self.allocator.free(owned_key);
-            };
-            return result;
-        }
+        if (depth == 0) if (self.chains) |chains| {
+            const key: ExportKey = .{ .module_index = @intCast(mod_i), .name = name };
+            if (chains.get(key)) |end| return end;
+            const end = self.resolveExportChainInner(module_idx, name, depth, true);
+            if (self.frozen_sizes == null) chains.put(key, end);
+            return end;
+        };
 
         return self.resolveExportChainInner(module_idx, name, depth, true);
     }
@@ -7742,7 +7883,7 @@ pub const Linker = struct {
         var semantic_import_count: u32 = 0;
         for (0..count) |i| {
             const importer = self.getModule(@intCast(i)) orelse continue;
-            for (importer.import_bindings) |ib| {
+            for (importer.import_bindings) |*ib| {
                 if (ib.symbol.semanticIndex() != null) semantic_import_count += 1;
             }
         }
@@ -7750,7 +7891,7 @@ pub const Linker = struct {
         self.semantic_import_fanout.clearRetainingCapacity();
         for (0..count) |i| {
             const importer = self.getModule(@intCast(i)) orelse continue;
-            for (importer.import_bindings) |ib| {
+            for (importer.import_bindings) |*ib| {
                 if (!ib.symbol.isValid()) continue;
                 const source = self.graph.moduleAtMut(ib.symbol.moduleIndex()) orelse continue;
                 switch (ib.symbol) {
@@ -7781,13 +7922,31 @@ pub const Linker = struct {
         return physical_local_count + (self.semantic_import_fanout.get(bundler_symbol.SymbolID.make(module, symbol_index)) orelse 0);
     }
 
-    // The exact scanner anchors of a file depend only on its own AST and semantic tables.
-    // In particular, no worker follows a callsite to read another file's imports.
-    fn populateLocalImportSymbols(self: *const Linker, index: usize) void {
-        const importer = self.moduleAtMut(@intCast(index)) orelse return;
-        for (importer.import_bindings) |*ib| {
-            ib.local_symbol = importer.checkedSourceImportLocalSymbol(ib.*) catch bundler_symbol.SymbolRef.invalid;
+    /// Fills the symbols of the imports of one file from its own tree and the exports of others.
+    /// A callsite can lead to another file's imports, so no worker follows one.
+    const ImportSymbols = struct {
+        linker: *const Linker,
+        /// By module, whether it has such callsites.
+        callsites: []bool,
+
+        fn step(self: *const ImportSymbols, index: usize) void {
+            self.callsites[index] = false;
+            const importer = self.linker.moduleAtMut(@intCast(index)) orelse return;
+            for (importer.import_bindings) |*ib| {
+                ib.local_symbol = importer.checkedSourceImportLocalSymbol(ib.*) catch bundler_symbol.SymbolRef.invalid;
+                ib.symbol = self.linker.importedSymbol(importer, ib);
+                if (ib.callsite_target != null) self.callsites[index] = true;
+            }
         }
+    };
+
+    /// The symbol behind an ordinary import. Cached bindings may lose their source/export or become
+    /// namespace imports. Only a match in this graph can supply a current ref.
+    fn importedSymbol(self: *const Linker, importer: *const Module, ib: *const ImportBinding) bundler_symbol.SymbolRef {
+        // namespace import는 개별 심볼이 아닌 모듈 전체를 가리킴.
+        if (ib.callsite_target != null or ib.kind == .namespace or ib.import_record_index >= importer.import_records.len) return .invalid;
+        const source = self.graph.getModule(importer.import_records[ib.import_record_index].resolved) orelse return .invalid;
+        return if (self.findExport(source, ib.imported_name)) |exported| exported.symbol else .invalid;
     }
 
     /// 모든 모듈의 ImportBinding 심볼 필드를 채운다:
@@ -7809,38 +7968,27 @@ pub const Linker = struct {
 
         const count = self.graph.moduleCount();
         const workers = if (recompute == null) self.moduleWorkerIo() else null;
-        if (workers) |io| {
-            @import("../graph/module_workers.zig").forEach(io, self.graph.runtime.parallelism(self.graph.max_threads), count, self, populateLocalImportSymbols);
+        const callsites: []bool = if (workers != null) self.allocator.alloc(bool, count) catch &.{} else &.{};
+        defer self.allocator.free(callsites);
+        if (callsites.len != 0) {
+            const symbols: ImportSymbols = .{ .linker = self, .callsites = callsites };
+            module_workers.forEach(workers, self.graph.runtime.parallelism(self.graph.max_threads), count, &symbols, ImportSymbols.step);
         }
         for (0..count) |i| {
             if (recompute) |r| if (!r.contains(@intCast(i))) continue;
+            if (callsites.len != 0 and !callsites[i]) continue;
             const importer = self.moduleAtMut(@intCast(i)) orelse continue;
 
             for (importer.import_bindings) |*ib| {
-                if (workers == null) {
+                if (callsites.len == 0) {
                     ib.local_symbol = importer.checkedSourceImportLocalSymbol(ib.*) catch bundler_symbol.SymbolRef.invalid;
+                    ib.symbol = self.importedSymbol(importer, ib);
                 }
-
-                // source-side: import_record 따라 source 모듈의 export 심볼 복사
-                // Cached bindings may lose their source/export or become namespace
-                // imports. Only a match in this graph can supply a current ref.
-                ib.symbol = bundler_symbol.SymbolRef.invalid;
-                if (ib.callsite_target) |target| {
-                    // Identity publication precedes output-name selection.
-                    // Validate the exact producer, not a not-yet-selected name.
-                    @import("../emission/runtime/runtime_callsite_targets.zig").validateTargetRole(self.graph, target) catch continue;
-                    ib.symbol = target.symbol.toRef();
-                    continue;
-                }
-                if (ib.import_record_index >= importer.import_records.len) continue;
-                const source_mod_idx = importer.import_records[ib.import_record_index].resolved;
-                if (source_mod_idx.isNone()) continue;
-                const source = self.graph.getModule(source_mod_idx) orelse continue;
-                // namespace import는 개별 심볼이 아닌 모듈 전체를 가리킴 — skip.
-                if (ib.kind == .namespace) continue;
-                if (self.findExport(source, ib.imported_name)) |eb| {
-                    ib.symbol = eb.symbol;
-                }
+                const target = ib.callsite_target orelse continue;
+                // Identity publication precedes output-name selection.
+                // Validate the exact producer, not a not-yet-selected name.
+                @import("../emission/runtime/runtime_callsite_targets.zig").validateTargetRole(self.graph, target) catch continue;
+                ib.symbol = target.symbol.toRef();
             }
         }
     }
@@ -7927,220 +8075,269 @@ pub const Linker = struct {
             if (!self.graph.runtime.flags.ns_access_skip_disabled) self.carrierRecomputeSet() else null;
         defer if (recompute) |*r| r.deinit(self.allocator);
 
-        // Only the analysis reads these spans. A watch session keeps the
-        // importer's arena across edits, so keep one work buffer on the linker.
-        var spans: std.ArrayList(Span) = .empty;
-        defer spans.deinit(self.allocator);
         const mod_count = self.graph.moduleCount();
         // This table is valid for this pass only. An edit can change the
         // forwarding role of a source without changing its index.
-        const namespace_sources: []?bool = self.allocator.alloc(?bool, mod_count) catch &.{};
-        defer self.allocator.free(namespace_sources);
-        @memset(namespace_sources, null);
+        const mutable: *Linker = @constCast(self);
+        mutable.findNamespaceExporters() catch {};
+        defer mutable.forgetNamespaceExporters();
+        const accesses: []NamespaceAccesses.Found = if (self.moduleWorkerIo() != null and recompute == null)
+            self.allocator.alloc(NamespaceAccesses.Found, mod_count) catch &.{}
+        else
+            &.{};
+        defer self.allocator.free(accesses);
+        if (accesses.len != 0) {
+            const work: NamespaceAccesses = .{ .linker = self, .files = accesses };
+            module_workers.forEach(self.moduleWorkerIo(), self.graph.runtime.parallelism(self.graph.max_threads), mod_count, &work, NamespaceAccesses.step);
+        }
         for (0..mod_count) |i| {
             const importer = self.moduleAtMut(@intCast(i)) orelse continue;
+            if (accesses.len != 0) {
+                const found = &accesses[i];
+                defer found.changed.deinit(self.allocator);
+                if (!found.is_incomplete) {
+                    for (found.changed.items) |change| importer.import_bindings[change.row] = change.binding;
+                    continue;
+                }
+            }
             if (recompute) |r| if (!r.contains(@intCast(i)) and !readsInnerNamespaces(importer)) continue;
-            const sem = importer.semantic orelse continue;
-            const ast = if (importer.ast) |*a| a else continue;
-            // 결과 슬라이스는 module.parse_arena가 소유 — 모듈 수명 동안 유효하고
-            // deinit 시 자동 해제. linker.allocator를 쓰면 누수 위험.
-            const arena = if (importer.parse_arena) |pa| pa.allocator() else continue;
+            self.readNamespaceAccesses(importer, null);
+        }
+    }
 
-            if (sem.scope_maps.len == 0) continue;
+    /// What the files read of namespaces. While the threads of the build find it out, a file can look
+    /// at the imports of any other one, so the results are written into the files afterwards.
+    const NamespaceAccesses = struct {
+        const Change = struct { row: u32, binding: ImportBinding };
+        /// By importing file.
+        const Found = struct {
+            changed: std.ArrayList(Change) = .empty,
+            /// There was not enough memory for the changes. The calling thread does it again.
+            is_incomplete: bool = false,
+        };
 
-            // A named import can only need analysis if it actually resolves to a namespace.
-            // Defer both the AST index and statement spans until we have such a binding.
-            var owned_ns_index: ?namespace_access.NamespaceAccessIndex = null;
-            defer if (owned_ns_index) |*idx| idx.deinit(self.allocator);
-            var ns_index: ?*const namespace_access.NamespaceAccessIndex = null;
-            var stmt_spans_opt: ?[]const Span = null;
-            var inner_names: ?std.StringHashMapUnmanaged(void) = null;
-            defer if (inner_names) |*names| names.deinit(self.allocator);
-            for (importer.import_bindings) |*ib| {
-                const is_namespace = ib.kind == .namespace;
-                if (ib.import_record_index >= importer.import_records.len) continue;
-                const source_mod_idx = importer.import_records[ib.import_record_index].resolved;
-                if (source_mod_idx.isNone()) continue;
-                const source = self.graph.getModule(source_mod_idx) orelse continue;
-                const is_cjs_default_candidate = ib.kind == .default and source.wrap_kind == .cjs;
-                const is_esm_wrapper_default_candidate = ib.kind == .default and
-                    !is_cjs_default_candidate and
-                    source.default_export_named_local;
-                const is_named_candidate = !is_cjs_default_candidate and !is_esm_wrapper_default_candidate and
-                    (ib.kind == .named or ib.kind == .default) and ib.namespace_used_properties == null;
-                const should_analyze_binding = is_namespace or is_named_candidate or
-                    is_cjs_default_candidate or is_esm_wrapper_default_candidate;
-                if (!should_analyze_binding) continue;
+        linker: *const Linker,
+        files: []Found,
 
-                // `.named` 경로는 다른 파일이 내보낸 namespace 일 때만 처리.
-                // `.namespace`/CJS default는 항상 scope-aware 재평가 대상 — member-only
-                // 사용 패턴을 export pruning으로 연결.
-                const named_namespace = if (is_named_candidate) blk: {
-                    if (source.index.toUsize() < namespace_sources.len) {
-                        const slot = &namespace_sources[source.index.toUsize()];
-                        if (slot.* == null) slot.* = mayExportNamespace(source);
-                        if (!slot.*.?) continue;
+        fn step(self: *const NamespaceAccesses, index: usize) void {
+            self.files[index] = .{};
+            const importer = self.linker.moduleAtMut(@intCast(index)) orelse return;
+            self.linker.readNamespaceAccesses(importer, &self.files[index]);
+        }
+    };
+
+    /// `out` gets the changed imports. Without it they are written into the file itself.
+    fn readNamespaceAccesses(self: *const Linker, importer: *Module, out: ?*NamespaceAccesses.Found) void {
+        // Only the analysis reads these spans. A watch session keeps the
+        // importer's arena across edits, so they stay out of it.
+        var spans: std.ArrayList(Span) = .empty;
+        defer spans.deinit(self.allocator);
+        const sem = importer.semantic orelse return;
+        const ast = if (importer.ast) |*a| a else return;
+        // 결과 슬라이스는 module.parse_arena가 소유 — 모듈 수명 동안 유효하고
+        // deinit 시 자동 해제. linker.allocator를 쓰면 누수 위험.
+        const arena = if (importer.parse_arena) |pa| pa.allocator() else return;
+
+        if (sem.scope_maps.len == 0) return;
+
+        // A named import can only need analysis if it actually resolves to a namespace.
+        // Defer both the AST index and statement spans until we have such a binding.
+        var owned_ns_index: ?namespace_access.NamespaceAccessIndex = null;
+        defer if (owned_ns_index) |*idx| idx.deinit(self.allocator);
+        var ns_index: ?*const namespace_access.NamespaceAccessIndex = null;
+        var stmt_spans_opt: ?[]const Span = null;
+        var inner_names: ?std.StringHashMapUnmanaged(void) = null;
+        defer if (inner_names) |*names| names.deinit(self.allocator);
+        for (importer.import_bindings, 0..) |*original, row_index| {
+            var ib = original;
+            const is_namespace = ib.kind == .namespace;
+            if (ib.import_record_index >= importer.import_records.len) continue;
+            const source_mod_idx = importer.import_records[ib.import_record_index].resolved;
+            if (source_mod_idx.isNone()) continue;
+            const source = self.graph.getModule(source_mod_idx) orelse continue;
+            const is_cjs_default_candidate = ib.kind == .default and source.wrap_kind == .cjs;
+            const is_esm_wrapper_default_candidate = ib.kind == .default and
+                !is_cjs_default_candidate and
+                source.default_export_named_local;
+            const is_named_candidate = !is_cjs_default_candidate and !is_esm_wrapper_default_candidate and
+                (ib.kind == .named or ib.kind == .default) and ib.namespace_used_properties == null;
+            const should_analyze_binding = is_namespace or is_named_candidate or
+                is_cjs_default_candidate or is_esm_wrapper_default_candidate;
+            if (!should_analyze_binding) continue;
+
+            // `.named` 경로는 다른 파일이 내보낸 namespace 일 때만 처리.
+            // `.namespace`/CJS default는 항상 scope-aware 재평가 대상 — member-only
+            // 사용 패턴을 export pruning으로 연결.
+            const named_namespace = if (is_named_candidate)
+                self.exportedNamespace(source.index, ib.imported_name) orelse continue
+            else
+                null;
+
+            if (out) |found| {
+                const change = found.changed.addOne(self.allocator) catch {
+                    found.is_incomplete = true;
+                    return;
+                };
+                change.* = .{ .row = @intCast(row_index), .binding = original.* };
+                ib = &change.binding;
+            }
+
+            // A missing SymbolRef can still use its retained scanner-owned
+            // anchor. With neither exact identity carrier, clear the result
+            // instead of reconstructing a SID from the source spelling.
+            const sym_idx = namespaceAccessSymbolIndex(importer, &sem, ib.*) orelse {
+                ib.namespace_used_properties = null;
+                ib.namespace_used_property_stmts = null;
+                continue;
+            };
+
+            if (ns_index == null) {
+                if (importer.namespace_access_index) |*cached| {
+                    ns_index = cached;
+                } else {
+                    var interest_set: std.StringHashMapUnmanaged(void) = .empty;
+                    defer interest_set.deinit(self.allocator);
+                    for (importer.import_bindings) |candidate| {
+                        if (!self.isNamespaceAnalysisCandidate(importer, candidate)) continue;
+                        if (candidate.local_name.len == 0) continue;
+                        interest_set.put(self.allocator, candidate.local_name, {}) catch {};
                     }
-                    break :blk self.exportedNamespace(source.index, ib.imported_name) orelse continue;
-                } else null;
+                    owned_ns_index = namespace_access.NamespaceAccessIndex.buildOpt(self.allocator, ast, false, &interest_set) catch break;
+                    ns_index = &owned_ns_index.?;
+                }
+                if (importer.prebuilt_stmt_info) |*infos| {
+                    if (spans.resize(self.allocator, infos.stmts.len)) {
+                        for (infos.stmts, spans.items) |stmt, *span| span.* = stmt.span;
+                        stmt_spans_opt = spans.items;
+                    } else |_| {}
+                }
+            }
+            var plain: std.StringHashMapUnmanaged(void) = .empty;
+            defer plain.deinit(self.allocator);
+            // 분석은 linker.allocator에서 임시로 (내부 HashMap 용), 결과 슬라이스만 arena.
+            var access = namespace_access.analyzeNamespaceAccessWithIndex(
+                self.allocator,
+                ast,
+                sem.symbol_ids,
+                sym_idx,
+                stmt_spans_opt,
+                sem.references,
+                ns_index.?,
+                ib.local_name,
+                // Development modules and preserved files read the objects of other files.
+                if (if (self.dev_mode or self.graph.dev_mode or self.graph.preserve_modules or is_cjs_default_candidate)
+                    null
+                else if (is_namespace) source.index else named_namespace orelse self.exportedNamespace(source.index, ib.imported_name)) |namespace|
+                    .{
+                        .linker = self,
+                        .target = namespace,
+                        .arena = arena,
+                        .plain = &plain,
+                        .hidden = if (self.nsMemberRewriteSafe()) null else blk: {
+                            if (inner_names == null) {
+                                inner_names = .empty;
+                                for (sem.scope_maps[1..]) |scope_map| {
+                                    var names = scope_map.keyIterator();
+                                    while (names.next()) |name| inner_names.?.put(self.allocator, name.*, {}) catch continue;
+                                }
+                            }
+                            break :blk &inner_names.?;
+                        },
+                    }
+                else
+                    null,
+            ) catch continue;
+            defer access.deinit(self.allocator);
+            ib.addCalled(arena, access.called.keys()) catch continue;
 
-                // A missing SymbolRef can still use its retained scanner-owned
-                // anchor. With neither exact identity carrier, clear the result
-                // instead of reconstructing a SID from the source spelling.
-                const sym_idx = namespaceAccessSymbolIndex(importer, &sem, ib.*) orelse {
+            if (access.kind == .@"opaque") {
+                // `.namespace`/CJS default/ESM wrapper default 는 opaque(동적
+                // 접근·escape) 시 null 로 덮어써 전체 fallback — wrapper-barrel
+                // 정밀 lazy 가 보수적(전체 링크)으로 떨어지는 안전 경로.
+                // `.named` virtual ns 는 null 유지(기존 동작).
+                if (is_namespace or is_cjs_default_candidate or is_esm_wrapper_default_candidate) {
                     ib.namespace_used_properties = null;
                     ib.namespace_used_property_stmts = null;
-                    continue;
-                };
-
-                if (ns_index == null) {
-                    if (importer.namespace_access_index) |*cached| {
-                        ns_index = cached;
-                    } else {
-                        var interest_set: std.StringHashMapUnmanaged(void) = .empty;
-                        defer interest_set.deinit(self.allocator);
-                        for (importer.import_bindings) |candidate| {
-                            if (!self.isNamespaceAnalysisCandidate(importer, candidate)) continue;
-                            if (candidate.local_name.len == 0) continue;
-                            interest_set.put(self.allocator, candidate.local_name, {}) catch {};
-                        }
-                        owned_ns_index = namespace_access.NamespaceAccessIndex.buildOpt(self.allocator, ast, false, &interest_set) catch break;
-                        ns_index = &owned_ns_index.?;
-                    }
-                    if (importer.prebuilt_stmt_info) |*infos| {
-                        if (spans.resize(self.allocator, infos.stmts.len)) {
-                            for (infos.stmts, spans.items) |stmt, *span| span.* = stmt.span;
-                            stmt_spans_opt = spans.items;
-                        } else |_| {}
-                    }
                 }
-                var plain: std.StringHashMapUnmanaged(void) = .empty;
-                defer plain.deinit(self.allocator);
-                // 분석은 linker.allocator에서 임시로 (내부 HashMap 용), 결과 슬라이스만 arena.
-                var access = namespace_access.analyzeNamespaceAccessWithIndex(
-                    self.allocator,
-                    ast,
-                    sem.symbol_ids,
-                    sym_idx,
-                    stmt_spans_opt,
-                    sem.references,
-                    ns_index.?,
-                    ib.local_name,
-                    // Development modules and preserved files read the objects of other files.
-                    if (if (self.dev_mode or self.graph.dev_mode or self.graph.preserve_modules or is_cjs_default_candidate)
-                        null
-                    else if (is_namespace) source.index else named_namespace orelse self.exportedNamespace(source.index, ib.imported_name)) |namespace|
-                        .{
-                            .linker = self,
-                            .target = namespace,
-                            .arena = arena,
-                            .plain = &plain,
-                            .hidden = if (self.nsMemberRewriteSafe()) null else blk: {
-                                if (inner_names == null) {
-                                    inner_names = .empty;
-                                    for (sem.scope_maps[1..]) |scope_map| {
-                                        var names = scope_map.keyIterator();
-                                        while (names.next()) |name| inner_names.?.put(self.allocator, name.*, {}) catch continue;
-                                    }
-                                }
-                                break :blk &inner_names.?;
-                            },
-                        }
-                    else
-                        null,
-                ) catch continue;
-                defer access.deinit(self.allocator);
-                ib.addCalled(arena, access.called.keys()) catch continue;
-
-                if (access.kind == .@"opaque") {
-                    // `.namespace`/CJS default/ESM wrapper default 는 opaque(동적
-                    // 접근·escape) 시 null 로 덮어써 전체 fallback — wrapper-barrel
-                    // 정밀 lazy 가 보수적(전체 링크)으로 떨어지는 안전 경로.
-                    // `.named` virtual ns 는 null 유지(기존 동작).
-                    if (is_namespace or is_cjs_default_candidate or is_esm_wrapper_default_candidate) {
-                        ib.namespace_used_properties = null;
-                        ib.namespace_used_property_stmts = null;
-                    }
-                    continue;
-                }
-
-                // 접근된 멤버를 namespace_used_properties에 복사.
-                // 문자열은 source buffer 참조 (ast.getText 결과) — module.parse_arena 수명 동안 유효.
-                // 슬라이스 자체도 arena로 할당해 deinit 시 자동 해제.
-                //
-                // counter$4 진짜 근본 fix: analyzer 가 *post-transform symbol_id* 로 namespace
-                // local 추적. transformer 가 namespace local 의 symbol_id 를 rebind (e.g.
-                // `metric` → `metric_ns` 같이 rename 후 다른 symbol) 하면 analyzer 가 access 못
-                // 잡아 access.members.count()=0 (empty). 이 empty 결과로 binding_scanner 의
-                // 1차 결과 (non-empty) 를 덮어쓰면 → tree-shake namespace import seed 0회 →
-                // namespace getter dangling (effect-ts `counter$4 is not defined`).
-                // 따라서 empty result 면 binding_scanner 결과 유지.
-                // #4600: **부분** 집합이 union 을 덮어쓰지 않게 기존 결과와 합친다.
-                //
-                // `count == 0` 만 막던 예전 가드는 "전부 놓친 경우" 만 막았다. symbol-aware
-                // 분석이 일부만 잡으면(예: `["other"]` 인데 `"counter"` 누락) union 에만 있던
-                // 멤버의 export 가 tree-shake 돼 dangling 이 된다 — `counter$4` 와 같은 증상이
-                // 부분 케이스에서 재발한다.
-                var merged = std.StringArrayHashMapUnmanaged(void).empty;
-                defer merged.deinit(self.allocator);
-                {
-                    var mit = access.members.iterator();
-                    while (mit.next()) |e| merged.put(self.allocator, e.key_ptr.*, {}) catch {};
-                    if (ib.namespace_used_properties) |prev| {
-                        // The scan of the text knows `inner` only, not what is read of it.
-                        next: for (prev) |name| {
-                            const known = namespace_path.first(name);
-                            var found = access.members.keyIterator();
-                            while (found.next()) |read| if (std.mem.eql(u8, namespace_path.first(read.*), known)) continue :next;
-                            merged.put(self.allocator, known, {}) catch {};
-                        }
-                    }
-                }
-                const count = merged.count();
-                if (count == 0) continue;
-                // Re-linking a cached importer often produces the same ordered
-                // member list and the same per-member statement indices. Keep
-                // the existing slices only if both projections still agree.
-                if (ib.namespace_used_properties) |previous| same: {
-                    if (previous.len != count) break :same;
-                    const indices = ib.namespace_used_property_stmts;
-                    if ((stmt_spans_opt == null) != (indices == null)) break :same;
-                    if (indices) |rows| if (rows.len != count) break :same;
-                    for (merged.keys(), previous, 0..) |key, old, row| {
-                        if (!std.mem.eql(u8, key, old)) break :same;
-                        if (indices) |rows| {
-                            const reads: []const u32 = if (access.members.get(key)) |v| v.items else &.{};
-                            if (!std.mem.eql(u32, reads, rows[row])) break :same;
-                        }
-                    }
-                    continue;
-                }
-                const props = arena.alloc([]const u8, count) catch continue;
-                const prop_stmts: ?[][]const u32 = if (stmt_spans_opt != null)
-                    (arena.alloc([]const u32, count) catch null)
-                else
-                    null;
-
-                var prop_i: usize = 0;
-                var it = merged.iterator();
-                while (it.next()) |entry| : (prop_i += 1) {
-                    props[prop_i] = entry.key_ptr.*;
-                    if (prop_stmts) |ps| {
-                        // stmt span 은 symbol-aware 결과에만 있다. union 에서만 온 멤버는
-                        // span 이 없으므로 빈 슬라이스 — 소비자가 "이 멤버의 문장을 특정할 수
-                        // 없다" 로 보수적으로 처리한다.
-                        const src: []const u32 = if (access.members.get(entry.key_ptr.*)) |v| v.items else &.{};
-                        const dst = arena.alloc(u32, src.len) catch {
-                            ps[prop_i] = &.{};
-                            continue;
-                        };
-                        @memcpy(dst, src);
-                        ps[prop_i] = dst;
-                    }
-                }
-                ib.namespace_used_properties = props;
-                ib.namespace_used_property_stmts = if (prop_stmts) |ps| ps else null;
+                continue;
             }
+
+            // 접근된 멤버를 namespace_used_properties에 복사.
+            // 문자열은 source buffer 참조 (ast.getText 결과) — module.parse_arena 수명 동안 유효.
+            // 슬라이스 자체도 arena로 할당해 deinit 시 자동 해제.
+            //
+            // counter$4 진짜 근본 fix: analyzer 가 *post-transform symbol_id* 로 namespace
+            // local 추적. transformer 가 namespace local 의 symbol_id 를 rebind (e.g.
+            // `metric` → `metric_ns` 같이 rename 후 다른 symbol) 하면 analyzer 가 access 못
+            // 잡아 access.members.count()=0 (empty). 이 empty 결과로 binding_scanner 의
+            // 1차 결과 (non-empty) 를 덮어쓰면 → tree-shake namespace import seed 0회 →
+            // namespace getter dangling (effect-ts `counter$4 is not defined`).
+            // 따라서 empty result 면 binding_scanner 결과 유지.
+            // #4600: **부분** 집합이 union 을 덮어쓰지 않게 기존 결과와 합친다.
+            //
+            // `count == 0` 만 막던 예전 가드는 "전부 놓친 경우" 만 막았다. symbol-aware
+            // 분석이 일부만 잡으면(예: `["other"]` 인데 `"counter"` 누락) union 에만 있던
+            // 멤버의 export 가 tree-shake 돼 dangling 이 된다 — `counter$4` 와 같은 증상이
+            // 부분 케이스에서 재발한다.
+            var merged = std.StringArrayHashMapUnmanaged(void).empty;
+            defer merged.deinit(self.allocator);
+            {
+                var mit = access.members.iterator();
+                while (mit.next()) |e| merged.put(self.allocator, e.key_ptr.*, {}) catch {};
+                if (ib.namespace_used_properties) |prev| {
+                    // The scan of the text knows `inner` only, not what is read of it.
+                    next: for (prev) |name| {
+                        const known = namespace_path.first(name);
+                        var found = access.members.keyIterator();
+                        while (found.next()) |read| if (std.mem.eql(u8, namespace_path.first(read.*), known)) continue :next;
+                        merged.put(self.allocator, known, {}) catch {};
+                    }
+                }
+            }
+            const count = merged.count();
+            if (count == 0) continue;
+            // Re-linking a cached importer often produces the same ordered
+            // member list and the same per-member statement indices. Keep
+            // the existing slices only if both projections still agree.
+            if (ib.namespace_used_properties) |previous| same: {
+                if (previous.len != count) break :same;
+                const indices = ib.namespace_used_property_stmts;
+                if ((stmt_spans_opt == null) != (indices == null)) break :same;
+                if (indices) |rows| if (rows.len != count) break :same;
+                for (merged.keys(), previous, 0..) |key, old, row| {
+                    if (!std.mem.eql(u8, key, old)) break :same;
+                    if (indices) |rows| {
+                        const reads: []const u32 = if (access.members.get(key)) |v| v.items else &.{};
+                        if (!std.mem.eql(u32, reads, rows[row])) break :same;
+                    }
+                }
+                continue;
+            }
+            const props = arena.alloc([]const u8, count) catch continue;
+            const prop_stmts: ?[][]const u32 = if (stmt_spans_opt != null)
+                (arena.alloc([]const u32, count) catch null)
+            else
+                null;
+
+            var prop_i: usize = 0;
+            var it = merged.iterator();
+            while (it.next()) |entry| : (prop_i += 1) {
+                props[prop_i] = entry.key_ptr.*;
+                if (prop_stmts) |ps| {
+                    // stmt span 은 symbol-aware 결과에만 있다. union 에서만 온 멤버는
+                    // span 이 없으므로 빈 슬라이스 — 소비자가 "이 멤버의 문장을 특정할 수
+                    // 없다" 로 보수적으로 처리한다.
+                    const src: []const u32 = if (access.members.get(entry.key_ptr.*)) |v| v.items else &.{};
+                    const dst = arena.alloc(u32, src.len) catch {
+                        ps[prop_i] = &.{};
+                        continue;
+                    };
+                    @memcpy(dst, src);
+                    ps[prop_i] = dst;
+                }
+            }
+            ib.namespace_used_properties = props;
+            ib.namespace_used_property_stmts = if (prop_stmts) |ps| ps else null;
         }
     }
 

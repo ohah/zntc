@@ -30,6 +30,42 @@ pub fn forEach(
     group.await(threads) catch {};
 }
 
+/// Keeps the error of the lowest index, which is the one that a single thread would have met first.
+pub fn FirstError(comptime Error: type) type {
+    return struct {
+        lock: util.SpinLock = .{},
+        index: usize = std.math.maxInt(usize),
+        value: ?Error = null,
+
+        pub fn set(self: *@This(), index: usize, value: Error) void {
+            self.lock.lock();
+            defer self.lock.unlock();
+            if (self.value != null and index >= self.index) return;
+            self.index = index;
+            self.value = value;
+        }
+
+        /// Call this after `forEach` has returned.
+        pub fn check(self: *const @This()) Error!void {
+            if (self.value) |value| return value;
+        }
+    };
+}
+
+test "workers that fail report the error of the first module" {
+    const Fail = struct {
+        fn step(first: *FirstError(error{ Third, Other }), index: usize) void {
+            if (index == 3) first.set(index, error.Third) else if (index > 3) first.set(index, error.Other);
+        }
+    };
+    for ([_]?std.Io{ null, std.testing.io }) |io| {
+        var first: FirstError(error{ Third, Other }) = .{};
+        try first.check();
+        forEach(io, 4, 100, &first, Fail.step);
+        try std.testing.expectError(error.Third, first.check());
+    }
+}
+
 test "each module gets one step, with and without threads" {
     const Count = struct {
         fn step(counts: []u8, index: usize) void {

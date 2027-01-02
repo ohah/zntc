@@ -3568,15 +3568,8 @@ test "linker: cross-module const facts fail closed on missing or foreign export 
     const local_symbol = entry.import_bindings[0].local_symbol.semanticIndex() orelse
         return error.MissingImportLocalSymbol;
 
-    const export_entry = blk: {
-        var it = r.linker.export_map.iterator();
-        while (it.next()) |item| {
-            if (item.value_ptr.module_index != provider_index or
-                !std.mem.eql(u8, item.value_ptr.binding.exported_name, "value")) continue;
-            break :blk item.value_ptr;
-        }
+    const export_entry = r.linker.export_map.get(.{ .module_index = provider_index.toU32(), .name = "value" }) orelse
         return error.MissingProviderExport;
-    };
     const exact_symbol = export_entry.binding.symbol;
     const exact_kind = export_entry.binding.kind;
 
@@ -13153,7 +13146,7 @@ test "default export facade publication borrows the module's references and scop
     try t.expect(refs.len > 0 and scopes.len > 1);
     var early = try @import("../domain/graph/early_reads.zig").EarlyFiles.init(&graph);
     defer early.deinit();
-    try @import("../domain/graph/default_export_alias.zig").apply(&graph, early);
+    try @import("../domain/graph/default_export_alias.zig").apply(&graph, early, null);
     try t.expect(!binding.has_default_export_facade);
     try t.expectEqualStrings("add", binding.local_name);
     try t.expect(semantic.symbols.items[binding.symbol.semanticIndex().?].decl_flags.is_default_export);

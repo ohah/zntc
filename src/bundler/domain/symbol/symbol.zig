@@ -19,13 +19,19 @@ const std = @import("std");
 pub const ExportKey = struct { module_index: u32, name: []const u8 };
 pub const ExportKeyContext = struct {
     pub fn hash(_: ExportKeyContext, k: ExportKey) u64 {
-        var h = std.hash.Wyhash.init(0);
-        h.update(std.mem.asBytes(&k.module_index));
-        h.update(k.name);
-        return h.final();
+        return std.hash.Wyhash.hash(k.module_index, k.name);
     }
     pub fn eql(_: ExportKeyContext, a: ExportKey, b: ExportKey) bool {
         return a.module_index == b.module_index and std.mem.eql(u8, a.name, b.name);
+    }
+};
+/// The same keys in a table that keeps the order of its rows.
+pub const ExportKeyArrayContext = struct {
+    pub fn hash(_: ExportKeyArrayContext, k: ExportKey) u32 {
+        return @truncate(ExportKeyContext.hash(.{}, k));
+    }
+    pub fn eql(_: ExportKeyArrayContext, a: ExportKey, b: ExportKey, _: usize) bool {
+        return ExportKeyContext.eql(.{}, a, b);
     }
 };
 const Span = @import("../../../lexer/token.zig").Span;
@@ -118,6 +124,16 @@ pub const SymbolRef = union(enum) {
 pub const SymbolID = packed struct {
     module: ModuleIndex,
     inner: SemanticSymbolId,
+
+    /// For hash tables with many symbols: both parts are numbers already.
+    pub const Context = struct {
+        pub fn hash(_: Context, id: SymbolID) u64 {
+            return std.hash.int(@as(u64, id.module.toU32()) << 32 | @backingInt(id.inner));
+        }
+        pub fn eql(_: Context, a: SymbolID, b: SymbolID) bool {
+            return a == b;
+        }
+    };
 
     /// invalid sentinel — module/inner 둘 다 none.
     pub const invalid: SymbolID = .{ .module = .none, .inner = .none };

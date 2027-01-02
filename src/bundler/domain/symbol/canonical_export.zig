@@ -36,18 +36,22 @@ pub const Receipt = struct {
     /// The linker visits every binding of one immutable module here. Count
     /// owners once for large barrels, including stars and type-only entries
     /// that don't themselves receive a receipt. Never reuse counts across
-    /// modules or graph publications.
-    pub fn captureModule(l: *Linker, owner: *const Module) !void {
+    /// modules or graph publications. `keys` and `values` have one row for each
+    /// required binding.
+    pub fn captureModule(l: *const Linker, owner: *const Module, keys: []usize, values: []Receipt) Error!void {
         var local: [256]u8 = undefined;
         const size = if (owner.alias_table) |*table| table.aliases.items.len else 0;
         const counts = if (size > local.len) try l.allocator.alloc(u8, size) else local[0..size];
         defer if (size > local.len) l.allocator.free(counts);
         if (size != 0) countAliasOwners(owner.index, owner.export_bindings, counts);
+        var row: usize = 0;
         for (owner.export_bindings) |*binding| {
             if (!required(owner, binding)) continue;
-            const receipt = try captureChecked(l, owner, binding, counts);
-            try l.canonical_export_receipts.put(l.canonical_export_allocator, @intFromPtr(binding), receipt);
+            keys[row] = @intFromPtr(binding);
+            values[row] = try captureChecked(l, owner, binding, counts);
+            row += 1;
         }
+        std.debug.assert(row == keys.len);
     }
 
     fn countAliasOwners(index: symbols.ModuleIndex, bindings: []const Binding, counts: []u8) void {

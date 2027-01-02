@@ -9,17 +9,33 @@ const SymbolRef = @import("../symbol/symbol.zig").SymbolRef;
 const ModuleGraph = @import("graph.zig").ModuleGraph;
 const Module = @import("module.zig").Module;
 const EarlyFiles = @import("early_reads.zig").EarlyFiles;
+const module_workers = @import("module_workers.zig");
 
-pub fn apply(graph: *ModuleGraph, early: EarlyFiles) !void {
+/// A file is changed without a look at any other, so the threads of `io` can share them.
+pub fn apply(graph: *ModuleGraph, early: EarlyFiles, io: ?std.Io) !void {
     if (graph.dev_mode or graph.preserve_modules) return;
-    // In ES5 the copy has a flag that says whether it is there already.
-    const checked = graph.transform_options_base.unsupported.block_scoping;
-    for (0..graph.moduleCount()) |i| {
-        const module = graph.moduleAtMut(.fromUsize(i)) orelse continue;
-        if (module.wrap_kind != .none or (checked and early.contains(module.index))) continue;
-        try applyTo(module);
-    }
+    var work: Work = .{
+        .graph = graph,
+        .early = early,
+        // In ES5 the copy has a flag that says whether it is there already.
+        .checked = graph.transform_options_base.unsupported.block_scoping,
+    };
+    module_workers.forEach(io, graph.runtime.parallelism(graph.max_threads), graph.moduleCount(), &work, Work.step);
+    try work.failed.check();
 }
+
+const Work = struct {
+    graph: *ModuleGraph,
+    early: EarlyFiles,
+    checked: bool,
+    failed: module_workers.FirstError(anyerror) = .{},
+
+    fn step(self: *Work, index: usize) void {
+        const module = self.graph.moduleAtMut(.fromUsize(index)) orelse return;
+        if (module.wrap_kind != .none or (self.checked and self.early.contains(module.index))) return;
+        applyTo(module) catch |err| self.failed.set(index, err);
+    }
+};
 
 fn applyTo(module: *Module) !void {
     const tree = if (module.ast) |*value| value else return;

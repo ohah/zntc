@@ -107,6 +107,34 @@ const StatementBuild = struct {
     }
 };
 
+/// What has to be known of a module before its statements are built.
+const StatementSurvey = struct {
+    const Row = struct {
+        /// It can have calls that another module or its own functions show to be pure.
+        pure_calls: bool = false,
+        initializers: bool = false,
+        gate_member_augment: bool = false,
+        again: bool = false,
+    };
+
+    graph: *const ModuleGraph,
+    /// All rows are examined, so looking something up adds nothing.
+    providers: []candidates.Provider,
+    factories: *const @import("closure_factories.zig"),
+    has_annotations: bool,
+    rows: []Row,
+
+    fn step(self: *const StatementSurvey, index: usize) void {
+        const row = &self.rows[index];
+        row.* = .{};
+        const module = self.graph.getModule(.fromUsize(index)) orelse return;
+        row.pure_calls = self.has_annotations and candidates.mayImport(self.graph, module, self.providers, .annotated);
+        row.initializers = self.factories.mayMark(module);
+        row.gate_member_augment = module.memberAugmentGate(self.graph.transform_options_base.minify_syntax);
+        row.again = module.wrap_kind != .cjs and row.gate_member_augment and !StatementBuild.unaffectedByMemberAugment(module);
+    }
+};
+
 const StatementBuilds = struct {
     allocator: std.mem.Allocator,
     builds: []const StatementBuild,
@@ -119,6 +147,18 @@ const StatementBuilds = struct {
     }
 };
 
+/// Whether the statements of one module have no effect, read from its own tree.
+const PurityCheck = struct {
+    module: *Module,
+    pure: bool = false,
+
+    fn step(checks: []PurityCheck, index: usize) void {
+        const check = &checks[index];
+        const unresolved = if (check.module.semantic) |*semantic| &semantic.unresolved_references else null;
+        check.pure = module_effects.isModulePure(&check.module.ast.?, unresolved);
+    }
+};
+
 pub const TreeShaker = struct {
     allocator: std.mem.Allocator,
     /// The threads for work on many modules. Null: all on the calling thread.
@@ -128,10 +168,8 @@ pub const TreeShaker = struct {
     graph: *ModuleGraph,
     links: Links,
     included: std.DynamicBitSet,
-    used_exports: std.StringHashMapUnmanaged(void) = .empty,
-    /// The output phase still reads the owned composite keys. Keep their
-    /// storage separate from the indexes released at the end of analysis.
-    used_export_keys: std.heap.ArenaAllocator,
+    /// The output phase still reads it after the analysis.
+    used_exports: @import("../analysis/used_exports.zig").UsedExports,
     /// Exact folded-if/kept-assignment relations, scoped to this shake run.
     node_buffer_folded_exports: std.AutoHashMapUnmanaged(u64, cjs_patterns.FoldedNodeBufferExport) = .empty,
     entry_set: std.DynamicBitSet,
@@ -149,6 +187,10 @@ pub const TreeShaker = struct {
     /// 모듈별 sym_idx → import_binding_index 맵. 크로스-모듈 BFS에서 사용.
     sym_to_ib: []?[]ImportSlot = &.{},
     import_slot_storage: std.heap.ArenaAllocator,
+    /// By module, the number of its first export. Empty without `indexImports`.
+    export_starts: []const u32 = &.{},
+    /// The exports for which another look at an import that names them changes nothing.
+    followed_exports: std.DynamicBitSetUnmanaged = .{},
     /// 모듈별 import_record_index → top-level stmt_index 맵. eval dependency 판정과
     /// require scan 이 같은 span search 를 반복하지 않도록 lazy 구축한다.
     import_record_stmt_indices: []?[]?u32 = &.{},
@@ -186,7 +228,7 @@ pub const TreeShaker = struct {
     /// by module index, with further names in the shared overflow table.
     /// Both borrow immutable strings only during this fixpoint.
     first_seeds: []FirstSeed = &.{},
-    seeded_exports: std.HashMapUnmanaged(SeededExportKey, void, SeededExportKeyContext, 80) = .empty,
+    seeded_exports: std.HashMapUnmanaged(bundler_symbol.ExportKey, void, bundler_symbol.ExportKeyContext, 80) = .empty,
     /// numeric const fact propagation 의 DFS 스크래치. propagateNumericExportConstFacts /
     /// nodeContainsNumericConstRef 가 매 호출마다 ArrayList 를 새로 만들지 않도록 재사용.
     /// clearRetainingCapacity 로만 비운다.
@@ -225,24 +267,6 @@ pub const TreeShaker = struct {
         }
     };
 
-    const SeededExportKey = struct {
-        module_index: u32,
-        export_name: []const u8,
-    };
-
-    const SeededExportKeyContext = struct {
-        pub fn hash(_: SeededExportKeyContext, key: SeededExportKey) u64 {
-            var h = std.hash.Wyhash.init(0);
-            h.update(std.mem.asBytes(&key.module_index));
-            h.update(key.export_name);
-            return h.final();
-        }
-
-        pub fn eql(_: SeededExportKeyContext, a: SeededExportKey, b: SeededExportKey) bool {
-            return a.module_index == b.module_index and std.mem.eql(u8, a.export_name, b.export_name);
-        }
-    };
-
     const ReExportNsConsumerUsage = re_export_namespace.ConsumerUsage;
 
     pub fn init(allocator: std.mem.Allocator, graph: *ModuleGraph, links: Links) !TreeShaker {
@@ -255,14 +279,14 @@ pub const TreeShaker = struct {
         errdefer all_exports_expanded.deinit();
         var pending_statements = try std.DynamicBitSet.initEmpty(allocator, mod_count);
         errdefer pending_statements.deinit();
+        const used_exports: @import("../analysis/used_exports.zig").UsedExports = try .init(allocator, mod_count);
 
         return .{
             .allocator = allocator,
             .graph = graph,
             .links = links,
             .included = included,
-            .used_exports = .empty,
-            .used_export_keys = std.heap.ArenaAllocator.init(allocator),
+            .used_exports = used_exports,
             .import_slot_storage = std.heap.ArenaAllocator.init(allocator),
             .entry_set = entry_set,
             .all_exports_expanded = all_exports_expanded,
@@ -279,7 +303,6 @@ pub const TreeShaker = struct {
             m.symbol_to_stmt = null;
         }
         self.used_exports.deinit(self.allocator);
-        self.used_export_keys.deinit();
         self.included.deinit();
         self.entry_set.deinit();
         self.all_exports_expanded.deinit();
@@ -329,6 +352,8 @@ pub const TreeShaker = struct {
         while (maps.next()) |map| map.deinit(self.allocator);
         self.re_export_namespace_sources.clearAndFree(self.allocator);
         self.seeded_exports.clearAndFree(self.allocator);
+        self.export_starts = &.{};
+        self.followed_exports = .{};
         _ = self.import_slot_storage.reset(.free_all);
         self.allocator.free(self.sym_to_ib);
         self.sym_to_ib = &.{};
@@ -372,6 +397,16 @@ pub const TreeShaker = struct {
     /// mutate 필요한 경로용.
     inline fn moduleAtMut(self: *const TreeShaker, idx: u32) ?*Module {
         return self.graph.moduleAtMut(ModuleIndex.fromUsize(idx));
+    }
+
+    /// For steps that each read one module. Few modules are not worth a thread.
+    pub fn workerIo(self: *const TreeShaker) ?std.Io {
+        if (self.graph.moduleCount() < 64 or self.graph.runtime.parallelism(self.graph.max_threads) < 2) return null;
+        return self.io;
+    }
+
+    pub fn forEach(self: *const TreeShaker, total: usize, context: anytype, comptime step: fn (@TypeOf(context), usize) void) void {
+        @import("../graph/module_workers.zig").forEach(self.workerIo(), self.graph.runtime.parallelism(self.graph.max_threads), total, context, step);
     }
 
     fn markAstMutated(self: *TreeShaker, m: *Module) void {
@@ -442,7 +477,7 @@ pub const TreeShaker = struct {
         // Linker/entry-provider construction may append legitimate runtime
         // roles after initial graph registration. Freeze the actual handoff
         // once, before source snapshots; queries then use O(1) domain receipts.
-        @import("../../../semantic/output_runtime_registration.zig").refresh(self.graph) catch {
+        @import("../../../semantic/output_runtime_registration.zig").refresh(self.graph, self.workerIo()) catch {
             self.graph.output_runtime_registry.clear();
         };
         // Production creates a fresh shaker per build. Keep this public entry
@@ -567,6 +602,8 @@ pub const TreeShaker = struct {
 
             var auto_pure = try std.DynamicBitSet.initEmpty(self.allocator, mod_count);
             defer auto_pure.deinit();
+            var unknown: std.ArrayList(PurityCheck) = .empty;
+            defer unknown.deinit(self.allocator);
             for (0..mod_count) |i| {
                 const m = self.moduleAtMut(@intCast(i)) orelse continue;
                 // An injected file was asked for by name. What it does on
@@ -581,13 +618,13 @@ pub const TreeShaker = struct {
                 if (m.side_effects_user_defined) continue;
                 if (self.entry_set.isSet(i)) continue;
                 if (m.is_context_dep) continue;
-                if (m.ast) |ast| {
-                    const unresolved = if (m.semantic) |*s| &s.unresolved_references else null;
-                    if (module_effects.isModulePure(&ast, unresolved)) {
-                        m.side_effects = false;
-                        auto_pure.set(i);
-                    }
-                }
+                if (m.ast != null) try unknown.append(self.allocator, .{ .module = m });
+            }
+            self.forEach(unknown.items.len, unknown.items, PurityCheck.step);
+            for (unknown.items) |check| {
+                if (!check.pure) continue;
+                check.module.side_effects = false;
+                auto_pure.set(check.module.index.toUsize());
             }
             try self.restoreEffectsOfPureImporters(&auto_pure);
         }
@@ -684,20 +721,27 @@ pub const TreeShaker = struct {
             self.prebuilt_mask = prebuilt_mask;
             var factories: @import("closure_factories.zig") = .{};
             defer factories.deinit(self.allocator);
-            if (!self.graph.ignore_annotations) try factories.collect(self.allocator, self.graph);
+            if (!self.graph.ignore_annotations) try factories.collect(self.allocator, self.graph, self.workerIo());
             const has_annotations = !self.graph.ignore_annotations and self.hasAnnotatedFunctions();
+            if (has_annotations) candidates.inspectAll(self.graph, providers, self.workerIo());
+            const survey: StatementSurvey = .{
+                .graph = self.graph,
+                .providers = providers,
+                .factories = &factories,
+                .has_annotations = has_annotations,
+                .rows = try self.allocator.alloc(StatementSurvey.Row, mod_count),
+            };
+            defer self.allocator.free(survey.rows);
+            self.forEach(mod_count, &survey, StatementSurvey.step);
             // Reading a whole module for its statements is the heavy part, and it needs no other
             // module, so the threads of the build share it.
             var builds: std.ArrayList(StatementBuild) = .empty;
             defer builds.deinit(self.allocator);
-            for (0..mod_count) |i| {
-                const m = self.getModule(@intCast(i)) orelse continue;
-                const pure_calls = if (has_annotations and candidates.mayImport(self.graph, m, providers, .annotated))
-                    try self.markPureCalls(@intCast(i))
-                else
-                    &.{};
+            for (survey.rows, 0..) |row, i| {
+                const m = self.moduleAtMut(@intCast(i)) orelse continue;
+                const pure_calls = if (row.pure_calls) try self.markPureCalls(@intCast(i)) else &.{};
                 defer self.unmarkPureCalls(@intCast(i), pure_calls);
-                const initializers = try factories.mark(self.allocator, self.graph, self.moduleAtMut(@intCast(i)) orelse continue);
+                const initializers = if (row.initializers) try factories.mark(self.allocator, self.graph, m) else &.{};
                 defer self.unmarkPureCalls(@intCast(i), initializers);
                 const has_marks = pure_calls.len > 0 or initializers.len > 0;
                 // package sideEffects 는 transform_prepass(=prebuilt_stmt_info
@@ -708,13 +752,10 @@ pub const TreeShaker = struct {
                 // 휴리스틱) 으로 바꾸면 down-level 된 AST (es2021 private-field 등)
                 // 에서 stmt↔symbol 매핑이 어긋나 과도 shake 회귀가 난다 — 반드시
                 // prebuilt 과 같은 references 기반 buildFromSemantic 을 쓴다.
-                const gate_member_augment =
-                    m.memberAugmentGate(self.graph.transform_options_base.minify_syntax);
                 const job: StatementBuild = .{
                     .module = m,
-                    .gate_member_augment = gate_member_augment,
-                    .again = m.wrap_kind != .cjs and (has_marks or
-                        (gate_member_augment and !StatementBuild.unaffectedByMemberAugment(m))),
+                    .gate_member_augment = row.gate_member_augment,
+                    .again = row.again or (m.wrap_kind != .cjs and has_marks),
                 };
                 if (m.wrap_kind != .cjs and !job.again and m.prebuilt_stmt_info != null) {
                     module_stmt_infos[i] = m.prebuilt_stmt_info;
@@ -735,12 +776,12 @@ pub const TreeShaker = struct {
                 prebuilt_mask.set(i);
             }
             self.indexModuleEdges();
+            try self.indexImports();
         }
 
         // --- Unified fixpoint (#1558 Step 3+4) ---
         // 매 iteration:
         //   (a) BFS: entry/"*" seed에서 statement reachability 전파, used_exports 마킹
-        //       Build import indexes at the first statement that can read them.
         //   (b) processModuleImports(live_mod_idx): BFS-reachable statement 안 import만 마킹
         //   (c) re-export source include / side-effect 전파
         // used_exports 또는 included 변화 없으면 수렴. BFS만이 used_exports 진리 소스.
@@ -884,7 +925,7 @@ pub const TreeShaker = struct {
         // 안 그러면 mangle 이 "unreachable + transformer 가 재작성한 stmt" 의 binding 을
         // dead 로 잘못 분류해 candidate 제외 → emit 시 long source name 그대로 남음
         // (effect 라이브러리에서 1900+ binding 이 회귀했던 케이스).
-        try self.reconcileReachableWithTransformedAst();
+        self.forEach(mod_count, self, reconcileReachableWithTransformedAst);
 
         // ModuleInfo `isIncluded` 노출용 — 최종 included BitSet 을 Module 에 mirror.
         // chunk gen / NAPI 가 BitSet 직접 보유 안 해도 `m.is_included` 로 조회 가능.
@@ -895,26 +936,28 @@ pub const TreeShaker = struct {
             var mirror_scope = profile.begin(.shake_mirror);
             defer mirror_scope.end();
 
-            for (0..mod_count) |i| {
-                const m = self.moduleAtMut(@intCast(i)) orelse continue;
-                m.is_included = self.included.isSet(i);
-                m.imports_run = !m.isUserDeclaredPure() or (m.is_included and self.moduleRuns(@intCast(i)));
-                m.has_own_code = self.hasReachableOwnStmt(m, @intCast(i));
-                // counter$4 fix: tree_shaker_active=true mirror — isStatementAliveBySym /
-                // isBindingAliveBySymbol 가 reachable_stmts=null + is_included=false 케이스를
-                // *진짜 dead* 로 처리하기 위한 신호. tree_shaking=false 면 이 mirror 자체가
-                // 안 일어나서 default false 유지.
-                m.tree_shaker_active = true;
-                m.reachable_stmts = if (i < self.reachable_stmts.len) blk: {
-                    if (self.reachable_stmts[i]) |*rs| break :blk rs;
-                    break :blk null;
-                } else null;
-                m.symbol_to_stmt = if (i < self.module_stmt_infos.len) blk: {
-                    if (self.module_stmt_infos[i]) |infos| break :blk infos.symbol_to_stmt;
-                    break :blk null;
-                } else null;
-            }
+            self.forEach(mod_count, self, mirrorToModule);
         }
+    }
+
+    fn mirrorToModule(self: *TreeShaker, i: usize) void {
+        const m = self.moduleAtMut(@intCast(i)) orelse return;
+        m.is_included = self.included.isSet(i);
+        m.imports_run = !m.isUserDeclaredPure() or (m.is_included and self.moduleRuns(@intCast(i)));
+        m.has_own_code = self.hasReachableOwnStmt(m, @intCast(i));
+        // counter$4 fix: tree_shaker_active=true mirror — isStatementAliveBySym /
+        // isBindingAliveBySymbol 가 reachable_stmts=null + is_included=false 케이스를
+        // *진짜 dead* 로 처리하기 위한 신호. tree_shaking=false 면 이 mirror 자체가
+        // 안 일어나서 default false 유지.
+        m.tree_shaker_active = true;
+        m.reachable_stmts = if (i < self.reachable_stmts.len) blk: {
+            if (self.reachable_stmts[i]) |*rs| break :blk rs;
+            break :blk null;
+        } else null;
+        m.symbol_to_stmt = if (i < self.module_stmt_infos.len) blk: {
+            if (self.module_stmt_infos[i]) |infos| break :blk infos.symbol_to_stmt;
+            break :blk null;
+        } else null;
     }
 
     /// 자동으로 순수 판정된 모듈이라도, 정적으로 import 하는 모듈에 평가 효과가 있으면
@@ -926,12 +969,14 @@ pub const TreeShaker = struct {
         const mod_count = auto_pure.capacity();
         if (auto_pure.count() == 0) return;
 
-        var importers = try self.allocator.alloc(std.ArrayListUnmanaged(u32), mod_count);
-        defer {
-            for (importers) |*list| list.deinit(self.allocator);
-            self.allocator.free(importers);
-        }
-        for (importers) |*list| list.* = .empty;
+        // The pure importers of each module as a chain of rows, all in one list.
+        const Edge = struct { importer: u32, next: u32 };
+        const last = std.math.maxInt(u32);
+        const newest = try self.allocator.alloc(u32, mod_count);
+        defer self.allocator.free(newest);
+        @memset(newest, last);
+        var edges: std.ArrayListUnmanaged(Edge) = .empty;
+        defer edges.deinit(self.allocator);
         var queue: std.ArrayListUnmanaged(u32) = .empty;
         defer queue.deinit(self.allocator);
 
@@ -944,13 +989,17 @@ pub const TreeShaker = struct {
                 if (!rec.kind.isEagerEvalDependency() and rec.kind != .require) continue;
                 const target = @backingInt(rec.resolved);
                 if (target >= mod_count or target == i) continue;
-                try importers[target].append(self.allocator, @intCast(i));
+                try edges.append(self.allocator, .{ .importer = @intCast(i), .next = newest[target] });
+                newest[target] = @intCast(edges.items.len - 1);
             }
         }
 
         var head: usize = 0;
         while (head < queue.items.len) : (head += 1) {
-            for (importers[queue.items[head]].items) |importer| {
+            var row = newest[queue.items[head]];
+            while (row != last) {
+                const importer = edges.items[row].importer;
+                row = edges.items[row].next;
                 const m = self.moduleAtMut(importer) orelse continue;
                 if (m.side_effects) continue;
                 m.side_effects = true;
@@ -1001,44 +1050,41 @@ pub const TreeShaker = struct {
     /// (emitter.zig) 은 unreachable 이라도 transformer-후 AST 에 매칭 안 되면 skip 안
     /// set 한다. 그런 stmt 는 실제로 emit 되므로 reachable 로 보정해 mangle/emit 의
     /// 진실의 원천을 일원화. analyze() 끝에서 호출.
-    fn reconcileReachableWithTransformedAst(self: *TreeShaker) !void {
-        const mod_count = self.graph.moduleCount();
-        for (0..mod_count) |i| {
-            if (i >= self.reachable_stmts.len or i >= self.module_stmt_infos.len) continue;
-            const reachable_opt: ?*std.DynamicBitSet = if (self.reachable_stmts[i]) |*rs| rs else null;
-            const reachable = reachable_opt orelse continue;
-            const ts_infos = self.module_stmt_infos[i] orelse continue;
-            const m = self.getModule(@intCast(i)) orelse continue;
-            const ast = m.ast orelse continue;
-            const root = ast.program() orelse continue;
-            const list = root.data.list;
-            if (list.start + list.len > ast.extra_data.items.len) continue;
-            const stmt_indices = ast.extra_data.items[list.start .. list.start + list.len];
-            for (ts_infos.stmts, 0..) |ts_stmt, si| {
-                if (si >= reachable.capacity()) break;
-                if (reachable.isSet(si)) continue;
-                // Usually the statement is still at the same position, including in a
-                // large barrel. Keep the full search for reordered or replaced rows.
-                if (si < stmt_indices.len and stmt_indices[si] < ast.nodes.items.len) {
-                    const span = ast.nodes.items[stmt_indices[si]].span;
-                    if (span.start == ts_stmt.span.start and span.end == ts_stmt.span.end) continue;
-                }
-                var matched = false;
-                for (stmt_indices) |raw_ni| {
-                    const ni = @as(usize, raw_ni);
-                    if (ni >= ast.nodes.items.len) continue;
-                    const new_node = ast.nodes.items[ni];
-                    if (new_node.span.start == ts_stmt.span.start and
-                        new_node.span.end == ts_stmt.span.end)
-                    {
-                        matched = true;
-                        break;
-                    }
-                }
-                // matched + unreachable → emitter sets skip_nodes (emit X)
-                // unmatched (transformer 가 변경/제거) → emitter 가 skip 안 set (emit O)
-                if (!matched) reachable.set(si);
+    fn reconcileReachableWithTransformedAst(self: *TreeShaker, i: usize) void {
+        if (i >= self.reachable_stmts.len or i >= self.module_stmt_infos.len) return;
+        const reachable_opt: ?*std.DynamicBitSet = if (self.reachable_stmts[i]) |*rs| rs else null;
+        const reachable = reachable_opt orelse return;
+        const ts_infos = self.module_stmt_infos[i] orelse return;
+        const m = self.getModule(@intCast(i)) orelse return;
+        const ast = if (m.ast) |*value| value else return;
+        const root = ast.program() orelse return;
+        const list = root.data.list;
+        if (list.start + list.len > ast.extra_data.items.len) return;
+        const stmt_indices = ast.extra_data.items[list.start .. list.start + list.len];
+        for (ts_infos.stmts, 0..) |ts_stmt, si| {
+            if (si >= reachable.capacity()) break;
+            if (reachable.isSet(si)) continue;
+            // Usually the statement is still at the same position, including in a
+            // large barrel. Keep the full search for reordered or replaced rows.
+            if (si < stmt_indices.len and stmt_indices[si] < ast.nodes.items.len) {
+                const span = ast.nodes.items[stmt_indices[si]].span;
+                if (span.start == ts_stmt.span.start and span.end == ts_stmt.span.end) continue;
             }
+            var matched = false;
+            for (stmt_indices) |raw_ni| {
+                const ni = @as(usize, raw_ni);
+                if (ni >= ast.nodes.items.len) continue;
+                const new_node = ast.nodes.items[ni];
+                if (new_node.span.start == ts_stmt.span.start and
+                    new_node.span.end == ts_stmt.span.end)
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            // matched + unreachable → emitter sets skip_nodes (emit X)
+            // unmatched (transformer 가 변경/제거) → emitter 가 skip 안 set (emit O)
+            if (!matched) reachable.set(si);
         }
     }
 
@@ -1098,10 +1144,7 @@ pub const TreeShaker = struct {
             }
             if (first.matches(export_name)) return false;
         }
-        const entry = try self.seeded_exports.getOrPut(self.allocator, .{
-            .module_index = module_index,
-            .export_name = export_name,
-        });
+        const entry = try self.seeded_exports.getOrPut(self.allocator, .{ .module_index = module_index, .name = export_name });
         return !entry.found_existing;
     }
 
@@ -1142,11 +1185,16 @@ pub const TreeShaker = struct {
     // Internal
     // ============================================================
 
-    /// A slot is the same size as the optional row it replaces. A value is
-    /// valid for just one checked source binding in the immutable fixpoint.
+    /// A value is valid for just one checked source binding in the immutable fixpoint.
     const ImportSlot = struct {
         row: u32 = 0,
+        /// For an import that only names an export of another ES module: that module and the place
+        /// of the export in `export_starts`. Otherwise the import itself has to be looked at.
+        target: u32 = 0,
+        exported: u32 = unnamed,
         state: enum { absent, indexed, followed } = .absent,
+
+        const unnamed = std.math.maxInt(u32);
     };
 
     /// Imports usually occupy just the first few symbol slots. A valid cached
@@ -1179,6 +1227,12 @@ pub const TreeShaker = struct {
         defer scope.end();
         // These small arrays all expire together after the last BFS.
         const slots = try self.import_slot_storage.allocator().alloc(ImportSlot, importSlotCount(mod.import_bindings, sem.symbols.items.len));
+        self.fillImportSlots(mod_idx, mod, sem, slots);
+        self.sym_to_ib[mod_idx] = slots;
+        return slots;
+    }
+
+    fn fillImportSlots(self: *const TreeShaker, mod_idx: u32, mod: *const Module, sem: *const module_mod.ModuleSemanticData, slots: []ImportSlot) void {
         @memset(slots, .{});
         for (mod.import_bindings, 0..) |ib, ib_idx| {
             // The retained namespace metadata is for linker compatibility;
@@ -1187,8 +1241,71 @@ pub const TreeShaker = struct {
             const sym_idx = self.importBindingSemanticIndex(mod, sem, ib) orelse continue;
             if (sym_idx < slots.len) slots[sym_idx] = .{ .row = @intCast(ib_idx), .state = .indexed };
         }
-        self.sym_to_ib[mod_idx] = slots;
-        return slots;
+    }
+
+    /// The slots of all files, each checked against its own tree by one of the threads. Most files
+    /// of a build are reached, and the search itself cannot be shared.
+    const ImportSlots = struct {
+        shaker: *const TreeShaker,
+        slots: []?[]ImportSlot,
+        /// By module, the number of its slots.
+        counts: []u32,
+
+        fn measure(self: *const ImportSlots, index: usize) void {
+            self.counts[index] = 0;
+            const module = self.shaker.getModule(@intCast(index)) orelse return;
+            const semantic = if (module.semantic) |*value| value else return;
+            if (module.import_bindings.len == 0 or semantic.scope_maps.len == 0) return;
+            self.counts[index] = @intCast(importSlotCount(module.import_bindings, semantic.symbols.items.len));
+        }
+
+        fn fill(self: *const ImportSlots, index: usize) void {
+            const slots = self.slots[index] orelse return;
+            const module = self.shaker.getModule(@intCast(index)).?;
+            self.shaker.fillImportSlots(@intCast(index), module, &module.semantic.?, slots);
+            for (slots) |*slot| {
+                if (slot.state != .indexed) continue;
+                const binding = &module.import_bindings[slot.row];
+                if (binding.callsite_target != null or binding.kind == .namespace or binding.namespace_used_properties != null) continue;
+                const target = resolvedRecord(module, binding.import_record_index) orelse continue;
+                const provider = self.shaker.graph.getModule(target) orelse continue;
+                if (provider.wrap_kind == .cjs) continue;
+                const exported = provider.findExportBinding(binding.imported_name) orelse continue;
+                slot.target = target.toU32();
+                slot.exported = self.shaker.export_starts[slot.target] + @as(u32, @intCast(exported - provider.export_bindings.ptr));
+            }
+        }
+    };
+
+    fn indexImports(self: *TreeShaker) !void {
+        if (self.workerIo() == null) return;
+        const count = self.graph.moduleCount();
+        const counts = try self.allocator.alloc(u32, count);
+        defer self.allocator.free(counts);
+        const maps = try self.allocator.alloc(?[]ImportSlot, count);
+        @memset(maps, null);
+        self.sym_to_ib = maps;
+        // The fixpoint does not change any export, so a number can stand for each.
+        const starts = try self.import_slot_storage.allocator().alloc(u32, count);
+        var exports: u32 = 0;
+        for (starts, 0..) |*start, i| {
+            start.* = exports;
+            const module = self.getModule(@intCast(i)) orelse continue;
+            exports = std.math.add(u32, exports, @intCast(module.export_bindings.len)) catch return error.OutOfMemory;
+        }
+        self.export_starts = starts;
+        self.followed_exports = try .initEmpty(self.import_slot_storage.allocator(), exports);
+        const work: ImportSlots = .{ .shaker = self, .slots = maps, .counts = counts };
+        self.forEach(count, &work, ImportSlots.measure);
+        var total: usize = 0;
+        for (counts) |size| total += size;
+        var rest = try self.import_slot_storage.allocator().alloc(ImportSlot, total);
+        for (maps, counts) |*slots, size| {
+            if (size == 0) continue;
+            slots.* = rest[0..size];
+            rest = rest[size..];
+        }
+        self.forEach(count, &work, ImportSlots.fill);
     }
 
     const BfsItem = struct { mod: u32, stmt: u32 };
@@ -1562,7 +1679,7 @@ pub const TreeShaker = struct {
 
     /// Skip the retained namespace import only while a graph-local completion
     /// plan proves the exact generated provider-value edge that replaces it.
-    fn canSkipCompletedForeignNamespace(self: *TreeShaker, mod_idx: u32, ib_idx: usize) bool {
+    fn canSkipCompletedForeignNamespace(self: *const TreeShaker, mod_idx: u32, ib_idx: usize) bool {
         const consumer = self.graph.getModule(ModuleIndex.fromUsize(@intCast(mod_idx))) orelse return false;
         if (ib_idx >= consumer.import_bindings.len) return false;
         const binding = consumer.import_bindings[ib_idx];
@@ -1679,6 +1796,17 @@ pub const TreeShaker = struct {
     ) std.mem.Allocator.Error!void {
         var follow_scope = profile.begin(.shake_fixpoint_bfs_follow_import);
         defer follow_scope.end();
+
+        if (slot.exported != ImportSlot.unnamed) {
+            if (!self.followed_exports.isSet(slot.exported)) {
+                const name = self.getModule(slot.target).?.export_bindings[slot.exported - self.export_starts[slot.target]].exported_name;
+                try self.seedExport(slot.target, name, queue, module_stmt_infos, reachable_stmts);
+                if (!self.included.isSet(slot.target) or !self.isExportUsed(slot.target, name)) return;
+                self.followed_exports.set(slot.exported);
+            }
+            slot.state = .followed;
+            return;
+        }
 
         const m = self.getModule(mod_idx) orelse return;
         const ib_idx = slot.row;
@@ -2767,16 +2895,8 @@ pub const TreeShaker = struct {
         var names: std.ArrayListUnmanaged([]const u8) = .empty;
         errdefer names.deinit(self.allocator);
 
-        // used_exports 키 형식 (types.makeModuleKey, types.zig:716): [u32 module_idx][0x00][name]
-        var it = self.used_exports.keyIterator();
-        while (it.next()) |key_ptr| {
-            const key = key_ptr.*;
-            if (key.len < 5 or key[4] != 0) continue;
-            var key_module: u32 = undefined;
-            @memcpy(std.mem.asBytes(&key_module), key[0..4]);
-            if (key_module != module_index) continue;
-
-            const name = key[5..];
+        var used = self.used_exports.of(module_index);
+        while (used.next()) |name| {
             if (std.mem.eql(u8, name, ALL_EXPORTS_SENTINEL)) continue;
             try names.append(self.allocator, name);
         }
@@ -3077,7 +3197,7 @@ pub const TreeShaker = struct {
 
     /// Only the exact row which populated this slot may reuse its proof.
     /// A duplicate SID, a missing SID or a skipped namespace takes the full path.
-    fn indexedImport(self: *const TreeShaker, mod: u32, row: usize, binding: ImportBinding) ?ImportSlot {
+    fn indexedImport(self: *const TreeShaker, mod: u32, row: usize, binding: *const ImportBinding) ?ImportSlot {
         if (mod >= self.sym_to_ib.len) return null;
         const slots = self.sym_to_ib[mod] orelse return null;
         const sid = binding.local_symbol.semanticIndex() orelse return null;
@@ -3099,7 +3219,7 @@ pub const TreeShaker = struct {
             if (!self.moduleHasAnyReachableStmt(idx)) return false;
         }
         var newly_included = false;
-        for (m.import_bindings, 0..) |ib, row| {
+        for (m.import_bindings, 0..) |*ib, row| {
             const indexed = if (live_mod_idx) |idx| self.indexedImport(idx, row, ib) else null;
             if (indexed != null and indexed.?.state == .followed) continue;
             if (ib.import_record_index >= m.import_records.len) continue;
@@ -3117,10 +3237,10 @@ pub const TreeShaker = struct {
                     const live = if (indexed != null)
                         self.isImportSymbolLive(idx, ib.local_symbol)
                     else
-                        self.isImportBindingLive(idx, ib);
+                        self.isImportBindingLive(idx, ib.*);
                     if (!live) continue;
                 }
-            } else if (self.isUnusedHelper(m, ib)) continue;
+            } else if (self.isUnusedHelper(m, ib.*)) continue;
 
             if (target_module.wrap_kind == .cjs) {
                 if (ib.kind == .default) {
@@ -3196,18 +3316,9 @@ pub const TreeShaker = struct {
         else
             null;
         if (first) |seed| if (seed.used) return;
-        var mk: types.ModuleKey = .{};
-        defer mk.deinit(self.allocator);
-        const lookup_key = try mk.make(self.allocator, module_index, export_name);
-        const entry = try self.used_exports.getOrPut(self.allocator, lookup_key);
-        if (!entry.found_existing) {
-            // Never leave a borrowed stack key in the published map, even
-            // when allocating its permanent copy fails.
-            errdefer self.used_exports.removeByPtr(entry.key_ptr);
-            entry.key_ptr.* = try self.used_export_keys.allocator().dupe(u8, lookup_key);
-        }
+        const is_new = try self.used_exports.add(self.allocator, module_index, export_name);
         if (first) |seed| seed.used = true;
-        if (entry.found_existing) return;
+        if (!is_new) return;
         if (module_index < self.fixpoint.len) {
             const state = &self.fixpoint[module_index];
             state.evaluation_scanned = false;
@@ -3554,7 +3665,7 @@ test "tree shaker first seed rolls back a failed export key copy" {
     var first = [_]TreeShaker.FirstSeed{.{}};
     shaker.first_seeds = &first;
     try std.testing.expect(try shaker.markSeedExportVisited(0, "value"));
-    shaker.used_export_keys = std.heap.ArenaAllocator.init(failing.allocator());
+    shaker.used_exports.names = .init(failing.allocator());
     try std.testing.expectError(error.OutOfMemory, shaker.markExportUsed(0, "value"));
     try std.testing.expect(!first[0].used and !shaker.isExportUsed(0, "value"));
     try std.testing.expectEqual(0, shaker.used_exports.count());

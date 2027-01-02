@@ -2848,8 +2848,10 @@ test "tree shaker provider candidates invalidate a negative result on constant p
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeFile(tmp.dir, "entry.mjs", "import {value} from './provider.mjs'; console.log(value);");
+    try writeFile(tmp.dir, "entry.mjs", "import {value} from './provider.mjs'; import {next} from './consumer.mjs'; console.log(value, next);");
     try writeFile(tmp.dir, "provider.mjs", "import {seed} from './scalar.mjs'; export const value = seed + 2;");
+    // Only the changed provider gives this file a constant to read.
+    try writeFile(tmp.dir, "consumer.mjs", "import {value} from './provider.mjs'; export const next = value + 1;");
     try writeFile(tmp.dir, "scalar.mjs", "export const seed = 7;");
     var r = try buildLinkedGraph(a, &tmp, "entry.mjs", &.{});
     defer r.deinit();
@@ -2859,12 +2861,15 @@ test "tree shaker provider candidates invalidate a negative result on constant p
     @memset(providers, .{});
     const entry = r.graph.getModule(ModuleIndex.fromUsize(r.findModule("entry.mjs").?)).?;
     const source = r.findModule("provider.mjs").?;
+    const consumer = r.findModule("consumer.mjs").?;
+    try std.testing.expect(source < consumer);
     try std.testing.expect(!candidates.mayImport(r.graph, entry, providers, .scalar));
-    try std.testing.expect(providers[source].examined);
+    try std.testing.expect(providers[source].examined and !providers[source].scalar);
     var shaker = try TreeShaker.init(a, r.graph, r.linker.analysisLinks());
     defer shaker.deinit();
     try std.testing.expect(try materialize.materializeFullPrepass(&shaker, providers));
-    try std.testing.expect(!providers[source].examined);
+    try std.testing.expect(providers[source].scalar and providers[consumer].scalar);
+    try std.testing.expect(candidates.mayImport(r.graph, entry, providers, .scalar));
 }
 
 test "tree shaker repeated ESM reads keep distinct namespace reads and their effects" {

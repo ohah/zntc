@@ -28,19 +28,33 @@ pub fn passesCommonJs(graph: *const @import("../graph/graph.zig").ModuleGraph) b
     return false;
 }
 
-/// Whether a file has `export * as ns` of a CommonJS file, or `import * as ns; export { ns }`.
-pub fn exportsCommonJsNamespace(graph: *const @import("../graph/graph.zig").ModuleGraph) bool {
-    var modules = graph.modulesIterator();
-    while (modules.next()) |module| {
-        if (module.wrap_kind == .cjs) continue;
-        for (module.export_bindings) |binding| {
-            if (binding.kind == .re_export_namespace and isCommonJs(graph, module, binding.import_record_index)) return true;
+/// Whether a file has `export * as ns` of a CommonJS file, or `import * as ns; export { ns }`. Most
+/// builds have none, which only a look at all files shows. The threads of `io` share them.
+pub fn exportsCommonJsNamespace(graph: *const @import("../graph/graph.zig").ModuleGraph, io: ?std.Io) bool {
+    const Search = struct {
+        graph: *const @import("../graph/graph.zig").ModuleGraph,
+        found: std.atomic.Value(bool) = .init(false),
+
+        fn step(self: *@This(), index: usize) void {
+            if (self.found.load(.monotonic)) return;
+            const module = self.graph.getModule(.fromUsize(index)) orelse return;
+            if (exportsCommonJsNamespaceOf(self.graph, module)) self.found.store(true, .monotonic);
         }
-        for (module.import_bindings) |imported| {
-            if (imported.kind != .namespace or !isCommonJs(graph, module, imported.import_record_index)) continue;
-            for (module.export_bindings) |binding| {
-                if (@import("../symbol/canonical_export.zig").sameImportedSourceLocal(module, binding, imported)) return true;
-            }
+    };
+    var search: Search = .{ .graph = graph };
+    @import("../graph/module_workers.zig").forEach(io, graph.runtime.parallelism(graph.max_threads), graph.moduleCount(), &search, Search.step);
+    return search.found.raw;
+}
+
+fn exportsCommonJsNamespaceOf(graph: *const @import("../graph/graph.zig").ModuleGraph, module: *const Module) bool {
+    if (module.wrap_kind == .cjs) return false;
+    for (module.export_bindings) |*binding| {
+        if (binding.kind == .re_export_namespace and isCommonJs(graph, module, binding.import_record_index)) return true;
+    }
+    for (module.import_bindings) |*imported| {
+        if (imported.kind != .namespace or !isCommonJs(graph, module, imported.import_record_index)) continue;
+        for (module.export_bindings) |binding| {
+            if (@import("../symbol/canonical_export.zig").sameImportedSourceLocal(module, binding, imported.*)) return true;
         }
     }
     return false;

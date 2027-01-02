@@ -1454,15 +1454,43 @@ fn prepareAndPublishConstFactsForIndex(
 /// Full pre-pass for minify-syntax builds. Keep publication order: an
 /// earlier module can become a constant provider for a later one.
 pub fn materializeFullPrepass(self: *TreeShaker, providers: []candidates.Provider) !bool {
+    const Scan = struct {
+        graph: *const @import("../graph/graph.zig").ModuleGraph,
+        providers: []candidates.Provider,
+        found: []bool,
+
+        fn step(scan: *const @This(), index: usize) void {
+            const module = scan.graph.getModule(.fromUsize(index));
+            scan.found[index] = module != null and candidates.mayImport(scan.graph, module.?, scan.providers, .scalar);
+        }
+    };
+    candidates.inspectAll(self.graph, providers, self.workerIo());
+    const scan: Scan = .{ .graph = self.graph, .providers = providers, .found = try self.allocator.alloc(bool, providers.len) };
+    defer self.allocator.free(scan.found);
+    self.forEach(providers.len, &scan, Scan.step);
+
+    // The modules that the scan has not seen as constant providers.
+    var gained: std.DynamicBitSetUnmanaged = .{};
+    defer gained.deinit(self.allocator);
     var any_changed = false;
-    for (providers, 0..) |*provider, i| {
+    for (providers, scan.found, 0..) |*provider, found, i| {
         const module = getModule(self, @intCast(i)) orelse continue;
-        if (!candidates.mayImport(self.graph, module, providers, .scalar)) continue;
+        if (!found) {
+            if (gained.capacity() == 0) continue;
+            for (module.import_records) |record| {
+                if (!record.resolved.isNone() and record.resolved.toUsize() < gained.capacity() and gained.isSet(record.resolved.toUsize())) break;
+            } else continue;
+            if (!candidates.mayImport(self.graph, module, providers, .scalar)) continue;
+        }
         if (try materializeCrossModuleConstFactsForIndex(self, i, .all, prepassProfile())) {
             // Only direct local providers can have a negative result. Forwarders
             // always take the normal path, so no other cached row depends on i.
-            provider.* = .{};
+            const was_scalar = provider.scalar;
+            provider.* = .inspect(module);
             any_changed = true;
+            if (was_scalar or !provider.scalar) continue;
+            if (gained.capacity() == 0) gained = try .initEmpty(self.allocator, providers.len);
+            gained.set(i);
         }
     }
     return any_changed;

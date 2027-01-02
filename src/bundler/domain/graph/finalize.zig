@@ -583,7 +583,7 @@ pub fn registerWrapperSymbolsOnThreads(self: *ModuleGraph, io: ?std.Io) !void {
     }
     // Actual owner/backing registration prepares all memory and duplicate
     // checks before its final nonfallible owner publication.
-    try @import("../../../semantic/output_runtime_registration.zig").refresh(self);
+    try @import("../../../semantic/output_runtime_registration.zig").refresh(self, io);
 }
 
 /// Runtime helpers and wrappers can be emitted for modules without source ASTs

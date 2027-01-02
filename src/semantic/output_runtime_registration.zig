@@ -7,20 +7,80 @@ const Ast = @import("../parser/ast.zig").Ast;
 const Graph = @import("../bundler/domain/graph/graph.zig").ModuleGraph;
 const Owner = mod.SemanticOwnerToken;
 const Module = mod.Module;
+const module_workers = @import("../bundler/domain/graph/module_workers.zig");
 
 pub const Backing = struct {
     kind: enum { nodes, extras, strings, symbols, ids, scopes, scope_maps, references },
     address: usize,
     len: usize,
 };
-const Key = struct { kind: @TypeOf(@as(Backing, undefined).kind), address: usize };
+const Kind = @TypeOf(@as(Backing, undefined).kind);
+const kind_count = @typeInfo(Kind).@"enum".field_names.len;
+
+/// The module of each address, with one table for each kind, so that a build can fill them at once.
+pub const Backings = struct {
+    const AddressContext = struct {
+        pub fn hash(_: AddressContext, address: usize) u64 {
+            return std.hash.int(@as(u64, address));
+        }
+        pub fn eql(_: AddressContext, a: usize, b: usize) bool {
+            return a == b;
+        }
+    };
+    const Table = std.HashMapUnmanaged(usize, *const Module, AddressContext, 80);
+
+    tables: [kind_count]Table = @splat(.empty),
+
+    fn deinit(self: *Backings, a: std.mem.Allocator) void {
+        for (&self.tables) |*table| table.deinit(a);
+    }
+
+    fn clearRetainingCapacity(self: *Backings) void {
+        for (&self.tables) |*table| table.clearRetainingCapacity();
+    }
+
+    pub fn count(self: *const Backings) usize {
+        var total: usize = 0;
+        for (&self.tables) |*table| total += table.count();
+        return total;
+    }
+
+    /// How many modules can still get a new backing of every kind without an allocation.
+    pub fn spare(self: *const Backings) usize {
+        var least: usize = std.math.maxInt(usize);
+        for (&self.tables) |*table| least = @min(least, table.available);
+        return least;
+    }
+
+    fn get(self: *const Backings, item: Backing) ?*const Module {
+        return self.tables[@backingInt(item.kind)].get(item.address);
+    }
+
+    fn ensureUnusedCapacity(self: *Backings, a: std.mem.Allocator, modules: u32) !void {
+        for (&self.tables) |*table| try table.ensureUnusedCapacity(a, modules);
+    }
+
+    fn putAssumeCapacity(self: *Backings, item: Backing, module: *const Module) void {
+        self.tables[@backingInt(item.kind)].putAssumeCapacity(item.address, module);
+    }
+};
+
+const OwnerContext = struct {
+    pub fn hash(_: OwnerContext, owner: Owner) u64 {
+        return std.hash.int(@as(u64, @backingInt(owner)));
+    }
+    pub fn eql(_: OwnerContext, a: Owner, b: Owner) bool {
+        return a == b;
+    }
+};
 
 pub const Domain = struct {
     module: *const Module,
     owner: Owner,
     ast: ?*const Ast,
     semantic: ?*const mod.ModuleSemanticData,
-    backings: [8]Backing,
+    /// One of each kind, in order.
+    backings: [kind_count]Backing,
 
     fn read(module: *const Module, installed: *const Module) Domain {
         const ast = if (module.ast) |*value| value else null;
@@ -48,8 +108,8 @@ fn backing(kind: @TypeOf(@as(Backing, undefined).kind), address: usize, len: usi
 
 pub const Registry = struct {
     domains: std.ArrayList(Domain) = .empty,
-    owners: std.AutoHashMapUnmanaged(Owner, *const Module) = .empty,
-    backings: std.AutoHashMapUnmanaged(Key, *const Module) = .empty,
+    owners: std.HashMapUnmanaged(Owner, *const Module, OwnerContext, 80) = .empty,
+    backings: Backings = .{},
     epoch: u64 = 0,
 
     pub fn deinit(self: *Registry, a: std.mem.Allocator) void {
@@ -75,9 +135,29 @@ pub const Registry = struct {
     }
 };
 
+/// Enters all backings of one kind. The tables have enough room.
+const Fill = struct {
+    domains: []const Domain,
+    backings: *Backings,
+    is_foreign: std.atomic.Value(bool) = .init(false),
+
+    fn step(self: *Fill, kind: usize) void {
+        const table = &self.backings.tables[kind];
+        for (self.domains) |*domain| {
+            const item = domain.backings[kind];
+            std.debug.assert(@backingInt(item.kind) == kind);
+            if (item.len == 0) continue;
+            const slot = table.getOrPutAssumeCapacity(item.address);
+            if (slot.found_existing and slot.value_ptr.* != domain.module) self.is_foreign.store(true, .monotonic);
+            slot.value_ptr.* = domain.module;
+        }
+    }
+};
+
 /// Called by the actual graph/linked-graph handoff before value transactions.
 /// All allocation and duplicate checks precede assigning any new owner token.
-pub fn refresh(graph: *Graph) !void {
+/// The modules are read on the threads of `io`.
+pub fn refresh(graph: *Graph, io: ?std.Io) !void {
     if (!graph.wrapper_symbols_registered) return error.UnregisteredRuntimeGraph;
     const a = graph.allocator;
     var next: Registry = .{ .epoch = graph.output_runtime_registry.epoch +% 1 };
@@ -86,25 +166,31 @@ pub fn refresh(graph: *Graph) !void {
     const count = graph.moduleCount();
     try next.domains.ensureTotalCapacity(a, count);
     try next.owners.ensureUnusedCapacity(a, @intCast(count));
-    const backing_count = std.math.mul(usize, count, 8) catch return error.OutOfMemory;
-    try next.backings.ensureUnusedCapacity(a, @intCast(backing_count));
-    var modules = graph.modulesIterator();
-    while (modules.next()) |module| {
-        const domain = Domain.read(module, module);
-        if (module.index.toUsize() != next.domains.items.len) return error.InvalidRuntimeModuleDomain;
-        next.domains.appendAssumeCapacity(domain);
-        if (domain.owner != .unassigned) {
-            if (next.owners.contains(domain.owner)) return error.DuplicateRuntimeOwner;
-            next.owners.putAssumeCapacity(domain.owner, module);
+    try next.backings.ensureUnusedCapacity(a, @intCast(count));
+    const Read = struct {
+        graph: *const Graph,
+        domains: []Domain,
+
+        fn step(self: *const @This(), index: usize) void {
+            const module = self.graph.getModule(.fromUsize(index)).?;
+            self.domains[index] = .read(module, module);
         }
-        for (domain.backings) |item| {
-            if (item.len == 0) continue;
-            const key: Key = .{ .kind = item.kind, .address = item.address };
-            if (next.backings.get(key)) |owner| {
-                if (owner != module) return error.ForeignRuntimeBacking;
-            } else next.backings.putAssumeCapacity(key, module);
+    };
+    const read: Read = .{ .graph = graph, .domains = next.domains.addManyAsSliceAssumeCapacity(count) };
+    const parallelism = graph.runtime.parallelism(graph.max_threads);
+    module_workers.forEach(io, parallelism, count, &read, Read.step);
+    for (read.domains, 0..) |domain, index| {
+        const module = domain.module;
+        if (module.index.toUsize() != index) return error.InvalidRuntimeModuleDomain;
+        if (domain.owner != .unassigned) {
+            const slot = next.owners.getOrPutAssumeCapacity(domain.owner);
+            if (slot.found_existing) return error.DuplicateRuntimeOwner;
+            slot.value_ptr.* = module;
         }
     }
+    var fill: Fill = .{ .domains = read.domains, .backings = &next.backings };
+    module_workers.forEach(io, parallelism, kind_count, &fill, Fill.step);
+    if (fill.is_foreign.raw) return error.ForeignRuntimeBacking;
     // No fallible work remains. Only this actual registration producer may
     // assign an unassigned module's owner; source capture remains readonly.
     for (next.domains.items) |*domain| {
@@ -132,7 +218,7 @@ pub fn canUseCandidateBackings(graph: *const Graph, source: *const Module, candi
     if (after.owner != before.owner) return false;
     for (after.backings) |item| {
         if (item.len == 0) continue;
-        if (graph.output_runtime_registry.backings.get(.{ .kind = item.kind, .address = item.address })) |owner| {
+        if (graph.output_runtime_registry.backings.get(item)) |owner| {
             if (owner != source) return false;
         }
     }
@@ -158,7 +244,7 @@ pub const Prepared = struct {
         registry.domains.items[self.before.module.index.toUsize()] = self.after;
         for (self.after.backings) |item| {
             if (item.len == 0) continue;
-            registry.backings.putAssumeCapacity(.{ .kind = item.kind, .address = item.address }, self.before.module);
+            registry.backings.putAssumeCapacity(item, self.before.module);
         }
     }
 };
@@ -174,10 +260,10 @@ pub fn preparePublication(a: std.mem.Allocator, graph: *Graph, source: *const Mo
     if (after.owner != before.owner) return null;
     for (after.backings) |item| {
         if (item.len == 0) continue;
-        if (graph.output_runtime_registry.backings.get(.{ .kind = item.kind, .address = item.address })) |owner| {
+        if (graph.output_runtime_registry.backings.get(item)) |owner| {
             if (owner != source) return null;
         }
     }
-    try graph.output_runtime_registry.backings.ensureUnusedCapacity(graph.allocator, 8);
+    try graph.output_runtime_registry.backings.ensureUnusedCapacity(graph.allocator, 1);
     return .{ .graph = graph, .before = before, .after = after, .epoch = graph.output_runtime_registry.epoch };
 }

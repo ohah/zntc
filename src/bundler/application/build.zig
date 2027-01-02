@@ -2176,6 +2176,7 @@ pub fn Build(comptime Host: type) type {
                 var linker: ?Linker = if (self.options.scope_hoist or self.options.dev_mode) blk: {
                     var l = application.initLinker(self.allocator, graph, &self.options, .entry, &mf_static_remotes);
                     if (mangle_report_enabled) l.mangle_report = &mangle_collector;
+                    l.module_io = io;
                     l = try linkAndLowerLegacyOwned(l);
                     errdefer l.deinit();
                     const names = try application.prepareNames(self.allocator, io, &l, &self.options, will_tree_shake);

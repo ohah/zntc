@@ -1319,7 +1319,7 @@ test "Buffer registered domain COW publication rejects foreign data and rolls ba
     const module = @constCast(graph.getModule(@fromBackingInt(@as(u32, 0))).?);
     const registration = @import("../../../semantic/output_runtime_registration.zig");
     var warmup_publications: usize = 0;
-    while (graph.output_runtime_registry.backings.available >= 8 and warmup_publications < 8) : (warmup_publications += 1) {
+    while (graph.output_runtime_registry.backings.spare() > 0 and warmup_publications < 8) : (warmup_publications += 1) {
         var warm_candidate = module.*;
         warm_candidate.ast = try ast_mod.Ast.cloneForTransformer(&module.ast.?, a);
         var warm_editor = try module.semantic.?.beginEdit(a, &warm_candidate.ast.?);
@@ -1330,7 +1330,7 @@ test "Buffer registered domain COW publication rejects foreign data and rolls ba
         module.* = warm_candidate;
         warm_prepared.publishAssumePrepared();
     }
-    try std.testing.expect(graph.output_runtime_registry.backings.available < 8);
+    try std.testing.expectEqual(0, graph.output_runtime_registry.backings.spare());
     const before = graph.output_runtime_registry.lookup(module) orelse return error.MissingRuntimeDomain;
     const original_ids = module.semantic.?.symbol_ids;
     const original_nodes = module.ast.?.nodes.items;

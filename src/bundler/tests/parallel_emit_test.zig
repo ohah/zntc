@@ -207,3 +207,114 @@ test "workers that emit whole chunks write what one thread writes" {
         try std.testing.expect(from_threads.load(.monotonic) - before >= 2 * pages);
     };
 }
+
+/// Files for everything that the linker and the tree shaker find out about one file at a time: constants
+/// behind others, defaults that are only another name, functions that read `this` of a namespace, calls
+/// without effects, names of external and CommonJS modules, and files that nothing needs.
+fn writeLinks(dir: std.Io.Dir, allocator: std.mem.Allocator, files: usize, broken: bool) !void {
+    const print = std.fmt.allocPrint;
+    var barrel: std.ArrayList(u8) = .empty;
+    var entry: std.ArrayList(u8) = .empty;
+    for (0..files) |i| {
+        try test_helpers.writeFile(dir, try print(allocator, "unit{d}.js", .{i}), if (i == 0)
+            "export const size0 = 1, debug0 = false; const local = () => size0; export default local;"
+        else
+            try print(allocator,
+                \\import previous, {{ size{1d}, debug{1d} }} from './unit{1d}';
+                \\export const size{0d} = size{1d} + 1, debug{0d} = debug{1d};
+                \\import {{ debug0 as off }} from './unit0';
+                \\if (off) console.log('never{0d}');
+                \\if (debug{1d}) console.log('debug{0d}');
+                \\const local = () => [size{0d}, previous()].length;
+                \\export default local;
+            , .{ i, i - 1 }));
+        try test_helpers.writeFile(dir, try print(allocator, "tools{d}.js", .{i}), try print(allocator,
+            \\export function own() {{ return this.other(); }}
+            \\export function other() {{ return 'tool{0d}'; }}
+            \\export function unused() {{ return 'unused{0d}'; }}
+            \\export const make = () => () => 'made{0d}';
+        , .{i}));
+        try test_helpers.writeFile(dir, try print(allocator, "old{d}.cjs", .{i}), try print(allocator, "exports.one = {d}; exports.two = 2;", .{i}));
+        try test_helpers.writeFile(dir, try print(allocator, "idle{d}.js", .{i}), try print(allocator,
+            \\import './quiet{0d}';
+            \\export const idle{0d} = 'nobody{0d}';
+        , .{i}));
+        try test_helpers.writeFile(dir, try print(allocator, "quiet{d}.js", .{i}), if (i % 3 == 0)
+            try print(allocator, "console.log('effect{d}');", .{i})
+        else
+            try print(allocator, "const quiet{0d} = {{ a: [{0d}] }};", .{i}));
+        try test_helpers.writeFile(dir, try print(allocator, "use{d}.js", .{i}), try print(allocator,
+            \\import {{ tools{0d}, size{0d} as size, shared, idle{0d}, outer{0d} }} from './barrel';
+            \\import * as all from './tools{0d}';
+            \\import * as old from './old{0d}.cjs';
+            \\import {{ make }} from './tools{0d}';
+            \\import unit from './unit{0d}';
+            \\/* @__NO_SIDE_EFFECTS__ */ export function plain() {{ return {{}}; }}
+            \\const closure = make(), unusedCall = plain();
+            \\export const use{0d} = () => [tools{0d}.own(), all.other(), size, shared, old.one, closure(), unit(), outer{0d}].join();
+        , .{i}));
+        try barrel.appendSlice(allocator, try print(allocator,
+            \\export * as tools{0d} from './tools{0d}';
+            \\export * from './unit{0d}';
+            \\export * from './idle{0d}';
+            \\export * from './use{0d}';
+            \\export {{ name{0d} as outer{0d} }} from 'outside';
+            \\
+        , .{i}));
+        try entry.appendSlice(allocator, try print(allocator, "import {{ use{0d} }} from './barrel'; console.log(use{0d}());\n", .{i}));
+    }
+    try barrel.appendSlice(allocator, "export * from './left'; export * from './right';\n");
+    try test_helpers.writeFile(dir, "left.js", "export { shared } from './tools'; export const both = 1;");
+    try test_helpers.writeFile(dir, "right.js", "export { shared } from './tools'; export const both = 2;");
+    try test_helpers.writeFile(dir, "tools.js", "export let shared = 'shared'; export const change = () => { shared += '!'; };");
+    try test_helpers.writeFile(dir, "barrel.js", barrel.items);
+    if (broken) for (0..files) |i| {
+        const name = if (i % 2 == 0) "both" else try print(allocator, "missing{d}", .{i});
+        try test_helpers.writeFile(dir, try print(allocator, "broken{d}.js", .{i}), try print(allocator, "import {{ {s} }} from './barrel'; console.log({s});", .{ name, name }));
+        try entry.appendSlice(allocator, try print(allocator, "import './broken{d}';\n", .{i}));
+    };
+    try test_helpers.writeFile(dir, "main.js", entry.items);
+}
+
+test "workers that link and shake files find what one thread finds" {
+    const files = if (builtin.sanitize_thread) 60 else 24;
+    for ([_]bool{ false, true }) |broken| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeLinks(tmp.dir, arena.allocator(), files, broken);
+        const entry = try test_helpers.absPath(&tmp, "main.js");
+        defer std.testing.allocator.free(entry);
+        for ([_]bool{ false, true }) |minify| {
+            var options: BundleOptions = .{ .entry_points = &.{entry}, .tree_shaking = true, .scope_hoist = true, .external = &.{"outside"} };
+            if (minify) modes.minified(&options);
+            options.max_threads = 1;
+            var one = Bundler.init(gpa, options);
+            defer one.deinit();
+            const expected = try one.bundle(std.testing.io);
+            defer expected.deinit(gpa);
+            try std.testing.expectEqual(broken, expected.hasErrors());
+            if (!broken) {
+                // What the files are made for does happen. `own` can reach `unused` through `this`.
+                for ([_][]const u8{ "tool1", "unused1", "made1", "name1", "shared" }) |kept| try std.testing.expect(std.mem.indexOf(u8, expected.output, kept) != null);
+                try std.testing.expect(std.mem.indexOf(u8, expected.output, "nobody1") == null);
+                if (minify) try std.testing.expect(std.mem.indexOf(u8, expected.output, "never") == null);
+            }
+            for ([_]u32{ 2, 8 }) |threads| {
+                options.max_threads = threads;
+                var several = Bundler.init(gpa, options);
+                defer several.deinit();
+                const actual = try several.bundle(std.testing.io);
+                defer actual.deinit(gpa);
+                try std.testing.expectEqualStrings(expected.output, actual.output);
+                const messages = expected.diagnostics orelse continue;
+                try std.testing.expectEqual(messages.len, actual.diagnostics.?.len);
+                for (messages, actual.diagnostics.?) |a, b| {
+                    try std.testing.expectEqualStrings(a.message, b.message);
+                    try std.testing.expectEqualStrings(a.file_path, b.file_path);
+                }
+            }
+        }
+    }
+}

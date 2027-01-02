@@ -2069,6 +2069,7 @@ fn shareNamespaceObjects(
         var seen_static = try staticImportsOf(allocator, chunk);
         defer seen_static.deinit(allocator);
         for (chunk.modules.items) |module_index| {
+            if (lnk.importsNoNamespace(module_index)) continue;
             const module = graph.getModule(module_index) orelse continue;
             for (module.import_bindings) |binding| {
                 if (binding.source_type_only == true or binding.is_helper or binding.import_record_index >= module.import_records.len) continue;
@@ -2701,7 +2702,9 @@ pub fn computeCrossChunkLinks(
         @constCast(l).ns_object_readers.clearRetainingCapacity();
         @constCast(l).ns_object_copies.clearRetainingCapacity();
         @constCast(l).ns_chunks = chunk_graph.module_to_chunk;
+        try @constCast(l).findNamespaceExporters();
     }
+    defer if (linker) |l| @constCast(l).forgetNamespaceExporters();
 
     // 먼저 모든 청크의 기존 데이터를 초기화 (exports_to는 다른 청크에서 기록하므로 분리)
     for (chunk_graph.chunks.items) |*chunk| {
@@ -2960,7 +2963,7 @@ pub fn computeCrossChunkLinks(
                 // export 를 가져와야 한다. import_binding 없어 위 루프가 놓침.
                 // .local/.re_export(_namespace) 만 namespace 후보 — kind gate 로
                 // barrel 의 대다수 binding 에서 nsReExportTarget 스캔 회피.
-                for (m.export_bindings) |eb| {
+                if (!lnk.passesNoNamespace(mod_idx)) for (m.export_bindings) |eb| {
                     switch (eb.kind) {
                         .local, .re_export, .re_export_namespace => {},
                         else => continue,
@@ -2975,16 +2978,16 @@ pub fn computeCrossChunkLinks(
                     // 소비자는 자기 import 가 맡는다.
                     if (knowsAllReaders(chunk_graph, graph) and m.wrap_kind == .none) continue;
                     try linkNamespaceCrossChunkOnce(allocator, chunk_graph, chunk, &seen_static, &seen_ns_target, lnk, ns_target, module_count);
-                }
+                };
 
                 // consumer 측 (import_record 기반, getResolvedBinding 비의존):
                 // namespace import 는 binding 이 안 잡혀 위 import_bindings
                 // 루프가 놓치는 케이스 보완.
-                for (m.import_bindings) |ib| {
+                if (!lnk.importsNoNamespace(mod_idx)) for (m.import_bindings) |ib| {
                     if (ib.import_record_index >= m.import_records.len) continue;
                     const src_mod = m.import_records[ib.import_record_index].resolved;
                     if (src_mod.isNone()) continue;
-                    if (nsReExportTarget(graph, src_mod, ib.imported_name)) |ns_target| {
+                    if (if (lnk.passesNoNamespace(src_mod)) null else nsReExportTarget(graph, src_mod, ib.imported_name)) |ns_target| {
                         try linkImportedNamespace(allocator, chunk_graph, chunk, &seen_static, &seen_ns_target, lnk, ib, ns_target);
                         continue;
                     }
@@ -3018,7 +3021,7 @@ pub fn computeCrossChunkLinks(
                             }
                         }
                     }
-                }
+                };
 
                 // `export * from "./y"` (re_export_star, y 별도 청크): 위 named
                 // 루프는 `.re_export` 만 본다 — star 는 소스 전체 export 를

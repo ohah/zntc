@@ -13,7 +13,7 @@ pub const Reachability = struct {
     graph: *const ModuleGraph,
     allocator: std.mem.Allocator,
     included: *const std.DynamicBitSet,
-    used_exports: *const std.StringHashMapUnmanaged(void),
+    used_exports: *const @import("used_exports.zig").UsedExports,
     reachable_stmts: []const ?std.DynamicBitSet,
     module_stmt_infos: []const ?StmtInfos,
 
@@ -73,11 +73,7 @@ pub const Reachability = struct {
     }
 
     pub fn isExportUsed(self: *const Reachability, module_index: u32, export_name: []const u8) bool {
-        var mk: types.ModuleKey = .{};
-        defer mk.deinit(self.allocator);
-        // 조회 전용 — OOM 시 빈 키(항상 miss) → "사용 안 됨"으로 안전 폴백.
-        const key = mk.makeOrEmpty(self.allocator, module_index, export_name);
-        return self.used_exports.contains(key);
+        return self.used_exports.contains(module_index, export_name);
     }
 
     pub fn isImportSymbolLive(self: *const Reachability, module_index: u32, local: bundler_symbol.SymbolRef) bool {
