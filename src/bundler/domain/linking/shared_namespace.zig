@@ -862,6 +862,7 @@ fn getOrCreateSharedNamespaceVar(
         return self.sharedNamespaceEmittedName(cached.output_ref.?) orelse return error.MissingWrapperSymbol;
     }
     mutable_self.ns_cache_mutex.unlock();
+    if (self.is_fork) return error.MissingWrapperSymbol;
 
     var local_reservations = @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations.init(self.allocator);
     defer local_reservations.deinit();
@@ -984,6 +985,8 @@ pub fn importedNamespace(self: *const Linker, importer: u32, source: u32, name: 
 /// Caller holds ns_cache_mutex and has checked the exact target cache miss.
 /// Ownership moves only on success; the caller retains the name on error.
 fn publishSharedNamespace(self: *Linker, target: u32, name: []const u8) WrapperNameError!void {
+    // All threads see these objects. They are published while the chunks are linked.
+    if (self.is_fork) return error.MissingWrapperSymbol;
     const output = @import("../emission/codegen_output_domain.zig");
     const actual = self.getModule(target) orelse return error.MissingWrapperSymbol;
     if (!try validOutputBindingName(self.allocator, name)) return error.MissingWrapperSymbol;

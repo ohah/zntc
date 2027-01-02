@@ -1,6 +1,7 @@
 //! Code splitting — emitChunks + hash/naming 유틸리티
 
 const std = @import("std");
+const builtin = @import("builtin");
 const css_scanner = @import("../dependency/css_scanner.zig");
 const types = @import("../types.zig");
 const ModuleIndex = types.ModuleIndex;
@@ -2816,7 +2817,6 @@ fn emitChunksWithoutFacades(
         physical_options.worker_map_per_module = &relocated;
     }
     const options = &physical_options;
-    const module_count = graph.moduleCount();
     // 청크 경계 해석 방식별 허용 포맷(RFC_CJS_IIFE_CODE_SPLITTING.md):
     // - ESM: 네이티브 import().
     // - CJS: P3-A=preserve-modules(모듈 1:1), P3-B=splitting(네이티브 require, §4.3).
@@ -2959,27 +2959,255 @@ fn emitChunksWithoutFacades(
     else
         null) else null;
     defer if (program_names) |*names| names.deinit();
-    for (sorted_indices) |ci| {
-        const chunk = &chunk_graph.chunks.items[ci];
+    const emission: ChunkEmission = .{
+        .io = io,
+        .allocator = allocator,
+        .graph = graph,
+        .chunk_graph = chunk_graph,
+        .options = options,
+        .iife_emit_opts = &iife_emit_opts,
+        .facades = facades,
+        .startup = startup,
+        .wrapper_mode = wrapper_mode,
+        .reg_ids = reg_ids,
+        .hmr_runtime_names = hmr_runtime_names,
+        .shaker = shaker,
+        .used_names_by_modidx = used_names_by_modidx,
+        .program_names = if (program_names) |*names| names else null,
+    };
+    try outputs.ensureUnusedCapacity(allocator, sorted_indices.len);
+    try physical_imports_by_chunk.ensureUnusedCapacity(allocator, @intCast(sorted_indices.len));
+    const prepared = if (linker) |l| try emission.emitOnThreads(sorted_indices, l, &rename_facts) else null;
+    defer if (prepared) |slots| ChunkEmission.freeSlots(allocator, slots);
+    for (sorted_indices, 0..) |ci, position| {
         // PR-3b-i: restrict_to_chunk 면 그 청크 하나만 emit(force — lazy seed skip 우회).
         // 아니면 정상 skip predicate(emit 루프 ↔ resolveContentHashes 동일해야 outputs↔
         // sorted_indices 정렬 유지). 비워진 청크 + PR-3a-ii lazy seed 제외.
-        if (chunkRestrictSkip(chunk, ci, options.restrict_to_chunk)) continue;
+        if (chunkRestrictSkip(&chunk_graph.chunks.items[ci], ci, options.restrict_to_chunk)) continue;
+        const ready = if (prepared) |slots| try slots[position].take(linker.?) else null;
+        const emitted = ready orelse try emission.emit(ci, linker, &rename_facts);
+        // The map owns the imports and `outputs` the file. Nothing can fail in between.
+        outputs.appendAssumeCapacity(emitted.file);
+        if (emitted.physical_imports) |imports| physical_imports_by_chunk.putAssumeCapacity(ci, imports);
+    }
+
+    // 2패스: content hash 계산 및 placeholder 치환.
+    // 각 청크의 content에서 placeholder를 찾아 content hash로 교체한다.
+    // esbuild도 동일한 2패스 접근을 사용 (placeholder → content hash).
+    try resolveContentHashes(allocator, outputs.items, sorted_indices, chunk_graph, options.restrict_to_chunk, &physical_imports_by_chunk, options.chunk_css_sheets, graph, options.entry_name_salt, host, options.metafile);
+
+    // sourcemap finalize: hash 치환 후 final filename 으로 builder generate.
+    // mode 별 분기 (lazy / eager / inline_) 는 finalize 안에서 처리.
+    if (options.line_limit > 0) try limitLines(allocator, outputs.items, options.line_limit, options.metafile);
+    if (options.sourcemap.enable) {
+        const workers = if (io != null and graph.max_threads != 1) graph.runtime.parallelism(graph.max_threads) else 1;
+        try finalizeChunkSourceMapsWithIo(io, workers, allocator, outputs.items, options.sourcemap);
+    }
+
+    if (startup) |file| {
+        try outputs.append(allocator, file);
+        startup = null;
+    }
+    return outputs.toOwnedSlice(allocator);
+}
+
+/// How many chunks tests have got from `ChunkEmission.emitOnThreads`. Writing them again looks the same.
+pub var chunks_from_threads: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
+
+/// What all chunks of one output have in common. Nothing in it changes while they are written.
+const ChunkEmission = struct {
+    io: ?std.Io,
+    allocator: std.mem.Allocator,
+    graph: *const ModuleGraph,
+    chunk_graph: *const ChunkGraph,
+    options: *const EmitOptions,
+    /// Only set for the formats that register their chunks.
+    iife_emit_opts: *const EmitOptions,
+    facades: []const PublicEntryFacade,
+    startup: ?OutputFile,
+    wrapper_mode: wrapper_edge.Mode,
+    reg_ids: []const []const u8,
+    hmr_runtime_names: rt_names.HmrRuntimeInternalNames,
+    shaker: ?*const Reachability,
+    used_names_by_modidx: []const UsedNamesEntry,
+    program_names: ?*const HolderReservations.ProgramNames,
+
+    const HolderReservations = @import("../symbol/namespace_holder_reservations.zig").NamespaceHolderReservations;
+
+    const Emitted = struct {
+        file: OutputFile,
+        /// Set when the file imports more than the chunk graph says.
+        physical_imports: ?[]const ChunkIndex = null,
+    };
+
+    /// A chunk that a thread has written, in the order of the output. Null is left to the caller.
+    const Slot = struct {
+        emitted: ?Emitted = null,
+        diagnostics: []const types.BundlerDiagnostic = &.{},
+
+        /// Hands over the file, and what was found while it was written.
+        fn take(self: *Slot, linker: *Linker) !?Emitted {
+            const emitted = self.emitted orelse return null;
+            try linker.fatal_diagnostics.appendSlice(linker.allocator, self.diagnostics);
+            linker.allocator.free(self.diagnostics);
+            self.* = .{};
+            return emitted;
+        }
+    };
+
+    fn freeSlots(allocator: std.mem.Allocator, slots: []Slot) void {
+        for (slots) |slot| {
+            if (slot.emitted) |emitted| {
+                emitted.file.deinit(allocator);
+                if (emitted.physical_imports) |imports| allocator.free(imports);
+            }
+            for (slot.diagnostics) |diagnostic| allocator.free(diagnostic.message);
+            allocator.free(slot.diagnostics);
+        }
+        allocator.free(slots);
+    }
+
+    /// Whether nothing in a chunk depends on the names in the one before it. Other outputs add symbols to
+    /// modules, have files that depend on each other, or choose the names of helpers before all others.
+    fn hasOwnNames(self: *const ChunkEmission) bool {
+        const options = self.options;
+        return options.format == .esm and options.platform != .node and
+            !options.dev_mode and !options.preserve_modules and !self.graph.lazy_compilation and
+            self.facades.len == 0 and self.program_names != null;
+    }
+
+    /// Whether nothing but the linker changes while a chunk is written. A report is filled in the order
+    /// of the chunks.
+    fn canUseThreads(self: *const ChunkEmission, linker: *const Linker) bool {
+        const options = self.options;
+        const graph = self.graph;
+        return self.hasOwnNames() and self.io != null and graph.max_threads != 1 and
+            options.restrict_to_chunk == null and options.metafile == null and
+            linker.mangle_report == null and linker.mf_static_remotes == null and
+            graph.runtime.trace.categories == 0;
+    }
+
+    /// The names in a chunk do not depend on those in another one, so each thread chooses them in a linker
+    /// of its own. Returns null when the chunks have to be written one after the other. That is also the
+    /// answer to every failure: the caller runs into it again and reports it as always.
+    fn emitOnThreads(self: *const ChunkEmission, order: []const usize, linker: *Linker, facts: *const Linker.ChunkRenameFacts) !?[]Slot {
+        const allocator = self.allocator;
+        const graph = self.graph;
+        if (order.len < 2 or !self.canUseThreads(linker)) return null;
+
+        var jobs: std.ArrayList(Job) = .empty;
+        defer jobs.deinit(allocator);
+        var total: usize = 0;
+        for (order, 0..) |ci, position| {
+            const chunk = &self.chunk_graph.chunks.items[ci];
+            if (chunkRestrictSkip(chunk, ci, null)) continue;
+            var weight: usize = 0;
+            for (chunk.modules.items) |index| weight += moduleWeight(graph, index);
+            total += weight;
+            try jobs.append(allocator, .{ .position = position, .weight = weight });
+        }
+        const parallelism = graph.runtime.parallelism(graph.max_threads);
+        // The caller splits a chunk by its modules when it would take one thread much longer than the
+        // others need for the rest.
+        const limit = total / @max(1, @min(parallelism, max_chunk_workers)) * 2;
+        var kept: usize = 0;
+        for (jobs.items) |job| if (job.weight <= limit) {
+            jobs.items[kept] = job;
+            kept += 1;
+        };
+        jobs.shrinkRetainingCapacity(kept);
+        const workers = @min(parallelism, max_chunk_workers, jobs.items.len);
+        if (workers < 2) return null;
+        std.mem.sort(Job, jobs.items, {}, Job.before);
+
+        const slots = try allocator.alloc(Slot, order.len);
+        @memset(slots, .{});
+        errdefer freeSlots(allocator, slots);
+        var run: Run = .{ .emission = self, .linker = linker, .facts = facts, .order = order, .jobs = jobs.items, .slots = slots };
+        var group: std.Io.Group = .init;
+        for (1..workers) |_| group.async(self.io.?, Run.work, .{&run});
+        run.work();
+        group.await(self.io.?) catch run.failed.store(true, .monotonic);
+        if (run.failed.load(.monotonic)) {
+            freeSlots(allocator, slots);
+            return null;
+        }
+        if (builtin.is_test) _ = chunks_from_threads.fetchAdd(jobs.items.len, .monotonic);
+        return slots;
+    }
+
+    const max_chunk_workers = 12;
+
+    const Job = struct {
+        position: usize,
+        weight: usize,
+
+        /// The heaviest first: a late one would leave the other threads without work.
+        fn before(_: void, a: Job, b: Job) bool {
+            return if (a.weight != b.weight) a.weight > b.weight else a.position < b.position;
+        }
+    };
+
+    const Run = struct {
+        emission: *const ChunkEmission,
+        linker: *const Linker,
+        facts: *const Linker.ChunkRenameFacts,
+        order: []const usize,
+        jobs: []const Job,
+        slots: []Slot,
+        next: std.atomic.Value(usize) = .init(0),
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn work(self: *Run) void {
+            var fork = self.linker.forkForChunks();
+            defer fork.deinitFork();
+            var facts = self.facts.*;
+            while (!self.failed.load(.monotonic)) {
+                const index = self.next.fetchAdd(1, .monotonic);
+                if (index >= self.jobs.len) return;
+                const position = self.jobs[index].position;
+                self.emitInto(&self.slots[position], self.order[position], &fork, &facts) catch {
+                    self.failed.store(true, .monotonic);
+                };
+            }
+        }
+
+        fn emitInto(self: *Run, slot: *Slot, ci: usize, fork: *Linker, facts: *Linker.ChunkRenameFacts) !void {
+            slot.emitted = try self.emission.emit(ci, fork, facts);
+            slot.diagnostics = try fork.fatal_diagnostics.toOwnedSlice(fork.allocator);
+        }
+    };
+
+    fn emit(self: *const ChunkEmission, ci: usize, linker: ?*Linker, rename_facts: *Linker.ChunkRenameFacts) !Emitted {
+        // A fork writes the modules of its chunk itself, the other threads have chunks of their own.
+        const io = if (linker != null and linker.?.is_fork) null else self.io;
+        const allocator = self.allocator;
+        const graph = self.graph;
+        const module_count = graph.moduleCount();
+        const chunk_graph = self.chunk_graph;
+        const options = self.options;
+        const iife_emit_opts = self.iife_emit_opts;
+        const facades = self.facades;
+        const startup = self.startup;
+        const wrapper_mode = self.wrapper_mode;
+        const reg_split = wrapper_mode.isRegistry();
+        const reg_ids = self.reg_ids;
+        const hmr_runtime_names = self.hmr_runtime_names;
+        const shaker = self.shaker;
+        const used_names_by_modidx = self.used_names_by_modidx;
+        const program_names = self.program_names;
+        // Which chunk came before differs from thread to thread. With one thread the names are the same.
+        if (linker) |l| if (self.hasOwnNames()) try l.forgetChunkNames();
+
+        const chunk = &chunk_graph.chunks.items[ci];
         if (synchronousChunkEmitEligible(options) and chunk.modules.items.len == 1) if (linker) |active| {
             const source = graph.getModule(chunk.modules.items[0]) orelse return error.InvalidSynchronousModuleChunk;
             if (try @import("runtime/pm_cjs_module_plan.zig").contains(graph, source)) {
                 var physical_imports: PhysicalChunkImports = .{};
                 defer physical_imports.deinit(allocator);
-                var file = try emitSynchronousPmChunk(allocator, graph, chunk_graph, chunk, options, active, &rename_facts, &physical_imports, hashbangOwner(graph, chunk, facades));
+                var file = try emitSynchronousPmChunk(allocator, graph, chunk_graph, chunk, options, active, rename_facts, &physical_imports, hashbangOwner(graph, chunk, facades));
                 errdefer file.deinit(allocator);
-                try outputs.ensureUnusedCapacity(allocator, 1);
-                const imports = try physical_imports.order.toOwnedSlice(allocator);
-                errdefer allocator.free(imports);
-                try physical_imports_by_chunk.put(allocator, ci, imports);
-                // The map owns imports and outputs owns file. No fallible work
-                // follows either transfer inside this construction scope.
-                outputs.appendAssumeCapacity(file);
-                continue;
+                return .{ .file = file, .physical_imports = try physical_imports.order.toOwnedSlice(allocator) };
             }
         };
         const provider_edges = try allocator.dupe(chunk_mod.CrossChunkSym, chunk.exports_to_bindings.items);
@@ -2991,6 +3219,8 @@ fn emitChunksWithoutFacades(
             }
         }.less);
 
+        var physical_imports: ?[]const ChunkIndex = null;
+        errdefer if (physical_imports) |imports| allocator.free(imports);
         var chunk_output: std.ArrayList(u8) = .empty;
         var compiler_snippets: std.ArrayListUnmanaged(*@import("compiler_output_program.zig").Program) = .empty;
         defer {
@@ -3168,7 +3398,7 @@ fn emitChunksWithoutFacades(
 
         // 청크별 런타임 헬퍼 주입
         var chunk_interop_emitted = false;
-        try emitChunkRuntimeHelpers(&chunk_output, allocator, chunk, graph, linker, options, &rename_facts, &chunk_interop_emitted);
+        try emitChunkRuntimeHelpers(&chunk_output, allocator, chunk, graph, linker, options, rename_facts, &chunk_interop_emitted);
 
         // dev_split (RFC_LAZY_DEV_MODULE_HMR PR-2): 글로벌 __zntc_modules 등록 prelude.
         // emitChunkRuntimeHelpers 가 청크-로컬 __esm/__commonJS 를 정의한 *직후* 에 주입돼야
@@ -3238,7 +3468,7 @@ fn emitChunksWithoutFacades(
         //     **먼저** 예약해, 비-global 로컬이 그 이름과 충돌하면 deconflict 되게 한다([1] 순서-의존).
         var holder_reservations: HolderReservations = .init(allocator);
         defer holder_reservations.deinit();
-        if (program_names) |*names| try holder_reservations.seedChunk(linker.?, names) else if (linker) |l| try holder_reservations.seed(l);
+        if (program_names) |names| try holder_reservations.seedChunk(linker.?, names) else if (linker) |l| try holder_reservations.seed(l);
         var natural_bindings: std.StringHashMapUnmanaged(void) = .empty;
         defer natural_bindings.deinit(allocator);
         var used_locals: std.StringHashMapUnmanaged(void) = .empty;
@@ -4110,11 +4340,11 @@ fn emitChunksWithoutFacades(
         // per-chunk 리네임 계산: 각 청크는 독립된 네임스페이스이므로
         // 청크 내 모듈들만 대상으로 이름 충돌을 감지한다.
         if (linker) |l| {
-            try l.computeChunkRenames(sorted_mods, occupied.items, &rename_facts);
+            try l.computeChunkRenames(sorted_mods, occupied.items, rename_facts);
         }
 
         // The names that this chunk has chosen by now.
-        if (program_names) |*names| try holder_reservations.seedChunk(linker.?, names) else if (linker) |l| try holder_reservations.seed(l);
+        if (program_names) |names| try holder_reservations.seedChunk(linker.?, names) else if (linker) |l| try holder_reservations.seed(l);
         for (occupied.items) |name| try holder_reservations.reserve(name);
 
         var browser_worker_base: ?[]const u8 = null;
@@ -4319,7 +4549,7 @@ fn emitChunksWithoutFacades(
         defer if (pm_deferred_exports.value) |value| allocator.free(value);
         defer if (pm_deferred_exports.init_name) |value| allocator.free(value);
         defer if (pm_deferred_exports.namespace_name) |value| allocator.free(value);
-        var pm_emit_options = if (reg_split) iife_emit_opts else options.*;
+        var pm_emit_options = if (reg_split) iife_emit_opts.* else options.*;
         if (pm_async_import_depth > 0 or pm_protocol_owner != null) {
             if (entry_mod_idx == null) return error.MissingAsyncEntryExportOwner;
             pm_emit_options.defer_async_entry_exports = &pm_deferred_exports;
@@ -4334,7 +4564,7 @@ fn emitChunksWithoutFacades(
         }
         var split_deferred_exports: parent.DeferredAsyncEntryExports = .{ .module_index = entry_mod_idx orelse 0, .cjs_value = !chunk_is_user_entry or options.format == .cjs };
         defer if (split_deferred_exports.value) |value| allocator.free(value);
-        var split_emit_options = if (reg_split) iife_emit_opts else options.*;
+        var split_emit_options = if (reg_split) iife_emit_opts.* else options.*;
         const split_contexts = try allocator.alloc(parent.DeferredAsyncEntryExports, if (split_needs_readiness) module_count else 0);
         defer allocator.free(split_contexts);
         for (split_contexts, 0..) |*context, index| context.* = .{ .module_index = @intCast(index), .cjs_value = !chunk_is_user_entry or options.format == .cjs };
@@ -4361,7 +4591,7 @@ fn emitChunksWithoutFacades(
         else
             false;
         if (internal_readiness_helper) pm_emit_options.output_exports = .named;
-        const base_module_emit_options = if (pm_async_import_depth > 0 or pm_protocol_owner != null or internal_readiness_helper) &pm_emit_options else if (split_needs_readiness or is_internal_file) &split_emit_options else if (reg_split) &iife_emit_opts else options;
+        const base_module_emit_options = if (pm_async_import_depth > 0 or pm_protocol_owner != null or internal_readiness_helper) &pm_emit_options else if (split_needs_readiness or is_internal_file) &split_emit_options else if (reg_split) iife_emit_opts else options;
         var literals_by_module: ModuleLiterals = .empty;
         defer {
             var maps = literals_by_module.valueIterator();
@@ -4531,14 +4761,12 @@ fn emitChunksWithoutFacades(
                 defer if (published_code) |text| allocator.free(text);
                 const raw_code = published_code orelse emitted_code;
                 if (module_result.native_self_import) {
-                    if (physical_imports_by_chunk.contains(ci)) return error.InvalidDefaultNameProducer;
+                    if (physical_imports != null) return error.InvalidDefaultNameProducer;
                     var physical: PhysicalChunkImports = .{};
                     defer physical.deinit(allocator);
                     for (chunk.cross_chunk_imports.items) |dependency| try physical.record(allocator, dependency);
                     try physical.record(allocator, chunk.index);
-                    const imports = try physical.order.toOwnedSlice(allocator);
-                    errdefer allocator.free(imports);
-                    try physical_imports_by_chunk.put(allocator, ci, imports);
+                    physical_imports = try physical.order.toOwnedSlice(allocator);
                 }
                 const module_mappings = module_result.mappings;
                 const module_names = module_result.names;
@@ -4648,6 +4876,8 @@ fn emitChunksWithoutFacades(
         }
 
         // RSC 디렉티브 충돌 검증 (Next.js 스펙).
+        // These warnings are printed at once, so they have to come in the order of the chunks.
+        if (linker != null and linker.?.is_fork and hasRscDirectiveConflict(hoisted_directives.items)) return error.ChunksMustBeWrittenInOrder;
         warnRscDirectiveConflict(graph.runtime.diagnostics, hoisted_directives.items, chunk.rel_dir orelse "<chunk>");
 
         // dev_split (RFC_LAZY_DEV_MODULE_HMR PR-2): 청크의 hoisted wrapped 모듈 init 트리거.
@@ -5497,7 +5727,7 @@ fn emitChunksWithoutFacades(
             for (snippets) |program| program.destroy();
             allocator.free(snippets);
         }
-        try outputs.append(allocator, .{
+        return .{ .physical_imports = physical_imports, .file = .{
             .path = filename,
             .metafile_index = if (metafile) |file| file.index else null,
             .compiler_output_snippets = snippets,
@@ -5508,28 +5738,9 @@ fn emitChunksWithoutFacades(
             .sourcemap_builder = chunk_sourcemap_builder,
             .module_dev_codes = dev_codes_slice,
             .legal_text = legal_text,
-        });
+        } };
     }
-
-    // 2패스: content hash 계산 및 placeholder 치환.
-    // 각 청크의 content에서 placeholder를 찾아 content hash로 교체한다.
-    // esbuild도 동일한 2패스 접근을 사용 (placeholder → content hash).
-    try resolveContentHashes(allocator, outputs.items, sorted_indices, chunk_graph, options.restrict_to_chunk, &physical_imports_by_chunk, options.chunk_css_sheets, graph, options.entry_name_salt, host, options.metafile);
-
-    // sourcemap finalize: hash 치환 후 final filename 으로 builder generate.
-    // mode 별 분기 (lazy / eager / inline_) 는 finalize 안에서 처리.
-    if (options.line_limit > 0) try limitLines(allocator, outputs.items, options.line_limit, options.metafile);
-    if (options.sourcemap.enable) {
-        const workers = if (io != null and graph.max_threads != 1) graph.runtime.parallelism(graph.max_threads) else 1;
-        try finalizeChunkSourceMapsWithIo(io, workers, allocator, outputs.items, options.sourcemap);
-    }
-
-    if (startup) |file| {
-        try outputs.append(allocator, file);
-        startup = null;
-    }
-    return outputs.toOwnedSlice(allocator);
-}
+};
 
 fn findLastRunBeforeMainPosition(sorted_mods: []const ModuleIndex, closure: *const std.DynamicBitSet) ?usize {
     var last: ?usize = null;
@@ -5706,6 +5917,11 @@ const USE_CACHE_SQ = "'use cache'";
 
 fn containsDirective(hoisted: []const u8, dq: []const u8, sq: []const u8) bool {
     return std.mem.indexOf(u8, hoisted, dq) != null or std.mem.indexOf(u8, hoisted, sq) != null;
+}
+
+fn hasRscDirectiveConflict(hoisted: []const u8) bool {
+    return containsDirective(hoisted, USE_CLIENT_DQ, USE_CLIENT_SQ) and
+        (containsDirective(hoisted, USE_SERVER_DQ, USE_SERVER_SQ) or containsDirective(hoisted, USE_CACHE_DQ, USE_CACHE_SQ));
 }
 
 /// `hoisted` 안에 RSC 디렉티브 충돌이 있으면 진단 포트로 경고를 전달.

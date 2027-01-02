@@ -556,6 +556,8 @@ pub const Linker = struct {
     ns_export_loaders: [32]std.Io.Mutex = @splat(.init),
     /// Protects publication and lookup in the shared namespace maps.
     ns_cache_mutex: spin.SpinLock = .{},
+    /// See `forkForChunks`.
+    is_fork: bool = false,
 
     const ChainCacheEntry = struct {
         result: ?SymbolRef,
@@ -851,6 +853,87 @@ pub const Linker = struct {
         for (self.fatal_diagnostics.items) |d| self.allocator.free(d.message);
         self.fatal_diagnostics.deinit(self.allocator);
         self.diagnostics.deinit(self.allocator);
+    }
+
+    /// A linker for one of several threads that write chunks at the same time. It has the links of `self`,
+    /// and chooses the names in a chunk on its own. `self` must not change until every fork is gone.
+    /// What belongs to all chunks can only be read: a fork that would have to add to it fails instead.
+    pub fn forkForChunks(self: *const Linker) Linker {
+        var fork = self.*;
+        fork.is_fork = true;
+        fork.module_io = null;
+        // The cache of export chains is shared, so lookups must not add to it.
+        fork.frozen_sizes = 0;
+        fork.diagnostics = .empty;
+        fork.fatal_diagnostics = .empty;
+        fork.diagnostics_mutex = .{};
+        fork.canonical_strings = .empty;
+        fork.canonical_names_used = .empty;
+        fork.rename_table = .{};
+        fork.reserved_globals = .empty;
+        fork.cjs_member_locals = .empty;
+        fork.shared_cjs_imports = .{};
+        fork.external_param_names = .empty;
+        fork.external_param_strings = .empty;
+        fork.consumer_import_local = .empty;
+        fork.split_factory_reads = .empty;
+        fork.nested_binding_cache = .empty;
+        fork.namespace_members = .{};
+        fork.graph_source_names = null;
+        fork.names_restored = false;
+        fork.nonminify_nested_shadow_modules = .empty;
+        fork.unified_result = null;
+        fork.unified_module_scopes = null;
+        fork.ns_export_cache = .empty;
+        fork.ns_inline_cache = .empty;
+        fork.ns_export_loaders = @splat(.init);
+        fork.ns_cache_mutex = .{};
+        return fork;
+    }
+
+    /// Frees what `forkForChunks` has made separate, and nothing of the linker it came from.
+    pub fn deinitFork(self: *Linker) void {
+        std.debug.assert(self.is_fork);
+        self.clearMangling();
+        self.clearCanonicalNames();
+        self.canonical_strings.deinit(self.allocator);
+        self.canonical_names_used.deinit(self.allocator);
+        self.rename_table.deinit(self.allocator);
+        self.ns_export_cache.deinit(self.allocator);
+        var objects = self.ns_inline_cache.valueIterator();
+        while (objects.next()) |text| self.allocator.free(text.*);
+        self.ns_inline_cache.deinit(self.allocator);
+        self.reserved_globals.deinit(self.allocator);
+        self.clearCjsMemberLocals();
+        self.cjs_member_locals.deinit(self.allocator);
+        self.shared_cjs_imports.deinit(self.allocator);
+        self.clearExternalParamNames();
+        self.external_param_names.deinit(self.allocator);
+        self.external_param_strings.deinit(self.allocator);
+        self.clearConsumerImportLocal();
+        self.consumer_import_local.deinit(self.allocator);
+        self.split_factory_reads.deinit(self.allocator);
+        self.clearNestedBindingCache();
+        self.nested_binding_cache.deinit(self.allocator);
+        self.namespace_members.deinit(self.allocator);
+        self.nonminify_nested_shadow_modules.deinit(self.allocator);
+        for (self.fatal_diagnostics.items) |diagnostic| self.allocator.free(diagnostic.message);
+        self.fatal_diagnostics.deinit(self.allocator);
+        self.diagnostics.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    /// Drops the names of the last chunk before anything of the next one is written. Its imports are
+    /// written first, and must not find names that depend on which chunk came before.
+    pub fn forgetChunkNames(self: *Linker) !void {
+        self.clearCanonicalNames();
+        self.clearMangling();
+        self.clearCjsMemberLocals();
+        self.reserved_globals.clearRetainingCapacity();
+        self.shared_cjs_imports.readers.clearRetainingCapacity();
+        self.shared_cjs_imports.declared.clearRetainingCapacity();
+        // The helpers in front of the modules read these. The others restore their names themselves.
+        try self.restoreCjsRuntimeInternalNames();
     }
 
     /// 내부 단축 helper. `self.graph.getModule(ModuleIndex.fromUsize(idx))` 의 반복 방지.
@@ -3176,7 +3259,8 @@ pub const Linker = struct {
             const owner = self.moduleAtMut(@backingInt(factory_id.module)) orelse return error.CjsRuntimeFactoryOwnerMissing;
             const sem = if (owner.semantic) |*value| value else return error.CjsRuntimeInternalSymbolsMissing;
             if (sem.runtime_identities) |snapshot| {
-                owner.cjs_runtime_internal_symbols = snapshot.cjs_internal orelse return error.CjsRuntimeInternalSymbolsMissing;
+                const ids = snapshot.cjs_internal orelse return error.CjsRuntimeInternalSymbolsMissing;
+                if (!std.meta.eql(owner.cjs_runtime_internal_symbols, ids)) owner.cjs_runtime_internal_symbols = ids;
             }
             var internal_ids_valid = false;
             if (owner.cjs_runtime_internal_symbols) |ids| {
@@ -3354,7 +3438,8 @@ pub const Linker = struct {
         const owner = self.moduleAtMut(@backingInt(factory_id.module)) orelse return error.EsmRuntimeFactoryOwnerMissing;
         const sem = if (owner.semantic) |*value| value else return error.EsmRuntimeInternalSymbolsMissing;
         if (sem.runtime_identities) |snapshot| {
-            owner.esm_runtime_internal_symbols = snapshot.esm_internal orelse return error.EsmRuntimeInternalSymbolsMissing;
+            const ids = snapshot.esm_internal orelse return error.EsmRuntimeInternalSymbolsMissing;
+            if (!std.meta.eql(owner.esm_runtime_internal_symbols, ids)) owner.esm_runtime_internal_symbols = ids;
         }
         var ids_valid = false;
         if (owner.esm_runtime_internal_symbols) |ids| {
@@ -3698,18 +3783,20 @@ pub const Linker = struct {
         var helper_owner = self.moduleAtMut(@backingInt(owner_index)) orelse return error.EsmInteropRuntimeOwnerMissing;
         const helper_sem = if (helper_owner.semantic) |*value| value else return error.EsmInteropRuntimeOwnerMissing;
         const arena = if (helper_owner.parse_arena) |value| value.allocator() else return error.EsmInteropRuntimeOwnerMissing;
+        if (self.is_fork and helper_sem.runtime_identities == null) return error.EsmInteropRuntimeIdentityMissing;
         const roles = try helper_sem.ensureRuntimeIdentities(arena);
         const helper_ids = if (roles.interop_helpers) |ids| ids else blk: {
             for (self.esm_interop_runtime_symbol_ids) |cached| {
                 if (cached != null) return error.EsmInteropRuntimeIdentityMissing;
             }
+            if (self.is_fork) return error.EsmInteropRuntimeIdentityMissing;
             const created = try createEsmInteropRuntimeHelperSymbols(arena, helper_sem);
             roles.interop_helpers = created;
             break :blk created;
         };
         if (!@import("../graph/module.zig").validEsmInteropHelperIds(helper_ids, helper_sem.symbols.items))
             return error.EsmInteropRuntimeIdentityInvalid;
-        helper_owner.esm_interop_runtime_helper_symbols = helper_ids;
+        if (!std.meta.eql(helper_owner.esm_interop_runtime_helper_symbols, helper_ids)) helper_owner.esm_interop_runtime_helper_symbols = helper_ids;
         inline for (rt_names.ESM_INTEROP_RUNTIME_HELPERS) |helper| {
             const inner = @field(helper_ids, @tagName(helper));
             if (!validEsmInteropRuntimeHelperSymbol(inner, helper_sem.symbols.items, helper))
@@ -3784,10 +3871,11 @@ pub const Linker = struct {
         var owner = self.moduleAtMut(@backingInt(owner_index)) orelse return error.EsmInteropRuntimeInternalOwnerMissing;
         const sem = if (owner.semantic) |*value| value else return error.EsmInteropRuntimeInternalSymbolsMissing;
         const arena = if (owner.parse_arena) |value| value.allocator() else return error.EsmInteropRuntimeInternalOwnerMissing;
+        if (self.is_fork and sem.runtime_identities == null) return error.EsmInteropRuntimeIdentityMissing;
         const roles = try sem.ensureRuntimeIdentities(arena);
         if (roles.interop_helpers == null) return error.EsmInteropRuntimeIdentityMissing;
         const ids = if (roles.interop_internal) |existing| existing else blk: {
-            if (self.esm_interop_runtime_names != null) return error.EsmInteropRuntimeInternalSymbolsMissing;
+            if (self.is_fork or self.esm_interop_runtime_names != null) return error.EsmInteropRuntimeInternalSymbolsMissing;
             if (owner.esm_interop_runtime_internal_symbols != null or @import("../graph/module.zig").hasEsmInteropInternalRows(sem.symbols.items))
                 return error.EsmInteropRuntimeInternalSymbolsMissing;
             const start_len = sem.symbols.items.len;
@@ -3802,7 +3890,7 @@ pub const Linker = struct {
         };
         if (!@import("../graph/module.zig").validEsmInteropInternalIds(ids, sem.symbols.items))
             return error.EsmInteropRuntimeInternalSymbolsInvalid;
-        owner.esm_interop_runtime_internal_symbols = ids;
+        if (!std.meta.eql(owner.esm_interop_runtime_internal_symbols, ids)) owner.esm_interop_runtime_internal_symbols = ids;
         try self.restoreEsmInteropRuntimeInternalNames();
     }
 

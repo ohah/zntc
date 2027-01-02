@@ -128,3 +128,82 @@ test "workers that emit several files" {
 test "workers that emit development modules" {
     try build(&.{ modes.dev, modes.native });
 }
+
+/// Pages that are loaded on demand, each in a chunk of its own. They share leaves, a CommonJS file and
+/// namespaces, and use the same names for different things.
+fn writePages(dir: std.Io.Dir, allocator: std.mem.Allocator, pages: usize) !void {
+    const print = std.fmt.allocPrint;
+    try writeProject(dir, allocator);
+    var routes: std.ArrayList(u8) = .empty;
+    for (0..pages) |p| {
+        const a = p % leaves;
+        const b = (p * 5 + 2) % leaves;
+        try test_helpers.writeFile(dir, try print(allocator, "part{d}.js", .{p}), try print(allocator,
+            \\import {{ value{1d} as value, live{1d} }} from './top';
+            \\const title = 'part{0d}', state = {{ title, value }};
+            \\export function render(title) {{ const state = title + live{1d}; return [state, value].join(); }}
+            \\export default state;
+        , .{ p, b }));
+        try test_helpers.writeFile(dir, try print(allocator, "page{d}.js", .{p}), try print(allocator,
+            \\import * as all from './barrel{2d}';
+            \\import old, {{ old{2d} }} from './old{2d}.cjs';
+            \\import state, {{ render }} from './part{0d}';
+            \\import {{ Leaf{1d}, space{1d}, named{1d} as title }} from './top';
+            \\const value = old{2d} + {0d};
+            \\export {{ render as view{0d}, title }};
+            \\export default () => [render(title), value, new Leaf{1d}().name, space{1d}.default, state.title, Object.keys(all).length, old.call{2d}()].join();
+        , .{ p, a, p % barrels }));
+        try routes.appendSlice(allocator, try print(allocator, "  () => import('./page{d}'),\n", .{p}));
+    }
+    try test_helpers.writeFile(dir, "routes.js", try print(allocator, "import './main';\nexport const routes = [\n{s}];\nfor (const load of routes) load().then((page) => console.log(page.default()));\n", .{routes.items}));
+}
+
+fn expectSameFiles(expected: []const @import("../domain/emission/emitter.zig").OutputFile, actual: @TypeOf(expected)) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |a, b| {
+        try std.testing.expectEqualStrings(a.path, b.path);
+        try std.testing.expectEqualStrings(a.contents, b.contents);
+        try std.testing.expectEqual(a.module_ids.len, b.module_ids.len);
+        for (a.module_ids, b.module_ids) |x, y| try std.testing.expectEqualStrings(x, y);
+        try std.testing.expectEqual(a.exports.len, b.exports.len);
+        for (a.exports, b.exports) |x, y| try std.testing.expectEqualStrings(x, y);
+    }
+}
+
+test "workers that emit whole chunks write what one thread writes" {
+    const pages = 24;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writePages(tmp.dir, arena.allocator(), pages);
+    const entry = try test_helpers.absPath(&tmp, "routes.js");
+    defer std.testing.allocator.free(entry);
+
+    const from_threads = &@import("../domain/emission/chunks.zig").chunks_from_threads;
+    for ([_]bool{ false, true }) |minify| for ([_]bool{ false, true }) |sourcemap| {
+        var options: BundleOptions = .{ .entry_points = &.{entry}, .tree_shaking = true, .scope_hoist = true, .code_splitting = true };
+        if (minify) modes.minified(&options);
+        options.sourcemap.enable = sourcemap;
+        options.max_threads = 1;
+        const before = from_threads.load(.monotonic);
+        var one = Bundler.init(gpa, options);
+        defer one.deinit();
+        const expected = try one.bundle(std.testing.io);
+        defer expected.deinit(gpa);
+        try std.testing.expect(!expected.hasErrors());
+        try std.testing.expectEqual(before, from_threads.load(.monotonic));
+
+        for ([_]u32{ 2, 8 }) |threads| {
+            options.max_threads = threads;
+            var several = Bundler.init(gpa, options);
+            defer several.deinit();
+            const actual = try several.bundle(std.testing.io);
+            defer actual.deinit(gpa);
+            try std.testing.expect(!actual.hasErrors());
+            try expectSameFiles(expected.outputs.?, actual.outputs.?);
+        }
+        // Writing everything again on one thread would give the same files.
+        try std.testing.expect(from_threads.load(.monotonic) - before >= 2 * pages);
+    };
+}
