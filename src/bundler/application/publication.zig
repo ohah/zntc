@@ -1,5 +1,6 @@
 //! Bundle outputs borrowed for one synchronous visit. Adapters implement
-//! write(Artifact) and must copy anything they retain beyond that call.
+//! write(Artifact). A sink that also holds the result may retain its bytes
+//! through flush. Generated map names and lazy map bytes are temporary.
 const std = @import("std");
 const BundleResult = @import("build.zig").BundleResult;
 const OutputFile = @import("../domain/emission/output_file.zig").OutputFile;
@@ -38,10 +39,10 @@ pub fn canPublishReport(result: *const BundleResult) bool {
     return !result.module_delta and !result.hasErrors();
 }
 
-fn writeMap(allocator: std.mem.Allocator, sink: anytype, path: []const u8, json: []const u8) !void {
+fn writeMap(allocator: std.mem.Allocator, sink: anytype, path: []const u8, json: []const u8, from_result: bool) !void {
     const name = try std.fmt.allocPrint(allocator, "{s}.map", .{path});
     defer allocator.free(name);
-    try sink.write(.{ .kind = .sourcemap, .path = name, .contents = json });
+    try sink.write(.{ .kind = .sourcemap, .path = name, .contents = json, .map_from_result = from_result });
 }
 
 /// Each result has exactly one primary representation, followed by any assets.
@@ -61,7 +62,7 @@ pub fn publish(allocator: std.mem.Allocator, result: *const BundleResult, option
                 try chunk.sourcemap_builder.?.generateJSON(chunk.path)
             else
                 continue;
-            try writeMap(allocator, sink, chunk.path, json);
+            try writeMap(allocator, sink, chunk.path, json, chunk.sourcemap != null);
             stats.files += 1;
         }
     } else if (!result.module_delta and options.single_path != null) {
@@ -71,7 +72,7 @@ pub fn publish(allocator: std.mem.Allocator, result: *const BundleResult, option
         stats.code_bytes = result.output.len;
         if (options.maps != .none) {
             if (result.sourcemap) |json| {
-                try writeMap(allocator, sink, path, json);
+                try writeMap(allocator, sink, path, json, true);
                 stats.files += 1;
             }
         }
@@ -96,6 +97,7 @@ test "publication selects one primary output, visits binary assets and stops at 
             try std.testing.expectEqualStrings(self.paths[self.index], file.path);
             if (file.kind == .asset) try std.testing.expectEqualSlices(u8, "\x00\xff", file.contents);
             try std.testing.expectEqual(file.kind == .chunk, file.chunk != null);
+            try std.testing.expectEqual(file.kind == .sourcemap, file.map_from_result);
             if (self.fail_at == self.index) return error.WriteFailed;
             self.index += 1;
         }
@@ -154,6 +156,7 @@ test "publication generates lazy chunk maps only when a host requests them" {
 
         pub fn write(self: *@This(), file: Artifact) !void {
             if (file.kind != .sourcemap) return;
+            try std.testing.expect(!file.map_from_result);
             try std.testing.expectEqualStrings("chunk.js.map", file.path);
             try std.testing.expect(std.mem.indexOf(u8, file.contents, "\"file\":\"chunk.js\"") != null);
             self.maps += 1;

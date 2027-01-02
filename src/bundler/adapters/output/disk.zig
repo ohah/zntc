@@ -49,7 +49,12 @@ pub fn protectAll(self: *DiskOutput, inputs: []const []const u8) !void {
 }
 
 pub fn write(self: *DiskOutput, file: Artifact) !void {
-    const bytes = if (file.kind == .sourcemap) try self.arena.allocator().dupe(u8, file.contents) else file.contents;
+    // The app, CLI and watch adapters flush before releasing BundleResult.
+    // A builder's lazy JSON buffer, however, can change between two writes.
+    const bytes = if (file.kind == .sourcemap and !file.map_from_result)
+        try self.arena.allocator().dupe(u8, file.contents)
+    else
+        file.contents;
     if (self.explicit_bundle_path) |entry| {
         if (file.kind == .bundle or file.kind == .sourcemap)
             return self.add(file.path, bytes, null);
@@ -540,3 +545,16 @@ pub const Report = struct {
         try tmp.replace(io);
     }
 };
+
+test "disk stages result maps by reference and snapshots temporary JSON" {
+    const t = std.testing;
+    var disk = DiskOutput.init(t.allocator, t.io, "dist");
+    defer disk.deinit();
+    const map = [_]u8{ '{', '}' };
+    var temp = [_]u8{ '[', ']' };
+    try disk.write(.{ .kind = .sourcemap, .path = "eager.js.map", .contents = &map, .map_from_result = true });
+    try disk.write(.{ .kind = .sourcemap, .path = "lazy.js.map", .contents = &temp });
+    @memset(&temp, 'x');
+    try t.expect(disk.files.items[0].contents.ptr == map[0..].ptr);
+    try t.expectEqualStrings("[]", disk.files.items[1].contents);
+}

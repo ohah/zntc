@@ -5,6 +5,9 @@ pub const Artifact = struct {
     kind: enum { bundle, chunk, asset, sourcemap },
     path: []const u8,
     contents: []const u8,
+    /// An eager source map lives as long as the bundle result. A lazy
+    /// builder can reuse its JSON buffer on the next visit.
+    map_from_result: bool = false,
     /// Chunk metadata is valid for the same lifetime as the bytes.
     chunk: ?*const OutputFile = null,
 };
