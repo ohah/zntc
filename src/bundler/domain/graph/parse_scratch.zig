@@ -12,11 +12,13 @@ previous: Arena.State = .init,
 /// Its temporary proofs must never share blocks with the parse result:
 /// relocation can transfer the latter to the installed module.
 pub const Worker = struct {
+    repeated: @import("repeated_parse.zig") = .{},
     parse: Scratch = .{},
     transform: Scratch = .{},
     aliases: @import("../../../util/relocation.zig").Relocation.Index = .empty,
 
     pub fn deinit(self: Worker, allocator: std.mem.Allocator) void {
+        self.repeated.deinit(allocator);
         self.parse.deinit(allocator);
         self.transform.deinit(allocator);
         var aliases = self.aliases;

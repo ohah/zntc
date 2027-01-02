@@ -128,6 +128,8 @@ test {
     _ = mpsc_channel; // #4009 send OOM → recv error.SendFailed 회귀 가드
     _ = graph;
     _ = @import("domain/graph/parse_module.zig");
+    _ = @import("domain/graph/parse_scratch.zig");
+    _ = @import("domain/graph/repeated_parse.zig");
     _ = emitter;
     _ = binding_scanner;
     _ = linker;

@@ -432,6 +432,22 @@ fn loadInput(
     return step;
 }
 
+// Keep repeated input local to a single disposable scan. All flags derived
+// from the path have been set, but no module-specific analysis has run yet.
+fn parseSource(graph: *const ModuleGraph, module: *const module_mod.Module, parser: *Parser, scratch: ?*Scratch, plugin_transform_applied: bool) !void {
+    if (scratch) |worker| {
+        if (parser.source_mode == .ts and module.source.len >= 128 and module.source.len <= 4096 and
+            graph.disk_cache == null and !graph.incremental_mode and !graph.record_resolution_replay and
+            graph.plugins.len == 0 and graph.inject_files.len == 0 and graph.injected_names == null and
+            !plugin_transform_applied and !module.source_from_plugin)
+        {
+            _ = try worker.repeated.parse(graph.allocator, parser);
+            return;
+        }
+    }
+    _ = try parser.parse();
+}
+
 pub fn parseInput(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*Scratch, input: Input) void {
     if (input == .done) return;
     var source_hint: ?SourceHint = null;
@@ -493,7 +509,7 @@ pub fn parseInput(self: *ModuleGraph, io: std.Io, idx: ModuleIndex, scratch: ?*S
         var parse_scope = profile.begin(.graph_discover_pm_parse);
         defer parse_scope.end();
         parser.ast.trace = &self.runtime.trace;
-        _ = parser.parse() catch {
+        parseSource(self, module, &parser, scratch, plugin_transform_applied) catch {
             self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Parse failed", null);
             module.state = .ready;
             return;
