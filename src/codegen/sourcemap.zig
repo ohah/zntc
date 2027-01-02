@@ -277,7 +277,7 @@ pub const SourceMapBuilder = struct {
     /// 들어가고 mapping.name_index 가 이 배열을 가리킨다. Sentry / DevTools 가
     /// minified 식별자를 원본 이름으로 표시하는 데 사용.
     names: std.ArrayList([]const u8) = .empty,
-    /// names 배열 dedup 용 — 같은 원본 이름 여러 번 등장 시 같은 인덱스 반환.
+    /// Built only when a linear search of names would grow too long.
     /// Each key points to the same text as its entry in names.
     name_index_map: std.StringHashMapUnmanaged(u32) = .empty,
     // Only a module-local builder can use source slices as interned keys.
@@ -401,17 +401,39 @@ pub const SourceMapBuilder = struct {
 
     /// Intern the first spelling. Copy any text outside the stable source.
     pub fn addName(self: *SourceMapBuilder, name: []const u8) !u32 {
+        // Many modules have only a handful of renamed identifiers.
+        const linear_limit = 6;
+        if (self.names.items.len <= linear_limit) {
+            for (self.names.items, 0..) |text, i| {
+                if (std.mem.eql(u8, text, name)) return @intCast(i);
+            }
+            if (self.names.items.len < linear_limit) return self.appendName(name);
+
+            // Reserve before appending so a failed promotion leaves all
+            // previous names searchable and the index empty for a retry.
+            try self.name_index_map.ensureTotalCapacity(self.allocator, linear_limit + 1);
+            const idx = try self.appendName(name);
+            for (self.names.items, 0..) |text, i|
+                self.name_index_map.putAssumeCapacityNoClobber(text, @intCast(i));
+            return idx;
+        }
+
         const entry = try self.name_index_map.getOrPut(self.allocator, name);
         if (entry.found_existing) return entry.value_ptr.*;
         errdefer _ = self.name_index_map.remove(name);
+        const idx = try self.appendName(name);
+        entry.key_ptr.* = self.names.items[idx];
+        entry.value_ptr.* = idx;
+        return idx;
+    }
+
+    fn appendName(self: *SourceMapBuilder, name: []const u8) !u32 {
         if (self.names.items.len >= Mapping.max_names) return error.OutOfMemory;
         const borrowed = self.borrowsName(name);
         const text = if (borrowed) name else try self.allocator.dupe(u8, name);
         errdefer if (!borrowed) self.allocator.free(text);
         const idx: u32 = @intCast(self.names.items.len);
         try self.names.append(self.allocator, text);
-        entry.key_ptr.* = text;
-        entry.value_ptr.* = idx;
         return idx;
     }
 

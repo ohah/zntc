@@ -34,6 +34,50 @@ test "source map names borrow only complete source slices until module publicati
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
+test "source map names retain order and stable keys across a failed promotion" {
+    const t = std.testing;
+    var failing = t.FailingAllocator.init(t.allocator, .{});
+    var builder = SourceMapBuilder.init(failing.allocator());
+    defer builder.deinit();
+
+    const source: []const u8 = "abcde";
+    builder.borrowNamesFrom(source);
+    for (0..source.len) |i| try t.expectEqual(i, try builder.addName(source[i..][0..1]));
+    var generated = "six".*;
+    try t.expectEqual(5, try builder.addName(&generated));
+    @memset(&generated, 'x');
+    try t.expectEqual(5, try builder.addName("six"));
+    try t.expectEqual(0, builder.name_index_map.capacity());
+
+    // Fail first when allocating the index, then when copying the new key.
+    var next = "seven".*;
+    for (0..2) |offset| {
+        failing.fail_index = failing.alloc_index + offset;
+        try t.expectError(error.OutOfMemory, builder.addName(&next));
+        try t.expectEqual(6, builder.names.items.len);
+        try t.expectEqual(0, builder.name_index_map.count());
+        try t.expectEqual(0, try builder.addName("a"));
+        try t.expectEqual(5, try builder.addName("six"));
+    }
+    failing.fail_index = std.math.maxInt(usize);
+    try t.expectEqual(6, try builder.addName(&next));
+    @memset(&next, 'x');
+
+    // After promotion a failed copy must also roll back its hash entry.
+    failing.fail_index = failing.alloc_index;
+    try t.expectError(error.OutOfMemory, builder.addName("eight"));
+    try t.expectEqual(7, builder.name_index_map.count());
+    failing.fail_index = std.math.maxInt(usize);
+    try t.expectEqual(7, try builder.addName("eight"));
+    try t.expect(builder.names.items[0].ptr == source.ptr);
+    const expected = [_][]const u8{ "a", "b", "c", "d", "e", "six", "seven", "eight" };
+    for (expected, builder.names.items, 0..) |name, stored, i| {
+        try t.expectEqualStrings(name, stored);
+        try t.expectEqual(i, try builder.addName(name));
+        try t.expect(builder.name_index_map.getKey(name).?.ptr == stored.ptr);
+    }
+}
+
 test "VLQ: consecutive short deltas and both ends of the lookup table" {
     const a = std.testing.allocator;
     var buf: std.ArrayList(u8) = .empty;
