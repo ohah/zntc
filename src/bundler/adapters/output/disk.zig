@@ -278,7 +278,10 @@ const InputCheck = struct {
     fn run(check: *const InputCheck, disk: *DiskOutput) !void {
         const inputs = disk.inputs.items;
         if (inputs.len == 0) return;
-        const limit = 8;
+        // Parallel stat calls start contending above six workers on macOS.
+        // With 21k and 28k inputs on M4 Max the two validation passes took
+        // 17 and 23 ms at six, compared with 23 and 31 ms at eight.
+        const limit = if (builtin.os.tag == .macos) 6 else 8;
         const workers: usize = if (builtin.single_threaded or inputs.len < 1024) 1 else @min(limit, inputs.len / 512, std.Thread.getCpuCount() catch 1);
         // Missing probes cluster at the end and need real paths even without
         // --clean. Spread small ranges across workers while retaining input order.
