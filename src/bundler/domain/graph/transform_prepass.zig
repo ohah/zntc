@@ -28281,7 +28281,7 @@ pub fn prepareCachedAst(self: anytype, module: *Module, arena_alloc: std.mem.All
         .is_module = ast.is_es_module,
         .minify_identifiers = self.minify_identifiers,
     });
-    try @import("parser_metadata.zig").capturePublicCjsFacadeKeys(module, arena_alloc);
+    try @import("parser_metadata.zig").capturePublicCjsFacadeKeys(self, module, arena_alloc);
     module.prebuilt_stmt_info = null;
     if (ast.has_flow_enum_declaration) {
         module.import_records = injectFlowEnumRuntimeImport(arena_alloc, module.import_records) catch module.import_records;
@@ -36172,6 +36172,40 @@ test "class sidecar fresh wrapper receipts reject crossed producer edges" {
     try std.testing.expectError(error.DuplicateSourceClass, duplicate.insert(a, &t.wrapper_class_self_bindings));
     try std.testing.expect(std.meta.eql(saved, t.wrapper_class_self_bindings.getPtr(selected_key).?.*));
     try std.testing.expect(try Check.run(a, module, source, &receipt, &t, root, &output, &original));
+}
+
+test "CJS public facade metadata follows graph lifetime on fresh and cached input" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |retain| {
+        for ([_]bool{ false, true }) |preserve| {
+            var cache = @import("../dependency/resolve_cache.zig").ResolveCache.init(t.allocator, .{
+                .inputs = @import("../../tests/test_helpers.zig").inputs,
+                .platform = .node,
+            });
+            defer cache.deinit();
+            var graph = @import("graph.zig").ModuleGraph.init(t.allocator, &cache);
+            defer graph.deinit();
+            graph.record_resolution_replay = retain;
+            graph.preserve_modules = preserve;
+            const index = try graph.addModule(t.io, "/entry.cjs");
+            const module = graph.moduleAtMut(index).?;
+            module.source = "exports.answer = 42;";
+            graph.parseModule(t.io, index);
+            try t.expect(module.ast != null and module.transform_cache == null);
+            for ([_]bool{ false, true }) |cached| {
+                if (cached) {
+                    module.cjs_public_facade_keys = null;
+                    try prepareCachedAst(&graph, module, module.parse_arena.?.allocator());
+                }
+                try t.expectEqual(retain or preserve, module.cjs_public_facade_keys != null);
+                if (module.cjs_public_facade_keys) |registry| {
+                    try registry.validate(module);
+                    try t.expectEqual(1, registry.direct_keys.len);
+                    try t.expectEqualStrings("answer", registry.direct_keys[0].value);
+                }
+            }
+        }
+    }
 }
 
 test "cached source namespace index follows the parser before identifier minification" {

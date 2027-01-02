@@ -22,7 +22,11 @@ const injectFlowEnumRuntimeImport = graph_synthetic_imports.injectFlowEnumRuntim
 
 /// Called only on the initial parser view or a freshly decoded pre-transform
 /// cache view. Publishing the pointer is the final, no-fail step.
-pub fn capturePublicCjsFacadeKeys(module: *Module, arena_alloc: std.mem.Allocator) !void {
+pub fn capturePublicCjsFacadeKeys(graph: *const @import("graph.zig").ModuleGraph, module: *Module, arena_alloc: std.mem.Allocator) !void {
+    // Only preserve-modules emission reads the original lexical export keys.
+    // A retained graph may be emitted again with different options, after
+    // the transformer has already replaced the source AST.
+    if (!graph.preserve_modules and !graph.record_resolution_replay) return;
     const ast = if (module.ast) |*actual| actual else return error.MissingAst;
     const registry = try @import("../symbol/cjs_public_facade_keys.zig").capture(arena_alloc, module, ast);
     try registry.validate(module);
@@ -135,7 +139,7 @@ pub fn materialize(
             module.import_bindings = ibindings;
         } else |_| {}
 
-        capturePublicCjsFacadeKeys(module, arena_alloc) catch {
+        capturePublicCjsFacadeKeys(self, module, arena_alloc) catch {
             self.addDiag(.parse_error, .@"error", module.path, Span.EMPTY, .parse, "Could not read the exports of a CommonJS file", null);
             module.state = .ready;
             return false;
