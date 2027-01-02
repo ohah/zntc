@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Artifact = @import("../../ports/output.zig").Artifact;
+const SpinLock = @import("../../../util/spin_lock.zig").SpinLock;
 const DiskOutput = @This();
 const fs_path = std.fs.path;
 const cwd = std.Io.Dir.cwd;
@@ -485,14 +486,79 @@ pub fn flush(self: *DiskOutput) !void {
     defer if (self.kept) |kept| if (self.written_count == self.files.items.len) kept.record(self);
     try self.validate();
     if (self.clean) try cwd().deleteTree(self.io, self.outdir);
-    for (self.files.items) |file| {
-        if (fs_path.dirname(file.name)) |dir| {
-            if (self.fileStat(dir) catch null) |s| {
-                if (s.kind != .directory) return error.NotDir;
-            } else try cwd().createDirPath(self.io, dir);
+    var last_folder: []const u8 = "";
+    for (self.files.items) |file| if (fs_path.dirname(file.name)) |dir| {
+        if (std.mem.eql(u8, dir, last_folder)) continue;
+        last_folder = dir;
+        if (self.fileStat(dir) catch null) |s| {
+            if (s.kind != .directory) return error.NotDir;
+        } else try cwd().createDirPath(self.io, dir);
+    };
+    var writer: Writer = .{ .disk = self, .failed_at = .init(self.files.items.len) };
+    // Two threads write many files faster than one. More only wait for each other in the kernel.
+    var second: ?std.Io.Future(void) = if (self.files.items.len < 8) null else self.io.concurrent(Writer.run, .{&writer}) catch null;
+    writer.run();
+    if (second) |*future| future.await(self.io);
+    self.written_count = writer.failed_at.raw;
+    if (writer.failure) |err| return err;
+}
+
+/// Writes the files in order, on all threads that run it.
+const Writer = struct {
+    disk: *const DiskOutput,
+    next: std.atomic.Value(usize) = .init(0),
+    /// The first file that could not be written. All files before it are written.
+    failed_at: std.atomic.Value(usize),
+    lock: SpinLock = .{},
+    failure: ?anyerror = null,
+
+    fn run(self: *Writer) void {
+        const files = self.disk.files.items;
+        while (true) {
+            const index = self.next.fetchAdd(1, .monotonic);
+            if (index >= self.failed_at.load(.monotonic)) return;
+            cwd().writeFile(self.disk.io, .{ .sub_path = files[index].name, .data = files[index].contents }) catch |err| {
+                self.lock.lock();
+                defer self.lock.unlock();
+                if (index >= self.failed_at.raw) return;
+                self.failed_at.store(index, .monotonic);
+                self.failure = err;
+                return;
+            };
         }
-        try cwd().writeFile(self.io, .{ .sub_path = file.name, .data = file.contents });
-        self.written_count += 1;
+    }
+};
+
+test "writing stops at the first file that fails, and those before it are complete" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const outdir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(outdir);
+    for ([_]?usize{ null, 0, 5, 23 }) |bad| {
+        var disk = init(allocator, io, outdir);
+        defer disk.deinit();
+        for (0..24) |i| {
+            var name: [32]u8 = undefined;
+            try disk.writeFile(try std.fmt.bufPrint(&name, "{s}/file{d}.js", .{ if (i % 2 == 0) "a" else "b", i }), "text");
+        }
+        for (disk.files.items) |file| try cwd().createDirPath(io, fs_path.dirname(file.name).?);
+        var writer: Writer = .{ .disk = &disk, .failed_at = .init(disk.files.items.len) };
+        // A folder stands where the file should be.
+        if (bad) |index| try cwd().createDirPath(io, disk.files.items[index].name);
+        var second = try io.concurrent(Writer.run, .{&writer});
+        writer.run();
+        second.await(io);
+        try std.testing.expectEqual(bad orelse 24, writer.failed_at.raw);
+        try std.testing.expectEqual(bad == null, writer.failure == null);
+        for (disk.files.items[0..writer.failed_at.raw]) |file| {
+            const actual = try cwd().readFileAlloc(io, file.name, allocator, .limited(64));
+            defer allocator.free(actual);
+            try std.testing.expectEqualStrings("text", actual);
+        }
+        try cwd().deleteTree(io, outdir);
+        try cwd().createDirPath(io, outdir);
     }
 }
 
