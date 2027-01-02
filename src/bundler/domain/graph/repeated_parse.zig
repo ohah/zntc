@@ -140,7 +140,7 @@ fn fingerprint(parser: *const Parser, mode: cache_key.ParseFlags) u64 {
 pub fn parse(self: *Repeated, allocator: Allocator, parser: *Parser) !bool {
     const mode = cache_key.parseFlagsFromParser(parser);
     const hash = fingerprint(parser, mode);
-    const slot = hash % buckets;
+    const slot: usize = @intCast(hash % buckets);
     const saved = if (self.storage) |s| s.saved[slot] else null;
     if (saved) |entry| {
         if (mode.bits() == entry.flags.bits() and std.mem.eql(u8, parser.ast.source, entry.ast.source)) {
@@ -216,13 +216,13 @@ test "repeated parse rejects collisions, changed flags, diagnostics and storage 
     try t.expect(!try worker.parse(failing.allocator(), &second));
     try t.expect(worker.storage == null and second.ast.has_jsx);
     var third = try initTestParser(a, &scanner, sample);
-    const slot = fingerprint(&third, cache_key.parseFlagsFromParser(&third)) % buckets;
+    const slot: usize = @intCast(fingerprint(&third, cache_key.parseFlagsFromParser(&third)) % buckets);
     try t.expect(!try worker.parse(t.allocator, &third));
     const saved = worker.storage.?.saved[slot].?;
     for ([_][]const u8{ sample, "export const other = 1;" }, 0..) |source, i| {
         var parser = try initTestParser(a, &scanner, source);
         if (i == 0) parser.ctx.in_ambient = true;
-        const other_slot = fingerprint(&parser, cache_key.parseFlagsFromParser(&parser)) % buckets;
+        const other_slot: usize = @intCast(fingerprint(&parser, cache_key.parseFlagsFromParser(&parser)) % buckets);
         worker.storage.?.saved[other_slot] = saved;
         try t.expect(!try worker.parse(t.allocator, &parser));
         if (i == 1) try t.expectEqualStrings("other", parser.scan_export_bindings.items[0].exported_name);
